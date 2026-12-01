@@ -54,7 +54,7 @@ async fn main() {
         eprintln!("Could not open data file {data_path}: {e}");
         std::process::exit(1);
     });
-    let vortice = auth::Vortice::from_env(&port);
+    let vortice = auth::Vortice::from_env();
 
     let state = Arc::new(AppState {
         // No overall timeout: chat responses are long-lived streams.

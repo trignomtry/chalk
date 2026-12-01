@@ -49,14 +49,19 @@ pub struct VorticeUser {
 
 impl Vortice {
     /// Returns `None` (login disabled) unless `VORTICE_PUBLIC_KEY` is set.
-    pub fn from_env(port: &str) -> Option<Self> {
+    ///
+    /// Defaults match the deployed setup: Vortice at https://www.vortice.app and Chalk
+    /// served at https://chalk.vortice.app (the address registered with Vortice). For local
+    /// development set `VORTICE_URL=http://localhost:8081` and `PUBLIC_URL=http://localhost:8087`
+    /// (and register that host:port with your local Vortice).
+    pub fn from_env() -> Option<Self> {
         let public_key = env::var("VORTICE_PUBLIC_KEY").ok()?.trim().to_string();
         if public_key.is_empty() {
             return None;
         }
-        let url = env::var("VORTICE_URL").unwrap_or_else(|_| "http://localhost:8081".into());
+        let url = env::var("VORTICE_URL").unwrap_or_else(|_| "https://www.vortice.app".into());
         let url = url.trim().trim_end_matches('/').to_string();
-        let public_url = env::var("PUBLIC_URL").unwrap_or_else(|_| format!("http://localhost:{port}"));
+        let public_url = env::var("PUBLIC_URL").unwrap_or_else(|_| "https://chalk.vortice.app".into());
         let public_url = Url::parse(public_url.trim().trim_end_matches('/'))
             .unwrap_or_else(|e| panic!("PUBLIC_URL is not a valid URL: {e}"));
         let http = Client::builder()
@@ -71,6 +76,11 @@ impl Vortice {
 
     fn secure_cookies(&self) -> bool {
         self.public_url.scheme() == "https"
+    }
+
+    /// True when Chalk is configured to be reached on this machine (localhost / 127.0.0.1 / ::1).
+    fn public_is_loopback(&self) -> bool {
+        matches!(self.public_url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
     }
 
     /// `host[:port]` Vortice must have on its allowlist for our callback.
@@ -190,11 +200,13 @@ pub async fn login(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         );
     };
 
-    // The login-state cookie is bound to this host, so make sure the browser is on the
-    // same origin Vortice will send it back to (e.g. localhost vs 127.0.0.1).
+    // Local dev only: the login-state cookie is bound to the host, so if Chalk is meant to be
+    // opened at localhost, don't let the login start from 127.0.0.1 (Vortice would send the
+    // browser back to localhost, without the cookie). Never do this for a real public address:
+    // behind a reverse proxy the Host header may be rewritten, which would cause a redirect loop.
     let wanted = v.callback_host();
     let actual = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
-    if !wanted.is_empty() && !actual.eq_ignore_ascii_case(&wanted) {
+    if v.public_is_loopback() && !actual.eq_ignore_ascii_case(&wanted) {
         let target = v.public_url.join("/auth/login").map(String::from).unwrap_or_else(|_| "/".into());
         return (StatusCode::SEE_OTHER, [(header::LOCATION, target)]).into_response();
     }
