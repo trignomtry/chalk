@@ -11,7 +11,6 @@ use serde_json::{Value, json};
 use crate::{
     AppState,
     canvas::{self, Canvas},
-    docs,
     learner::{
         self, CalendarEvent, CalendarProposal, LearnerData, MemoryItem, Provenance, add_days,
         days_between, new_id, now, today_local,
@@ -444,6 +443,7 @@ pub fn definitions(ctx: &ToolContext) -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string" },
+                    "part": { "type": "integer", "minimum": 1, "description": "Which ~3.5k-character part to read. Default 1." },
                     "query": { "type": "string", "description": "Optional words to find in the document." }
                 },
                 "required": ["id"]
@@ -838,70 +838,20 @@ fn search_conversation(ctx: &ToolContext, args: &Value) -> ToolOutcome {
 }
 
 fn search_documents(ctx: &ToolContext, args: &Value) -> ToolOutcome {
-    let query = str_arg(args, "query").to_lowercase();
-    let subject = subject_for(ctx, args);
+    // Ranked passage retrieval (not a phrase substring match); see resources.rs.
+    let query = str_arg(args, "query");
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
         .unwrap_or(5)
         .clamp(1, 8) as usize;
-    let data = match ctx.st.learners.read(&ctx.username, |d| d.clone()) {
-        Ok(d) => d,
-        Err(e) => return ToolOutcome::err(format!("Could not read notes: {e}")),
-    };
-    let mut docs: Vec<&learner::Document> = data
-        .documents
-        .iter()
-        .filter(|d| subject.is_none() || d.subject_id == subject)
-        .filter(|d| {
-            query.is_empty()
-                || format!(
-                    "{} {} {}",
-                    d.title,
-                    d.content,
-                    d.url.as_deref().unwrap_or("")
-                )
-                .to_lowercase()
-                .contains(&query)
-        })
-        .collect();
-    docs.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    if docs.is_empty() {
-        return ToolOutcome::ok(
-            "No matching notes.",
-            "No saved subject notes matched. You can save one with a document in the Memory view, or rely on the student's review cards.",
-        );
+    match ctx.st.learners.read(&ctx.username, |d| {
+        let scope = crate::resources::scope_for(ctx, d, args);
+        crate::resources::search_outcome(d, scope.as_deref(), query, limit)
+    }) {
+        Ok(out) => out,
+        Err(e) => ToolOutcome::err(format!("Could not read notes: {e}")),
     }
-    let mut out = String::new();
-    for d in docs.iter().take(limit) {
-        let subject_name = d
-            .subject_id
-            .as_deref()
-            .and_then(|id| data.subject(id))
-            .map(|s| s.name.as_str())
-            .unwrap_or("General");
-        let body = if d.content.trim().is_empty() {
-            "(no body)".to_string()
-        } else {
-            let mut b: String = d.content.trim().chars().take(1200).collect();
-            if d.content.trim().chars().count() > 1200 {
-                b.push('…');
-            }
-            b
-        };
-        out.push_str(&format!(
-            "\n[{} · {}] {}\n{}{}\n",
-            subject_name,
-            d.id,
-            d.title,
-            body,
-            d.url
-                .as_deref()
-                .map(|u| format!("\nLink: {u}"))
-                .unwrap_or_default()
-        ));
-    }
-    ToolOutcome::ok(format!("{} note(s)", docs.len()), out)
 }
 
 fn remember(ctx: &ToolContext, args: &Value) -> ToolOutcome {
@@ -2387,53 +2337,15 @@ fn read_document(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     if id.is_empty() {
         return ToolOutcome::err("Document id is required.");
     }
-    let data = match ctx.st.learners.read(&ctx.username, |d| d.clone()) {
-        Ok(d) => d,
-        Err(e) => return ToolOutcome::err(format!("Could not read documents: {e}")),
-    };
-    let Some(doc) = data.documents.iter().find(|d| d.id == id) else {
-        return ToolOutcome::err("No document with that id.");
-    };
-    if doc.content.trim().is_empty() {
-        return ToolOutcome::ok(
-            format!("“{}” has no extracted text.", doc.title),
-            format!(
-                "Status: {}. {}",
-                if doc.processing_status.is_empty() {
-                    "not processed"
-                } else {
-                    &doc.processing_status
-                },
-                if doc.processing_note.is_empty() {
-                    "The original is stored. It may still be processing or may need OCR."
-                } else {
-                    &doc.processing_note
-                }
-            ),
-        );
-    }
+    let part = args.get("part").and_then(Value::as_u64).map(|p| p as usize);
     let query = str_arg(args, "query");
-    let body = if query.is_empty() {
-        doc.content.chars().take(5000).collect::<String>()
-    } else {
-        docs::excerpt_for(&doc.content, query)
-    };
-    ToolOutcome::ok(
-        format!("Read “{}”.", doc.title),
-        format!(
-            "Document {} · {} · {} chars\nTitle: {}\nSource: {}\n\n{}",
-            doc.id,
-            if doc.doc_type.is_empty() {
-                "document"
-            } else {
-                &doc.doc_type
-            },
-            doc.text_chars,
-            doc.title,
-            doc.file_name,
-            body
-        ),
-    )
+    match ctx.st.learners.read(&ctx.username, |d| {
+        let scope = crate::resources::scope_for(ctx, d, args);
+        crate::resources::read_outcome(d, scope.as_deref(), id, part, query)
+    }) {
+        Ok(out) => out,
+        Err(e) => ToolOutcome::err(format!("Could not read documents: {e}")),
+    }
 }
 
 fn share_tutor_context(ctx: &ToolContext, args: &Value) -> ToolOutcome {
