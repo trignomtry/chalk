@@ -12,19 +12,94 @@ One-time requirements on the machine that runs Chalk: [Rust](https://rustup.rs) 
 
 ## What is here
 
+- **This Week, one workspace.** The landing page is a chronological, prioritized academic week: today's schedule, assignments, exams, study sessions, prepared materials, recent files, recommendations, progress and an observable background queue. Chalk and every subject tutor live in a persistent right-hand rail, so opening a tutor never means leaving the academic overview.
+- **A real background agent.** A server-side worker owns a persistent job queue (pending, running, waiting for information, completed, failed, skipped, cancelled). It plans work from exams, deadlines, missed sessions, uploaded files, quiz misses and Canvas changes, runs bounded retries, deduplicates jobs, records artifacts, and goes explicitly idle rather than inventing activity. It keeps running when the browser is closed.
+- **Shared academic context for tutors.** Structured tutor context (exam topics and dates, teacher emphasis, observed struggles, constraints and source material) is stored separately from chat summaries. The general agent, document pipeline and subject tutors all read and contribute to it, so a student never has to repeat the same fact to a different agent.
+- **Automatic study preparation.** For an upcoming exam, Chalk retrieves the student's own files and notes, extracts grounded facts, generates a persistent flashcard deck and practice quiz with explanations and source excerpts, updates the subject tutor, and prepares a conflict-free study session. If it has no usable source, it asks for material instead of inventing questions.
+- **Spaced flashcards and quizzes.** Decks are backed by the existing SM-2-inspired review schedule. Multiple-choice and short-answer quizzes are persistent; results update topic-level performance, review cards, subject memory and the next recommendation.
+- **Universal Dropbox.** Drop a PDF, Word document, PowerPoint, spreadsheet, text/markdown file, HTML page, image or notes file anywhere in Chalk. Originals are stored locally; text extraction, subject inference, document classification, assignment/syllabus date extraction, requirement checklists, tutor context and study-material generation run asynchronously. Duplicate files are reused by content hash.
+- **Feedback that changes behaviour.** Accepted and dismissed recommendations, completed and missed sessions, quiz outcomes and time preferences are recorded. Chalk adjusts session length, advance notice and recommendation ordering within bounded, inspectable rules. It never rewrites its own code or permissions.
 - **Onboarding and an adaptive profile.** Goals, subjects, study habits, explanation preferences, motivation, organisation and desired structure are captured once. They become low-confidence hypotheses, not permanent labels. Every hypothesis can be confirmed, revised or deleted, and sessions adjust confidence.
 - **Four memory systems.** Core (personal facts, preferences, goals, commitments), subject (course knowledge, misconceptions, resources), episodic (important events and decisions) and working (current tutor, active session, focus and open questions). All persist independently of the model.
 - **Memory retrieval and correction.** Relevant items are retrieved locally by lexical relevance, recency and confidence. Near-duplicates are merged with provenance. The Memory view shows every item, confidence, sources and timestamps; you can edit, pin, archive or delete it. Rolling conversation summaries can also be inspected and corrected.
 - **Persistent conversations.** The browser never has to replay the whole chat. Chalk stores each thread, sends the last ~10 turns plus a rolling summary and retrieved memories to the model, and keeps the full history for the UI. When the model context is reset or reconstructed, the conversation continues.
-- **Separate subject tutors.** Each subject has its own tutor, thread, review cards and memory. Core memory is shared across all tutors. Tutors can teach, explain, quiz, diagnose misconceptions and adapt to session outcomes.
-- **Subject notes and documents.** Save course notes, summaries, rubrics and resource links per subject. They live in the student's own JSON file and tutors can retrieve them with the `search_documents` tool. They are not uploaded to the model provider or stored in model-specific state.
-- **Evidence-based study science.** A structured internal library of techniques with evidence ratings, conditions, caveats and citations, plus a substantial research review (`src/study_science_review.md`). The tutor can call `search_study_science` / `get_study_technique`; the Study science page exposes the same library. Methods are selected from material, accuracy, confidence, assessment proximity and available time — not applied blindly.
-- **Study sessions with a real lifecycle.** Create, schedule, start, pause, resume, finish and cancel. The server records elapsed time and attempts, generates a time-bounded plan from due reviews and weak areas, and logs questions/accuracy/confidence. Every completion requires a short reflection, which updates subject memory and the next plan.
-- **Spaced retrieval.** Review cards use an explainable SM-2-inspired schedule (interval, ease, repetitions, lapses, due date, history). Misses reset to tomorrow; successful recall lengthens the interval. Forecasts and retention estimates are transparent and editable through the underlying data.
-- **Interactive calendar.** Month view, events, recurring commitments, study sessions, deadlines, conflict detection, reminder data, completion tracking and Canvas import. Every event records its source (`user`, `ai`, `canvas`, `session`) and whether its date is confirmed or inferred. AI calendar changes can be executed only when permission is on; otherwise they are proposals that you approve or decline.
-- **Canvas, read-only.** Connect a Canvas address and access token; Chalk imports assignments, quizzes and graded discussions as *inferred* calendar dates. It only ever sends GET requests.
-- **Celebrations from real data.** Completed sessions, recorded streaks, cleared review queues and completed goals can trigger milestones and confetti. Upcoming exams are used for contextual encouragement. The server rejects celebrations for unfinished or invented progress.
-- **Data ownership.** Accounts live in `data/chalk.json`; each student's learning data lives in `data/learners/<username>.json`, atomic writes, mode 0600. Export your complete learning data as JSON from Settings. The model provider can be swapped without touching either file.
+- **Separate subject tutors.** Each subject has its own tutor, thread, review cards, shared structured context and memory. Core memory is shared across all tutors. Tutors can teach, explain, quiz, diagnose misconceptions and adapt to session outcomes.
+- **Evidence-based study science.** A structured internal library of techniques with evidence ratings, conditions, caveats and citations, plus a substantial research review (`src/study_science_review.md`). The tutor can call `search_study_science` / `get_study_technique`; the Study science page exposes the same library.
+- **Study sessions with a real lifecycle.** Create, schedule, start, pause, resume, finish and cancel. AI-prepared sessions are labeled `suggested` until started when calendar writing is off, and `scheduled` when it is on. The server records elapsed time and attempts, generates a time-bounded plan from due reviews and weak areas, and logs questions/accuracy/confidence. Completing a session requires a short reflection.
+- **Spaced retrieval.** Review cards use an explainable SM-2-inspired schedule (interval, ease, repetitions, lapses, due date, history). Misses reset to tomorrow; successful recall lengthens the interval.
+- **Interactive calendar.** Month view, events, recurring commitments, study sessions, deadlines, conflict detection, reminder data, completion tracking and Canvas import. Every event records its source (`user`, `ai`, `canvas`, `session`) and whether its date is confirmed or inferred. AI calendar changes can be executed only when permission is on; otherwise they are proposals that you approve or decline. Prepared sessions move when their exam date changes.
+- **Canvas, read-only.** Connect a Canvas address and access token; Chalk imports assignments, quizzes and graded discussions as *inferred* calendar dates. It only ever sends GET requests. The background worker checks Canvas status changes and surfaces newly missing or returned work without reading a score the planner API does not provide.
+- **Data ownership.** Accounts live in `data/chalk.json`; each student's learning data lives in `data/learners/<username>.json`; uploaded originals live in `data/learners/files/<username>/`. Atomic writes, mode 0600. Export your complete learning data as JSON from Settings.
+
+## This Week and proactive work
+
+`This Week` is the default view. It is built from real records, not a generated dashboard:
+
+- today's date, schedule and active session;
+- every event and study session in the current week, grouped chronologically;
+- a prioritized list where exams and overdue work outrank ordinary deadlines;
+- expandable task rows with source, notes, requirement subtasks, linked files, observed weak topics and prepared materials;
+- prepared decks and quizzes with due counts and one-click review;
+- recent files and their processing status;
+- recommendations, tutor suggestions, progress and an activity panel;
+- one consolidated update strip, with overload and calendar-conflict detection.
+
+The right rail keeps the general Chalk agent and every subject tutor available without navigating away. It has two tabs: **Chat** (thread, tutor switcher, active-session chip, composer) and **At work** (queue, prepared resources, unread updates and a plain-language explanation of how the agent is adapting). On narrow screens it becomes a drawer.
+
+### Background queue
+
+The queue is stored per student in their learner file. Each job records:
+
+- objective and reason;
+- priority, status, source (scheduler, event, upload, chat, connector);
+- source references (event, document or session IDs) and a stable dedupe key;
+- attempts, retry limit, next-run timestamp, creation/start/completion timestamps;
+- whether student input is required, the question, error text and result;
+- produced artifacts (flashcard deck, quiz, study session, note, proposal).
+
+The worker runs every `WORKER_INTERVAL_SECS` (default 120) and is also nudged by uploads, calendar changes and Settings updates. It is serialized per student, so two triggers cannot race. It caps work per pass, retries transient failures with backoff, deduplicates repeated work, and never creates a job merely to appear active.
+
+Planned jobs include exam preparation, assignment breakdown, document processing, missed-session rescheduling, daily grouped digest, Canvas status checks and targeted practice after recurring misses. When the queue is empty and no recommendation is waiting, the UI says so explicitly and lists what is already prepared.
+
+### Learning from outcomes
+
+Chalk records recommendation acceptance/dismissal, session completion/miss, quiz results, topic-level accuracy and extracted-date declines. Bounded rules use that record to adjust:
+
+- the preferred session length (median of completed sessions once there is enough evidence);
+- how far ahead to prepare (within 3–14 days);
+- which recommendation kinds are succeeding;
+- recorded method outcomes (sessions, graded answers and accuracy by study technique);
+- which topics recur as weak areas, which triggers a real targeted-practice job.
+
+It does not edit production code, change its permissions, or make external changes. Older unaccepted recommendations expire after seven days and are recorded as ignored.
+
+## Study-material generation
+
+Generated materials are persistent records linked to a subject, event and source documents:
+
+- **Flashcard decks** contain review cards using the existing spaced-repetition schedule.
+- **Practice quizzes** mix multiple-choice and short-answer questions with the correct answer, explanation, topic, source title and source excerpt.
+- **Short answer grading** is explainable: exact/key-term overlap, not a hidden black box.
+- **Wrong answers** update topic statistics, subject memory and the next recommendation, and create a due review card so the same gap returns.
+- **Duplicate prevention** extends an existing deck/quiz for the same subject/event instead of generating a second copy.
+
+The deterministic generator extracts definitions, explicit Q/A pairs and cloze statements from the student's own material. A quality gate refuses to build a deck from fewer than three clear facts. It does not use generic internet knowledge when course material exists. If a scanned PDF or image has no text layer, Chalk stores it, says extraction was limited, and asks for notes rather than guessing.
+
+## Universal files
+
+The universal uploader is available from the top bar, This Week, the Files view, the chat composer and by dropping files anywhere in the app.
+
+Supported extraction: PDF (text layer), DOCX, PPTX, XLSX, HTML, TXT, Markdown, CSV/TSV, JSON, RTF and plain-text formats. Images are stored with an honest OCR limitation. A background document job then:
+
+1. stores and hashes the original (duplicates are reused);
+2. extracts text and estimates pages;
+3. classifies the file (syllabus, review guide, assignment, slides, notes, worksheet, other);
+4. infers the subject and matches an existing exam/assignment where possible;
+5. extracts syllabus dates as **unconfirmed proposals**, never silent calendar edits;
+6. extracts requirement bullets into real subtasks on the linked task;
+7. updates structured tutor context;
+8. generates or extends flashcards and a quiz for review material;
+9. notifies the student only when there is an artifact or a question.
 
 ## Accounts
 
@@ -81,6 +156,8 @@ Notes:
    - retrieved core/subject/episodic memories with confidence and provenance;
    - the rolling summary of older conversation;
    - the last ~10 stored messages;
+   - structured shared tutor context (exam topics, teacher emphasis, struggles, constraints, material);
+   - the observable background queue and prepared material counts;
    - real due-review, streak, upcoming-exam and calendar state;
    - the evidence-based tutoring policy and tool instructions.
 4. Tool calls run on the server; results are treated as data, not instructions.
@@ -163,22 +240,35 @@ All endpoints are on the same server. Auth is the server-side session cookie.
 | `PATCH/DELETE` | `/api/reviews/{id}` | correct/remove a card |
 | `POST` | `/api/reviews/{id}/grade` | reschedule after retrieval |
 | `GET` | `/api/study-science` | research library and review |
-| `GET` | `/api/progress`, `/api/today` | real records and dashboard |
-| `PATCH` | `/api/settings` | tutor, calendar, celebration, reminder preferences |
+| `GET` | `/api/week` | prioritized This Week workspace, queue, resources and suggestions |
+| `GET` | `/api/agent` | observable queue, prepared artifacts, pending question and adaptation state |
+| `POST` | `/api/agent/run` | ask the worker to look for useful work now |
+| `GET` | `/api/notifications` | durable notification inbox |
+| `POST` | `/api/notifications/{id}/read`, `/api/notifications/read-all` | mark updates read |
+| `POST` | `/api/recommendations/{id}/accept`, `/dismiss` | record real recommendation outcomes |
+| `GET/POST` | `/api/materials`, `/api/materials/generate` | persistent decks, quizzes and grounded generation |
+| `POST` | `/api/quizzes/{id}/submit` | grade a quiz, update topic history and queue follow-up |
+| `GET` | `/api/files` | persistent documents and processing status |
+| `POST` | `/api/files/upload` | universal raw-file upload |
+| `POST` | `/api/jobs/{id}/cancel`, `/api/jobs/{id}/answer` | cancel work or answer a waiting job |
+| `PATCH` | `/api/events/{id}/subtasks/{subtask_id}` | toggle an extracted requirement |
+| `GET` | `/api/progress`, `/api/today` | real records and legacy dashboard |
+| `PATCH` | `/api/settings` | tutor, calendar, proactive, quiet-hours, celebration and reminder preferences |
 | `GET` | `/api/export` | complete learning-data export (no Canvas token) |
 | `POST/DELETE` | `/api/canvas` | connect/disconnect Canvas |
 | `GET` | `/api/canvas/assignments?month=YYYY-MM` | read-only due work |
 
-Tutor tools include memory search/save/correct/forget, profile hypotheses, goal completion, calendar read/create/update/delete/propose, study-session creation, due reviews, review creation/grading, attempt logging, weekly planning, progress, the study-science library, Canvas assignments and validated celebrations.
+Tutor tools include memory search/save/correct/forget, profile hypotheses, goal completion, calendar read/create/update/delete/propose, study-session creation, due reviews, review creation/grading, attempt logging, weekly planning, progress, the study-science library, Canvas assignments and validated celebrations. The orchestration tools add `get_week_overview`, `get_study_materials`, `generate_study_materials`, `read_document`, `share_tutor_context`, `prepare_exam_or_workflow`, `list_background_jobs`, `queue_background_work`, `cancel_background_job` and `request_material`. They have real backend effects; the agent is instructed to verify results before reporting success.
 
 ## Subject notes and documents
 
-The Memory → Documents tab stores per-subject notes, summaries, rubrics or resource links. A document has a title, optional body, optional URL, subject, source and timestamps. Notes are included in the data export and are searchable by the tutor with `search_documents`; they are not sent anywhere unless they are retrieved into a model prompt. This is the persistent "documents" layer that remains intact when the model provider changes.
+The Memory → Documents tab stores per-subject notes, summaries, rubrics or resource links. The Files view stores uploaded originals plus extracted text, classification, the inferred subject, linked task, processing status and generated-resource references. Both are searchable by the tutor with `search_documents` / `read_document`; they are not sent anywhere unless retrieved into a model prompt. Uploaded originals remain in `data/learners/files/` even if the model provider changes.
 
 ## Data files and backups
 
 - `data/chalk.json` — accounts, password hashes, sessions, Canvas credentials. Mode 0600, atomic writes.
-- `data/learners/<username>.json` — profile, hypotheses, goals, subjects, all conversation threads and summaries, memories, subject documents/notes, working memory, review cards/history, study sessions/reflections, calendar, proposals and milestones. Mode 0600, atomic writes, one file per student.
+- `data/learners/<username>.json` — profile, hypotheses, goals, subjects, all conversation threads and summaries, memories, subject documents/notes, working memory, review cards/history, study sessions/reflections, calendar, proposals, milestones, background jobs, notifications, recommendations, shared tutor context, decks, quizzes, quiz attempts and adaptation state. Mode 0600, atomic writes, one file per student.
+- `data/learners/files/<username>/` — original uploaded files, mode 0700 directory / 0600 files. Extracted text and metadata live in the learner JSON; originals are never sent to the model unless explicitly chosen as context.
 - Back up the whole `data/` directory. Export is available from Settings (`/api/export`) and excludes the Canvas token and password hash.
 - Canvas access tokens are stored in plain text in `data/chalk.json`, as before. The token is never sent to the model or the browser.
 
@@ -219,6 +309,7 @@ Put variables in `.env` next to the scripts; both scripts load it.
 | `COOKIE_SECURE` | unset | Always mark cookies Secure |
 | `SKIP_PULL` | unset | Skip `git pull` in `run-local.sh` |
 | `CHECK_INTERVAL` | `60` | Service update check interval |
+| `WORKER_INTERVAL_SECS` | `120` | Background-agent scan interval (20–3600) |
 
 ## Architecture
 
@@ -230,6 +321,10 @@ src/study.rs         evidence library, plan generation, review scheduling, weekl
 src/model.rs         provider-independent streamed chat interface (Ollama + OpenAI-compatible)
 src/agent.rs         context reconstruction, rolling summaries, tutor prompt, tool loop streaming
 src/tools.rs         all tutor tools and their real backend effects
+src/workspace.rs     job queue, notifications, recommendations, shared context, This Week
+src/worker.rs        persistent background worker and job executors
+src/docs.rs          file storage, text extraction, classification, date/requirement extraction
+src/materials.rs     grounded flashcards, quizzes, grading and duplicate prevention
 src/canvas.rs        read-only Canvas client
 src/index.html       layout, views, dialogs, styling
 src/app.js          client rendering and API interaction
@@ -244,12 +339,14 @@ Persistent data is deliberately outside the model layer: swapping `src/model.rs`
 cargo test
 ```
 
-The tests cover username/password validation, password hashing, rate limiting, Canvas URL/parser safety, memory deduplication, recurrence expansion (including long-running events), calendar conflicts (including study sessions), session planning bounds, spaced-review scheduling, completion memory/milestones, weekly planning, model tool-call normalisation, and the research library's citation completeness.
+The tests cover username/password validation, password hashing, rate limiting, Canvas URL/parser safety, memory deduplication, recurrence expansion (including long-running events), calendar conflicts (including study sessions), session planning bounds, spaced-review scheduling, completion memory/milestones, weekly planning, model tool-call normalisation, the research library's citation completeness, file-name safety and hashing, Unicode text extraction, syllabus date/requirement extraction, grounded material generation, refusal to invent from thin sources, duplicate material prevention, job deduplication, prioritization, quiet hours and recommendation feedback.
 
 ## Honest limitations
 
 - The model itself can be slow or unavailable; the UI surfaces that instead of faking an answer. Tool calls and chat require a tool-capable model for the full feature set.
-- Reminders only work while Chalk is open in a browser and notification permission is granted.
+- Reminders and browser notifications only fire while Chalk is open in a browser and notification permission is granted. The server worker still runs and fills the durable notification inbox while the browser is closed; there is no Web Push/VAPID delivery in this build, and the UI does not pretend otherwise.
+- Images and scanned PDFs without a text layer are stored but not OCRed. Chalk says extraction was limited and asks for notes instead of guessing.
+- Canvas's planner feed exposes submission status, not scores. Chalk can flag newly missing or returned work honestly; it does not claim to know a numeric grade it cannot read.
 - Retention and mastery are transparent heuristics, not validated grade predictions. The review scheduler is deliberately simple and inspectable.
 - AI calendar changes are permissioned and conflict-checked, but the model can still propose a bad plan; you remain the authority and can decline or edit it.
 - Canvas tokens carry the permissions of the account that created them. Chalk only issues GETs; Canvas cannot make a normal token read-only. Protect the data file.

@@ -20,7 +20,10 @@ use serde::{Deserialize, Serialize};
 pub const SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 
 pub fn now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -106,7 +109,10 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Db::default(),
             Err(e) => return Err(e),
         };
-        Ok(Self { path, db: Mutex::new(db) })
+        Ok(Self {
+            path,
+            db: Mutex::new(db),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -137,7 +143,12 @@ impl Store {
     /// Creates an account. The name check and the insert happen under one lock, so two
     /// people can't both get the same username. Names of old passwordless accounts
     /// count as taken.
-    pub fn create_user(&self, username: &str, display_name: &str, password_hash: &str) -> Result<(), CreateError> {
+    pub fn create_user(
+        &self,
+        username: &str,
+        display_name: &str,
+        password_hash: &str,
+    ) -> Result<(), CreateError> {
         let mut db = self.lock();
         if db.users.contains_key(username) {
             return Err(CreateError::Taken);
@@ -180,7 +191,13 @@ impl Store {
         user.last_login = t;
 
         let sid = random_token();
-        db.sessions.insert(sid.clone(), Session { username: username.to_string(), expires_at: t + SESSION_TTL_SECS });
+        db.sessions.insert(
+            sid.clone(),
+            Session {
+                username: username.to_string(),
+                expires_at: t + SESSION_TTL_SECS,
+            },
+        );
         self.persist(&db)?;
         Ok(sid)
     }
@@ -192,12 +209,34 @@ impl Store {
             return None;
         }
         // Accounts without a password (left over from the old Vortice login) are inert.
-        db.users.get(&s.username).filter(|u| !u.password_hash.is_empty()).cloned()
+        db.users
+            .get(&s.username)
+            .filter(|u| !u.password_hash.is_empty())
+            .cloned()
     }
 
     /// How many accounts exist without a password (left over from the old Vortice login).
     pub fn passwordless_accounts(&self) -> usize {
-        self.lock().users.values().filter(|u| u.password_hash.is_empty()).count()
+        self.lock()
+            .users
+            .values()
+            .filter(|u| u.password_hash.is_empty())
+            .count()
+    }
+
+    /// A copy of one account without exposing the password hash to callers.
+    pub fn user(&self, username: &str) -> Option<User> {
+        self.lock().users.get(username).cloned()
+    }
+
+    /// All accounts that can log in. Used by the background worker.
+    pub fn usernames(&self) -> Vec<String> {
+        self.lock()
+            .users
+            .values()
+            .filter(|u| !u.password_hash.is_empty())
+            .map(|u| u.username.clone())
+            .collect()
     }
 
     pub fn end_session(&self, sid: &str) {
@@ -213,7 +252,11 @@ impl Store {
             .users
             .get_mut(username)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown user"))?;
-        user.canvas = Some(CanvasConfig { base_url: base_url.to_string(), token: token.to_string(), saved_at: now() });
+        user.canvas = Some(CanvasConfig {
+            base_url: base_url.to_string(),
+            token: token.to_string(),
+            saved_at: now(),
+        });
         self.persist(&db)
     }
 

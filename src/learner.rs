@@ -22,6 +22,11 @@ use std::{
 use chrono::{Datelike, Duration, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 
+use crate::workspace::{
+    AgentProfile, BackgroundJob, CanvasSnapshot, FlashcardDeck, Notification, Quiz, QuizAttempt,
+    Recommendation, Subtask, TutorContextItem,
+};
+
 pub const DATA_VERSION: u32 = 1;
 pub const GENERAL_THREAD: &str = "general";
 
@@ -280,6 +285,38 @@ pub struct Document {
     pub source: String,
     pub created_at: i64,
     pub updated_at: i64,
+    // ---- uploaded-file metadata (all optional for older notes) ----
+    /// note, link, upload
+    #[serde(default)]
+    pub source_kind: String,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub mime: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub stored_path: String,
+    #[serde(default)]
+    pub hash: String,
+    /// syllabus, review_guide, assignment, slides, notes, worksheet, other
+    #[serde(default)]
+    pub doc_type: String,
+    /// ready, pending, failed, skipped
+    #[serde(default)]
+    pub processing_status: String,
+    #[serde(default)]
+    pub processing_note: String,
+    #[serde(default)]
+    pub text_chars: usize,
+    #[serde(default)]
+    pub pages: i32,
+    #[serde(default)]
+    pub related_event_ids: Vec<String>,
+    #[serde(default)]
+    pub related_assignment_id: Option<String>,
+    #[serde(default)]
+    pub processed_at: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -324,6 +361,11 @@ pub struct StoredMessage {
     pub stopped: bool,
     #[serde(default)]
     pub subject_id: Option<String>,
+    /// True for a message Chalk started without the student asking.
+    #[serde(default)]
+    pub proactive: bool,
+    #[serde(default)]
+    pub context_key: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -382,6 +424,17 @@ pub struct ReviewItem {
     pub archived: bool,
     pub created_at: i64,
     pub updated_at: i64,
+    // ---- prepared-material linkage ----
+    #[serde(default)]
+    pub deck_id: Option<String>,
+    #[serde(default)]
+    pub explanation: String,
+    #[serde(default)]
+    pub source_document_id: Option<String>,
+    #[serde(default)]
+    pub source_title: String,
+    #[serde(default)]
+    pub source_excerpt: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -486,6 +539,9 @@ pub struct StudySession {
     pub created_by: String,
     #[serde(default)]
     pub source_review_ids: Vec<String>,
+    /// The exam or assignment this session was prepared for, when applicable.
+    #[serde(default)]
+    pub event_id: Option<String>,
     pub created_at: i64,
     #[serde(default)]
     pub updated_at: i64,
@@ -530,6 +586,10 @@ pub struct CalendarEvent {
     pub completed: bool,
     #[serde(default)]
     pub external_id: Option<String>,
+    #[serde(default)]
+    pub subtasks: Vec<Subtask>,
+    #[serde(default)]
+    pub document_ids: Vec<String>,
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
@@ -593,6 +653,13 @@ pub struct Settings {
     pub week_start: i32,
     #[serde(default)]
     pub reminders_enabled: bool,
+    /// Chalk may start a conversation when it has something genuinely useful.
+    #[serde(default = "crate::workspace::default_true")]
+    pub proactive_enabled: bool,
+    #[serde(default = "crate::workspace::default_quiet_start")]
+    pub quiet_start: String,
+    #[serde(default = "crate::workspace::default_quiet_end")]
+    pub quiet_end: String,
 }
 
 fn default_concise() -> String {
@@ -610,6 +677,9 @@ impl Default for Settings {
             tutor_style: default_concise(),
             week_start: 0,
             reminders_enabled: false,
+            proactive_enabled: true,
+            quiet_start: crate::workspace::default_quiet_start(),
+            quiet_end: crate::workspace::default_quiet_end(),
         }
     }
 }
@@ -649,6 +719,25 @@ pub struct LearnerData {
     pub proposals: Vec<CalendarProposal>,
     #[serde(default)]
     pub milestones: Vec<Milestone>,
+    // ---- proactive workspace ----
+    #[serde(default)]
+    pub jobs: Vec<BackgroundJob>,
+    #[serde(default)]
+    pub notifications: Vec<Notification>,
+    #[serde(default)]
+    pub recommendations: Vec<Recommendation>,
+    #[serde(default)]
+    pub tutor_context: Vec<TutorContextItem>,
+    #[serde(default)]
+    pub decks: Vec<FlashcardDeck>,
+    #[serde(default)]
+    pub quizzes: Vec<Quiz>,
+    #[serde(default)]
+    pub quiz_attempts: Vec<QuizAttempt>,
+    #[serde(default)]
+    pub agent: AgentProfile,
+    #[serde(default)]
+    pub canvas_snapshot: Vec<CanvasSnapshot>,
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
@@ -881,7 +970,12 @@ impl LearnerData {
             };
         }
         let mut total = 0.0;
+        let mut observed = 0.0;
         for r in &cards {
+            if r.history.is_empty() && r.repetitions == 0 {
+                // A freshly generated card is not evidence of mastery.
+                continue;
+            }
             let stability = (r.interval_days.max(1) as f32 / 30.0).min(1.0);
             let success = if r.history.is_empty() {
                 0.5
@@ -894,8 +988,13 @@ impl LearnerData {
                 good / r.history.len() as f32
             };
             total += (0.45 * stability + 0.55 * success).clamp(0.0, 1.0);
+            observed += 1.0;
         }
-        (total / cards.len() as f32).min(0.98)
+        if observed == 0.0 {
+            0.0
+        } else {
+            (total / observed).min(0.98)
+        }
     }
 
     pub fn completed_sessions(&self) -> Vec<&StudySession> {
@@ -1496,6 +1595,33 @@ impl LearnerStore {
         &self.dir
     }
 
+    /// Existing learner files. The worker uses this so background work does not
+    /// depend on a browser session.
+    pub fn list_users(&self) -> io::Result<Vec<String>> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                out.push(stem.to_string());
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Directory for a student's original uploaded files.
+    pub fn files_dir(&self, username: &str) -> PathBuf {
+        let safe: String = username
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        self.dir.join("files").join(safe)
+    }
+
     fn path(&self, username: &str) -> PathBuf {
         // Usernames are already validated to ASCII alphanumerics + underscore.
         let safe: String = username
@@ -1522,9 +1648,10 @@ impl LearnerStore {
                         format!("{} is not valid JSON ({e}); fix or move it", path.display()),
                     )
                 })?;
-                if data.username.is_empty() {
-                    data.username = username.to_string();
-                }
+                // The account is the source of truth for the file path; this
+                // also keeps imported/renamed learner files from writing back
+                // into another student's file.
+                data.username = username.to_string();
                 Ok(data)
             }
             Ok(_) => Ok(LearnerData::fresh(username)),

@@ -1,17 +1,22 @@
 mod agent;
 mod auth;
 mod canvas;
+mod docs;
 mod learner;
+mod materials;
 mod model;
 mod store;
 mod study;
 mod tools;
+mod worker;
+mod workspace;
 
 use std::{env, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{Path as AxumPath, Query, State},
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{delete, get, patch, post},
@@ -28,6 +33,7 @@ use crate::{
         StudySession, add_days, new_id, now, session_seconds, today_local,
     },
     model::ModelClient,
+    workspace::{BackgroundJob, Recommendation},
 };
 
 const INDEX_HTML: &str = include_str!("index.html");
@@ -85,6 +91,9 @@ async fn main() {
         auth: auth::AuthConfig::from_env(),
         limiter: auth::Limiter::default(),
     });
+
+    // The proactive worker lives with the server, not an open browser tab.
+    worker::spawn(state.clone());
 
     let app = Router::new()
         .route("/", get(|| async { Html(INDEX_HTML) }))
@@ -148,6 +157,34 @@ async fn main() {
         .route("/api/study-science", get(study_science))
         .route("/api/progress", get(progress))
         .route("/api/today", get(today))
+        .route("/api/week", get(week))
+        .route("/api/agent", get(agent_status))
+        .route("/api/agent/run", post(agent_run))
+        .route("/api/notifications", get(notifications_get))
+        .route("/api/notifications/{id}/read", post(notification_read))
+        .route("/api/notifications/read-all", post(notifications_read_all))
+        .route(
+            "/api/recommendations/{id}/accept",
+            post(recommendation_accept),
+        )
+        .route(
+            "/api/recommendations/{id}/dismiss",
+            post(recommendation_dismiss),
+        )
+        .route("/api/materials", get(materials_get))
+        .route("/api/materials/generate", post(materials_generate))
+        .route("/api/quizzes/{id}/submit", post(quiz_submit))
+        .route("/api/files", get(files_get))
+        .route(
+            "/api/files/upload",
+            post(file_upload).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
+        )
+        .route("/api/jobs/{id}/cancel", post(job_cancel))
+        .route("/api/jobs/{id}/answer", post(job_answer))
+        .route(
+            "/api/events/{id}/subtasks/{subtask_id}",
+            patch(subtask_toggle),
+        )
         .route("/api/settings", patch(settings_patch))
         .route("/api/export", get(export))
         .route("/api/canvas", post(canvas_save).delete(canvas_disconnect))
@@ -1557,6 +1594,15 @@ async fn document_create(
             source: "user".into(),
             created_at: now(),
             updated_at: now(),
+            source_kind: if body.kind.as_deref() == Some("link") {
+                "link".into()
+            } else {
+                "note".into()
+            },
+            doc_type: "notes".into(),
+            processing_status: "ready".into(),
+            text_chars: body.content.as_deref().unwrap_or("").chars().count(),
+            ..Default::default()
         };
         let out = doc.clone();
         data.documents.push(doc);
@@ -2100,7 +2146,12 @@ async fn calendar_create(
         Ok(())
     });
     match result {
-        Ok(()) => Json(json!({ "event": event, "conflicts": conflicts })).into_response(),
+        Ok(()) => {
+            let username = user.username.clone();
+            let st2 = st.clone();
+            tokio::spawn(async move { worker::run_user_now(st2, &username).await });
+            Json(json!({ "event": event, "conflicts": conflicts })).into_response()
+        }
         Err(e) => learner_error(e),
     }
 }
@@ -2138,15 +2189,66 @@ async fn calendar_update(
         return conflict_response(&conflicts);
     }
     let saved = event.clone();
+    let date_changed = before.date != saved.date;
     let result = st.learners.update(&user.username, |d| {
         let Some(slot) = d.events.iter_mut().find(|e| e.id == id) else {
             return Err("No event with that id.".to_string());
         };
         *slot = saved.clone();
+        if date_changed {
+            // Sessions prepared for this event must move with the new date,
+            // not silently become stale.
+            let related: Vec<(usize, i32)> = d
+                .sessions
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    s.event_id.as_deref() == Some(id.as_str())
+                        && matches!(s.status.as_str(), "scheduled" | "suggested" | "paused")
+                })
+                .map(|(i, s)| (i, s.planned_minutes))
+                .collect();
+            let mut moved = 0;
+            for (idx, minutes) in related {
+                if let Some((date, time)) = worker::find_slot(d, &saved.date, minutes) {
+                    if let Some(session) = d.sessions.get_mut(idx) {
+                        let old = session.scheduled_date.clone().unwrap_or_default();
+                        session.scheduled_date = Some(date.clone());
+                        session.scheduled_time = Some(time.clone());
+                        session.status = if d.settings.ai_calendar_write {
+                            "scheduled".into()
+                        } else {
+                            "suggested".into()
+                        };
+                        session.summary = format!(
+                            "Moved from {old} because “{}” moved to {}.",
+                            saved.title, saved.date
+                        );
+                        session.updated_at = now();
+                        moved += 1;
+                    }
+                }
+            }
+            if moved > 0 {
+                workspace::notify(
+                    d,
+                    &format!("session_moved:{id}:{}", saved.date),
+                    "session",
+                    format!("Study session moved for “{}”", saved.title),
+                    format!("The event date changed to {}. Your prepared session was moved to stay useful.", saved.date),
+                    65,
+                );
+            }
+        }
         Ok(())
     });
     match result {
-        Ok(()) => Json(json!({ "event": event, "conflicts": conflicts })).into_response(),
+        Ok(()) => {
+            let username = user.username.clone();
+            let st2 = st.clone();
+            tokio::spawn(async move { worker::run_user_now(st2, &username).await });
+            Json(json!({ "event": event, "conflicts": conflicts })).into_response()
+        }
         Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
         Err(e) => learner_error(e),
     }
@@ -2304,7 +2406,12 @@ async fn proposal_approve(
         Ok(())
     });
     match result {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Ok(()) => {
+            let username = user.username.clone();
+            let st2 = st.clone();
+            tokio::spawn(async move { worker::run_user_now(st2, &username).await });
+            Json(json!({ "ok": true })).into_response()
+        }
         Err(e) => json_error(StatusCode::CONFLICT, e),
     }
 }
@@ -2327,6 +2434,13 @@ async fn proposal_decline(
         p.status = "declined".into();
         p.resolved_at = Some(now());
         p.result = "Declined by the student.".into();
+        workspace::record_feedback(
+            d,
+            "proposal",
+            &id,
+            "dismissed",
+            "student declined an extracted date",
+        );
         Ok(())
     });
     match result {
@@ -2442,6 +2556,7 @@ async fn calendar_sync_canvas(
                     external_id: Some(external_id),
                     created_at: now(),
                     updated_at: now(),
+                    ..Default::default()
                 });
                 imported += 1;
             }
@@ -2449,13 +2564,20 @@ async fn calendar_sync_canvas(
         Ok((imported, updated, completed))
     });
     match result {
-        Ok((imported, updated, completed)) => Json(json!({
-            "imported": imported,
-            "updated": updated,
-            "completed": completed,
-            "month": format!("{year}-{month:02}"),
-        }))
-        .into_response(),
+        Ok((imported, updated, completed)) => {
+            if imported > 0 || updated > 0 {
+                let username = user.username.clone();
+                let st2 = st.clone();
+                tokio::spawn(async move { worker::run_user_now(st2, &username).await });
+            }
+            Json(json!({
+                "imported": imported,
+                "updated": updated,
+                "completed": completed,
+                "month": format!("{year}-{month:02}"),
+            }))
+            .into_response()
+        }
         Err(e) => learner_error(e),
     }
 }
@@ -2645,7 +2767,10 @@ async fn session_start(
             data.sessions[idx].status = "active".into();
             data.sessions[idx].last_resumed_at = Some(now());
             data.sessions[idx].updated_at = now();
-        } else if data.sessions[idx].status == "scheduled" {
+        } else if matches!(
+            data.sessions[idx].status.as_str(),
+            "scheduled" | "suggested"
+        ) {
             let subject = data.sessions[idx].subject_id.clone();
             let minutes = data.sessions[idx].planned_minutes;
             let topics = data.sessions[idx].topics.clone();
@@ -2766,7 +2891,85 @@ async fn session_complete(
         at: now(),
     };
     let result = st.learners.update(&user.username, |data| {
-        study::complete_session(data, &id, reflection)
+        let completion = study::complete_session(data, &id, reflection)?;
+        let method = completion
+            .session
+            .reflection
+            .as_ref()
+            .map(|r| r.strategy_used.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                completion
+                    .session
+                    .plan
+                    .iter()
+                    .map(|p| p.technique.trim().to_string())
+                    .find(|s| !s.is_empty())
+            })
+            .unwrap_or_default();
+        workspace::record_technique_outcome(
+            data,
+            &method,
+            completion.session.questions_answered,
+            completion.session.questions_correct,
+        );
+        let minutes = (session_seconds(&completion.session) / 60) as i32;
+        workspace::record_feedback(
+            data,
+            "session",
+            &id,
+            "completed",
+            &format!("{} min, {}/{} correct", minutes, completion.session.questions_correct, completion.session.questions_answered),
+        );
+        // Any prepared recommendation that pointed at this session is now done.
+        let related: Vec<String> = data
+            .recommendations
+            .iter()
+            .filter(|r| r.active() && r.action_ref == id)
+            .map(|r| r.id.clone())
+            .collect();
+        for rec_id in related {
+            workspace::record_feedback(data, "recommendation", &rec_id, "completed", "");
+        }
+        workspace::learn_from_feedback(data);
+        let answered = completion.session.questions_answered;
+        let correct = completion.session.questions_correct;
+        if answered >= 3 && (correct as f32 / answered as f32) < 0.65 {
+            if let Some(subject_id) = completion.session.subject_id.clone() {
+                let subject_name = data.subject(&subject_id).map(|s| s.name.clone()).unwrap_or_default();
+                let weak: Vec<String> = completion
+                    .session
+                    .attempts
+                    .iter()
+                    .filter(|a| !a.correct && !a.topic.trim().is_empty())
+                    .map(|a| a.topic.clone())
+                    .collect();
+                let mut weak = weak;
+                weak.dedup();
+                weak.truncate(3);
+                workspace::add_recommendation(
+                    data,
+                    Recommendation {
+                        id: new_id("rec"),
+                        kind: "practice".into(),
+                        title: format!("Targeted practice in {subject_name}"),
+                        reason: format!(
+                            "Accuracy was {:.0}% in the last session{}. Retrieval on the missed topics is the next useful step.",
+                            (correct as f32 / answered as f32) * 100.0,
+                            if weak.is_empty() { String::new() } else { format!(" ({})", weak.join(", ")) }
+                        ),
+                        priority: 82,
+                        subject_id: Some(subject_id),
+                        action_kind: "open_tutor".into(),
+                        action_ref: String::new(),
+                        dedupe_key: format!("session_weak:{id}"),
+                        created_at: now(),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        Ok(completion)
     });
     match result {
         Ok(c) => Json(json!({
@@ -2830,7 +3033,10 @@ async fn session_attempt(
         }
         s.attempts.push(attempt.clone());
         s.updated_at = now();
-        Ok((s.clone(), attempt))
+        let subject = s.subject_id.clone();
+        let topic = attempt.topic.clone();
+        workspace::record_topic_result(data, subject.as_deref(), &topic, correct, "session");
+        Ok((data.session(&id).cloned().unwrap_or_default(), attempt))
     });
     match result {
         Ok((s, attempt)) => Json(json!({ "session": s, "attempt": attempt })).into_response(),
@@ -3061,6 +3267,7 @@ async fn review_create(
             archived: false,
             created_at: now(),
             updated_at: now(),
+            ..Default::default()
         };
         let out = r.clone();
         data.review_items.push(r);
@@ -3216,6 +3423,20 @@ async fn review_grade(
             s.updated_at = now();
             Some(s.clone())
         });
+        workspace::record_topic_result(
+            data,
+            Some(&review.subject_id),
+            &review.topic,
+            correct,
+            "review",
+        );
+        workspace::record_feedback(
+            data,
+            "review",
+            &id,
+            if correct { "completed" } else { "missed" },
+            &format!("grade {grade}"),
+        );
         Ok((review, session, correct))
     });
     match result {
@@ -3275,9 +3496,31 @@ async fn progress(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
             "sessions": sessions.len(),
         }));
     }
+    let quiz_attempts: Vec<&workspace::QuizAttempt> =
+        data.quiz_attempts.iter().rev().take(10).collect();
+    let quiz_avg = if data.quiz_attempts.is_empty() {
+        None
+    } else {
+        Some(
+            data.quiz_attempts.iter().map(|a| a.score).sum::<f32>()
+                / data.quiz_attempts.len() as f32,
+        )
+    };
     Json(json!({
         "stats": overall_stats(&data),
         "subjects": subjects,
+        "quizStats": {
+            "attempts": data.quiz_attempts.len(),
+            "average": quiz_avg,
+            "recent": quiz_attempts.iter().map(|a| json!({
+                "id": a.id,
+                "quizId": a.quiz_id,
+                "score": a.score,
+                "total": a.total,
+                "completedAt": a.completed_at,
+            })).collect::<Vec<_>>(),
+        },
+        "methodStats": data.agent.technique_stats.iter().take(8).collect::<Vec<_>>(),
         "forecast": study::review_forecast(&data, 14, None),
         "activity": activity,
         "milestones": milestones,
@@ -3511,6 +3754,923 @@ struct SettingsPatch {
     tutor_style: Option<String>,
     week_start: Option<i32>,
     reminders_enabled: Option<bool>,
+    proactive_enabled: Option<bool>,
+    quiet_start: Option<String>,
+    quiet_end: Option<String>,
+}
+
+// ---- proactive workspace --------------------------------------------------------------
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            let hi = (bytes[i + 1] as char).to_digit(16).unwrap_or(0) as u8;
+            let lo = (bytes[i + 2] as char).to_digit(16).unwrap_or(0) as u8;
+            out.push(hi * 16 + lo);
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+async fn week(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let mut out = workspace::week_overview(&data, &user.display_name);
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("canvasConnected".into(), json!(user.canvas.is_some()));
+        obj.insert(
+            "reminders".into(),
+            json!(if data.settings.reminders_enabled {
+                reminder_items(&data)
+            } else {
+                Vec::new()
+            }),
+        );
+        obj.insert(
+            "model".into(),
+            json!({ "provider": st.model.provider.label(), "model": st.model.model }),
+        );
+    }
+    Json(out).into_response()
+}
+
+async fn agent_status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let queue = workspace::queue_summary(&data);
+    let recs: Vec<Value> = data
+        .recommendations
+        .iter()
+        .filter(|r| r.active())
+        .map(|r| workspace::recommendation_json(&data, r))
+        .collect();
+    let notes: Vec<Value> = data
+        .notifications
+        .iter()
+        .rev()
+        .take(20)
+        .map(workspace::notification_json)
+        .collect();
+    let prepared: Vec<String> = data
+        .decks
+        .iter()
+        .filter(|d| !d.archived)
+        .map(|d| format!("{} flashcards", d.title))
+        .chain(
+            data.quizzes
+                .iter()
+                .filter(|q| !q.archived)
+                .map(|q| format!("{} practice quiz", q.title)),
+        )
+        .collect();
+    Json(json!({
+        "queue": queue,
+        "recommendations": recs,
+        "notifications": notes,
+        "prepared": prepared,
+        "pendingQuestion": data.agent.pending_question,
+        "proactiveEnabled": data.settings.proactive_enabled && data.agent.proactive_enabled,
+        "quietHours": { "start": data.agent.quiet_start, "end": data.agent.quiet_end },
+        "lastScanAt": data.agent.last_scan_at,
+        "lastIdleAt": data.agent.last_idle_at,
+    }))
+    .into_response()
+}
+
+async fn agent_run(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let username = user.username.clone();
+    tokio::spawn(async move {
+        worker::run_user_now(st, &username).await;
+    });
+    Json(json!({ "queued": true, "message": "Looking for useful work now." })).into_response()
+}
+
+async fn notifications_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let mut notes: Vec<Value> = data
+        .notifications
+        .iter()
+        .map(workspace::notification_json)
+        .collect();
+    notes.reverse();
+    notes.truncate(80);
+    let unread = data
+        .notifications
+        .iter()
+        .filter(|n| n.read_at.is_none() && n.deliver_at <= now())
+        .count();
+    Json(json!({ "notifications": notes, "unread": unread })).into_response()
+}
+
+async fn notification_read(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let out = st.learners.update(&user.username, |data| {
+        let Some(n) = data.notifications.iter_mut().find(|n| n.id == id) else {
+            return Err("No notification with that id.".to_string());
+        };
+        n.read_at = Some(now());
+        n.delivered_at.get_or_insert(now());
+        Ok(())
+    });
+    match out {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn notifications_read_all(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let out = st.learners.update(&user.username, |data| {
+        let t = now();
+        for n in &mut data.notifications {
+            if n.read_at.is_none() {
+                n.read_at = Some(t);
+                n.delivered_at.get_or_insert(t);
+            }
+        }
+        Ok(())
+    });
+    match out {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn recommendation_accept(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let out = st.learners.update(&user.username, |data| {
+        let rec = data
+            .recommendations
+            .iter()
+            .find(|r| r.id == id)
+            .cloned()
+            .ok_or_else(|| "No recommendation with that id.".to_string())?;
+        workspace::record_feedback(data, "recommendation", &id, "accepted", "");
+        Ok(rec)
+    });
+    match out {
+        Ok(rec) => Json(json!({
+            "recommendation": rec,
+            "accepted": true,
+        }))
+        .into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn recommendation_dismiss(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let out = st.learners.update(&user.username, |data| {
+        workspace::record_feedback(data, "recommendation", &id, "dismissed", "");
+        Ok(())
+    });
+    match out {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn materials_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    Json(workspace::materials_json(&data)).into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct MaterialInput {
+    subject_id: Option<String>,
+    event_id: Option<String>,
+    topic: Option<String>,
+    document_ids: Option<Vec<String>>,
+}
+
+async fn materials_generate(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<MaterialInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let Some(subject_id) = body.subject_id.clone().filter(|s| !s.is_empty()) else {
+        return json_error(StatusCode::BAD_REQUEST, "Choose a subject first.");
+    };
+    let event_id = body.event_id.clone().filter(|s| !s.is_empty());
+    let topic = body.topic.clone().unwrap_or_default();
+    let doc_ids = body.document_ids.clone().unwrap_or_default();
+    let result = st.learners.update(&user.username, |data| {
+        if data.subject(&subject_id).is_none() {
+            return Err("Unknown subject.".to_string());
+        }
+        Ok(materials::generate_for(
+            data,
+            &subject_id,
+            event_id.as_deref(),
+            &topic,
+            &doc_ids,
+        ))
+    });
+    match result {
+        Ok(generated) => {
+            let data = load_data(&st, &user.username).ok();
+            let deck = generated
+                .deck
+                .as_ref()
+                .and_then(|d| data.as_ref().map(|data| workspace::deck_json(data, d)));
+            let quiz = generated
+                .quiz
+                .as_ref()
+                .and_then(|q| data.as_ref().map(|data| workspace::quiz_json(data, q)));
+            Json(json!({
+                "needsInput": generated.needs_input,
+                "note": generated.note,
+                "sourceTitles": generated.source_titles,
+                "newCards": generated.new_cards,
+                "newQuestions": generated.new_questions,
+                "deck": deck,
+                "quiz": quiz,
+            }))
+            .into_response()
+        }
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::BAD_REQUEST, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct QuizSubmit {
+    answers: Option<Vec<QuizAnswerInput>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct QuizAnswerInput {
+    question_id: String,
+    response: String,
+    confidence: Option<f32>,
+}
+
+async fn quiz_submit(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<QuizSubmit>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let answers = body.answers.unwrap_or_default();
+    if answers.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Answer at least one question.");
+    }
+    let result = st.learners.update(&user.username, |data| {
+        let quiz = data
+            .quizzes
+            .iter()
+            .find(|q| q.id == id)
+            .cloned()
+            .ok_or_else(|| "No quiz with that id.".to_string())?;
+        if quiz.questions.is_empty() {
+            return Err("That quiz has no questions.".to_string());
+        }
+        let mut graded: Vec<workspace::QuizAnswer> = Vec::new();
+        let mut weak: Vec<(String, String)> = Vec::new();
+        for input in &answers {
+            let Some(question) = quiz.questions.iter().find(|q| q.id == input.question_id) else {
+                continue;
+            };
+            let correct = materials::grade_answer(question, &input.response);
+            graded.push(workspace::QuizAnswer {
+                question_id: question.id.clone(),
+                response: input.response.chars().take(800).collect(),
+                correct,
+                confidence: input.confidence.unwrap_or(0.5).clamp(0.0, 1.0),
+            });
+            workspace::record_topic_result(
+                data,
+                Some(&quiz.subject_id),
+                &question.topic,
+                correct,
+                "quiz",
+            );
+            if !correct {
+                weak.push((question.topic.clone(), question.answer.clone()));
+                // A wrong answer becomes durable subject context and a future
+                // retrieval card, but only once per question.
+                let exists = data.review_items.iter().any(|r| {
+                    !r.archived
+                        && r.subject_id == quiz.subject_id
+                        && learner::similarity(&r.question, &question.prompt) > 0.82
+                });
+                if !exists {
+                    let t = now();
+                    data.review_items.push(ReviewItem {
+                        id: new_id("rev"),
+                        subject_id: quiz.subject_id.clone(),
+                        topic: question.topic.clone(),
+                        question: question.prompt.clone(),
+                        answer: question.answer.clone(),
+                        due: add_days(&today_local(), 1),
+                        interval_days: 1,
+                        ease: 2.5,
+                        repetitions: 0,
+                        lapses: 0,
+                        last_reviewed: None,
+                        history: Vec::new(),
+                        source: "quiz".into(),
+                        archived: false,
+                        created_at: t,
+                        updated_at: t,
+                        explanation: question.explanation.clone(),
+                        source_document_id: question.source_document_id.clone(),
+                        source_title: question.source_title.clone(),
+                        source_excerpt: question.source_excerpt.clone(),
+                        ..Default::default()
+                    });
+                }
+                let item = MemoryItem {
+                    id: new_id("mem"),
+                    category: "misconception".into(),
+                    title: format!("Quiz miss: {}", truncate(&question.topic, 80)),
+                    text: format!(
+                        "Missed a practice question on {}. Correct idea: {}",
+                        if question.topic.trim().is_empty() {
+                            "this topic"
+                        } else {
+                            &question.topic
+                        },
+                        question.answer
+                    ),
+                    subject_id: Some(quiz.subject_id.clone()),
+                    confidence: 0.76,
+                    provenance: vec![Provenance {
+                        source: "quiz".into(),
+                        reference: Some(quiz.id.clone()),
+                        note: Some("generated knowledge check".into()),
+                        at: now(),
+                    }],
+                    tags: vec!["quiz".into(), "weak_area".into()],
+                    ..Default::default()
+                };
+                data.add_memory("subject", item);
+            }
+        }
+        let total = graded.len() as u32;
+        let correct = graded.iter().filter(|a| a.correct).count() as u32;
+        let score = if total == 0 {
+            0.0
+        } else {
+            correct as f32 / total as f32
+        };
+        let attempt = workspace::QuizAttempt {
+            id: new_id("attempt"),
+            quiz_id: quiz.id.clone(),
+            subject_id: Some(quiz.subject_id.clone()),
+            answers: graded.clone(),
+            score,
+            total,
+            started_at: now(),
+            completed_at: now(),
+        };
+        data.quiz_attempts.push(attempt.clone());
+        if data.quiz_attempts.len() > 300 {
+            let drop = data.quiz_attempts.len() - 300;
+            data.quiz_attempts.drain(0..drop);
+        }
+        data.agent.last_idle_at = 0;
+        let mut weak_summary: Vec<String> = weak
+            .iter()
+            .map(|(t, _)| t.clone())
+            .filter(|t| !t.trim().is_empty())
+            .collect();
+        weak_summary.sort_by_key(|t| t.to_lowercase());
+        weak_summary.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        weak_summary.truncate(3);
+        if score < 0.75 && !weak_summary.is_empty() {
+            let subject_name = data
+                .subject(&quiz.subject_id)
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| "this subject".into());
+            workspace::add_recommendation(
+                data,
+                Recommendation {
+                    id: new_id("rec"),
+                    kind: "practice".into(),
+                    title: format!("Review {} in {subject_name}", weak_summary.join(", ")),
+                    reason: format!(
+                        "You scored {:.0}% on this quiz. Retrieval on the missed topics is the next useful step.",
+                        score * 100.0
+                    ),
+                    priority: 85,
+                    subject_id: Some(quiz.subject_id.clone()),
+                    action_kind: "open_tutor".into(),
+                    action_ref: quiz.subject_id.clone(),
+                    dedupe_key: format!("quiz_weak:{}:{}", quiz.id, weak_summary.join(",")),
+                    created_at: now(),
+                    ..Default::default()
+                },
+            );
+            let mut job = BackgroundJob::new(
+                workspace::JOB_PRACTICE_PREP,
+                &format!("Prepare targeted practice after “{}”", quiz.title),
+                &format!(
+                    "The quiz score was {:.0}% and the student missed {}. A focused retrieval session is the next useful step.",
+                    score * 100.0,
+                    weak_summary.join(", ")
+                ),
+                620,
+            );
+            job.subject_id = Some(quiz.subject_id.clone());
+            job.source = "quiz".into();
+            job.dedupe_key = format!("practice_prep:{}", quiz.subject_id);
+            workspace::ensure_job(data, job);
+            workspace::notify_action(
+                data,
+                &format!("quiz_result:{}:{}", quiz.id, attempt.id),
+                "materials",
+                format!("Quiz complete · {:.0}%", score * 100.0),
+                format!(
+                    "{} of {} correct. Focus next on {}.",
+                    correct,
+                    total,
+                    weak_summary.join(", ")
+                ),
+                55,
+                "Review with tutor",
+                "open_tutor",
+                &quiz.subject_id,
+            );
+        }
+        workspace::record_feedback(
+            data,
+            "quiz",
+            &quiz.id,
+            "completed",
+            &format!("{correct}/{total}"),
+        );
+        Ok(json!({
+            "attempt": attempt,
+            "score": score,
+            "correct": correct,
+            "total": total,
+            "weakTopics": weak_summary,
+            "review": graded.iter().map(|a| {
+                let q = quiz.questions.iter().find(|q| q.id == a.question_id);
+                json!({
+                    "questionId": a.question_id,
+                    "correct": a.correct,
+                    "response": a.response,
+                    "answer": q.map(|q| q.answer.clone()),
+                    "explanation": q.map(|q| q.explanation.clone()),
+                    "sourceTitle": q.map(|q| q.source_title.clone()),
+                })
+            }).collect::<Vec<_>>(),
+        }))
+    });
+    match result {
+        Ok(v) => Json(v).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::BAD_REQUEST, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn files_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let mut docs: Vec<&learner::Document> = data.documents.iter().collect();
+    docs.sort_by_key(|d| std::cmp::Reverse(d.updated_at));
+    Json(json!({
+        "documents": docs.iter().map(|d| workspace::document_json(&data, d)).collect::<Vec<_>>(),
+        "subjects": data.active_subjects().iter().map(|s| json!({"id": s.id, "name": s.name, "emoji": s.emoji, "color": s.color})).collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
+
+async fn file_upload(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    if body.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "The file is empty.");
+    }
+    if body.len() > 20 * 1024 * 1024 {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Files are limited to 20 MB.");
+    }
+    let raw_name = headers
+        .get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .map(percent_decode)
+        .unwrap_or_default();
+    if raw_name.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Missing file name.");
+    }
+    let file_name = docs::safe_file_name(&raw_name);
+    let mime = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let requested_subject = headers
+        .get("x-subject-id")
+        .and_then(|v| v.to_str().ok())
+        .map(percent_decode)
+        .filter(|s| !s.is_empty());
+    let hash = docs::hash_bytes(&body);
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    if let Some(existing) = data.documents.iter().find(|d| d.hash == hash) {
+        // The same file is already owned. Reuse it; never duplicate storage or
+        // generated materials.
+        return Json(json!({
+            "document": workspace::document_json(&data, existing),
+            "duplicate": true,
+            "message": "That file is already in your library. I reused the existing copy.",
+        }))
+        .into_response();
+    }
+    let subject_id = requested_subject.filter(|id| data.subject(id).is_some());
+    let doc_id = new_id("doc");
+    let stored_rel = format!(
+        "files/{}/{}__{}",
+        user.username
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect::<String>(),
+        doc_id,
+        file_name
+    );
+    let dest = st.learners.dir().join(&stored_rel);
+    if let Some(parent) = dest.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Could not create the file directory: {e}"),
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let _ = std::fs::set_permissions(
+            dest.parent().unwrap_or(&dest),
+            std::fs::Permissions::from_mode(0o700),
+        );
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true).mode(0o600);
+        use std::io::Write;
+        match opts.open(&dest) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(&body) {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Could not store the file: {e}"),
+                    );
+                }
+            }
+            Err(e) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Could not create the file: {e}"),
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(e) = std::fs::write(&dest, &body) {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Could not store the file: {e}"),
+            );
+        }
+    }
+    let title = docs::display_title(&file_name);
+    let doc_type = docs::classify(&file_name, "");
+    let out = st.learners.update(&user.username, |data| {
+        let t = now();
+        let doc = learner::Document {
+            id: doc_id.clone(),
+            subject_id: subject_id.clone(),
+            title: title.clone(),
+            content: String::new(),
+            url: None,
+            kind: "upload".into(),
+            source: "user".into(),
+            created_at: t,
+            updated_at: t,
+            source_kind: "upload".into(),
+            file_name: file_name.clone(),
+            mime: mime.clone(),
+            size: body.len() as u64,
+            stored_path: stored_rel.clone(),
+            hash: hash.clone(),
+            doc_type,
+            processing_status: "pending".into(),
+            pages: 0,
+            ..Default::default()
+        };
+        data.documents.push(doc.clone());
+        let mut job = BackgroundJob::new(
+            workspace::JOB_DOCUMENT_PROCESS,
+            &format!("Process “{}”", doc.title),
+            "A new file was uploaded and needs extraction, classification and links to your subjects and tasks.",
+            1200,
+        );
+        job.subject_id = subject_id.clone();
+        job.document_id = Some(doc.id.clone());
+        job.dedupe_key = format!("document_process:{}", doc.id);
+        job.source = "upload".into();
+        let (job_id, _) = workspace::ensure_job(data, job);
+        Ok((doc, job_id))
+    });
+    match out {
+        Ok((doc, job_id)) => {
+            let username = user.username.clone();
+            tokio::spawn(async move {
+                worker::run_user_now(st, &username).await;
+            });
+            Json(json!({
+                "document": doc,
+                "jobId": job_id,
+                "message": "Uploaded. Chalk is reading it in the background.",
+            }))
+            .into_response()
+        }
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::BAD_REQUEST, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn job_cancel(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let out = st.learners.update(&user.username, |data| {
+        let Some(job) = workspace::job_mut(data, &id) else {
+            return Err("No job with that id.".to_string());
+        };
+        if job.status == workspace::JOB_RUNNING {
+            return Err(
+                "That job is already running. Let it finish, then cancel anything it queued."
+                    .to_string(),
+            );
+        }
+        if !job.active() {
+            return Err("That job is no longer active.".to_string());
+        }
+        job.status = workspace::JOB_CANCELLED.into();
+        job.completed_at = Some(now());
+        job.updated_at = now();
+        job.result = "Cancelled by the student.".into();
+        workspace::record_feedback(data, "job", &id, "cancelled", "");
+        Ok(())
+    });
+    match out {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::CONFLICT, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct JobAnswer {
+    answer: Option<String>,
+    subject_id: Option<String>,
+}
+
+async fn job_answer(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<JobAnswer>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let requested_subject = body.subject_id.clone().filter(|s| !s.is_empty());
+    let answer = body.answer.clone().unwrap_or_default();
+    let out = st.learners.update(&user.username, |data| {
+        let job = workspace::job(data, &id)
+            .cloned()
+            .ok_or_else(|| "No job with that id.".to_string())?;
+        let subject = requested_subject.clone().or_else(|| {
+            let lower = answer.to_lowercase();
+            data.active_subjects()
+                .into_iter()
+                .find(|s| {
+                    lower.contains(&s.name.to_lowercase())
+                        || lower.contains(&s.id.to_lowercase())
+                        || s.name
+                            .to_lowercase()
+                            .split(|c: char| !c.is_alphanumeric())
+                            .any(|w| w.len() > 2 && lower.contains(w))
+                })
+                .map(|s| s.id.clone())
+        });
+        if let Some(sid) = &subject {
+            if data.subject(sid).is_none() {
+                return Err("Unknown subject.".to_string());
+            }
+            if let Some(doc_id) = &job.document_id
+                && let Some(d) = data.documents.iter_mut().find(|d| d.id == *doc_id)
+            {
+                d.subject_id = Some(sid.clone());
+                d.updated_at = now();
+            }
+            if let Some(event_id) = &job.event_id
+                && let Some(e) = data.events.iter_mut().find(|e| e.id == *event_id)
+            {
+                e.subject_id = Some(sid.clone());
+                e.updated_at = now();
+            }
+            if !answer.trim().is_empty() {
+                let entry = workspace::TutorContextItem {
+                    id: new_id("ctx"),
+                    subject_id: Some(sid.clone()),
+                    kind: "student_answer".into(),
+                    title: format!(
+                        "Student context for {}",
+                        workspace::job(data, &id)
+                            .map(|j| j.objective.clone())
+                            .unwrap_or_default()
+                    ),
+                    text: truncate(&answer, 800),
+                    confidence: 0.9,
+                    source: "student".into(),
+                    ref_id: id.clone(),
+                    created_at: now(),
+                    updated_at: now(),
+                };
+                data.tutor_context.push(entry);
+            }
+        }
+        if let Some(q) = data.agent.pending_question.as_mut() {
+            q.answered_at = Some(now());
+        }
+        let refusal = {
+            let a = answer.to_lowercase();
+            a.contains("don't have")
+                || a.contains("dont have")
+                || a.contains("no material")
+                || a.contains("nothing")
+                || a.trim() == "no"
+        };
+        let Some(j) = workspace::job_mut(data, &id) else {
+            return Err("No job with that id.".to_string());
+        };
+        if refusal && j.requires_input {
+            j.status = workspace::JOB_SKIPPED.into();
+            j.requires_input = false;
+            j.question.clear();
+            j.completed_at = Some(now());
+            j.updated_at = now();
+            j.result = "Student says the requested material is unavailable; no invented content was generated.".into();
+        } else {
+            j.status = workspace::JOB_PENDING.into();
+            j.requires_input = false;
+            j.question.clear();
+            j.attempts = 0;
+            j.next_run_at = now();
+            j.updated_at = now();
+            j.result = "Student answered; ready to retry.".into();
+        }
+        let updated = j.clone();
+        let refused = refusal && updated.status == workspace::JOB_SKIPPED;
+        Ok((updated, refused))
+    });
+    match out {
+        Ok((job, refused)) => {
+            if refused {
+                let _ = st.learners.update(&user.username, |data| {
+                    workspace::record_feedback(
+                        data,
+                        "job",
+                        &id,
+                        "skipped",
+                        "student reports no material",
+                    );
+                    Ok(())
+                });
+            }
+            let username = user.username.clone();
+            tokio::spawn(async move {
+                worker::run_user_now(st, &username).await;
+            });
+            Json(json!({ "job": job, "message": "Got it. I'm using that now." })).into_response()
+        }
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::BAD_REQUEST, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn subtask_toggle(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((event_id, subtask_id)): AxumPath<(String, String)>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let out = st.learners.update(&user.username, |data| {
+        let (event_clone, subtask_clone) = {
+            let event = data
+                .events
+                .iter_mut()
+                .find(|e| e.id == event_id)
+                .ok_or_else(|| "No event with that id.".to_string())?;
+            let subtask = event
+                .subtasks
+                .iter_mut()
+                .find(|s| s.id == subtask_id)
+                .ok_or_else(|| "No subtask with that id.".to_string())?;
+            subtask.done = !subtask.done;
+            let subtask_clone = subtask.clone();
+            event.updated_at = now();
+            let event_clone = event.clone();
+            (event_clone, subtask_clone)
+        };
+        Ok((event_clone, subtask_clone))
+    });
+    match out {
+        Ok((event, subtask)) => Json(json!({ "event": event, "subtask": subtask })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
+        Err(e) => learner_error(e),
+    }
 }
 
 async fn settings_patch(
@@ -3545,10 +4705,34 @@ async fn settings_patch(
         if let Some(v) = body.reminders_enabled {
             data.settings.reminders_enabled = v;
         }
+        if let Some(v) = body.proactive_enabled {
+            data.settings.proactive_enabled = v;
+            data.agent.proactive_enabled = v;
+        }
+        if let Some(v) = &body.quiet_start {
+            if crate::workspace::minutes_of(v).is_none() {
+                return Err("Quiet hours start must be HH:MM.".to_string());
+            }
+            data.agent.quiet_start = v.clone();
+            data.settings.quiet_start = v.clone();
+        }
+        if let Some(v) = &body.quiet_end {
+            if crate::workspace::minutes_of(v).is_none() {
+                return Err("Quiet hours end must be HH:MM.".to_string());
+            }
+            data.agent.quiet_end = v.clone();
+            data.settings.quiet_end = v.clone();
+        }
         Ok(data.settings.clone())
     });
     match result {
-        Ok(s) => Json(json!({ "settings": s })).into_response(),
+        Ok(s) => {
+            let username = user.username.clone();
+            let st2 = st.clone();
+            tokio::spawn(async move { worker::run_user_now(st2, &username).await });
+            Json(json!({ "settings": s })).into_response()
+        }
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::BAD_REQUEST, e),
         Err(e) => learner_error(e),
     }
 }
@@ -3585,6 +4769,15 @@ async fn export(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response
         "events": data.events,
         "proposals": data.proposals,
         "milestones": data.milestones,
+        "jobs": data.jobs,
+        "notifications": data.notifications,
+        "recommendations": data.recommendations,
+        "tutorContext": data.tutor_context,
+        "decks": data.decks,
+        "quizzes": data.quizzes,
+        "quizAttempts": data.quiz_attempts,
+        "agentProfile": data.agent,
+        "canvasSnapshot": data.canvas_snapshot,
     });
     let mut resp = Json(payload).into_response();
     let filename = format!("chalk-{}-{}.json", user.username, today_local());

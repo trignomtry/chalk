@@ -40,6 +40,11 @@ const ICON_PATHS = {
   quote: '<path d="M9 11H5a4 4 0 0 1 4-4M19 11h-4a4 4 0 0 1 4-4M9 11v5a2 2 0 0 1-2 2H5M19 11v5a2 2 0 0 1-2 2h-2"/>',
   alert: '<path d="M12 3L2 21h20L12 3z"/><path d="M12 9v5M12 17h.01"/>',
   link: '<path d="M10 13a5 5 0 0 0 7.5.5l2-2a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7.5-.5l-2 2a5 5 0 0 0 7 7l1-1"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/>',
+  file: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9l-6-6z"/><path d="M14 3v6h6"/>',
+  deck: '<rect x="4" y="6" width="13" height="15" rx="2"/><path d="M8 3h9a2 2 0 0 1 2 2v12"/>',
+  quiz: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4.3 1.8c-.8.8-1.8 1.2-1.8 2.7M12 17h.01"/>',
+  dismiss: '<path d="M18 6L6 18M6 6l12 12"/>',
 };
 
 function icon(name, size = 18) {
@@ -173,7 +178,14 @@ const S = {
   settings: {},
   subjects: [],
   allSubjects: [],
-  view: 'today',
+  view: 'week',
+  week: null,
+  materials: null,
+  files: null,
+  railTab: 'chat',
+  quiz: null,
+  deck: null,
+  document: null,
   today: null,
   status: null,
   authMode: 'login',
@@ -193,7 +205,7 @@ const S = {
 
 function subject(id) { return (S.subjects || []).find((s) => s.id === id) || null; }
 function subjectName(id) { return subject(id)?.name || ''; }
-function activeSession() { return S.study.active || S.today?.activeSession || null; }
+function activeSession() { return S.study.active || S.week?.activeSession || S.today?.activeSession || null; }
 
 // ---- toasts / celebration ------------------------------------------------------------
 
@@ -293,6 +305,12 @@ function renderUser() {
 
 function resetLearnerState() {
   S.today = null;
+  S.week = null;
+  S.materials = null;
+  S.files = null;
+  S.quiz = null;
+  S.deck = null;
+  S.document = null;
   S.status = null;
   S.study = { data: null, active: null, reviewFilter: 'due', polling: null };
   S.memory = { data: null, profile: null, onboarding: null, tab: 'core', showArchived: false, search: '' };
@@ -329,16 +347,17 @@ async function boot() {
 
 function routeFromHash() {
   const raw = (location.hash || '').replace(/^#/, '');
-  if (!raw) return { view: 'today' };
+  if (!raw) return { view: 'week' };
   if (raw.startsWith('chat')) {
     const id = raw.split('/')[1];
-    return { view: 'chat', tutor: id || 'general' };
+    return { view: 'week', tutor: id || 'general' };
   }
-  return { view: ['today', 'calendar', 'study', 'memory', 'progress', 'research'].includes(raw) ? raw : 'today' };
+  if (raw === 'today') return { view: 'week' };
+  return { view: ['week', 'calendar', 'study', 'files', 'memory', 'progress', 'research'].includes(raw) ? raw : 'week' };
 }
 
 function updateHash(tutor) {
-  const h = S.view === 'chat' ? 'chat/' + encodeURIComponent(tutor || 'general') : S.view;
+  const h = S.view === 'week' && S.chat.tutor && S.chat.tutor !== 'general' ? 'chat/' + encodeURIComponent(S.chat.tutor) : S.view;
   try { history.replaceState(null, '', '#' + h); } catch {}
 }
 
@@ -349,12 +368,10 @@ function setTopbar(title, sub) {
 
 function syncNavActive() {
   $$('.nav-item[data-nav]').forEach((el) => {
-    let active = el.dataset.nav === S.view;
-    if (active && S.view === 'chat') active = (el.dataset.tutor || 'general') === (S.chat.tutor || 'general');
-    el.classList.toggle('active', active);
+    el.classList.toggle('active', el.dataset.nav === S.view);
   });
   $$('#subject-nav .nav-item').forEach((el) => {
-    el.classList.toggle('active', S.view === 'chat' && el.dataset.tutor === S.chat.tutor);
+    el.classList.toggle('active', el.dataset.tutor === S.chat.tutor);
   });
 }
 
@@ -378,34 +395,29 @@ function renderSubjectNav() {
 }
 
 async function navigate(view, tutor, opts = {}) {
-  view = view || 'today';
-  if (!['today', 'chat', 'calendar', 'study', 'memory', 'progress', 'research'].includes(view)) view = 'today';
-  if (S.chat.streaming && view === 'chat' && tutor && tutor !== S.chat.tutor) {
+  view = view || 'week';
+  if (view === 'chat') { view = 'week'; tutor = tutor || S.chat.tutor || 'general'; }
+  if (!['week', 'today', 'calendar', 'study', 'files', 'memory', 'progress', 'research'].includes(view)) view = 'week';
+  if (S.chat.streaming && tutor && tutor !== S.chat.tutor) {
     try { S.chat.controller?.abort(); } catch {}
   }
   S.view = view;
-  if (view === 'chat') {
-    const nextTutor = tutor || S.chat.tutor || 'general';
-    if (nextTutor !== S.chat.tutor) {
+  if (tutor) {
+    if (tutor !== S.chat.tutor) {
       S.chat.loadedTutor = null;
       S.chat.messages = [];
       S.chat.sessionId = null;
     }
-    S.chat.tutor = nextTutor;
+    S.chat.tutor = tutor;
   }
   $$('.view').forEach((el) => el.classList.toggle('active', el.id === 'view-' + view));
   syncNavActive();
   updateHash(S.chat.tutor);
   closeSidebar();
-  const subj = view === 'chat' && S.chat.tutor !== 'general' ? subject(S.chat.tutor) : null;
-  if (view === 'chat') {
-    setTopbar(subj ? subj.name : 'Ask Chalk', subj ? 'Subject tutor · shared core memory' : 'Continuous conversation · shared memory');
-    renderChatHeader();
-    if (S.chat.streaming && S.chat.loadedTutor === S.chat.tutor) {
-      // Keep the live stream intact.
-    } else {
-      await loadThread(Boolean(opts.force) || S.chat.loadedTutor !== S.chat.tutor);
-    }
+  const subj = S.chat.tutor !== 'general' ? subject(S.chat.tutor) : null;
+  if (view === 'week') {
+    setTopbar('This Week', 'Your academic week, with Chalk already working on it');
+    await loadWeek();
   } else if (view === 'today') {
     setTopbar('Today', S.today?.dateLabel || 'Your real study state, in one place');
     await loadToday();
@@ -415,6 +427,9 @@ async function navigate(view, tutor, opts = {}) {
   } else if (view === 'study') {
     setTopbar('Study', 'Sessions that adapt to what is actually due');
     await loadStudy();
+  } else if (view === 'files') {
+    setTopbar('Files', 'Upload once; connect it to subjects, tasks and study material');
+    await loadFiles();
   } else if (view === 'memory') {
     setTopbar('Memory', 'Inspect, correct and own what Chalk remembers');
     await loadMemory();
@@ -425,12 +440,18 @@ async function navigate(view, tutor, opts = {}) {
     setTopbar('Study science', 'Evidence, translated into tutoring decisions');
     await loadResearch();
   }
-  setTopbar($('top-title').textContent, $('top-sub').textContent);
+  renderRailTutors();
+  if (S.chat.loadedTutor !== S.chat.tutor) await loadThread(true);
+  else renderChatHeader();
+  if (S.chat.tutor !== 'general' && opts.openRail) openRail();
 }
 
 function openTutor(tutor, sessionId) {
-  navigate('chat', tutor || 'general').then(() => {
+  const id = tutor || 'general';
+  navigate(S.view === 'week' ? 'week' : S.view, id).then(() => {
     if (sessionId) { S.chat.sessionId = sessionId; renderChatSessionChip(); }
+    openRail();
+    $('chat-input')?.focus();
   });
 }
 
@@ -442,8 +463,97 @@ async function openSessionById(id) {
   }, 120);
 }
 
+async function startSessionById(id) {
+  try {
+    await api(`/api/sessions/${encodeURIComponent(id)}/start`, { method: 'POST', body: {} });
+    toast('Session started. The plan is ready.', 'success');
+    await loadStudy();
+    await navigate('study');
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
 function openSidebar() { $('sidebar').classList.add('open'); $('mobile-scrim').classList.add('open'); }
 function closeSidebar() { $('sidebar').classList.remove('open'); $('mobile-scrim').classList.remove('open'); }
+
+function openRail() {
+  $('chalk-rail')?.classList.add('open');
+  $('rail-close').style.display = window.matchMedia('(max-width: 1080px)').matches ? 'inline-flex' : 'none';
+}
+function closeRail() { $('chalk-rail')?.classList.remove('open'); }
+
+function setRailTab(tab) {
+  S.railTab = tab;
+  $$('.rail-tab').forEach((b) => b.classList.toggle('active', b.dataset.railTab === tab));
+  $('rail-chat').hidden = tab !== 'chat';
+  $('rail-work').hidden = tab !== 'work';
+  if (tab === 'work') renderRailWork();
+}
+
+function renderRailTutors() {
+  const host = $('rail-tutors');
+  if (!host) return;
+  const items = [{ id: 'general', name: 'Chalk', emoji: 'C' }, ...(S.subjects || [])];
+  host.innerHTML = items.map((s) => `<button class="rail-tutor ${S.chat.tutor === s.id ? 'active' : ''}" data-rail-tutor="${esc(s.id)}">${s.id === 'general' ? 'Chalk' : `${esc(s.emoji || '◆')} ${esc(s.name)}`}</button>`).join('');
+  host.onclick = (e) => {
+    const b = e.target.closest('[data-rail-tutor]');
+    if (!b) return;
+    openTutor(b.dataset.railTutor);
+  };
+}
+
+function railStatusText() {
+  const q = S.week?.queue;
+  if (!q) return 'Your academic sidekick';
+  if (q.idle) return 'Idle · everything prepared';
+  if (q.running) return `${q.running} task${q.running === 1 ? '' : 's'} in progress`;
+  if (q.waiting) return `${q.waiting} question${q.waiting === 1 ? '' : 's'} waiting`;
+  if (q.pending) return `${q.pending} task${q.pending === 1 ? '' : 's'} queued`;
+  return 'Watching for useful work';
+}
+
+function renderRailWork() {
+  const q = S.week?.queue || {};
+  const jobs = q.jobs || [];
+  $('rail-queue').innerHTML = jobs.length ? jobs.map((j) => `<div class="rail-job">
+    <div class="j-title">${esc(j.objective)}</div>
+    <div class="j-reason">${esc(j.reason)}</div>
+    <div class="j-actions"><span class="status-pill ${esc(j.status)}">${esc(j.status)}</span>${j.requiresInput ? `<button class="btn small soft" data-job-answer="${esc(j.id)}">Answer</button>` : ''}${j.status === 'pending' || j.status === 'waiting' ? `<button class="btn small ghost" data-job-cancel="${esc(j.id)}">Cancel</button>` : ''}</div>
+  </div>`).join('') : `<div class="rail-empty">${q.idle ? esc(S.week?.idleSummary || 'No outstanding background tasks.') : 'Nothing active right now.'}</div>`;
+  const prepared = S.week?.resources || { decks: [], quizzes: [] };
+  $('rail-prepared').innerHTML = (prepared.decks?.length || prepared.quizzes?.length)
+    ? [
+      ...(prepared.decks || []).map((d) => `<div class="rail-job"><div class="j-title">${esc(d.title)}</div><div class="j-reason">${d.cardCount} cards · ${d.dueCount} due</div><div class="j-actions"><button class="btn small soft" data-deck="${esc(d.id)}">Review</button></div></div>`),
+      ...(prepared.quizzes || []).map((x) => `<div class="rail-job"><div class="j-title">${esc(x.title)}</div><div class="j-reason">${x.questionCount} questions${x.attempts ? ` · best ${Math.round((x.bestScore || 0) * 100)}%` : ''}</div><div class="j-actions"><button class="btn small soft" data-quiz="${esc(x.id)}">Start quiz</button></div></div>`),
+    ].join('')
+    : '<div class="rail-empty">Nothing prepared yet. Chalk builds material from your own files.</div>';
+  const notes = S.week?.notifications || [];
+  $('rail-notifications').innerHTML = notes.length ? notes.slice(0, 4).map((n) => `<div class="rail-note" data-note-open="${esc(n.id)}"><div class="n-title">${esc(n.title)}</div><div class="n-body">${esc(n.body)}</div></div>`).join('') : '<div class="rail-empty">No unread updates.</div>';
+  const agent = S.week?.agent || {};
+  const methods = (agent.methodStats || []).map((m) => `${esc(m.method)}${m.accuracy == null ? '' : ' · ' + Math.round(m.accuracy * 100) + '%'}`).join('<br>');
+  $('rail-learning').innerHTML = `<div class="rail-empty">Quiet hours ${esc(agent.quietStart || '21:00')}–${esc(agent.quietEnd || '07:30')} · ${agent.proactiveEnabled === false ? 'proactive messages off' : 'proactive messages on'}<br><br>${agent.acceptedRecommendations || 0} accepted · ${agent.dismissedRecommendations || 0} dismissed · preferred session ${agent.preferredSessionMinutes || 25} min<br>${methods ? '<br><b>Method evidence</b><br>' + methods : ''}<br><br>Chalk learns from outcomes and never changes its own permissions or code.</div>`;
+  $('rail-queue').onclick = (e) => {
+    const a = e.target.closest('[data-job-answer]');
+    const c = e.target.closest('[data-job-cancel]');
+    if (a) openJobAnswer(a.dataset.jobAnswer);
+    if (c) cancelJob(c.dataset.jobCancel);
+  };
+  $('rail-prepared').onclick = (e) => {
+    const d = e.target.closest('[data-deck]');
+    const x = e.target.closest('[data-quiz]');
+    if (d) openDeck(d.dataset.deck);
+    if (x) openQuiz(x.dataset.quiz);
+  };
+  $('rail-notifications').onclick = (e) => {
+    const n = e.target.closest('[data-note-open]');
+    if (n) openNotification(n.dataset.noteOpen);
+  };
+  $('rail-job-count').hidden = !(q.active);
+  $('rail-job-count').textContent = q.active || 0;
+  $('rail-status').textContent = railStatusText();
+}
+
 
 async function loadStatus() {
   try {
@@ -470,10 +580,12 @@ async function refreshBootstrap() {
 // ---- today ----------------------------------------------------------------------------
 
 async function loadToday() {
+  if (S.view === 'week') { await loadWeek(); return; }
   try {
     S.today = await api('/api/today');
     renderToday();
     checkReminders();
+    if (S.view === 'week') await loadWeek();
     if (S.view === 'today') {
       setTopbar('Today', S.today.dateLabel || 'Your real study state, in one place');
       syncNavActive();
@@ -657,34 +769,763 @@ async function completeGoal(id) {
   } catch (e) { toast(e.message, 'error'); }
 }
 
+// ---- this week ------------------------------------------------------------------------
+
+function shortDate(date) {
+  if (!date) return '';
+  try { return new Date(date + 'T12:00:00').toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }); }
+  catch { return date; }
+}
+
+function fileSize(n) {
+  if (!n) return '';
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return Math.round(n / 1024) + ' KB';
+  return (n / 1024 / 1024).toFixed(1) + ' MB';
+}
+
+async function loadWeek() {
+  try {
+    S.week = await api('/api/week');
+    renderWeek();
+    renderRailTutors();
+    renderRailWork();
+    const q = S.week.queue || {};
+    $('rail-status').textContent = railStatusText();
+    const badge = $('nav-week-count');
+    if (badge) { badge.hidden = !q.active; badge.textContent = q.active || ''; }
+    if (S.view === 'week') setTopbar('This Week', S.week.dateLabel || 'Your academic week, with Chalk already working on it');
+    checkWeekNotifications();
+    checkReminders();
+  } catch (e) {
+    if (S.view === 'week') toast(e.message, 'error');
+  }
+}
+
+function taskPriorityClass(kind) {
+  return ['exam', 'assignment', 'study', 'job'].includes(kind) ? kind : '';
+}
+
+function taskDetailsHTML(it) {
+  const bits = [];
+  if (it.notes) bits.push(`<div><b>Notes:</b> ${esc(it.notes)}</div>`);
+  if ((it.subtasks || []).length) {
+    bits.push(`<div class="subtasks">${it.subtasks.map((s) => `<label class="subtask-row ${s.done ? 'done' : ''}"><input type="checkbox" data-subtask="${esc(s.id)}" data-event="${esc(it.eventId || it.id)}" ${s.done ? 'checked' : ''}><span>${esc(s.text)}</span></label>`).join('')}</div>`);
+  }
+  if ((it.documents || []).length) bits.push(`<div style="margin-top:6px"><b>Files:</b> ${it.documents.map((d) => `<button class="chip" data-doc-open="${esc(d.id)}" style="cursor:pointer">${esc(d.title)}</button>`).join(' ')}</div>`);
+  if ((it.weakTopics || []).length) bits.push(`<div style="margin-top:6px"><b>Recent weak areas:</b> ${it.weakTopics.map(esc).join(', ')}</div>`);
+  if (it.materials && (it.materials.deck || it.materials.quiz)) bits.push(`<div style="margin-top:6px"><b>Ready:</b> ${[it.materials.deck ? 'flashcards' : '', it.materials.quiz ? 'practice quiz' : ''].filter(Boolean).join(' · ')}</div>`);
+  if (!bits.length) return '';
+  return `<div class="task-expand" data-task-expand hidden>${bits.join('')}</div>`;
+}
+
+function taskRowHTML(it, forceDetails = false) {
+  const kind = it.kind || it.type || 'other';
+  const time = it.startTime ? fmtTime(it.startTime) : (it.type === 'session' ? 'flexible' : 'all day');
+  const dateText = it.date ? relativeDay(it.date) : '';
+  const sub = [it.subjectName, it.reason].filter(Boolean).join(' · ');
+  const hasDetails = !!taskDetailsHTML(it);
+  const actions = [];
+  if (it.type === 'job' || it.requiresInput) actions.push(`<button class="btn small soft" data-task-action="answer" data-job="${esc(it.jobId || it.id)}">Answer</button>`);
+  if (it.type === 'session' || it.sessionId) actions.push(`<button class="btn small primary" data-task-action="start" data-session="${esc(it.sessionId || it.id)}">Start</button>`);
+  if ((it.type === 'event' || it.eventId) && it.subjectId) actions.push(`<button class="btn small soft" data-task-action="materials" data-event="${esc(it.eventId || it.id)}" data-subject="${esc(it.subjectId)}" data-topic="${esc(it.title)}">${icon('deck', 13)}Materials</button>`);
+  if ((it.type === 'event' || it.eventId) && it.subjectId) actions.push(`<button class="btn small ghost" data-task-action="tutor" data-subject="${esc(it.subjectId)}" data-title="${esc(it.title)}">Tutor</button>`);
+  if (hasDetails) actions.push(`<button class="btn small ghost" data-task-action="details">Details</button>`);
+  return `<div class="task-row" data-task-row data-id="${esc(it.id)}">
+    <div class="task-priority ${taskPriorityClass(kind)}"></div>
+    <div class="task-when"><strong>${esc(dateText)}</strong>${esc(time)}</div>
+    <div class="task-main">
+      <div class="task-title">${esc(it.title || 'Untitled')}</div>
+      ${sub ? `<div class="task-sub">${esc(sub)}</div>` : ''}
+      <div class="task-badges">
+        <span class="badge ${kind === 'exam' ? 'danger' : kind === 'study' ? 'accent' : kind === 'job' ? 'gold' : 'outline'}">${esc(kind)}</span>
+        ${it.confirmed === false ? '<span class="badge gold">inferred</span>' : ''}
+        ${it.overdue ? '<span class="badge danger">overdue</span>' : ''}
+        ${it.requiresInput ? '<span class="badge gold">needs you</span>' : ''}
+        ${it.materials?.deck ? '<span class="badge accent">flashcards ready</span>' : ''}
+        ${it.materials?.quiz ? '<span class="badge accent">quiz ready</span>' : ''}
+      </div>
+      ${forceDetails ? `<div class="task-expand">${taskDetailsHTML(it).replace(/^<div class="task-expand" data-task-expand hidden>|<\/div>$/g, '')}</div>` : ''}
+    </div>
+    <div class="task-actions">${actions.join('')}</div>
+  </div>${forceDetails ? '' : taskDetailsHTML(it)}`;
+}
+
+function renderWeek() {
+  const w = S.week;
+  if (!w) return;
+  const stats = w.stats || {};
+  const q = w.queue || {};
+  $('week-hero').innerHTML = `<div class="week-hero">
+    <div>
+      <h2>${esc(w.greeting)}, ${esc(w.name)}.</h2>
+      <div class="date">${esc(w.dateLabel)} · ${esc(shortDate(w.weekStart))} – ${esc(shortDate(w.weekEnd))}</div>
+      <div class="week-stats">
+        <div class="ws"><div class="k">Due reviews</div><div class="v">${stats.dueReviews || 0}</div></div>
+        <div class="ws"><div class="k">Prepared</div><div class="v">${(stats.preparedDecks || 0) + (stats.preparedQuizzes || 0)}</div></div>
+        <div class="ws"><div class="k">Study streak</div><div class="v">${stats.streak || 0} d</div></div>
+        <div class="ws"><div class="k">Accuracy</div><div class="v">${stats.accuracy == null ? '—' : pct(stats.accuracy)}</div></div>
+      </div>
+    </div>
+    <div class="hero-actions">
+      <button class="btn strong" id="week-add-files">${icon('folder', 15)}Add files</button>
+      <button class="btn" id="week-ask">${icon('spark', 15)}Ask Chalk</button>
+      <button class="btn" id="week-plan">${icon('calendar', 15)}Plan week</button>
+    </div>
+  </div>`;
+  const overload = (w.overloadedDays || [])[0];
+  $('week-setup').innerHTML = w.onboardingCompleted === false
+    ? `<div class="banner warn" style="margin-top:12px"><div class="b-icon">${icon('spark', 16)}</div><div><strong>Finish your setup</strong><p>Chalk can plan better with your subjects, goals and preferences. You can change all of it later.</p></div><button class="btn small" id="week-finish-setup">Finish setup</button></div>`
+    : '';
+  if ($('week-finish-setup')) $('week-finish-setup').onclick = () => openOnboarding();
+  $('week-notifications').innerHTML = (w.notifications || []).length
+    ? `<div class="week-note-strip"><span class="ic">${icon('spark', 15)}</span><div style="flex:1">${esc(w.notifications[0].title)} — ${esc(w.notifications[0].body)}</div>${w.notifications.length > 1 ? `<button class="btn small ghost" id="mark-notifications">Mark all read</button>` : `<button class="btn small ghost" id="dismiss-notification" data-note="${esc(w.notifications[0].id)}">Dismiss</button>`}</div>`
+    : overload
+      ? `<div class="week-note-strip"><span class="ic">${icon('alert', 15)}</span><div style="flex:1">${esc(overload.label)} has ${overload.count} items. Chalk will help you sequence the work rather than treat every deadline as equal.</div><button class="btn small ghost" id="week-ask-overload">Plan it</button></div>`
+      : '';
+  if ($('week-ask-overload')) $('week-ask-overload').onclick = () => askChalk(`My ${overload.label} has ${overload.count} academic items. Help me sequence them by urgency and effort, and make a realistic plan.`, 'general');
+  $('week-active').innerHTML = w.activeSession ? `<div class="banner"><div class="b-icon">${icon('timer', 16)}</div><div><strong>${esc(w.activeSession.title)}</strong><p>${w.activeSession.status === 'paused' ? 'Paused' : 'Session in progress'} · <span class="timer-live" data-live-time>${clock(sessionElapsed(w.activeSession))}</span></p></div><button class="btn small" id="week-resume">Open session</button><button class="btn small ghost" id="week-finish">Finish</button></div>` : '';
+
+  $('week-priority-count').textContent = (w.priority || []).length ? `${w.priority.length} prioritized` : '';
+  $('week-priority').innerHTML = (w.priority || []).length ? w.priority.map((it) => taskRowHTML(it)).join('') : `<div class="week-empty">Nothing urgent. Chalk will keep watching assignments, exams, uploads and calendar changes.</div>`;
+  $('week-range').textContent = `${shortDate(w.weekStart)} – ${shortDate(w.weekEnd)}`;
+  $('week-days').innerHTML = (w.weekDays || []).map((d) => `<div class="week-day ${d.isToday ? 'today' : ''}">
+    <div class="week-day-head"><span class="d">${esc(d.label)}</span><span class="n">${esc(shortDate(d.date).replace(/^[A-Za-z]+,?\s*/, ''))}</span>${d.isToday ? '<span class="today-pill">today</span>' : ''}<span class="hint" style="margin-left:auto">${(d.items || []).length ? `${d.items.length} item${d.items.length === 1 ? '' : 's'}` : ''}</span></div>
+    ${(d.items || []).length ? d.items.map((it) => `<div class="day-item clickable" data-day-item="${esc(it.type)}" data-day-id="${esc(it.eventId || it.sessionId || it.id)}" data-day-date="${esc(it.date || '')}">
+      <span class="source-dot ${esc(it.source || 'user')}" title="${esc(it.source || 'user')}"></span><span class="t">${esc(it.startTime ? fmtTime(it.startTime) : 'all day')}</span><span class="title" title="${esc(it.title)}">${esc(it.title)}</span><span class="badge ${it.kind === 'exam' ? 'danger' : it.kind === 'assignment' ? 'outline' : it.kind === 'study' ? 'accent' : ''}" style="margin-left:auto">${esc(it.kind || it.type)}</span>
+    </div>`).join('') : '<div class="week-empty" style="padding:2px 0 4px">Nothing scheduled.</div>'}
+  </div>`).join('');
+  $('week-today-label').textContent = w.dateLabel || '';
+  $('week-today').innerHTML = (w.todayItems || []).length ? w.todayItems.map((it) => taskRowHTML(it)).join('') : `<div class="week-empty">No events or sessions today. ${q.active ? 'Chalk is preparing work in the background.' : 'Nothing outstanding right now.'}</div>`;
+
+  renderWeekResources(w);
+  renderWeekDocuments(w);
+  renderWeekRecommendations(w);
+  renderWeekQueue(w);
+  renderWeekTutors(w);
+  renderWeekStats(w);
+  $('week-prepared-count').textContent = `${(w.prepared?.decks || 0)} deck${w.prepared?.decks === 1 ? '' : 's'} · ${(w.prepared?.quizzes || 0)} quiz${w.prepared?.quizzes === 1 ? '' : 'zes'}`;
+  const unread = (w.notifications || []).length;
+  if ($('rail-unread-count')) { $('rail-unread-count').hidden = unread === 0; $('rail-unread-count').textContent = unread; }
+
+  if ($('week-add-files')) $('week-add-files').onclick = () => openUploadDialog();
+  if ($('week-ask')) $('week-ask').onclick = () => { openRail(); setRailTab('chat'); $('chat-input')?.focus(); };
+  if ($('week-plan')) $('week-plan').onclick = planWeek;
+  if ($('week-resume')) $('week-resume').onclick = () => openSessionById(w.activeSession.id);
+  if ($('week-finish')) $('week-finish').onclick = () => navigate('study').then(() => openReflection(w.activeSession.id));
+  if ($('mark-notifications')) $('mark-notifications').onclick = markAllNotificationsRead;
+  if ($('dismiss-notification')) $('dismiss-notification').onclick = (e) => openNotification(e.target.dataset.note);
+  if ($('week-open-files')) $('week-open-files').onclick = () => navigate('files');
+  attachWeekEvents();
+  paintIcons(document);
+}
+
+function renderWeekResources(w) {
+  const decks = w.resources?.decks || [];
+  const quizzes = w.resources?.quizzes || [];
+  const cards = [
+    ...decks.map((d) => `<div class="resource-card"><div class="r-title">${esc(d.title)}</div><div class="r-sub">${esc(d.subjectName || '')} · ${d.cardCount} cards · ${d.dueCount} due${d.sourceDocumentIds?.length ? ' · from your files' : ''}</div><div class="r-actions"><button class="btn small primary" data-deck="${esc(d.id)}">${icon('deck', 13)}Review</button>${d.eventId ? `<button class="btn small ghost" data-task-action="tutor" data-subject="${esc(d.subjectId)}" data-title="${esc(d.title)}">Tutor</button>` : ''}</div></div>`),
+    ...quizzes.map((x) => `<div class="resource-card"><div class="r-title">${esc(x.title)}</div><div class="r-sub">${esc(x.subjectName || '')} · ${x.questionCount} questions${x.attempts ? ` · best ${Math.round((x.bestScore || 0) * 100)}%` : ''}</div><div class="r-actions"><button class="btn small primary" data-quiz="${esc(x.id)}">${icon('quiz', 13)}Start quiz</button><button class="btn small ghost" data-task-action="tutor" data-subject="${esc(x.subjectId)}" data-title="${esc(x.title)}">Review with tutor</button></div></div>`),
+  ];
+  $('week-resources').innerHTML = cards.length ? cards.join('') : `<div class="week-empty" style="padding:4px 0">Nothing prepared yet. Upload a review sheet or class notes and Chalk can build flashcards and a quiz from them.</div>`;
+}
+
+function docRowHTML(d) {
+  const status = d.processingStatus || 'ready';
+  return `<div class="doc-row">
+    <div class="doc-icon">${esc((d.fileName || d.title || '?').split('.').pop().slice(0, 4))}</div>
+    <div class="doc-main"><div class="t">${esc(d.title)}</div><div class="s">${esc(d.subjectName || 'Subject not set')} · ${esc(d.docType || d.kind || 'document')}${d.size ? ' · ' + fileSize(d.size) : ''} · <span class="status-pill ${status === 'ready' ? 'completed' : status === 'pending' ? 'pending' : 'failed'}">${esc(status)}</span>${d.textChars ? ` · ${d.textChars} chars read` : ''}</div></div>
+    <div class="doc-actions">${status === 'ready' ? `<button class="btn small soft" data-doc-open="${esc(d.id)}">Open</button><button class="btn small ghost" data-doc-materials="${esc(d.id)}" data-subject="${esc(d.subjectId || '')}">Materials</button>` : ''}<button class="btn small ghost" data-doc-explain="${esc(d.id)}">Explain</button></div>
+  </div>`;
+}
+
+function renderWeekDocuments(w) {
+  const docs = w.documents || [];
+  $('week-documents').innerHTML = docs.length ? docs.map(docRowHTML).join('') : `<div class="week-empty" style="padding:4px 0">No files yet. Drop a syllabus, review sheet or assignment instructions anywhere in Chalk.</div>`;
+}
+
+function recommendationHTML(r) {
+  return `<div class="resource-card"><div class="r-title">${esc(r.title)}</div><div class="r-sub">${esc(r.reason)}</div><div class="r-actions"><button class="btn small primary" data-rec-accept="${esc(r.id)}">${esc(r.actionKind === 'start_session' ? 'Start session' : r.actionKind === 'open_tutor' ? 'Open tutor' : 'Open')}</button><button class="btn small ghost" data-rec-dismiss="${esc(r.id)}">Not now</button></div></div>`;
+}
+
+function renderWeekRecommendations(w) {
+  const recs = w.recommendations || [];
+  $('week-rec-count').textContent = recs.length ? `${recs.length} ready` : '';
+  $('week-recommendations-card').hidden = recs.length === 0;
+  $('week-recommendations').innerHTML = recs.length ? recs.map(recommendationHTML).join('') : '';
+  $('week-focus-card').innerHTML = `<div class="card-body">
+    <div class="eyebrow">${w.idle ? 'Chalk is idle' : 'Chalk recommends'}</div>
+    <h3>${w.idle ? 'Everything useful is prepared.' : esc((w.priority || [])[0]?.title || 'Keep the week warm')}</h3>
+    <div class="reason">${esc(w.idle ? (w.idleSummary || '') : ((w.priority || [])[0]?.reason || 'Chalk is watching for useful work.'))}</div>
+    <div class="actions">${(w.priority || [])[0]?.type === 'session' ? `<button class="btn primary small" data-task-action="start" data-session="${esc(w.priority[0].sessionId)}">Start</button>` : `<button class="btn primary small" id="focus-ask">Ask Chalk</button>`}${(S.subjects || []).length ? `<button class="btn small" id="focus-files">Add material</button>` : `<button class="btn small" id="focus-subject">Add a subject</button>`}</div>
+  </div>`;
+  if ($('focus-ask')) $('focus-ask').onclick = () => { openRail(); setRailTab('chat'); $('chat-input').value = w.priority?.[0] ? `Help me make a plan for “${w.priority[0].title}”. I have about 30 minutes.` : 'What should I work on next?'; $('chat-input').focus(); autoGrow($('chat-input')); };
+  if ($('focus-files')) $('focus-files').onclick = () => openUploadDialog();
+  if ($('focus-subject')) $('focus-subject').onclick = () => openSubjectDialog();
+}
+
+function renderWeekQueue(w) {
+  const q = w.queue || {};
+  const jobs = q.jobs || [];
+  $('week-queue-count').textContent = q.idle ? 'idle' : `${q.active || 0} active`;
+  $('week-queue').innerHTML = (jobs.length ? jobs.map((j) => `<div class="queue-job">
+    <div class="q-title">${esc(j.objective)}</div>
+    <div class="q-sub">${esc(j.reason)}</div>
+    <div class="q-actions"><span class="status-pill ${esc(j.status)}">${esc(j.status)}</span>${j.requiresInput ? `<button class="btn small soft" data-job-answer="${esc(j.id)}">Answer</button>` : ''}${j.status === 'pending' || j.status === 'waiting' ? `<button class="btn small ghost" data-job-cancel="${esc(j.id)}">Cancel</button>` : ''}</div>
+  </div>`).join('') : `<div class="idle-box">${esc(w.idleSummary || 'No outstanding background tasks. Chalk is waiting for new assignments, uploads, calendar changes or quiz results.')}</div>`) +
+  `<div style="display:flex;gap:6px;margin-top:9px;flex-wrap:wrap"><button class="btn small" id="week-run-now">${icon('spark', 13)}Look for work now</button><button class="btn small ghost" id="week-work-tab">Open activity</button></div>`;
+  if ($('week-run-now')) $('week-run-now').onclick = runAgentNow;
+  if ($('week-work-tab')) $('week-work-tab').onclick = () => { openRail(); setRailTab('work'); };
+}
+
+function renderWeekTutors(w) {
+  const suggestions = w.tutorSuggestions || [];
+  $('week-tutors').innerHTML = suggestions.length ? suggestions.map((s) => `<div class="resource-card"><div class="r-title">${esc(s.emoji || '◆')} ${esc(s.name)}</div><div class="r-sub">${esc(s.reason)}</div><div class="r-actions"><button class="btn small primary" data-open-tutor="${esc(s.subjectId)}">Open tutor</button><button class="btn small ghost" data-tutor-ask="${esc(s.subjectId)}" data-tutor-name="${esc(s.name)}">Ask first</button></div></div>`).join('') : '<div class="week-empty" style="padding:4px 0">No subject needs attention yet. Tutors share your core and working context.</div>';
+}
+
+function renderWeekStats(w) {
+  const s = w.stats || {};
+  const agent = w.agent || {};
+  $('week-stats').innerHTML = `<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+    <div class="resource-card"><div class="r-title">${s.streak || 0} day${s.streak === 1 ? '' : 's'}</div><div class="r-sub">study streak</div></div>
+    <div class="resource-card"><div class="r-title">${s.minutes || 0} min</div><div class="r-sub">focused time</div></div>
+    <div class="resource-card"><div class="r-title">${s.sessions || 0}</div><div class="r-sub">completed sessions</div></div>
+    <div class="resource-card"><div class="r-title">${s.preparedDecks || 0} / ${s.preparedQuizzes || 0}</div><div class="r-sub">decks / quizzes</div></div>
+    <div class="resource-card"><div class="r-title">${s.quizAttempts || 0}</div><div class="r-sub">quiz attempts${s.quizAccuracy == null ? '' : ' · ' + Math.round(s.quizAccuracy * 100) + '% avg'}</div></div>
+    <div class="resource-card"><div class="r-title">${agent.preferredSessionMinutes || 25} min</div><div class="r-sub">learned session length</div></div>
+  </div><div class="hint" style="margin-top:7px">${agent.acceptedRecommendations || 0} accepted · ${agent.dismissedRecommendations || 0} dismissed. Chalk adjusts the next recommendation from these outcomes.</div>`;
+}
+
+function attachWeekEvents() {
+  const host = $('view-week');
+  host.onclick = (e) => {
+    const sub = e.target.closest('[data-subtask]');
+    if (sub) { toggleSubtask(sub.dataset.event, sub.dataset.subtask); return; }
+    const day = e.target.closest('[data-day-item]');
+    if (day) { openDayItem(day.dataset.dayItem, day.dataset.dayId, day.dataset.dayDate); return; }
+    const deck = e.target.closest('[data-deck]');
+    if (deck) { openDeck(deck.dataset.deck); return; }
+    const quiz = e.target.closest('[data-quiz]');
+    if (quiz) { openQuiz(quiz.dataset.quiz); return; }
+    const recA = e.target.closest('[data-rec-accept]');
+    if (recA) { acceptRecommendation(recA.dataset.recAccept); return; }
+    const recD = e.target.closest('[data-rec-dismiss]');
+    if (recD) { dismissRecommendation(recD.dataset.recDismiss); return; }
+    const docOpen = e.target.closest('[data-doc-open]');
+    if (docOpen) { openDocument(docOpen.dataset.docOpen); return; }
+    const docMat = e.target.closest('[data-doc-materials]');
+    if (docMat) { generateMaterials(docMat.dataset.subject || '', '', '', [docMat.dataset.docMaterials]); return; }
+    const docExp = e.target.closest('[data-doc-explain]');
+    if (docExp) { openDocument(docExp.dataset.docExplain); return; }
+    const jobA = e.target.closest('[data-job-answer]');
+    if (jobA) { openJobAnswer(jobA.dataset.jobAnswer); return; }
+    const jobC = e.target.closest('[data-job-cancel]');
+    if (jobC) { cancelJob(jobC.dataset.jobCancel); return; }
+    const tutor = e.target.closest('[data-open-tutor]');
+    if (tutor) { openTutor(tutor.dataset.openTutor); return; }
+    const tAsk = e.target.closest('[data-tutor-ask]');
+    if (tAsk) { askChalk(`I need help with ${tAsk.dataset.tutorName}. What should I work on first?`, tAsk.dataset.tutorAsk); return; }
+    const action = e.target.closest('[data-task-action]');
+    if (!action) return;
+    const row = action.closest('[data-task-row]');
+    const kind = action.dataset.taskAction;
+    if (kind === 'details') {
+      let expand = row.querySelector('[data-task-expand]');
+      const next = row.nextElementSibling;
+      if (next && next.matches('[data-task-expand]')) expand = next;
+      if (expand) expand.hidden = !expand.hidden;
+      return;
+    }
+    if (kind === 'start') { startSessionById(action.dataset.session); return; }
+    if (kind === 'answer') { openJobAnswer(action.dataset.job); return; }
+    if (kind === 'tutor') { askChalk(`Help me with “${action.dataset.title}”. Use the material and context you already have, and tell me the first concrete step.`, action.dataset.subject); return; }
+    if (kind === 'materials') { generateMaterials(action.dataset.subject, action.dataset.event, action.dataset.topic, []); return; }
+  };
+}
+
+function openDayItem(type, id, date) {
+  if (type === 'session') openSessionById(id);
+  else openEventById(id, date);
+}
+
+async function toggleSubtask(eventId, subtaskId) {
+  try {
+    await api(`/api/events/${eventId}/subtasks/${subtaskId}`, { method: 'PATCH', body: {} });
+    await loadWeek();
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+function askChalk(text, tutor) {
+  const id = tutor || S.chat.tutor || 'general';
+  if (id !== S.chat.tutor) {
+    S.chat.loadedTutor = null;
+    S.chat.messages = [];
+  }
+  S.chat.tutor = id;
+  renderChatHeader(); renderRailTutors();
+  openRail(); setRailTab('chat');
+  const input = $('chat-input');
+  if (input) { input.value = text || ''; input.focus(); autoGrow(input); }
+}
+
+async function generateMaterials(subjectId, eventId, topic, docIds) {
+  if (!subjectId) {
+    const answer = window.prompt('Which subject is this material for?', (S.subjects || [])[0]?.name || '');
+    if (answer == null) return;
+    subjectId = suggestSubjectId(answer);
+    if (!subjectId) { toast('I could not match that subject. Choose one from the list.', 'error'); return; }
+  }
+  toast('Building materials from your course material…', 'info');
+  try {
+    const r = await api('/api/materials/generate', { method: 'POST', body: { subjectId, eventId: eventId || '', topic: topic || '', documentIds: docIds || [] } });
+    if (r.needsInput) {
+      toast(r.note || 'I need course material first.', 'info', 6000);
+      await loadWeek();
+      return;
+    }
+    toast(r.note || 'Study materials ready.', 'success', 6000);
+    S.materials = null;
+    await loadWeek();
+    if (r.quiz?.id) openQuiz(r.quiz.id);
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function acceptRecommendation(id) {
+  try {
+    const r = await api(`/api/recommendations/${id}/accept`, { method: 'POST', body: {} });
+    const rec = r.recommendation || {};
+    if (rec.actionKind === 'open_tutor') openTutor(rec.actionRef || rec.subjectId || 'general');
+    else if (rec.actionKind === 'start_session' && rec.actionRef) startSessionById(rec.actionRef);
+    else if (rec.actionKind === 'open_files') openUploadDialog();
+    else if (rec.actionKind === 'open_event' && rec.actionRef) openEventById(rec.actionRef, '');
+    await loadWeek();
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function dismissRecommendation(id) {
+  try { await api(`/api/recommendations/${id}/dismiss`, { method: 'POST', body: {} }); await loadWeek(); }
+  catch (e) { toast(e.message, 'error'); }
+}
+
+async function runAgentNow() {
+  try {
+    const r = await api('/api/agent/run', { method: 'POST', body: {} });
+    toast(r.message || 'Looking for useful work now.', 'info');
+    setTimeout(() => loadWeek().catch(() => {}), 1200);
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function cancelJob(id) {
+  try { await api(`/api/jobs/${id}/cancel`, { method: 'POST', body: {} }); toast('Background task cancelled.'); await loadWeek(); }
+  catch (e) { toast(e.message, 'error'); }
+}
+
+async function markNotificationRead(id) {
+  try { await api(`/api/notifications/${id}/read`, { method: 'POST', body: {} }); await loadWeek(); }
+  catch (e) { toast(e.message, 'error'); }
+}
+
+async function openNotification(id) {
+  const note = (S.week?.notifications || []).find((n) => n.id === id);
+  await markNotificationRead(id);
+  if (!note) return;
+  if (note.actionKind === 'open_quiz' && note.actionRef) { openQuiz(note.actionRef); return; }
+  if (note.actionKind === 'open_deck' && note.actionRef) { openDeck(note.actionRef); return; }
+  if (note.actionKind === 'start_session' && note.actionRef) { startSessionById(note.actionRef); return; }
+  if (note.actionKind === 'open_tutor') { openTutor(note.actionRef || note.subjectId || 'general'); return; }
+  if (note.actionKind === 'open_files') { navigate('files'); return; }
+  if (note.actionKind === 'open_calendar') { navigate('calendar'); return; }
+  openRail(); setRailTab('chat');
+}
+async function markAllNotificationsRead() {
+  try { await api('/api/notifications/read-all', { method: 'POST', body: {} }); await loadWeek(); }
+  catch (e) { toast(e.message, 'error'); }
+}
+
+async function openJobAnswer(id) {
+  const job = (S.week?.queue?.jobs || []).find((j) => j.id === id) || {};
+  const q = job.question || 'What should I use for this?';
+  const answer = window.prompt(q, '');
+  if (answer == null) return;
+  let subjectId = '';
+  if (suggestSubjectId(answer)) subjectId = suggestSubjectId(answer);
+  try {
+    await api(`/api/jobs/${id}/answer`, { method: 'POST', body: { answer, subjectId } });
+    toast('Got it. I’m using that now.', 'success');
+    await loadWeek();
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+function suggestSubjectId(text) {
+  const low = String(text || '').toLowerCase();
+  const s = (S.subjects || []).find((x) => low.includes(x.name.toLowerCase()))
+    || (S.subjects || []).find((x) => x.name.toLowerCase().split(/[^a-z0-9]+/).some((w) => w.length > 2 && low.includes(w)));
+  return s?.id || '';
+}
+
+// ---- files, quizzes and decks ---------------------------------------------------------
+
+function fillSubjectSelect(select, includeEmpty = true) {
+  if (!select) return;
+  select.innerHTML = (includeEmpty ? '<option value="">Let Chalk infer it</option>' : '') + (S.subjects || []).map((s) => `<option value="${esc(s.id)}">${esc(s.emoji || '◆')} ${esc(s.name)}</option>`).join('');
+}
+
+function openUploadDialog() {
+  fillSubjectSelect($('upload-subject'));
+  $('upload-msg').innerHTML = '';
+  $('upload-files').value = '';
+  showDialog('dialog-upload');
+}
+
+async function uploadFiles(files, subjectId = '') {
+  const list = Array.from(files || []).filter(Boolean);
+  if (!list.length) return [];
+  const results = [];
+  for (const file of list) {
+    try {
+      const res = await fetch('/api/files/upload', {
+        method: 'POST',
+        headers: {
+          'Content-Type': file.type || 'application/octet-stream',
+          'X-File-Name': encodeURIComponent(file.name),
+          ...(subjectId ? { 'X-Subject-Id': encodeURIComponent(subjectId) } : {}),
+        },
+        body: file,
+      });
+      let data = null;
+      try { data = await res.json(); } catch {}
+      if (!res.ok) throw new Error(data?.error || `Upload failed (${res.status}).`);
+      results.push(data);
+      toast(data.duplicate ? data.message : `Uploaded “${file.name}”. Chalk is reading it.`, data.duplicate ? 'info' : 'success', 5000);
+    } catch (e) {
+      toast(`${file.name}: ${e.message}`, 'error', 6000);
+    }
+  }
+  await loadWeek();
+  if (S.view === 'files') await loadFiles();
+  setTimeout(() => { loadWeek().catch(() => {}); if (S.view === 'files') loadFiles().catch(() => {}); }, 2200);
+  setTimeout(() => { loadWeek().catch(() => {}); if (S.view === 'files') loadFiles().catch(() => {}); }, 6000);
+  return results;
+}
+
+async function loadFiles() {
+  try {
+    S.files = await api('/api/files');
+    renderFiles();
+  } catch (e) {
+    if (S.view === 'files') toast(e.message, 'error');
+  }
+}
+
+function renderFiles() {
+  const docs = S.files?.documents || [];
+  $('files-count').textContent = docs.length ? `${docs.length} document${docs.length === 1 ? '' : 's'}` : '';
+  $('files-list').innerHTML = docs.length ? docs.map(docRowHTML).join('') : `<div class="week-empty" style="padding:24px 12px;text-align:center">No files yet. Upload a syllabus, review sheet, assignment prompt or class notes.</div>`;
+  $('files-list').onclick = (e) => {
+    const open = e.target.closest('[data-doc-open]');
+    const mat = e.target.closest('[data-doc-materials]');
+    const exp = e.target.closest('[data-doc-explain]');
+    if (open) openDocument(open.dataset.docOpen);
+    if (exp) openDocument(exp.dataset.docExplain);
+    if (mat) generateMaterials(mat.dataset.subject || '', '', '', [mat.dataset.docMaterials]);
+  };
+  if ($('files-upload-btn')) $('files-upload-btn').onclick = openUploadDialog;
+  if ($('files-dropzone')) bindDropzone($('files-dropzone'));
+  paintIcons(document);
+}
+
+async function openDocument(id) {
+  let doc = (S.files?.documents || []).find((d) => d.id === id) || (S.week?.documents || []).find((d) => d.id === id);
+  if (!doc) {
+    try { S.files = await api('/api/files'); doc = (S.files.documents || []).find((d) => d.id === id); } catch {}
+  }
+  if (!doc) { toast('That document is no longer there.', 'error'); return; }
+  S.document = doc;
+  $('document-title').textContent = doc.title;
+  $('document-sub').textContent = [doc.subjectName || 'Subject not set', doc.docType || doc.kind, doc.processingStatus, doc.size ? fileSize(doc.size) : ''].filter(Boolean).join(' · ');
+  $('document-body').innerHTML = doc.processingStatus === 'pending'
+    ? `<div class="empty-state">${icon('clock', 24)}Still reading this file. Chalk will connect it to your subjects and tasks when extraction finishes.</div>`
+    : doc.content
+      ? `<div style="white-space:pre-wrap;font-size:13px;line-height:1.55">${esc(doc.content.slice(0, 12000))}</div>`
+      : `<div class="empty-state">${esc(doc.processingNote || 'No extracted text is available for this file.')}</div>`;
+  $('document-materials').onclick = () => { $('dialog-document').close(); generateMaterials(doc.subjectId || '', '', doc.title, [doc.id]); };
+  showDialog('dialog-document');
+}
+
+async function ensureMaterialsLoaded() {
+  if (!S.materials) {
+    try { S.materials = await api('/api/materials'); } catch { S.materials = { decks: [], quizzes: [] }; }
+  }
+  return S.materials;
+}
+
+async function findQuiz(id) {
+  const fromWeek = (S.week?.resources?.quizzes || []).find((q) => q.id === id);
+  if (fromWeek) return fromWeek;
+  const data = await ensureMaterialsLoaded();
+  return (data.quizzes || []).find((q) => q.id === id);
+}
+
+async function findDeck(id) {
+  const fromWeek = (S.week?.resources?.decks || []).find((d) => d.id === id);
+  if (fromWeek) return fromWeek;
+  const data = await ensureMaterialsLoaded();
+  return (data.decks || []).find((d) => d.id === id);
+}
+
+async function openQuiz(id) {
+  let quiz = await findQuiz(id);
+  if (!quiz) { toast('That quiz is no longer there.', 'error'); return; }
+  if (!(quiz.questions || []).length) { toast('This quiz has no questions yet.', 'error'); return; }
+  S.quiz = quiz;
+  $('quiz-title').textContent = quiz.title;
+  $('quiz-sub').textContent = [quiz.subjectName, `${quiz.questionCount || quiz.questions?.length || 0} questions`, quiz.sourceDocumentIds?.length ? 'from your course material' : 'from saved notes'].filter(Boolean).join(' · ');
+  $('quiz-body').innerHTML = `<div class="quiz-q-list">${(quiz.questions || []).map((q, i) => {
+    const source = q.sourceTitle ? `<div class="q-source">Source: ${esc(q.sourceTitle)}${q.sourceExcerpt ? ' · "' + esc(q.sourceExcerpt.slice(0, 160)) + '"' : ''}</div>` : '';
+    if (q.kind === 'multiple_choice' && (q.options || []).length) {
+      return `<div class="quiz-q" data-quiz-q="${esc(q.id)}"><div class="q-prompt">${i + 1}. ${esc(q.prompt)}</div>${source}<div class="quiz-options">${q.options.map((o) => `<label class="quiz-option"><input type="radio" name="q-${esc(q.id)}" value="${esc(o)}"> <span>${esc(o)}</span></label>`).join('')}</div></div>`;
+    }
+    return `<div class="quiz-q" data-quiz-q="${esc(q.id)}"><div class="q-prompt">${i + 1}. ${esc(q.prompt)}</div>${source}<textarea name="q-${esc(q.id)}" placeholder="Answer from memory, then check the explanation."></textarea></div>`;
+  }).join('')}</div>`;
+  $('quiz-submit').hidden = false;
+  $('quiz-submit').textContent = 'Submit answers';
+  $('quiz-submit').disabled = false;
+  showDialog('dialog-quiz');
+}
+
+async function submitQuiz() {
+  const quiz = S.quiz;
+  if (!quiz) return;
+  const answers = [];
+  for (const q of quiz.questions || []) {
+    const el = document.querySelector(`[data-quiz-q="${CSS.escape(q.id)}"]`);
+    if (!el) continue;
+    let response = '';
+    if (q.kind === 'multiple_choice') response = el.querySelector('input[type=radio]:checked')?.value || '';
+    else response = el.querySelector('textarea')?.value || '';
+    if (response.trim()) answers.push({ questionId: q.id, response: response.trim(), confidence: 0.6 });
+  }
+  if (!answers.length) { toast('Answer at least one question.', 'error'); return; }
+  $('quiz-submit').disabled = true;
+  try {
+    const r = await api(`/api/quizzes/${quiz.id}/submit`, { method: 'POST', body: { answers } });
+    const pctScore = Math.round((r.score || 0) * 100);
+    $('quiz-body').innerHTML = `<div class="quiz-result"><div class="score">${pctScore}%</div><div class="hint">${r.correct} of ${r.total} correct. ${r.weakTopics?.length ? 'Focus next on ' + r.weakTopics.map(esc).join(', ') + '.' : 'Strong recall on this set.'}</div></div>` +
+      (r.review || []).map((a, i) => `<div class="quiz-answer ${a.correct ? 'correct' : 'wrong'}"><span class="mark">${a.correct ? '✓' : '✗'}</span> <b>${i + 1}.</b> ${esc(a.answer || '')}${a.response ? `<div class="hint" style="margin-top:2px">Your answer: ${esc(a.response)}</div>` : ''}${a.explanation ? `<div class="hint" style="margin-top:3px">${esc(a.explanation)}</div>` : ''}${a.sourceTitle ? `<div class="q-source">Source: ${esc(a.sourceTitle)}</div>` : ''}</div>`).join('') +
+      `<div style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap"><button type="button" class="btn small" id="quiz-tutor-after">Review with tutor</button><button type="button" class="btn small ghost" id="quiz-again">Close</button></div>`;
+    $('quiz-submit').hidden = true;
+    if ($('quiz-tutor-after')) $('quiz-tutor-after').onclick = () => { $('dialog-quiz').close(); askChalk(`I scored ${pctScore}% on “${quiz.title}”. Quiz me on what I missed and explain the weak areas.`, quiz.subjectId); };
+    if ($('quiz-again')) $('quiz-again').onclick = () => $('dialog-quiz').close();
+    await loadWeek();
+  } catch (e) {
+    toast(e.message, 'error');
+    $('quiz-submit').disabled = false;
+  }
+}
+
+async function openDeck(id) {
+  const deck = await findDeck(id);
+  if (!deck) { toast('That deck is no longer there.', 'error'); return; }
+  const cards = (deck.cards || []).slice().sort((a, b) => (a.due || '').localeCompare(b.due || ''));
+  if (!cards.length) { toast('This deck has no cards yet.', 'error'); return; }
+  S.deck = { deck, cards, index: 0, flipped: false };
+  $('deck-title').textContent = deck.title;
+  $('deck-sub').textContent = `${deck.subjectName || ''} · ${cards.length} cards · ${deck.dueCount || 0} due`;
+  renderDeck();
+  showDialog('dialog-deck');
+}
+
+function renderDeck() {
+  const st = S.deck;
+  if (!st) return;
+  const card = st.cards[st.index];
+  const pctDone = st.index / st.cards.length;
+  $('deck-body').innerHTML = `<div class="deck-card ${st.flipped ? 'flipped' : ''}" id="deck-card">
+    <div class="deck-q">${esc(card.question)}</div>
+    <div class="deck-a"><b>${esc(card.answer)}</b>${card.explanation ? `<div class="hint" style="margin-top:6px">${esc(card.explanation)}</div>` : ''}${card.sourceTitle ? `<div class="deck-meta">Source: ${esc(card.sourceTitle)}</div>` : ''}</div>
+    <div class="deck-meta">${esc(card.topic || '')} · card ${st.index + 1} of ${st.cards.length} · interval ${card.intervalDays || 0}d</div>
+  </div>
+  <div class="progress" style="margin-top:10px"><span style="width:${Math.round(pctDone * 100)}%"></span></div>
+  ${st.flipped ? `<div class="deck-grade"><button class="btn small ghost" data-grade="again">Again</button><button class="btn small" data-grade="hard">Hard</button><button class="btn small soft" data-grade="good">Good</button><button class="btn small primary" data-grade="easy">Easy</button></div>` : `<div style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap"><button class="btn primary small" id="deck-flip">Show answer</button><button class="btn small ghost" id="deck-skip">Skip for now</button></div>`}`;
+  if ($('deck-flip')) $('deck-flip').onclick = () => { st.flipped = true; renderDeck(); };
+  if ($('deck-skip')) $('deck-skip').onclick = () => { st.index++; st.flipped = false; if (st.index >= st.cards.length) { $('deck-body').innerHTML = '<div class="empty-state">Deck review complete. The schedule is updated for the cards you graded.</div>'; } else renderDeck(); };
+  $$('#deck-body [data-grade]').forEach((b) => { b.onclick = () => gradeDeckCard(b.dataset.grade); });
+}
+
+async function gradeDeckCard(grade) {
+  const st = S.deck;
+  if (!st) return;
+  const card = st.cards[st.index];
+  try {
+    await api(`/api/reviews/${encodeURIComponent(card.id)}/grade`, { method: 'POST', body: { grade } });
+    st.index++;
+    st.flipped = false;
+    if (st.index >= st.cards.length) {
+      $('deck-body').innerHTML = '<div class="empty-state">Deck review complete. Cards you missed come back tomorrow; successful recall lengthens the interval.</div>';
+      await loadWeek();
+    } else {
+      renderDeck();
+    }
+  } catch (e) { toast(e.message, 'error'); }
+}
+
 // ---- chat -----------------------------------------------------------------------------
 
+
 const TOOL_LABELS = {
-  search_memory: ['Searching memory', 'Searched memory'],
-  remember: ['Saving to memory', 'Memory saved'],
-  update_memory: ['Correcting memory', 'Memory corrected'],
-  forget_memory: ['Archiving memory', 'Memory archived'],
-  get_student_context: ['Reading your context', 'Context loaded'],
-  add_hypothesis: ['Recording a hypothesis', 'Hypothesis recorded'],
-  update_hypothesis: ['Updating a hypothesis', 'Hypothesis updated'],
-  complete_goal: ['Recording goal completion', 'Goal completed'],
-  list_calendar_events: ['Reading calendar', 'Calendar read'],
-  create_calendar_event: ['Adding to calendar', 'Calendar updated'],
-  update_calendar_event: ['Updating calendar', 'Calendar updated'],
-  delete_calendar_event: ['Removing event', 'Calendar updated'],
-  propose_calendar_change: ['Preparing a proposal', 'Proposal ready'],
-  create_study_session: ['Planning a session', 'Session created'],
-  list_due_reviews: ['Finding due reviews', 'Reviews loaded'],
-  create_review_item: ['Creating a review card', 'Review card added'],
-  grade_review_item: ['Rescheduling review', 'Review rescheduled'],
-  log_attempt: ['Logging answer', 'Answer logged'],
-  plan_study_week: ['Planning your week', 'Week planned'],
-  get_progress: ['Reading progress', 'Progress loaded'],
-  search_study_science: ['Searching study science', 'Research loaded'],
-  get_study_technique: ['Reading technique', 'Technique loaded'],
-  celebrate: ['Celebrating', 'Milestone recorded'],
-  get_canvas_assignments: ['Checking Canvas', 'Canvas checked'],
+  search_memory: ['Searching your memory', 'Found relevant memories'],
+  remember: ['Saving this to memory', 'Saved this to memory'],
+  update_memory: ['Correcting your memory', 'Updated your memory'],
+  forget_memory: ['Archiving that memory', 'Archived that memory'],
+  get_student_context: ['Reading your study context', 'Identified your subjects and study setup'],
+  add_hypothesis: ['Recording a study hypothesis', 'Recorded a study hypothesis'],
+  update_hypothesis: ['Updating a study hypothesis', 'Updated a study hypothesis'],
+  complete_goal: ['Recording your goal', 'Marked your goal complete'],
+  list_calendar_events: ['Checking your calendar', 'Checked your calendar'],
+  create_calendar_event: ['Adding this to your calendar', 'Added this to your calendar'],
+  update_calendar_event: ['Updating your calendar', 'Updated your calendar'],
+  delete_calendar_event: ['Removing this from your calendar', 'Removed this from your calendar'],
+  propose_calendar_change: ['Preparing a calendar change', 'Calendar change ready for approval'],
+  create_study_session: ['Planning a study session', 'Planned your study session'],
+  list_due_reviews: ['Finding your due review cards', 'Found your due review cards'],
+  create_review_item: ['Creating a review card', 'Created a review card'],
+  grade_review_item: ['Updating the review schedule', 'Updated the review schedule'],
+  log_attempt: ['Recording your answer', 'Recorded your answer'],
+  plan_study_week: ['Planning your study week', 'Planned your study week'],
+  get_progress: ['Reading your progress', 'Read your progress'],
+  search_study_science: ['Searching the study-science library', 'Found a study method'],
+  get_study_technique: ['Reading a study technique', 'Read a study technique'],
+  celebrate: ['Recording your milestone', 'Recorded your milestone'],
+  get_week_overview: ['Checking your upcoming work', 'Retrieved your upcoming assignments'],
+  get_study_materials: ['Checking your prepared materials', 'Checked your prepared materials'],
+  generate_study_materials: ['Generating flashcards and a practice quiz', 'Generated flashcards and a practice quiz'],
+  read_document: ['Reading your document', 'Read your document'],
+  share_tutor_context: ['Sharing context with your tutor', 'Shared context with your tutor'],
+  prepare_exam_or_workflow: ['Preparing your exam review', 'Prepared your exam review'],
+  list_background_jobs: ['Checking your background queue', 'Checked your background queue'],
+  queue_background_work: ['Queueing background work', 'Queued background work'],
+  cancel_background_job: ['Cancelling background work', 'Cancelled background work'],
+  request_material: ['Asking for the missing material', 'Asked for the missing material'],
+  get_canvas_assignments: ['Checking Canvas', 'Retrieved your Canvas assignments'],
 };
+
+const TOOL_DETAIL_NAMES = new Set([
+  'prepare_exam_or_workflow',
+  'generate_study_materials',
+  'list_due_reviews',
+  'get_canvas_assignments',
+]);
+
+function humanizeToolName(name) {
+  const text = String(name || 'working').replaceAll('_', ' ').trim();
+  return text ? text[0].toUpperCase() + text.slice(1) : 'Working';
+}
+
+function toolActivityLabel(name, state, args) {
+  const pair = TOOL_LABELS[name] || [humanizeToolName(name), humanizeToolName(name)];
+  const a = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+  const argSubject = typeof a.subject === 'string' ? a.subject.trim() : '';
+  const subject = argSubject || (typeof a.subject_id === 'string' ? subjectName(a.subject_id) : '') || (S.chat.tutor !== 'general' ? subjectName(S.chat.tutor) : '');
+  const topic = typeof a.topic === 'string' && a.topic.trim() ? a.topic.trim() : subject;
+  const title = typeof a.title === 'string' ? a.title.trim() : '';
+  const running = state === 'running';
+  if (name === 'generate_study_materials' && topic) {
+    return running ? `Generating ${topic} flashcards and a practice quiz` : `Generated ${topic} flashcards and a practice quiz`;
+  }
+  if (name === 'prepare_exam_or_workflow') {
+    let target = title || (subject ? `${subject} exam` : '');
+    if (target && !/\breview\b/i.test(target)) target += ' review';
+    if (target) return running ? `Preparing your ${target}` : `Prepared your ${target}`;
+  }
+  if (name === 'share_tutor_context' && subject) {
+    return running ? `Sharing this with your ${subject} tutor` : `Shared this with your ${subject} tutor`;
+  }
+  return running ? pair[0] : pair[1];
+}
+
+function toolActivityDetail(name, state, detail) {
+  if (!detail) return '';
+  if (state === 'error') return detail;
+  return TOOL_DETAIL_NAMES.has(name) ? detail : '';
+}
+
+function createActivityFeed(bubble) {
+  const panel = bubble.querySelector('.activity-feed');
+  const rows = bubble.querySelector('.activity-feed-rows');
+  let active = null; // { el, name, kind, label, args }
+  let hasTools = false;
+  let contentStarted = false;
+
+  const paint = (el, state, label, detail, name = '') => {
+    el.className = 'activity-feed-row ' + state;
+    if (name) el.dataset.tool = name;
+    el.innerHTML = `<span class="activity-feed-icon">${state === 'running' ? '<span class="activity-feed-spinner"></span>' : icon(state === 'error' ? 'alert' : 'check', 12)}</span><span class="activity-feed-text"><span class="activity-feed-label">${esc(label)}</span>${detail ? `<span class="activity-feed-detail">${esc(detail)}</span>` : ''}</span>`;
+    el.title = detail || '';
+    el.setAttribute('aria-label', `${label}${state === 'running' ? ' — in progress' : state === 'error' ? ' — failed' : ' — done'}`);
+  };
+
+  const start = (label, name, kind, args) => {
+    panel.hidden = false;
+    if (!active) {
+      active = { el: document.createElement('div'), name, kind, label, args };
+      rows.appendChild(active.el);
+    } else {
+      active.name = name;
+      active.kind = kind;
+      active.label = label;
+      active.args = args;
+    }
+    paint(active.el, 'running', label, '', name);
+  };
+
+  const think = () => {
+    if (active || contentStarted) return;
+    start('Thinking', '', 'thinking', null);
+  };
+
+  const finish = (state, name, detail) => {
+    if (!active) {
+      if (!contentStarted) think();
+      return;
+    }
+    if (active.kind === 'tool' && active.name === name) {
+      const label = state === 'error' ? active.label : toolActivityLabel(name, 'done', active.args);
+      paint(active.el, state, label, toolActivityDetail(name, state, detail), name);
+      active = null;
+      if (!contentStarted) think();
+      return;
+    }
+    if (!contentStarted) think();
+  };
+
+  return {
+    initial() { think(); },
+    toolStart(name, args) {
+      hasTools = true;
+      start(toolActivityLabel(name, 'running', args), name, 'tool', args);
+    },
+    toolDone(name, state, detail) { finish(state, name, detail); },
+    contentStart() {
+      contentStarted = true;
+      if (active?.kind === 'thinking') {
+        active.el.remove();
+        active = null;
+      } else if (active?.kind === 'tool') {
+        finish('done', active.name, '');
+      }
+    },
+    end(failed) {
+      if (active?.kind === 'tool') {
+        paint(active.el, 'error', failed ? 'Stopped before finishing' : 'Interrupted', failed || '', active.name);
+        active = null;
+      } else if (active?.kind === 'thinking') {
+        active.el.remove();
+        active = null;
+      }
+      if (!hasTools) panel.hidden = true;
+    },
+  };
+}
 
 function renderChatHeader() {
   const subj = S.chat.tutor !== 'general' ? subject(S.chat.tutor) : null;
@@ -725,9 +1566,10 @@ function renderChat() {
   const msgs = S.chat.messages || [];
   if (!msgs.length) {
     const subj = S.chat.tutor !== 'general' ? subject(S.chat.tutor) : null;
+    const top = (S.week?.priority || []).find((it) => !subj || it.subjectId === subj.id) || S.week?.priority?.[0];
     const prompts = subj
-      ? [`Quiz me on what's due in ${subj.name}`, `Explain a ${subj.name} idea I'm stuck on`, `What should I review first?`, `Help me plan for my next ${subj.name} exam`]
-      : ['Quiz me on what is due', 'Explain the hardest idea from my last session', 'Help me plan this week', 'What should I study today?'];
+      ? [top ? `Help me with “${top.title}”` : `Quiz me on what's due in ${subj.name}`, `Explain a ${subj.name} idea I'm stuck on`, `What should I review first?`, `Help me plan for my next ${subj.name} exam`]
+      : [top ? `Help me plan “${top.title}”` : 'Quiz me on what is due', 'What should I work on next?', 'Help me plan this week', 'Explain the hardest idea from my last session'];
     host.innerHTML = `<div class="chat-empty">
       <div class="mark">${subj ? esc(subj.emoji || '◆') : 'C'}</div>
       <h2>${subj ? `Let's work on ${esc(subj.name)}.` : 'What are we working on?'}</h2>
@@ -754,7 +1596,8 @@ function messageHTML(m) {
   if (m.role === 'user') {
     return `<div class="msg-row user"><div class="msg-avatar">${esc(initials(S.bootstrap?.profile?.preferredName || S.bootstrap?.user?.display_name || 'You'))}</div><div class="msg-wrap"><div class="msg-bubble">${renderMarkdown(m.content)}</div><div class="msg-meta">${esc(fmtTs(m.at))}</div></div></div>`;
   }
-  return `<div class="msg-row assistant"><div class="msg-avatar">C</div><div class="msg-wrap"><div class="msg-bubble">${renderMarkdown(m.content)}</div><div class="msg-meta">Chalk${m.stopped ? ' · stopped' : ''} · ${esc(fmtTs(m.at))}</div></div></div>`;
+  const proactive = m.proactive ? '<span class="badge gold" style="margin-right:5px">Chalk started</span>' : '';
+  return `<div class="msg-row assistant"><div class="msg-avatar">C</div><div class="msg-wrap"><div class="msg-bubble">${renderMarkdown(m.content)}</div><div class="msg-meta">${proactive}Chalk${m.stopped ? ' · stopped' : ''} · ${esc(fmtTs(m.at))}</div></div></div>`;
 }
 
 async function loadEarlier() {
@@ -774,15 +1617,11 @@ async function loadEarlier() {
 function renderChatSessionChip() {
   const el = $('chat-session-chip');
   if (!el) return;
-  const active = activeSession();
-  let show = null;
-  if (active) {
-    const matches = S.chat.tutor === 'general' ? !active.subjectId : active.subjectId === S.chat.tutor;
-    if (matches || S.chat.sessionId === active.id) show = active;
-  }
+  const show = activeSession();
   if (!show) { el.hidden = true; el.innerHTML = ''; return; }
   el.hidden = false;
-  el.innerHTML = `<span class="dot ok"></span><span>In session: <strong>${esc(show.title)}</strong> · <span class="timer-live" id="chat-session-time">${clock(sessionElapsed(show))}</span></span><button class="btn small ghost" id="chat-finish-session">Finish</button><button class="btn small ghost" id="chat-open-session" style="margin-left:auto">Open session</button>`;
+  const subjectLabel = show.subjectId ? subjectName(show.subjectId) : 'General';
+  el.innerHTML = `<span class="dot ok"></span><span>In session: <strong>${esc(show.title)}</strong> · ${esc(subjectLabel)} · <span class="timer-live" id="chat-session-time">${clock(sessionElapsed(show))}</span></span><button class="btn small ghost" id="chat-finish-session">Finish</button><button class="btn small ghost" id="chat-open-session" style="margin-left:auto">Open session</button>`;
   $('chat-open-session').onclick = () => navigate('study');
   $('chat-finish-session').onclick = () => navigate('study').then(() => openReflection(show.id));
 }
@@ -839,15 +1678,16 @@ async function sendChat() {
 
   const assistantRow = document.createElement('div');
   assistantRow.className = 'msg-row assistant streaming';
-  assistantRow.innerHTML = `<div class="msg-avatar">C</div><div class="msg-wrap"><div class="msg-bubble"><div class="thinking" hidden><details><summary>thinking</summary><div></div></details></div><div class="stream-body"></div><div class="tools"></div></div><div class="msg-meta">Chalk</div></div>`;
+  assistantRow.innerHTML = `<div class="msg-avatar">C</div><div class="msg-wrap"><div class="msg-bubble"><div class="activity-feed" role="status" aria-live="polite" aria-label="Chalk activity" hidden><div class="activity-feed-rows"></div></div><div class="thinking" hidden><details><summary>Reasoning</summary><div></div></details></div><div class="stream-body"></div></div><div class="msg-meta">Chalk</div></div>`;
   host.appendChild(assistantRow);
   scrollChat(true);
 
   const bubble = assistantRow.querySelector('.msg-bubble');
   const streamBody = assistantRow.querySelector('.stream-body');
-  const tools = assistantRow.querySelector('.tools');
   const thinkingWrap = assistantRow.querySelector('.thinking');
   const thinkingBody = thinkingWrap.querySelector('div div');
+  const activity = createActivityFeed(bubble);
+  activity.initial();
   let raw = '', thinking = '', failed = null, toolCount = 0;
   S.chat.controller = new AbortController();
   setChatBusy(true);
@@ -876,9 +1716,11 @@ async function sendChat() {
       if (obj.type === 'error') { failed = obj.error || 'The tutor ran into an error.'; return; }
       if (obj.type === 'done') return;
       if (obj.type === 'content') {
+        activity.contentStart();
         raw += obj.text || '';
         streamBody.textContent = raw;
         streamBody.style.whiteSpace = 'pre-wrap';
+        assistantRow.classList.add('has-content');
         assistantRow.querySelector('.msg-meta').textContent = 'Chalk · writing…';
         scrollChat();
         return;
@@ -891,19 +1733,11 @@ async function sendChat() {
         return;
       }
       if (obj.type === 'tool') {
-        toolCount++;
-        const label = TOOL_LABELS[obj.name] || [obj.name.replaceAll('_', ' '), obj.name.replaceAll('_', ' ')];
         if (obj.state === 'running') {
-          const el = document.createElement('div');
-          el.className = 'tool-line running';
-          el.dataset.tool = obj.name;
-          el.innerHTML = `<span class="dot"></span><span>${esc(label[0])}…</span>`;
-          tools.appendChild(el);
+          toolCount++;
+          activity.toolStart(obj.name, obj.args);
         } else {
-          let el = tools.querySelector(`[data-tool="${CSS.escape(obj.name)}"]:last-child`);
-          if (!el) { el = document.createElement('div'); el.className = 'tool-line'; el.dataset.tool = obj.name; tools.appendChild(el); }
-          el.className = 'tool-line ' + (obj.state === 'error' ? 'error' : 'done');
-          el.innerHTML = `<span class="dot"></span><span>${esc(obj.state === 'error' ? label[0] : label[1])}${obj.detail ? ' — ' + esc(obj.detail) : ''}</span>`;
+          activity.toolDone(obj.name, obj.state === 'error' ? 'error' : 'done', obj.detail || '');
         }
         scrollChat();
         return;
@@ -925,6 +1759,7 @@ async function sendChat() {
     if (e.name !== 'AbortError') failed = e.message || String(e);
   } finally {
     S.chat.controller = null;
+    activity.end(failed);
     assistantRow.classList.remove('streaming');
     if (raw.trim()) {
       streamBody.innerHTML = renderMarkdown(raw);
@@ -934,7 +1769,7 @@ async function sendChat() {
       S.chat.total += 2;
     } else {
       if (!toolCount) assistantRow.remove();
-      else tools.insertAdjacentHTML('afterend', '<div class="hint" style="margin-top:6px">The tutor used tools but did not write a final answer.</div>');
+      else streamBody.insertAdjacentHTML('afterend', '<div class="hint" style="margin-top:6px">The tutor used tools but did not write a final answer.</div>');
       S.chat.loadedTutor = null; // next visit should reload the server's truth
     }
     if (failed) {
@@ -963,13 +1798,14 @@ function handleUiEvent(event) {
 let todayRefreshTimer = null;
 function queueTodayRefresh() {
   clearTimeout(todayRefreshTimer);
-  todayRefreshTimer = setTimeout(() => { loadToday().catch(() => {}); }, 220);
+  todayRefreshTimer = setTimeout(() => { (S.view === 'week' ? loadWeek() : loadToday()).catch(() => {}); }, 220);
 }
 
 function refreshTarget(target) {
-  if (target === 'today') queueTodayRefresh();
+  if (target === 'today' || target === 'week') queueTodayRefresh();
   if (target === 'calendar' && S.view === 'calendar') loadCalendar(S.cal.year, S.cal.month);
   if (target === 'study' && S.view === 'study') loadStudy();
+  if (target === 'files') loadFiles().catch(() => {});
   if (target === 'memory' && S.view === 'memory') loadMemory();
   if (target === 'profile') {
     refreshBootstrap().then(() => { if (S.view === 'memory') loadMemory(); }).catch(() => {});
@@ -1476,16 +2312,19 @@ function sessionStatusBadge(s) {
   if (s.status === 'active') return '<span class="badge accent">active</span>';
   if (s.status === 'paused') return '<span class="badge gold">paused</span>';
   if (s.status === 'cancelled') return '<span class="badge">cancelled</span>';
+  if (s.status === 'suggested') return '<span class="badge purple">suggested</span>';
+  if (s.status === 'missed') return '<span class="badge danger">missed</span>';
   return '<span class="badge blue">scheduled</span>';
 }
 
 function renderSessionList() {
   const sessions = (S.study.data?.sessions || []).filter((s) => s.status !== 'active' && s.status !== 'paused');
-  const scheduled = sessions.filter((s) => s.status === 'scheduled').sort((a, b) => (a.scheduledDate || '').localeCompare(b.scheduledDate || ''));
+  const scheduled = sessions.filter((s) => s.status === 'scheduled' || s.status === 'suggested').sort((a, b) => (a.scheduledDate || '').localeCompare(b.scheduledDate || ''));
   const completed = sessions.filter((s) => s.status === 'completed').sort((a, b) => (b.completedAt || 0) - (a.completedAt || 0));
+  const missed = sessions.filter((s) => s.status === 'missed').sort((a, b) => (b.scheduledDate || '').localeCompare(a.scheduledDate || ''));
   const cancelled = sessions.filter((s) => s.status === 'cancelled').slice(0, 2);
-  const list = [...scheduled, ...completed.slice(0, 20), ...cancelled];
-  $('session-count').textContent = `${scheduled.length} scheduled · ${completed.length} completed`;
+  const list = [...scheduled, ...missed, ...completed.slice(0, 20), ...cancelled];
+  $('session-count').textContent = `${scheduled.length} scheduled · ${completed.length} completed${missed.length ? ' · ' + missed.length + ' missed' : ''}`;
   const host = $('session-list');
   if (!list.length) {
     host.innerHTML = '<div class="empty-state"><div class="big">' + icon('timer', 26) + '</div>No sessions yet. A 15-minute retrieval session is a real start.</div>';
@@ -1500,7 +2339,7 @@ function renderSessionList() {
       <div class="s-main"><div class="s-title">${esc(s.title)}</div><div class="s-sub">${esc(subj?.name || 'General')} · ${esc(s.scheduledDate ? fmtDate(s.scheduledDate) : '')}${s.scheduledTime ? ' ' + fmtTime(s.scheduledTime) : ''} · ${s.plannedMinutes} min planned</div>
         ${s.status === 'completed' ? `<div class="s-sub">${minutesLabel(elapsed)} studied · ${s.questionsAnswered} logged · ${accuracy == null ? 'accuracy not logged' : accuracy + '% correct'}${s.confidenceAfter != null ? ' · confidence ' + Math.round(s.confidenceAfter * 100) + '%' : ''}${(s.coveredTopics || []).length ? ' · topics: ' + esc(s.coveredTopics.join(', ')) : ''}</div>${reflection}` : ''}
       </div>
-      <div class="s-actions">${sessionStatusBadge(s)}${s.status === 'scheduled' ? `<button class="btn small soft" data-session-start="${esc(s.id)}">Start</button>` : ''}${s.status === 'scheduled' ? `<button class="btn small ghost" data-session-cancel="${esc(s.id)}">Cancel</button>` : ''}</div>
+      <div class="s-actions">${sessionStatusBadge(s)}${(s.status === 'scheduled' || s.status === 'suggested') ? `<button class="btn small soft" data-session-start="${esc(s.id)}">Start</button>` : ''}${(s.status === 'scheduled' || s.status === 'suggested') ? `<button class="btn small ghost" data-session-cancel="${esc(s.id)}">Cancel</button>` : ''}</div>
     </div>`;
   }).join('');
   host.onclick = (e) => {
@@ -2313,6 +3152,9 @@ function renderProgress() {
             ${(s.weakAreas || []).length ? `<div class="hint" style="margin-top:8px"><b>Needs another pass:</b> ${s.weakAreas.map(esc).join(' · ')}</div>` : ''}
           </div>`).join('') : '<div class="empty-state">Add a subject and complete a session to see progress here.</div>'}
         </div></section>
+        <section class="card"><div class="card-head"><h3>Quiz practice</h3><span class="hint">${p.quizStats?.attempts || 0} attempts${p.quizStats?.average == null ? '' : ' · ' + Math.round(p.quizStats.average * 100) + '% average'}</span></div><div class="card-body" style="padding:0">
+          ${(p.quizStats?.recent || []).length ? p.quizStats.recent.map((a) => `<div class="session-row"><div class="s-main"><div class="s-title">${Math.round((a.score || 0) * 100)}% · ${a.total} questions</div><div class="s-sub">${esc(a.completedAt ? fmtTs(a.completedAt) : '')}</div></div></div>`).join('') : '<div class="empty-state">No quiz attempts yet. Prepared quizzes appear in This Week.</div>'}
+        </div></section>
         <section class="card"><div class="card-head"><h3>Recent sessions</h3></div><div class="card-body" style="padding:0">
           ${recent.length ? recent.map((s) => `<div class="session-row"><div class="s-main"><div class="s-title">${esc(s.title)}</div><div class="s-sub">${esc(s.subjectName || 'General')} · ${esc(s.completedAt ? fmtTs(s.completedAt) : '')} · ${s.minutes || 0} min · ${s.questions || 0} logged${s.accuracy != null ? ' · ' + pct(s.accuracy) + ' correct' : ''}</div>${s.reflection?.wasHard ? `<div class="reflection-box"><b>Still working on:</b> ${esc(s.reflection.wasHard)}</div>` : ''}</div></div>`).join('') : '<div class="empty-state">No completed sessions yet.</div>'}
         </div></section>
@@ -2404,6 +3246,9 @@ async function openSettings() {
   $('set-calendar').checked = !!settings.aiCalendarWrite;
   $('set-celebrations').checked = settings.celebrations !== false;
   $('set-reminders').checked = !!settings.remindersEnabled;
+  $('set-proactive').checked = settings.proactiveEnabled !== false;
+  $('set-quiet-start').value = settings.quietStart || '21:00';
+  $('set-quiet-end').value = settings.quietEnd || '07:30';
   $('set-weekstart').value = String(settings.weekStart ?? 0);
   renderCanvasSettings();
   renderModelInfo();
@@ -2519,15 +3364,36 @@ function startTimers() {
   setInterval(() => {
     if (document.hidden || !S.bootstrap) return;
     loadStatus();
-    if (S.view === 'today') loadToday();
+    if (S.view === 'week') loadWeek();
+    else if (S.view === 'today') loadToday();
     checkReminders();
   }, 120000);
+  setInterval(() => {
+    if (!document.hidden && S.bootstrap && S.view === 'week') loadWeek();
+  }, 30000);
+  setInterval(() => {
+    if (document.hidden || !S.bootstrap || S.chat.streaming || S.railTab !== 'chat') return;
+    if (S.chat.loadedTutor !== S.chat.tutor) return;
+    const input = $('chat-input');
+    if (input && input.value.trim()) return;
+    loadThread(true).catch(() => {});
+  }, 30000);
   setInterval(() => { if (!document.hidden) checkReminders(); }, 45000);
+}
+
+function checkWeekNotifications() {
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  for (const n of S.week?.notifications || []) {
+    const key = `chalk_note_${n.id}`;
+    try { if (localStorage.getItem(key)) continue; } catch {}
+    try { new Notification(n.title, { body: n.body, tag: key }); } catch {}
+    try { localStorage.setItem(key, '1'); } catch {}
+  }
 }
 
 function checkReminders() {
   if (!S.settings.remindersEnabled || !('Notification' in window) || Notification.permission !== 'granted') return;
-  const reminders = S.today?.reminders || [];
+  const reminders = S.today?.reminders || S.week?.reminders || [];
   for (const r of reminders) {
     if (r.startsInMinutes < 0 || r.startsInMinutes > r.reminderMinutes) continue;
     const key = `chalk_reminder_${r.eventId}_${r.date}_${r.startTime || ''}`;
@@ -2541,6 +3407,34 @@ function checkReminders() {
 }
 
 // ---- first-load wiring ----------------------------------------------------------------
+
+function bindDropzone(el) {
+  el.ondragover = (e) => { e.preventDefault(); el.classList.add('drag'); };
+  el.ondragleave = () => el.classList.remove('drag');
+  el.ondrop = async (e) => { e.preventDefault(); el.classList.remove('drag'); await uploadFiles(e.dataTransfer.files); };
+  el.onclick = openUploadDialog;
+}
+
+function bindGlobalDrop() {
+  let depth = 0;
+  window.addEventListener('dragenter', (e) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    depth++;
+    $('file-drop-overlay').classList.add('on');
+  });
+  window.addEventListener('dragleave', () => {
+    depth = Math.max(0, depth - 1);
+    if (!depth) $('file-drop-overlay').classList.remove('on');
+  });
+  window.addEventListener('dragover', (e) => { if (e.dataTransfer?.types?.includes('Files')) e.preventDefault(); });
+  window.addEventListener('drop', async (e) => {
+    if (!e.dataTransfer?.files?.length) return;
+    e.preventDefault();
+    depth = 0;
+    $('file-drop-overlay').classList.remove('on');
+    await uploadFiles(e.dataTransfer.files);
+  });
+}
 
 function bindStaticEvents() {
   paintIcons(document);
@@ -2571,7 +3465,7 @@ function bindStaticEvents() {
     try { await fetch('/api/logout', { method: 'POST' }); } catch {}
     resetLearnerState();
     S.bootstrap = null;
-    history.replaceState(null, '', '#today');
+    history.replaceState(null, '', '#week');
     showAuth();
   };
   $('nav').onclick = (e) => {
@@ -2621,6 +3515,33 @@ function bindStaticEvents() {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendChat(); }
   });
 
+  const openUpload = () => openUploadDialog();
+  $('global-upload-btn').onclick = openUpload;
+  $('global-file-input').onchange = async (e) => { await uploadFiles(e.target.files); e.target.value = ''; };
+  $('upload-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const files = $('upload-files').files;
+    if (!files?.length) return;
+    $('upload-submit').disabled = true;
+    await uploadFiles(files, $('upload-subject').value || '');
+    $('upload-submit').disabled = false;
+    $('dialog-upload').close();
+  };
+  $('rail-toggle').onclick = () => { openRail(); setRailTab('chat'); };
+  $('rail-close').onclick = closeRail;
+  $$('.rail-tab').forEach((b) => { b.onclick = () => setRailTab(b.dataset.railTab); });
+  $('chat-attach').onclick = openUpload;
+  $('quiz-form').onsubmit = (e) => { e.preventDefault(); if (!S.quiz || $('quiz-submit').hidden) return; submitQuiz(); };
+  $('set-proactive').onchange = () => {
+    if ($('set-proactive').checked && 'Notification' in window && Notification.permission === 'default') {
+      Notification.requestPermission().catch(() => {});
+    }
+    saveSetting({ proactiveEnabled: $('set-proactive').checked });
+  };
+  $('set-quiet-start').onchange = () => saveSetting({ quietStart: $('set-quiet-start').value });
+  $('set-quiet-end').onchange = () => saveSetting({ quietEnd: $('set-quiet-end').value });
+  bindGlobalDrop();
+
   $('event-form').onsubmit = (e) => { e.preventDefault(); saveEvent(eventPayload(), false); };
   $('ev-delete').onclick = deleteEvent;
   $('session-form').onsubmit = (e) => { e.preventDefault(); createSession(false); };
@@ -2651,7 +3572,7 @@ function bindStaticEvents() {
   $('onboarding-form').onsubmit = (e) => { e.preventDefault(); submitOnboarding(); };
   $('ob-next').onclick = () => showObStep(S.obStep + 1);
   $('ob-back').onclick = () => showObStep(S.obStep - 1);
-  $('ob-skip').onclick = () => { sessionStorage.setItem('chalk_ob_dismissed', '1'); $('dialog-onboarding').close(); toast('You can finish setup from Today anytime.', 'info'); };
+  $('ob-skip').onclick = () => { sessionStorage.setItem('chalk_ob_dismissed', '1'); $('dialog-onboarding').close(); toast('You can finish setup from This Week anytime.', 'info'); };
   $('ob-subject-chips').onclick = (e) => {
     const b = e.target.closest('[data-ob-subject]');
     if (!b) return;

@@ -606,7 +606,11 @@ pub fn suggested_session(data: &LearnerData) -> Option<SuggestedSession> {
         if reasons.is_empty() {
             reasons.push("a short diagnostic keeps the subject warm".into());
         }
-        let minutes = data.profile.session_minutes.clamp(10, 90);
+        let minutes = if data.agent.preferred_session_minutes > 0 {
+            data.agent.preferred_session_minutes.clamp(10, 90)
+        } else {
+            data.profile.session_minutes.clamp(10, 90)
+        };
         let title = if due > 0 {
             format!("Review: {}", s.name)
         } else if exam.is_some_and(|d| d <= 14) {
@@ -1400,7 +1404,12 @@ pub fn weekly_plan_slots(data: &LearnerData, max_sessions: usize) -> Vec<PlanSlo
     let mut used_days: Vec<String> = data
         .sessions
         .iter()
-        .filter(|s| matches!(s.status.as_str(), "scheduled" | "active" | "paused"))
+        .filter(|s| {
+            matches!(
+                s.status.as_str(),
+                "scheduled" | "suggested" | "active" | "paused"
+            )
+        })
         .filter_map(|s| s.scheduled_date.clone())
         .collect();
     let mut candidate_subjects: Vec<(f32, &learner::Subject)> = data
@@ -1425,7 +1434,11 @@ pub fn weekly_plan_slots(data: &LearnerData, max_sessions: usize) -> Vec<PlanSlo
             return Vec::new();
         }
     }
-    let minutes = data.profile.session_minutes.clamp(10, 45);
+    let minutes = if data.agent.preferred_session_minutes > 0 {
+        data.agent.preferred_session_minutes.clamp(10, 45)
+    } else {
+        data.profile.session_minutes.clamp(10, 45)
+    };
     'days: for offset in 1..=7 {
         if slots.len() >= max_sessions {
             break;
