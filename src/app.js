@@ -1412,6 +1412,7 @@ const TOOL_LABELS = {
 const TOOL_DETAIL_NAMES = new Set([
   'prepare_exam_or_workflow',
   'generate_study_materials',
+  'get_study_materials',
   'list_due_reviews',
   'get_canvas_assignments',
 ]);
@@ -1446,6 +1447,22 @@ function toolActivityLabel(name, state, args) {
 function toolActivityDetail(name, state, detail) {
   if (!detail) return '';
   if (state === 'error') return detail;
+  if (name === 'prepare_exam_or_workflow' || name === 'generate_study_materials') {
+    const m = detail.match(/Prepared\s+(\d+)\s+cards?\s+and\s+(\d+)\s+questions?\./i);
+    if (m) return `${m[1]} flashcards · ${m[2]} practice questions`;
+  }
+  if (name === 'list_due_reviews') {
+    const m = detail.match(/^(\d+)\s+due$/i);
+    if (m) return `${m[1]} ${m[1] === '1' ? 'card' : 'cards'} due`;
+  }
+  if (name === 'get_canvas_assignments') {
+    const m = detail.match(/^(\d+)\s+due$/i);
+    if (m) return `${m[1]} Canvas ${m[1] === '1' ? 'item' : 'items'} due`;
+  }
+  if (name === 'get_study_materials') {
+    const m = detail.match(/(\d+)\s+deck\(s\),\s+(\d+)\s+quiz\(zes\)\./i);
+    if (m) return `${m[1]} ${m[1] === '1' ? 'deck' : 'decks'} · ${m[2]} ${m[2] === '1' ? 'quiz' : 'quizzes'}`;
+  }
   return TOOL_DETAIL_NAMES.has(name) ? detail : '';
 }
 
@@ -1510,6 +1527,7 @@ function createActivityFeed(bubble) {
       if (active?.kind === 'thinking') {
         active.el.remove();
         active = null;
+        if (!hasTools) panel.hidden = true;
       } else if (active?.kind === 'tool') {
         finish('done', active.name, '');
       }
