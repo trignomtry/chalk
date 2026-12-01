@@ -24,8 +24,14 @@ if [ -f .env ]; then
 fi
 
 export PORT="${PORT:-8087}"
-export MODEL="${MODEL:-gemma4:e2b}"
-export OLLAMA_URL="${OLLAMA_URL:-http://127.0.0.1:11434}"
+export MODEL_PROVIDER="${MODEL_PROVIDER:-ollama}"
+if [ "$MODEL_PROVIDER" = "ollama" ]; then
+  export MODEL="${MODEL:-gemma4:e2b}"
+  export OLLAMA_URL="${OLLAMA_URL:-http://127.0.0.1:11434}"
+else
+  export MODEL="${MODEL:-local-model}"
+  export MODEL_URL="${MODEL_URL:-http://127.0.0.1:1234/v1}"
+fi
 
 say() { printf '\n==> %s\n' "$*"; }
 die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
@@ -46,10 +52,6 @@ command -v cargo >/dev/null 2>&1 || die "Rust (cargo) isn't installed. Install i
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 then open a new terminal and re-run this script."
 
-command -v ollama >/dev/null 2>&1 || die "Ollama isn't installed. Get it from https://ollama.com/download
-(or: brew install ollama), then re-run this script."
-
-# 3. Ollama server -------------------------------------------------------------
 OLLAMA_PID=""
 cleanup() {
   if [ -n "$OLLAMA_PID" ]; then
@@ -59,31 +61,38 @@ cleanup() {
 }
 trap cleanup EXIT
 
-ollama_up() { curl -fsS -o /dev/null "$OLLAMA_URL/api/version" 2>/dev/null; }
+# 3-4. Local Ollama server and model (skipped for OpenAI-compatible providers) ---
+if [ "$MODEL_PROVIDER" = "ollama" ]; then
+  command -v ollama >/dev/null 2>&1 || die "Ollama isn't installed. Get it from https://ollama.com/download
+(or: brew install ollama), then re-run this script."
 
-if ollama_up; then
-  say "Ollama is already running at $OLLAMA_URL"
-else
-  say "Starting ollama serve (log: .ollama-serve.log)"
-  ollama serve >.ollama-serve.log 2>&1 &
-  OLLAMA_PID=$!
-  tries=0
-  until ollama_up; do
-    tries=$((tries + 1))
-    if [ "$tries" -gt 60 ] || ! kill -0 "$OLLAMA_PID" 2>/dev/null; then
-      tail -n 20 .ollama-serve.log >&2 || true
-      die "ollama serve didn't come up. See .ollama-serve.log"
-    fi
-    sleep 0.5
-  done
-fi
+  ollama_up() { curl -fsS -o /dev/null "$OLLAMA_URL/api/version" 2>/dev/null; }
 
-# 4. Model ---------------------------------------------------------------------
-if ollama show "$MODEL" >/dev/null 2>&1; then
-  say "Model $MODEL is already pulled"
+  if ollama_up; then
+    say "Ollama is already running at $OLLAMA_URL"
+  else
+    say "Starting ollama serve (log: .ollama-serve.log)"
+    ollama serve >.ollama-serve.log 2>&1 &
+    OLLAMA_PID=$!
+    tries=0
+    until ollama_up; do
+      tries=$((tries + 1))
+      if [ "$tries" -gt 60 ] || ! kill -0 "$OLLAMA_PID" 2>/dev/null; then
+        tail -n 20 .ollama-serve.log >&2 || true
+        die "ollama serve didn't come up. See .ollama-serve.log"
+      fi
+      sleep 0.5
+    done
+  fi
+
+  if ollama show "$MODEL" >/dev/null 2>&1; then
+    say "Model $MODEL is already pulled"
+  else
+    say "Pulling $MODEL (one-time download, several GB)"
+    ollama pull "$MODEL" || die "Couldn't pull $MODEL."
+  fi
 else
-  say "Pulling $MODEL (one-time download, several GB)"
-  ollama pull "$MODEL" || die "Couldn't pull $MODEL."
+  say "Using an OpenAI-compatible model server at ${MODEL_URL} (model: $MODEL). Ollama is not required."
 fi
 
 # 5. Run -----------------------------------------------------------------------

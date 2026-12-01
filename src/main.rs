@@ -1,82 +1,155 @@
 mod agent;
 mod auth;
 mod canvas;
+mod learner;
+mod model;
 mod store;
+mod study;
+mod tools;
 
-use std::{env, net::SocketAddr, sync::Arc, time::Duration};
+use std::{env, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{Query, State},
+    extract::{Path as AxumPath, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, patch, post},
 };
-use serde::{Deserialize, Serialize};
+use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{agent::AgentCtx, canvas::Canvas};
+use crate::{
+    agent::AgentCtx,
+    canvas::Canvas,
+    learner::{
+        CalendarEvent, Goal, LearnerData, MemoryItem, Provenance, ReviewItem, StoredMessage,
+        StudySession, add_days, new_id, now, session_seconds, today_local,
+    },
+    model::ModelClient,
+};
 
 const INDEX_HTML: &str = include_str!("index.html");
+const APP_JS: &str = include_str!("app.js");
 
 pub struct AppState {
     pub http: reqwest::Client,
-    pub ollama_url: String,
-    pub model: String,
+    pub model: ModelClient,
     /// Commit this build was made from (set by `run-local.sh` / `chalk-service.sh`), shown in the UI.
     pub version: Option<String>,
     pub store: store::Store,
+    pub learners: learner::LearnerStore,
     pub auth: auth::AuthConfig,
     pub limiter: auth::Limiter,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct ChatMessage {
-    pub role: String,
-    pub content: String,
-}
-
-#[derive(Deserialize)]
-struct ChatRequest {
-    messages: Vec<ChatMessage>,
 }
 
 #[tokio::main]
 async fn main() {
     let port = env::var("PORT").unwrap_or_else(|_| "8087".into());
     let bind = env::var("BIND").unwrap_or_else(|_| "127.0.0.1".into());
-    let ollama_url = env::var("OLLAMA_URL")
-        .unwrap_or_else(|_| "http://127.0.0.1:11434".into())
-        .trim_end_matches('/')
-        .to_string();
-    let model = env::var("MODEL").unwrap_or_else(|_| "gemma4:e2b".into());
     let data_path = env::var("CHALK_DATA").unwrap_or_else(|_| "data/chalk.json".into());
+    let learners_path = env::var("CHALK_LEARNERS").unwrap_or_else(|_| {
+        Path::new(&data_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("data"))
+            .join("learners")
+            .to_string_lossy()
+            .into_owned()
+    });
 
     let store = store::Store::open(&data_path).unwrap_or_else(|e| {
         eprintln!("Could not open data file {data_path}: {e}");
         std::process::exit(1);
     });
+    let learners = learner::LearnerStore::open(&learners_path).unwrap_or_else(|e| {
+        eprintln!("Could not open learner data directory {learners_path}: {e}");
+        std::process::exit(1);
+    });
     auth::warm_up();
 
+    // Chat responses are long-lived streams, so there is no overall request timeout.
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .expect("failed to build HTTP client");
+    let model = ModelClient::from_env(http.clone());
+
     let state = Arc::new(AppState {
-        // No overall timeout: chat responses are long-lived streams.
-        http: reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .build()
-            .expect("failed to build HTTP client"),
-        ollama_url: ollama_url.clone(),
+        http,
         model: model.clone(),
         version: env::var("CHALK_VERSION").ok().filter(|v| !v.is_empty()),
         store,
+        learners,
         auth: auth::AuthConfig::from_env(),
         limiter: auth::Limiter::default(),
     });
 
     let app = Router::new()
         .route("/", get(|| async { Html(INDEX_HTML) }))
+        .route("/app.js", get(app_js))
         .route("/api/status", get(status))
         .route("/api/me", get(me))
+        .route("/api/bootstrap", get(bootstrap))
+        .route("/api/onboarding", post(onboarding))
+        .route("/api/profile", get(profile_get).patch(profile_patch))
+        .route(
+            "/api/profile/hypotheses/{id}",
+            patch(hypothesis_patch).delete(hypothesis_delete),
+        )
+        .route("/api/goals", post(goal_create))
+        .route("/api/goals/{id}", patch(goal_patch).delete(goal_delete))
+        .route("/api/subjects", post(subject_create))
+        .route("/api/subjects/{id}", patch(subject_patch))
+        .route("/api/memory", get(memory_get).post(memory_create))
+        .route(
+            "/api/memory/{id}",
+            patch(memory_patch).delete(memory_delete),
+        )
+        .route("/api/documents", get(documents_get).post(document_create))
+        .route(
+            "/api/documents/{id}",
+            patch(document_patch).delete(document_delete),
+        )
+        .route("/api/working", patch(working_patch))
+        .route("/api/thread", get(thread_get))
+        .route("/api/thread/summary", patch(thread_summary_patch))
         .route("/api/chat", post(chat))
+        .route("/api/calendar", get(calendar_get).post(calendar_create))
+        .route("/api/calendar/sync-canvas", post(calendar_sync_canvas))
+        .route(
+            "/api/calendar/proposals/{id}/approve",
+            post(proposal_approve),
+        )
+        .route(
+            "/api/calendar/proposals/{id}/decline",
+            post(proposal_decline),
+        )
+        .route(
+            "/api/calendar/{id}",
+            patch(calendar_update).delete(calendar_delete),
+        )
+        .route("/api/sessions", get(sessions_get).post(session_create))
+        .route("/api/sessions/plan-week", post(session_plan_week))
+        .route("/api/sessions/{id}/start", post(session_start))
+        .route("/api/sessions/{id}/pause", post(session_pause))
+        .route("/api/sessions/{id}/resume", post(session_resume))
+        .route("/api/sessions/{id}/complete", post(session_complete))
+        .route("/api/sessions/{id}/attempts", post(session_attempt))
+        .route("/api/sessions/{id}/steps", post(session_step))
+        .route("/api/sessions/{id}", delete(session_cancel))
+        .route("/api/reviews", get(reviews_get).post(review_create))
+        .route(
+            "/api/reviews/{id}",
+            patch(review_patch).delete(review_delete),
+        )
+        .route("/api/reviews/{id}/grade", post(review_grade))
+        .route("/api/study-science", get(study_science))
+        .route("/api/progress", get(progress))
+        .route("/api/today", get(today))
+        .route("/api/settings", patch(settings_patch))
+        .route("/api/export", get(export))
         .route("/api/canvas", post(canvas_save).delete(canvas_disconnect))
         .route("/api/canvas/assignments", get(canvas_assignments))
         .route("/api/signup", post(auth::signup))
@@ -96,9 +169,11 @@ async fn main() {
     };
 
     println!("Chalk is running at http://{addr}");
-    println!("  model:  {model}");
-    println!("  ollama: {ollama_url}");
-    println!("  data:   {}", state.store.path().display());
+    println!("  provider: {}", model.provider.label());
+    println!("  model:    {}", model.model);
+    println!("  endpoint: {}", model.base_url);
+    println!("  data:     {}", state.store.path().display());
+    println!("  learners: {}", state.learners.dir().display());
     let legacy = state.store.passwordless_accounts();
     if legacy > 0 {
         println!(
@@ -106,10 +181,12 @@ async fn main() {
              login). They can't log in and their usernames stay reserved; delete them from the file to free the names."
         );
     }
-    // `ConnectInfo` gives the handlers the caller's address, used for rate limiting.
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-        .await
-        .expect("server error");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .expect("server error");
 }
 
 // ---- helpers -------------------------------------------------------------------------
@@ -122,55 +199,110 @@ fn unauthorized() -> Response {
     json_error(StatusCode::UNAUTHORIZED, "Please log in.")
 }
 
+fn learner_error(e: impl std::fmt::Display) -> Response {
+    eprintln!("learner data error: {e}");
+    json_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Couldn't read or save your Chalk data. Check the server log.",
+    )
+}
+
 fn token_hint(token: &str) -> String {
-    let tail: String = token.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    let tail: String = token
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     format!("…{tail}")
+}
+
+fn load_data(st: &AppState, username: &str) -> Result<LearnerData, Response> {
+    st.learners
+        .read(username, |d| d.clone())
+        .map_err(learner_error)
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max.saturating_sub(1)).collect::<String>() + "…"
+    }
+}
+
+fn split_list(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in s.split(|c| matches!(c, ',' | ';' | '\n' | '|')) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let part = truncate(part, 48);
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(&part)) {
+            out.push(part);
+        }
+    }
+    out
+}
+
+fn split_goals(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in s.split(|c| matches!(c, '\n' | ';')) {
+        let part = part.trim().trim_start_matches(['-', '*', '•']).trim();
+        if part.is_empty() {
+            continue;
+        }
+        let part = truncate(part, 160);
+        if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&part)) {
+            out.push(part);
+        }
+    }
+    out.truncate(6);
+    out
+}
+
+fn ts_date(ts: i64) -> String {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|d| d.with_timezone(&Local).format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+
+async fn app_js() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        APP_JS,
+    )
 }
 
 // ---- status / session ----------------------------------------------------------------
 
-/// Reports whether Ollama is reachable and whether the model has been pulled.
 async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let url = format!("{}/api/tags", st.ollama_url);
-    let result = async {
-        let resp = st.http.get(&url).send().await?.error_for_status()?;
-        resp.json::<Value>().await
-    }
-    .await;
-
-    match result {
-        Ok(tags) => {
-            let latest = format!("{}:latest", st.model);
-            let installed = tags["models"].as_array().is_some_and(|models| {
-                models.iter().any(|m| {
-                    m["name"]
-                        .as_str()
-                        .is_some_and(|n| n == st.model || n == latest)
-                })
-            });
-            Json(json!({
-                "model": st.model,
-                "version": st.version,
-                "ollama_url": st.ollama_url,
-                "ollama_up": true,
-                "model_installed": installed,
-            }))
-        }
-        Err(e) => Json(json!({
-            "model": st.model,
-            "version": st.version,
-            "ollama_url": st.ollama_url,
-            "ollama_up": false,
-            "model_installed": false,
-            "error": e.without_url().to_string(),
-        })),
-    }
+    let m = st.model.status().await;
+    Json(json!({
+        "version": st.version,
+        "provider": m.provider,
+        "providerLabel": m.provider_label,
+        "model": m.model,
+        "endpoint": m.endpoint,
+        "reachable": m.reachable,
+        "modelInstalled": m.model_installed,
+        "error": m.error,
+    }))
 }
 
-/// The profile JSON the UI uses. Never includes the password hash or the Canvas token.
+/// The account JSON the UI uses. Never includes the password hash or Canvas token.
 pub fn me_json(user: &store::User) -> Value {
     let canvas = match &user.canvas {
-        Some(c) => json!({ "connected": true, "base_url": c.base_url, "token_hint": token_hint(&c.token) }),
+        Some(c) => {
+            json!({ "connected": true, "base_url": c.base_url, "token_hint": token_hint(&c.token) })
+        }
         None => json!({ "connected": false }),
     };
     json!({
@@ -180,21 +312,3294 @@ pub fn me_json(user: &store::User) -> Value {
     })
 }
 
-/// Who am I, and is Canvas connected?
 async fn me(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let body = match auth::current_user(&st, &headers) {
         None => json!({ "logged_in": false }),
         Some((_, user)) => me_json(&user),
     };
     let mut resp = Json(body).into_response();
-    resp.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    resp
+}
+
+fn overall_stats(data: &LearnerData) -> Value {
+    let completed = data.completed_sessions();
+    let cutoff = now() - 7 * 86_400;
+    let recent: Vec<&StudySession> = completed
+        .iter()
+        .copied()
+        .filter(|s| s.completed_at.unwrap_or(0) >= cutoff)
+        .collect();
+    let active_cards: Vec<&ReviewItem> = data.review_items.iter().filter(|r| !r.archived).collect();
+    json!({
+        "sessions": completed.len(),
+        "minutes": data.total_study_minutes(),
+        "streak": data.study_streak(),
+        "accuracy": data.accuracy(),
+        "retention": study::retention_estimate(data),
+        "dueReviews": data.due_reviews(None).len(),
+        "cards": active_cards.len(),
+        "masteredReviews": active_cards.iter().filter(|r| r.interval_days >= 21).count(),
+        "last7Minutes": recent.iter().map(|s| session_seconds(s) / 60).sum::<i64>(),
+        "last7Sessions": recent.len(),
+        "milestones": data.milestones.len(),
+    })
+}
+
+fn subject_summary(data: &LearnerData, s: &learner::Subject) -> Value {
+    let sessions: Vec<&StudySession> = data
+        .completed_sessions()
+        .into_iter()
+        .filter(|x| x.subject_id.as_deref() == Some(&s.id))
+        .collect();
+    let answered: u32 = sessions.iter().map(|x| x.questions_answered).sum();
+    let correct: u32 = sessions.iter().map(|x| x.questions_correct).sum();
+    let accuracy = (answered > 0).then(|| correct as f32 / answered as f32);
+    let due = data.due_reviews(Some(&s.id)).len();
+    let cards: Vec<&ReviewItem> = data
+        .review_items
+        .iter()
+        .filter(|r| !r.archived && r.subject_id == s.id)
+        .collect();
+    let next_review = cards.iter().map(|r| r.due.clone()).min();
+    let last = sessions.iter().filter_map(|x| x.completed_at).max();
+    let weak: Vec<String> = data
+        .memories
+        .subject
+        .iter()
+        .filter(|m| {
+            !m.archived
+                && m.subject_id.as_deref() == Some(&s.id)
+                && m.category == "misconception"
+                && m.provenance
+                    .iter()
+                    .any(|p| matches!(p.source.as_str(), "study_session" | "tutor"))
+        })
+        .take(3)
+        .map(|m| truncate(&m.text, 140))
+        .collect();
+    json!({
+        "id": s.id,
+        "name": s.name,
+        "description": s.description,
+        "emoji": s.emoji,
+        "color": s.color,
+        "goals": s.goals,
+        "tutorNotes": s.tutor_notes,
+        "archived": s.archived,
+        "mastery": data.subject_mastery(&s.id),
+        "due": due,
+        "cards": cards.len(),
+        "sessions": sessions.len(),
+        "accuracy": accuracy,
+        "lastStudied": last,
+        "nextReview": next_review,
+        "weakAreas": weak,
+    })
+}
+
+async fn bootstrap(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    // Seed a friendly name without manufacturing preferences.
+    if data.profile.preferred_name.trim().is_empty() {
+        let display = user.display_name.clone();
+        let _ = st.learners.update(&user.username, |d| {
+            if d.profile.preferred_name.trim().is_empty() {
+                d.profile.preferred_name = display;
+            }
+            Ok(())
+        });
+    }
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let subjects: Vec<Value> = data
+        .active_subjects()
+        .iter()
+        .map(|s| subject_summary(&data, s))
+        .collect();
+    let all_subjects: Vec<Value> = data
+        .subjects
+        .iter()
+        .map(|s| subject_summary(&data, s))
+        .collect();
+    let mut out = me_json(&user);
+    let obj = out.as_object_mut().unwrap();
+    obj.insert(
+        "onboardingCompleted".into(),
+        json!(data.onboarding_completed),
+    );
+    obj.insert(
+        "profile".into(),
+        serde_json::to_value(&data.profile).unwrap_or(Value::Null),
+    );
+    obj.insert(
+        "settings".into(),
+        serde_json::to_value(&data.settings).unwrap_or(Value::Null),
+    );
+    obj.insert("subjects".into(), Value::Array(subjects));
+    obj.insert("allSubjects".into(), Value::Array(all_subjects));
+    obj.insert("stats".into(), overall_stats(&data));
+    obj.insert(
+        "model".into(),
+        json!({
+            "provider": st.model.provider.label(),
+            "model": st.model.model,
+            "endpoint": st.model.base_url,
+        }),
+    );
+    Json(out).into_response()
+}
+
+// ---- onboarding / profile -------------------------------------------------------------
+
+async fn onboarding(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<learner::Onboarding>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let preferred = if body.preferred_name.trim().is_empty() {
+        user.display_name.clone()
+    } else {
+        truncate(&body.preferred_name, 40)
+    };
+    let grade = truncate(&body.grade_level, 60);
+    let subject_names: Vec<String> = {
+        let mut all = split_list(&body.subjects);
+        for n in split_list(&body.strengths)
+            .into_iter()
+            .chain(split_list(&body.challenges))
+        {
+            if !all.iter().any(|x| x.eq_ignore_ascii_case(&n)) {
+                all.push(n);
+            }
+        }
+        all.truncate(12);
+        all
+    };
+    let goals = split_goals(&body.goals);
+    let strengths = split_list(&body.strengths);
+    let challenges = split_list(&body.challenges);
+    let session_minutes = if body.session_minutes == 0 {
+        25
+    } else {
+        body.session_minutes.clamp(10, 90)
+    };
+    let structure = if matches!(
+        body.structure.as_str(),
+        "structured" | "balanced" | "flexible"
+    ) {
+        body.structure.clone()
+    } else {
+        "balanced".into()
+    };
+    let body_clone = body.clone();
+    let preferred_clone = preferred.clone();
+    let grade_clone = grade.clone();
+    let subject_names_clone = subject_names.clone();
+    let goals_clone = goals.clone();
+    let strengths_clone = strengths.clone();
+    let challenges_clone = challenges.clone();
+    let result = st.learners.update(&user.username, move |data| {
+        let t = now();
+        // Reuse existing subject names rather than making duplicates on a retake.
+        for name in &subject_names_clone {
+            if !data.subjects.iter().any(|s| s.name.eq_ignore_ascii_case(name)) {
+                let s = data.add_subject(name, "");
+                data.add_memory("core", MemoryItem {
+                    id: new_id("mem"),
+                    category: "academic".into(),
+                    title: format!("Studying {}", s.name),
+                    text: format!("{} is one of the student's current subjects.", s.name),
+                    confidence: 0.8,
+                    provenance: vec![Provenance { source: "onboarding".into(), reference: None, note: None, at: t }],
+                    ..Default::default()
+                });
+            }
+        }
+        data.profile.preferred_name = preferred_clone.clone();
+        data.profile.grade_level = grade_clone.clone();
+        data.profile.subjects_strength = strengths_clone.clone();
+        data.profile.subjects_challenge = challenges_clone.clone();
+        data.profile.study_habits = truncate(&body_clone.study_habits, 300);
+        data.profile.explanation_style = truncate(&body_clone.explanation_style, 80);
+        data.profile.motivation = truncate(&body_clone.motivation, 200);
+        data.profile.organization = truncate(&body_clone.organization, 200);
+        data.profile.structure = structure.clone();
+        data.profile.session_minutes = session_minutes;
+        data.profile.biggest_challenge = truncate(&body_clone.biggest_challenge, 200);
+        data.profile.updated_at = t;
+
+        // Goals are durable commitments, not just form fields.
+        for g in &goals_clone {
+            if data.profile.goals.iter().any(|x| x.text.eq_ignore_ascii_case(g)) { continue; }
+            let goal = Goal {
+                id: new_id("goal"),
+                text: g.clone(),
+                category: "academic".into(),
+                target_date: None,
+                status: "active".into(),
+                created_at: t,
+                completed_at: None,
+                source: "onboarding".into(),
+            };
+            data.profile.goals.push(goal);
+            data.add_memory("core", MemoryItem {
+                id: new_id("mem"),
+                category: "goal".into(),
+                title: truncate(g, 70),
+                text: g.clone(),
+                confidence: 0.78,
+                provenance: vec![Provenance { source: "onboarding".into(), reference: None, note: Some("stated as a goal".into()), at: t }],
+                tags: vec!["goal".into()],
+                ..Default::default()
+            });
+        }
+
+        // Preferences and reported patterns start life as hypotheses.
+        let mut hypotheses: Vec<learner::Hypothesis> = Vec::new();
+        hypotheses.push(learner::Hypothesis::new(
+            "explanation_style",
+            if data.profile.explanation_style.is_empty() {
+                "Preferred explanation style not yet known".to_string()
+            } else {
+                format!("May respond best when explanations start {}", data.profile.explanation_style)
+            },
+            if data.profile.explanation_style.is_empty() { 0.2 } else { 0.4 },
+            "onboarding",
+        ));
+        if !data.profile.study_habits.trim().is_empty() {
+            hypotheses.push(learner::Hypothesis::new(
+                "study_approach",
+                format!("Reports usually studying by {}", data.profile.study_habits),
+                0.6,
+                "onboarding",
+            ));
+        }
+        let structure_statement = match structure.as_str() {
+            "structured" => "Prefers a clearly structured plan".to_string(),
+            "flexible" => "Prefers flexible, light structure".to_string(),
+            _ => "Prefers a balanced amount of structure".to_string(),
+        };
+        hypotheses.push(learner::Hypothesis::new(
+            "organization",
+            structure_statement,
+            0.5,
+            "onboarding",
+        ));
+        if !data.profile.motivation.trim().is_empty() {
+            hypotheses.push(learner::Hypothesis::new(
+                "motivation",
+                format!("Motivated by {}", data.profile.motivation),
+                0.5,
+                "onboarding",
+            ));
+        }
+        if !body_clone.biggest_challenge.trim().is_empty() {
+            hypotheses.push(learner::Hypothesis::new(
+                "challenge",
+                format!("Biggest current challenge: {}", truncate(&body_clone.biggest_challenge, 140)),
+                0.55,
+                "onboarding",
+            ));
+        }
+        for (list, label) in [(&strengths_clone, "strength"), (&challenges_clone, "challenge")] {
+            for name in list {
+                hypotheses.push(learner::Hypothesis::new(
+                    "subject_confidence",
+                    format!("Reports {name} as a current {label}; verify with actual work"),
+                    0.48,
+                    "onboarding",
+                ));
+            }
+        }
+        for h in hypotheses {
+            if data.profile.hypotheses.iter().any(|x| x.area == h.area && learner::similarity(&x.statement, &h.statement) > 0.55) {
+                continue;
+            }
+            data.profile.hypotheses.push(h);
+        }
+        data.profile.hypotheses.truncate(24);
+
+        // Core memory: durable preferences from the questionnaire. Everything is
+        // editable by the student in Memory.
+        if !preferred_clone.is_empty() {
+            data.add_memory("core", MemoryItem {
+                id: new_id("mem"),
+                category: "preference".into(),
+                title: format!("Preferred name: {preferred_clone}"),
+                text: format!("Prefers to be called {preferred_clone}."),
+                confidence: 0.9,
+                provenance: vec![Provenance { source: "onboarding".into(), reference: None, note: None, at: t }],
+                pinned: true,
+                ..Default::default()
+            });
+        }
+        let preference_memories = [
+            (data.profile.study_habits.clone(), "preference", "Usual study habits"),
+            (data.profile.motivation.clone(), "preference", "Motivation"),
+            (data.profile.organization.clone(), "preference", "Organization preference"),
+            (data.profile.biggest_challenge.clone(), "academic", "Current challenge"),
+        ];
+        for (text, category, title) in preference_memories {
+            if text.trim().is_empty() { continue; }
+            data.add_memory("core", MemoryItem {
+                id: new_id("mem"),
+                category: category.into(),
+                title: title.into(),
+                text: truncate(&text, 400),
+                confidence: 0.62,
+                provenance: vec![Provenance { source: "onboarding".into(), reference: None, note: None, at: t }],
+                ..Default::default()
+            });
+        }
+        for name in &strengths_clone {
+            if let Some(subject) = data.subjects.iter().find(|s| s.name.eq_ignore_ascii_case(name)) {
+                data.add_memory("subject", MemoryItem {
+                    id: new_id("mem"),
+                    category: "progress".into(),
+                    title: format!("Reported strength: {}", subject.name),
+                    text: format!("Reports {} as a strength at the start. Starting hypothesis; check with work.", subject.name),
+                    subject_id: Some(subject.id.clone()),
+                    confidence: 0.5,
+                    provenance: vec![Provenance { source: "onboarding".into(), reference: None, note: None, at: t }],
+                    ..Default::default()
+                });
+            }
+        }
+        for name in &challenges_clone {
+            if let Some(subject) = data.subjects.iter().find(|s| s.name.eq_ignore_ascii_case(name)) {
+                data.add_memory("subject", MemoryItem {
+                    id: new_id("mem"),
+                    category: "misconception".into(),
+                    title: format!("Reported challenge: {}", subject.name),
+                    text: format!("Reports {} as challenging at the start. This is a starting hypothesis, not a diagnosis; look for the specific gap.", subject.name),
+                    subject_id: Some(subject.id.clone()),
+                    confidence: 0.5,
+                    provenance: vec![Provenance { source: "onboarding".into(), reference: None, note: None, at: t }],
+                    ..Default::default()
+                });
+            }
+        }
+        data.settings.ai_calendar_write = body_clone.calendar_permission;
+        data.settings.celebrations = true;
+        let mut answers = body_clone.clone();
+        answers.completed_at = t;
+        data.onboarding = Some(answers);
+        data.onboarding_completed = true;
+        data.add_memory("episodic", MemoryItem {
+            id: new_id("mem"),
+            category: "event".into(),
+            title: "Completed Chalk onboarding".into(),
+            text: format!(
+                "Set up {} subject(s) and {} goal(s); chose {} structure and a {}-minute default session.",
+                data.active_subjects().len(),
+                data.profile.goals.len(),
+                data.profile.structure,
+                data.profile.session_minutes
+            ),
+            confidence: 0.95,
+            provenance: vec![Provenance { source: "onboarding".into(), reference: None, note: None, at: t }],
+            ..Default::default()
+        });
+        data.updated_at = t;
+        Ok(())
+    });
+    match result {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn profile_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    Json(json!({ "profile": data.profile, "onboarding": data.onboarding })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ProfilePatch {
+    preferred_name: Option<String>,
+    grade_level: Option<String>,
+    study_habits: Option<String>,
+    explanation_style: Option<String>,
+    motivation: Option<String>,
+    organization: Option<String>,
+    structure: Option<String>,
+    session_minutes: Option<i32>,
+    biggest_challenge: Option<String>,
+    subjects_strength: Option<Vec<String>>,
+    subjects_challenge: Option<Vec<String>>,
+}
+
+async fn profile_patch(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<ProfilePatch>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    if let Some(s) = &body.structure
+        && !matches!(s.as_str(), "structured" | "balanced" | "flexible")
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Structure must be structured, balanced or flexible.",
+        );
+    }
+    let result = st.learners.update(&user.username, |data| {
+        let p = &mut data.profile;
+        if let Some(v) = &body.preferred_name {
+            p.preferred_name = truncate(v, 40);
+        }
+        if let Some(v) = &body.grade_level {
+            p.grade_level = truncate(v, 60);
+        }
+        if let Some(v) = &body.study_habits {
+            p.study_habits = truncate(v, 300);
+        }
+        if let Some(v) = &body.explanation_style {
+            p.explanation_style = truncate(v, 80);
+        }
+        if let Some(v) = &body.motivation {
+            p.motivation = truncate(v, 200);
+        }
+        if let Some(v) = &body.organization {
+            p.organization = truncate(v, 200);
+        }
+        if let Some(v) = &body.structure {
+            p.structure = v.clone();
+        }
+        if let Some(v) = body.session_minutes {
+            p.session_minutes = v.clamp(10, 90);
+        }
+        if let Some(v) = &body.biggest_challenge {
+            p.biggest_challenge = truncate(v, 200);
+        }
+        if let Some(v) = &body.subjects_strength {
+            p.subjects_strength = v
+                .iter()
+                .map(|x| truncate(x, 48))
+                .filter(|x| !x.is_empty())
+                .take(12)
+                .collect();
+        }
+        if let Some(v) = &body.subjects_challenge {
+            p.subjects_challenge = v
+                .iter()
+                .map(|x| truncate(x, 48))
+                .filter(|x| !x.is_empty())
+                .take(12)
+                .collect();
+        }
+        p.updated_at = now();
+        Ok(p.clone())
+    });
+    match result {
+        Ok(p) => Json(json!({ "profile": p })).into_response(),
+        Err(e) => learner_error(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct HypothesisPatch {
+    statement: Option<String>,
+    area: Option<String>,
+    confidence: Option<f32>,
+    status: Option<String>,
+}
+
+async fn hypothesis_patch(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<HypothesisPatch>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    if let Some(s) = &body.status
+        && !matches!(
+            s.as_str(),
+            "hypothesis" | "supported" | "revised" | "retired"
+        )
+    {
+        return json_error(StatusCode::BAD_REQUEST, "Unknown hypothesis status.");
+    }
+    let result = st.learners.update(&user.username, |data| {
+        let Some(h) = data.profile.hypotheses.iter_mut().find(|h| h.id == id) else {
+            return Err("No hypothesis with that id.".to_string());
+        };
+        if let Some(s) = &body.statement {
+            h.statement = truncate(s, 400);
+        }
+        if let Some(a) = &body.area {
+            h.area = truncate(a, 40);
+        }
+        if let Some(c) = body.confidence {
+            h.confidence = c.clamp(0.0, 0.95);
+        }
+        if let Some(s) = &body.status {
+            h.status = s.clone();
+        }
+        h.evidence
+            .push(format!("{}: corrected by the student", today_local()));
+        if h.evidence.len() > 12 {
+            h.evidence.drain(0..h.evidence.len() - 12);
+        }
+        h.updated_at = now();
+        data.profile.updated_at = now();
+        Ok(h.clone())
+    });
+    match result {
+        Ok(h) => Json(json!({ "hypothesis": h })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn hypothesis_delete(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let result = st.learners.update(&user.username, |data| {
+        let before = data.profile.hypotheses.len();
+        data.profile.hypotheses.retain(|h| h.id != id);
+        if data.profile.hypotheses.len() == before {
+            return Err("No hypothesis with that id.".to_string());
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+// ---- goals ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct GoalInput {
+    text: Option<String>,
+    category: Option<String>,
+    target_date: Option<String>,
+    status: Option<String>,
+}
+
+fn apply_goal_input(
+    data: &mut LearnerData,
+    goal: &mut Goal,
+    body: &GoalInput,
+) -> Result<(), String> {
+    if let Some(t) = &body.text {
+        if t.trim().is_empty() {
+            return Err("A goal needs some text.".into());
+        }
+        goal.text = truncate(t, 160);
+    }
+    if let Some(c) = &body.category {
+        goal.category = truncate(c, 30);
+    }
+    if let Some(d) = &body.target_date {
+        if d.trim().is_empty() {
+            goal.target_date = None;
+        } else if learner::parse_date(d).is_some() {
+            goal.target_date = Some(d.clone());
+        } else {
+            return Err("Target date must be YYYY-MM-DD.".into());
+        }
+    }
+    let _ = data;
+    Ok(())
+}
+
+fn complete_goal(
+    data: &mut LearnerData,
+    goal_id: &str,
+) -> Result<(Goal, Option<learner::Milestone>), String> {
+    let underlying = data
+        .profile
+        .goals
+        .iter()
+        .position(|g| g.id == goal_id)
+        .ok_or("No goal with that id.")?;
+    if data.profile.goals[underlying].status == "completed" {
+        return Err("That goal is already complete.".into());
+    }
+    let text = data.profile.goals[underlying].text.clone();
+    data.profile.goals[underlying].status = "completed".into();
+    data.profile.goals[underlying].completed_at = Some(now());
+    data.profile.updated_at = now();
+    let milestone = if !data
+        .milestones
+        .iter()
+        .any(|m| m.kind == format!("goal_{goal_id}"))
+    {
+        let m = learner::Milestone {
+            id: new_id("mile"),
+            kind: format!("goal_{goal_id}"),
+            title: format!("Goal completed: {}", learner::title_from_text(&text)),
+            detail: "A goal the student set and confirmed as complete.".into(),
+            confetti: data.settings.celebrations,
+            earned_at: now(),
+        };
+        data.milestones.push(m.clone());
+        Some(m)
+    } else {
+        None
+    };
+    data.add_memory(
+        "episodic",
+        MemoryItem {
+            id: new_id("mem"),
+            category: "event".into(),
+            title: learner::title_from_text(&format!("Goal completed: {text}")),
+            text: format!("Completed goal “{text}” on {}.", today_local()),
+            confidence: 0.95,
+            provenance: vec![Provenance {
+                source: "goal".into(),
+                reference: Some(goal_id.to_string()),
+                note: None,
+                at: now(),
+            }],
+            ..Default::default()
+        },
+    );
+    Ok((data.profile.goals[underlying].clone(), milestone))
+}
+
+async fn goal_create(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<GoalInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let Some(text) = body
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_error(StatusCode::BAD_REQUEST, "A goal needs some text.");
+    };
+    let result = st.learners.update(&user.username, |data| {
+        if data
+            .profile
+            .goals
+            .iter()
+            .any(|g| g.status == "active" && g.text.eq_ignore_ascii_case(text))
+        {
+            return Err("That goal is already active.".to_string());
+        }
+        let goal = Goal {
+            id: new_id("goal"),
+            text: truncate(text, 160),
+            category: body.category.clone().unwrap_or_else(|| "academic".into()),
+            target_date: body
+                .target_date
+                .clone()
+                .filter(|d| learner::parse_date(d).is_some()),
+            status: "active".into(),
+            created_at: now(),
+            completed_at: None,
+            source: "user".into(),
+        };
+        data.add_memory(
+            "core",
+            MemoryItem {
+                id: new_id("mem"),
+                category: "goal".into(),
+                title: truncate(&goal.text, 70),
+                text: goal.text.clone(),
+                confidence: 0.8,
+                provenance: vec![Provenance {
+                    source: "user".into(),
+                    reference: None,
+                    note: Some("set as a goal".into()),
+                    at: now(),
+                }],
+                tags: vec!["goal".into()],
+                ..Default::default()
+            },
+        );
+        data.profile.goals.push(goal.clone());
+        data.profile.updated_at = now();
+        Ok(goal)
+    });
+    match result {
+        Ok(g) => Json(json!({ "goal": g })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::CONFLICT, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn goal_patch(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<GoalInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let result = st.learners.update(&user.username, |data| {
+        let Some(idx) = data.profile.goals.iter().position(|g| g.id == id) else {
+            return Err("No goal with that id.".to_string());
+        };
+        let mut goal = data.profile.goals[idx].clone();
+        apply_goal_input(data, &mut goal, &body)?;
+        let new_status = body.status.clone();
+        data.profile.goals[idx] = goal;
+        if let Some(status) = new_status {
+            if status == "completed" {
+                let (goal, milestone) = complete_goal(data, &id)?;
+                return Ok((goal, milestone));
+            } else if matches!(status.as_str(), "active" | "paused") {
+                data.profile.goals[idx].status = status;
+                data.profile.goals[idx].completed_at = None;
+            }
+        }
+        data.profile.updated_at = now();
+        Ok((data.profile.goals[idx].clone(), None))
+    });
+    match result {
+        Ok((goal, milestone)) => {
+            Json(json!({ "goal": goal, "milestone": milestone })).into_response()
+        }
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn goal_delete(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let result = st.learners.update(&user.username, |data| {
+        let before = data.profile.goals.len();
+        data.profile.goals.retain(|g| g.id != id);
+        if data.profile.goals.len() == before {
+            return Err("No goal with that id.".to_string());
+        }
+        data.profile.updated_at = now();
+        Ok(())
+    });
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+// ---- subjects -------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SubjectInput {
+    name: Option<String>,
+    description: Option<String>,
+    emoji: Option<String>,
+    tutor_notes: Option<String>,
+    archived: Option<bool>,
+}
+
+async fn subject_create(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<SubjectInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let Some(name) = body
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_error(StatusCode::BAD_REQUEST, "A subject needs a name.");
+    };
+    let name = truncate(name, 60);
+    let result = st.learners.update(&user.username, |data| {
+        if data
+            .subjects
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(&name))
+        {
+            return Err("You already have a tutor for that subject.".to_string());
+        }
+        if data.subjects.len() >= 24 {
+            return Err("That's a lot of subjects. Archive one first.".to_string());
+        }
+        let s = data.add_subject(&name, body.description.as_deref().unwrap_or(""));
+        data.add_memory(
+            "core",
+            MemoryItem {
+                id: new_id("mem"),
+                category: "academic".into(),
+                title: format!("Studying {}", s.name),
+                text: format!("Added {} as a subject on {}.", s.name, today_local()),
+                confidence: 0.85,
+                provenance: vec![Provenance {
+                    source: "user".into(),
+                    reference: None,
+                    note: None,
+                    at: now(),
+                }],
+                ..Default::default()
+            },
+        );
+        Ok(s)
+    });
+    match result {
+        Ok(s) => Json(json!({ "subject": s })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::CONFLICT, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn subject_patch(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<SubjectInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let result = st.learners.update(&user.username, |data| {
+        if let Some(name) = &body.name {
+            let name = truncate(name, 60);
+            if name.is_empty() {
+                return Err("A subject needs a name.".into());
+            }
+            if data
+                .subjects
+                .iter()
+                .any(|x| x.id != id && x.name.eq_ignore_ascii_case(&name))
+            {
+                return Err("Another subject already uses that name.".into());
+            }
+        }
+        let Some(s) = data.subjects.iter_mut().find(|s| s.id == id) else {
+            return Err("No subject with that id.".to_string());
+        };
+        if let Some(name) = &body.name {
+            s.name = truncate(name, 60);
+        }
+        if let Some(d) = &body.description {
+            s.description = truncate(d, 400);
+        }
+        if let Some(e) = &body.emoji {
+            s.emoji = truncate(e, 4);
+        }
+        if let Some(n) = &body.tutor_notes {
+            s.tutor_notes = truncate(n, 800);
+        }
+        if let Some(a) = body.archived {
+            s.archived = a;
+        }
+        Ok(s.clone())
+    });
+    match result {
+        Ok(s) => Json(json!({ "subject": s })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::CONFLICT, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+// ---- memory ---------------------------------------------------------------------------
+
+fn sort_memories(items: &[MemoryItem]) -> Vec<MemoryItem> {
+    let mut v = items.to_vec();
+    v.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+    });
+    v
+}
+
+async fn memory_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let threads: Vec<Value> = data
+        .threads
+        .values()
+        .map(|t| json!({
+            "key": t.key,
+            "subjectId": t.subject_id,
+            "subjectName": t.subject_id.as_deref().and_then(|id| data.subject(id)).map(|s| s.name.clone()),
+            "summary": t.summary,
+            "summaryUpto": t.summary_upto,
+            "messageCount": t.messages.len(),
+            "updatedAt": t.updated_at,
+        }))
+        .collect();
+    Json(json!({
+        "core": sort_memories(&data.memories.core),
+        "subject": sort_memories(&data.memories.subject),
+        "episodic": sort_memories(&data.memories.episodic),
+        "working": data.working,
+        "documents": data.documents,
+        "threads": threads,
+        "counts": {
+            "core": data.memories.core.iter().filter(|m| !m.archived).count(),
+            "subject": data.memories.subject.iter().filter(|m| !m.archived).count(),
+            "episodic": data.memories.episodic.iter().filter(|m| !m.archived).count(),
+            "documents": data.documents.len(),
+        }
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct MemoryInput {
+    system: Option<String>,
+    title: Option<String>,
+    text: Option<String>,
+    category: Option<String>,
+    subject_id: Option<String>,
+    confidence: Option<f32>,
+    pinned: Option<bool>,
+    tags: Option<Vec<String>>,
+}
+
+async fn memory_create(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<MemoryInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let Some(text) = body.text.as_deref().map(str::trim).filter(|s| s.len() >= 2) else {
+        return json_error(StatusCode::BAD_REQUEST, "Memory text is required.");
+    };
+    let system = body.system.clone().unwrap_or_else(|| "core".into());
+    if !matches!(system.as_str(), "core" | "subject" | "episodic") {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Memory system must be core, subject or episodic.",
+        );
+    }
+    let result = st.learners.update(&user.username, |data| {
+        let subject_id = body.subject_id.clone().filter(|id| !id.is_empty());
+        if system == "subject" {
+            let Some(id) = &subject_id else {
+                return Err("Subject memory needs a subject.".to_string());
+            };
+            if data.subject(id).is_none() {
+                return Err("Unknown subject.".to_string());
+            }
+        }
+        let item = MemoryItem {
+            id: new_id("mem"),
+            category: body.category.clone().unwrap_or_else(|| "academic".into()),
+            title: body
+                .title
+                .as_deref()
+                .map(|s| truncate(s, 100))
+                .unwrap_or_default(),
+            text: truncate(text, 1600),
+            subject_id: if system == "core" { None } else { subject_id },
+            confidence: body.confidence.unwrap_or(0.7).clamp(0.0, 1.0),
+            provenance: vec![Provenance {
+                source: "user".into(),
+                reference: None,
+                note: None,
+                at: now(),
+            }],
+            tags: body.tags.clone().unwrap_or_default(),
+            pinned: body.pinned.unwrap_or(false),
+            archived: false,
+            evidence_count: 1,
+            created_at: now(),
+            updated_at: now(),
+        };
+        let (id, merged) = data.add_memory(&system, item);
+        let item = data
+            .find_memory(&id)
+            .map(|(_, m)| m.clone())
+            .ok_or_else(|| "Could not save memory.".to_string())?;
+        Ok((item, merged))
+    });
+    match result {
+        Ok((item, merged)) => Json(json!({ "item": item, "merged": merged })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::BAD_REQUEST, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct MemoryPatch {
+    title: Option<String>,
+    text: Option<String>,
+    category: Option<String>,
+    confidence: Option<f32>,
+    pinned: Option<bool>,
+    archived: Option<bool>,
+}
+
+async fn memory_patch(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<MemoryPatch>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let result = st.learners.update(&user.username, |data| {
+        let Some((_, m)) = data.find_memory_mut(&id) else {
+            return Err("No memory with that id.".to_string());
+        };
+        if let Some(t) = &body.title {
+            m.title = truncate(t, 100);
+        }
+        if let Some(t) = &body.text {
+            if t.trim().is_empty() {
+                return Err("Memory text cannot be empty.".into());
+            }
+            m.text = truncate(t, 1600);
+        }
+        if let Some(c) = &body.category {
+            m.category = truncate(c, 40);
+        }
+        if let Some(c) = body.confidence {
+            m.confidence = c.clamp(0.0, 1.0);
+        }
+        if let Some(p) = body.pinned {
+            m.pinned = p;
+        }
+        if let Some(a) = body.archived {
+            m.archived = a;
+        }
+        m.updated_at = now();
+        m.provenance.push(Provenance {
+            source: "user".into(),
+            reference: None,
+            note: Some("edited by the student".into()),
+            at: now(),
+        });
+        Ok(m.clone())
+    });
+    match result {
+        Ok(item) => Json(json!({ "item": item })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn memory_delete(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let result = st.learners.update(&user.username, |data| {
+        if data.remove_memory(&id) {
+            Ok(())
+        } else {
+            Err("No memory with that id.".to_string())
+        }
+    });
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct WorkingPatch {
+    focus: Option<String>,
+    open_questions: Option<Vec<String>>,
+}
+
+async fn working_patch(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<WorkingPatch>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let result = st.learners.update(&user.username, |data| {
+        if let Some(f) = &body.focus {
+            data.working.focus = truncate(f, 500);
+        }
+        if let Some(q) = &body.open_questions {
+            data.working.open_questions = q
+                .iter()
+                .map(|x| truncate(x, 200))
+                .filter(|x| !x.is_empty())
+                .take(12)
+                .collect();
+        }
+        data.working.updated_at = now();
+        Ok(data.working.clone())
+    });
+    match result {
+        Ok(working) => Json(json!({ "working": working })).into_response(),
+        Err(e) => learner_error(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct DocumentInput {
+    subject_id: Option<String>,
+    title: Option<String>,
+    content: Option<String>,
+    url: Option<String>,
+    kind: Option<String>,
+}
+
+async fn documents_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    Json(json!({ "documents": data.documents })).into_response()
+}
+
+async fn document_create(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<DocumentInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let Some(title) = body
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_error(StatusCode::BAD_REQUEST, "A note needs a title.");
+    };
+    let result = st.learners.update(&user.username, |data| {
+        let subject_id = body.subject_id.clone().filter(|id| !id.is_empty());
+        if let Some(id) = &subject_id
+            && data.subject(id).is_none()
+        {
+            return Err("Unknown subject.".to_string());
+        }
+        let url = body
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(|u| u.to_string());
+        if url
+            .as_deref()
+            .is_some_and(|u| !(u.starts_with("https://") || u.starts_with("http://")))
+        {
+            return Err("Links must start with http:// or https://.".to_string());
+        }
+        let doc = learner::Document {
+            id: new_id("doc"),
+            subject_id,
+            title: truncate(title, 180),
+            content: truncate(body.content.as_deref().unwrap_or(""), 20_000),
+            url,
+            kind: body
+                .kind
+                .clone()
+                .filter(|k| matches!(k.as_str(), "note" | "link"))
+                .unwrap_or_else(|| "note".into()),
+            source: "user".into(),
+            created_at: now(),
+            updated_at: now(),
+        };
+        let out = doc.clone();
+        data.documents.push(doc);
+        Ok(out)
+    });
+    match result {
+        Ok(doc) => Json(json!({ "document": doc })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::BAD_REQUEST, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn document_patch(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<DocumentInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let result = st.learners.update(&user.username, |data| {
+        if let Some(sid) = &body.subject_id {
+            let sid = sid.trim();
+            if !sid.is_empty() && data.subject(sid).is_none() {
+                return Err("Unknown subject.".into());
+            }
+        }
+        let Some(doc) = data.documents.iter_mut().find(|d| d.id == id) else {
+            return Err("No document with that id.".into());
+        };
+        if let Some(t) = &body.title {
+            if t.trim().is_empty() {
+                return Err("A note needs a title.".into());
+            }
+            doc.title = truncate(t, 180);
+        }
+        if let Some(c) = &body.content {
+            doc.content = truncate(c, 20_000);
+        }
+        if let Some(u) = &body.url {
+            let u = u.trim();
+            if u.is_empty() {
+                doc.url = None;
+            } else if u.starts_with("https://") || u.starts_with("http://") {
+                doc.url = Some(u.to_string());
+            } else {
+                return Err("Links must start with http:// or https://.".into());
+            }
+        }
+        if let Some(k) = &body.kind {
+            if !matches!(k.as_str(), "note" | "link") {
+                return Err("Unknown document kind.".into());
+            }
+            doc.kind = k.clone();
+        }
+        if let Some(sid) = &body.subject_id {
+            doc.subject_id = if sid.trim().is_empty() {
+                None
+            } else {
+                Some(sid.trim().to_string())
+            };
+        }
+        doc.updated_at = now();
+        Ok(doc.clone())
+    });
+    match result {
+        Ok(doc) => Json(json!({ "document": doc })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn document_delete(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let result = st.learners.update(&user.username, |data| {
+        let before = data.documents.len();
+        data.documents.retain(|d| d.id != id);
+        if data.documents.len() == before {
+            return Err("No document with that id.".to_string());
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+// ---- threads / chat ------------------------------------------------------------------
+
+fn resolve_tutor(data: &LearnerData, tutor: Option<&str>) -> Result<Option<String>, String> {
+    let tutor = tutor.unwrap_or("general").trim();
+    if tutor.is_empty() || tutor == "general" {
+        return Ok(None);
+    }
+    if data.subject(tutor).is_none() {
+        return Err("That subject no longer exists.".into());
+    }
+    Ok(Some(tutor.to_string()))
+}
+
+#[derive(Deserialize)]
+struct ThreadQuery {
+    tutor: Option<String>,
+    before: Option<usize>,
+    limit: Option<usize>,
+}
+
+async fn thread_get(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<ThreadQuery>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let subject_id = match resolve_tutor(&data, q.tutor.as_deref()) {
+        Ok(s) => s,
+        Err(e) => return json_error(StatusCode::NOT_FOUND, e),
+    };
+    let limit = q.limit.unwrap_or(60).clamp(1, 200);
+    let thread = data.thread(subject_id.as_deref());
+    let total = thread.map(|t| t.messages.len()).unwrap_or(0);
+    let end = q.before.unwrap_or(total).min(total);
+    let start = end.saturating_sub(limit);
+    let messages: Vec<StoredMessage> = thread
+        .map(|t| t.messages[start..end].to_vec())
+        .unwrap_or_default();
+    Json(json!({
+        "tutor": subject_id.clone().unwrap_or_else(|| "general".into()),
+        "subject": subject_id.as_deref().and_then(|id| data.subject(id)),
+        "messages": messages,
+        "summary": thread.map(|t| t.summary.clone()).unwrap_or_default(),
+        "total": total,
+        "start": start,
+        "hasMore": start > 0,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SummaryInput {
+    tutor: Option<String>,
+    summary: String,
+}
+
+async fn thread_summary_patch(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<SummaryInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let result = st.learners.update(&user.username, |data| {
+        let subject_id = resolve_tutor(data, body.tutor.as_deref())?;
+        let thread = data.thread_mut(subject_id.as_deref());
+        thread.summary = truncate(&body.summary, 4000);
+        thread.updated_at = now();
+        Ok(thread.summary.clone())
+    });
+    match result {
+        Ok(s) => Json(json!({ "summary": s })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatRequest {
+    message: String,
+    tutor: Option<String>,
+    session_id: Option<String>,
+}
+
+async fn chat(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ChatRequest>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let message = req.message.trim();
+    if message.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Type a message first.");
+    }
+    if message.chars().count() > 8000 {
+        return json_error(StatusCode::BAD_REQUEST, "That message is too long.");
+    }
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let subject_id = match resolve_tutor(&data, req.tutor.as_deref()) {
+        Ok(s) => s,
+        Err(e) => return json_error(StatusCode::NOT_FOUND, e),
+    };
+    let canvas = user
+        .canvas
+        .as_ref()
+        .and_then(|c| Canvas::new(&c.base_url, &c.token).ok());
+    let ctx = AgentCtx {
+        st: st.clone(),
+        username: user.username.clone(),
+        display_name: user.display_name.clone(),
+        subject_id,
+        session_id: req.session_id.filter(|s| !s.trim().is_empty()),
+        canvas,
+    };
+    agent::stream_chat(ctx, message.to_string())
+}
+
+// ---- calendar ------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct EventInput {
+    title: Option<String>,
+    date: Option<String>,
+    start_time: Option<String>,
+    end_time: Option<String>,
+    kind: Option<String>,
+    subject_id: Option<String>,
+    notes: Option<String>,
+    recurrence: Option<String>,
+    recurrence_until: Option<String>,
+    reminder_minutes: Option<Value>,
+    confirmed: Option<bool>,
+    completed: Option<bool>,
+    force: Option<bool>,
+}
+
+fn valid_time(s: &str) -> bool {
+    let Some((h, m)) = s.split_once(':') else {
+        return false;
+    };
+    matches!((h.parse::<u32>(), m.parse::<u32>()), (Ok(h), Ok(m)) if h < 24 && m < 60)
+}
+
+fn apply_event_input(
+    data: &LearnerData,
+    e: &mut CalendarEvent,
+    input: &EventInput,
+) -> Result<(), String> {
+    let old_date = e.date.clone();
+    let old_start = e.start_time.clone();
+    let old_end = e.end_time.clone();
+    let old_rec = e.recurrence.clone();
+    if let Some(t) = &input.title {
+        let t = t.trim();
+        if t.is_empty() {
+            return Err("An event needs a title.".into());
+        }
+        e.title = truncate(t, 180);
+    }
+    if let Some(d) = &input.date {
+        if learner::parse_date(d).is_none() {
+            return Err("Event date must be YYYY-MM-DD.".into());
+        }
+        e.date = d.clone();
+    }
+    if let Some(t) = &input.start_time {
+        let t = t.trim();
+        if t.is_empty() {
+            e.start_time = None;
+        } else if valid_time(t) {
+            e.start_time = Some(t.to_string());
+        } else {
+            return Err("Start time must be HH:MM.".into());
+        }
+    }
+    if let Some(t) = &input.end_time {
+        let t = t.trim();
+        if t.is_empty() {
+            e.end_time = None;
+        } else if valid_time(t) {
+            e.end_time = Some(t.to_string());
+        } else {
+            return Err("End time must be HH:MM.".into());
+        }
+    }
+    if let (Some(s), Some(en)) = (&e.start_time, &e.end_time)
+        && en <= s
+    {
+        return Err("End time must be after start time.".into());
+    }
+    if let Some(k) = &input.kind {
+        if !matches!(
+            k.as_str(),
+            "assignment" | "exam" | "study" | "commitment" | "other"
+        ) {
+            return Err("Unknown event kind.".into());
+        }
+        e.kind = k.clone();
+    }
+    if let Some(id) = &input.subject_id {
+        let id = id.trim();
+        if id.is_empty() {
+            e.subject_id = None;
+        } else if data.subject(id).is_some() {
+            e.subject_id = Some(id.to_string());
+        } else {
+            return Err("Unknown subject.".into());
+        }
+    }
+    if let Some(n) = &input.notes {
+        e.notes = truncate(n, 1000);
+    }
+    if let Some(r) = &input.recurrence {
+        if !matches!(r.as_str(), "none" | "daily" | "weekly" | "weekdays") {
+            return Err("Unknown recurrence.".into());
+        }
+        e.recurrence = r.clone();
+        if r == "none" {
+            e.recurrence_until = None;
+        }
+    }
+    if let Some(d) = &input.recurrence_until {
+        if d.trim().is_empty() {
+            e.recurrence_until = None;
+        } else if learner::parse_date(d).is_some() {
+            e.recurrence_until = Some(d.clone());
+        } else {
+            return Err("Recurrence end date must be YYYY-MM-DD.".into());
+        }
+    }
+    if let Some(value) = &input.reminder_minutes {
+        if value.is_null() {
+            e.reminder_minutes = None;
+        } else if let Some(m) = value.as_i64() {
+            e.reminder_minutes = Some((m as i32).clamp(0, 10_080));
+        } else {
+            return Err("Reminder must be a number of minutes or null.".into());
+        }
+    }
+    if let Some(c) = input.confirmed {
+        e.confirmed = c;
+    } else if old_date != e.date
+        || old_start != e.start_time
+        || old_end != e.end_time
+        || old_rec != e.recurrence
+    {
+        // Editing the date/time in the calendar is itself a confirmation.
+        e.confirmed = true;
+    }
+    if let Some(c) = input.completed {
+        e.completed = c;
+    }
+    e.updated_at = now();
+    Ok(())
+}
+
+fn conflict_response(conflicts: &[learner::Conflict]) -> Response {
+    let names = conflicts
+        .iter()
+        .take(3)
+        .map(|c| c.title.clone())
+        .collect::<Vec<_>>()
+        .join(", ");
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": format!("That overlaps with {names}. Choose another time or confirm the overlap."),
+            "conflicts": conflicts,
+        })),
+    ).into_response()
+}
+
+fn month_range() -> (String, String) {
+    let today = Local::now().date_naive();
+    let first = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
+    let next = if today.month() == 12 {
+        NaiveDate::from_ymd_opt(today.year() + 1, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(today.year(), today.month() + 1, 1)
+    }
+    .unwrap_or(first);
+    (
+        first.format("%Y-%m-%d").to_string(),
+        (next - chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string(),
+    )
+}
+
+#[derive(Deserialize, Default)]
+struct RangeQuery {
+    from: Option<String>,
+    to: Option<String>,
+}
+
+async fn calendar_get(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<RangeQuery>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let (default_from, default_to) = month_range();
+    let from = q
+        .from
+        .filter(|d| learner::parse_date(d).is_some())
+        .unwrap_or(default_from);
+    let to =
+        q.to.filter(|d| learner::parse_date(d).is_some())
+            .unwrap_or(default_to);
+    if to < from {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "The end date is before the start date.",
+        );
+    }
+    let mut events: Vec<CalendarEvent> = Vec::new();
+    for e in &data.events {
+        for date in learner::expand_dates(e, &from, &to) {
+            let mut occ = e.clone();
+            occ.date = date;
+            events.push(occ);
+        }
+    }
+    events.sort_by(|a, b| {
+        a.date
+            .cmp(&b.date)
+            .then_with(|| a.start_time.cmp(&b.start_time))
+    });
+    let sessions: Vec<StudySession> = data
+        .sessions
+        .iter()
+        .filter(|s| {
+            let Some(d) = &s.scheduled_date else {
+                return false;
+            };
+            d >= &from
+                && d <= &to
+                && matches!(
+                    s.status.as_str(),
+                    "scheduled" | "active" | "paused" | "completed"
+                )
+        })
+        .cloned()
+        .collect();
+    let proposals: Vec<Value> = data
+        .proposals
+        .iter()
+        .filter(|p| p.status == "pending" || p.resolved_at.is_some_and(|t| now() - t < 7 * 86_400))
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "action": p.action,
+                "eventId": p.event_id,
+                "event": p.event,
+                "reason": p.reason,
+                "status": p.status,
+                "createdAt": p.created_at,
+                "resolvedAt": p.resolved_at,
+                "result": p.result,
+                "summary": tools::proposal_summary(&data, p),
+            })
+        })
+        .collect();
+    Json(json!({
+        "from": from,
+        "to": to,
+        "events": events,
+        "sessions": sessions,
+        "proposals": proposals,
+        "pendingProposalCount": data.proposals.iter().filter(|p| p.status == "pending").count(),
+    }))
+    .into_response()
+}
+
+async fn calendar_create(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<EventInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let Some(title) = body
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_error(StatusCode::BAD_REQUEST, "An event needs a title.");
+    };
+    let Some(date) = body
+        .date
+        .clone()
+        .filter(|d| learner::parse_date(d).is_some())
+    else {
+        return json_error(StatusCode::BAD_REQUEST, "Event date must be YYYY-MM-DD.");
+    };
+    let mut event = CalendarEvent {
+        id: new_id("ev"),
+        title: truncate(title, 180),
+        date,
+        kind: "other".into(),
+        source: "user".into(),
+        confirmed: true,
+        recurrence: "none".into(),
+        created_at: now(),
+        updated_at: now(),
+        ..Default::default()
+    };
+    if let Err(e) = apply_event_input(&data, &mut event, &body) {
+        return json_error(StatusCode::BAD_REQUEST, e);
+    }
+    let conflicts = learner::conflicts_for(&data, &event, None);
+    if !conflicts.is_empty() && !body.force.unwrap_or(false) {
+        return conflict_response(&conflicts);
+    }
+    let event_clone = event.clone();
+    let result = st.learners.update(&user.username, |d| {
+        d.events.push(event_clone.clone());
+        Ok(())
+    });
+    match result {
+        Ok(()) => Json(json!({ "event": event, "conflicts": conflicts })).into_response(),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn calendar_update(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<EventInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let Some(mut event) = data.events.iter().find(|e| e.id == id).cloned() else {
+        return json_error(StatusCode::NOT_FOUND, "No event with that id.");
+    };
+    let before = event.clone();
+    if let Err(e) = apply_event_input(&data, &mut event, &body) {
+        return json_error(StatusCode::BAD_REQUEST, e);
+    }
+    let timing_changed = before.date != event.date
+        || before.start_time != event.start_time
+        || before.end_time != event.end_time
+        || before.recurrence != event.recurrence;
+    let conflicts = if timing_changed {
+        learner::conflicts_for(&data, &event, Some(&id))
+    } else {
+        Vec::new()
+    };
+    if !conflicts.is_empty() && !body.force.unwrap_or(false) {
+        return conflict_response(&conflicts);
+    }
+    let saved = event.clone();
+    let result = st.learners.update(&user.username, |d| {
+        let Some(slot) = d.events.iter_mut().find(|e| e.id == id) else {
+            return Err("No event with that id.".to_string());
+        };
+        *slot = saved.clone();
+        Ok(())
+    });
+    match result {
+        Ok(()) => Json(json!({ "event": event, "conflicts": conflicts })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn calendar_delete(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let result = st.learners.update(&user.username, |d| {
+        let before = d.events.len();
+        d.events.retain(|e| e.id != id);
+        if d.events.len() == before {
+            return Err("No event with that id.".to_string());
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ApproveInput {
+    force: Option<bool>,
+}
+
+async fn proposal_approve(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<ApproveInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let Some(proposal) = data.proposals.iter().find(|p| p.id == id).cloned() else {
+        return json_error(StatusCode::NOT_FOUND, "No proposal with that id.");
+    };
+    if proposal.status != "pending" {
+        return json_error(
+            StatusCode::CONFLICT,
+            "That proposal has already been resolved.",
+        );
+    }
+
+    let mut apply = proposal.event.clone();
+    if let Some(draft) = &mut apply {
+        let conflicts = learner::conflicts_for(&data, draft, proposal.event_id.as_deref());
+        if !conflicts.is_empty() && !body.force.unwrap_or(false) {
+            return conflict_response(&conflicts);
+        }
+        draft.updated_by = Some("ai".into());
+        draft.confirmed = true;
+        draft.updated_at = now();
+    }
+    let action = proposal.action.clone();
+    let event_id = proposal.event_id.clone();
+    let summary_title = proposal
+        .event
+        .as_ref()
+        .map(|e| e.title.clone())
+        .unwrap_or_else(|| "Calendar change".into());
+    let result = st.learners.update(&user.username, |d| {
+        let outcome = {
+            let p = d
+                .proposals
+                .iter_mut()
+                .find(|p| p.id == id)
+                .ok_or_else(|| "Proposal disappeared.".to_string())?;
+            match action.as_str() {
+                "create" => {
+                    let Some(mut e) = apply.clone() else {
+                        return Err("Proposal has no event.".to_string());
+                    };
+                    e.id = new_id("ev");
+                    e.source = "ai".into();
+                    e.created_at = now();
+                    e.updated_at = now();
+                    e.confirmed = true;
+                    let title = e.title.clone();
+                    d.events.push(e);
+                    p.status = "approved".into();
+                    p.result = format!("Created “{title}”");
+                }
+                "update" => {
+                    let Some(mut e) = apply.clone() else {
+                        return Err("Proposal has no event.".to_string());
+                    };
+                    let Some(eid) = event_id.clone() else {
+                        return Err("Proposal has no event id.".to_string());
+                    };
+                    let Some(slot) = d.events.iter_mut().find(|x| x.id == eid) else {
+                        p.status = "failed".into();
+                        p.result = "The event no longer exists.".into();
+                        p.resolved_at = Some(now());
+                        return Err("The event no longer exists.".to_string());
+                    };
+                    let source = slot.source.clone();
+                    e.id = eid;
+                    e.source = source;
+                    e.confirmed = true;
+                    e.updated_at = now();
+                    let title = e.title.clone();
+                    *slot = e;
+                    p.status = "approved".into();
+                    p.result = format!("Updated “{title}”");
+                }
+                "delete" => {
+                    let Some(eid) = event_id.clone() else {
+                        return Err("Proposal has no event id.".to_string());
+                    };
+                    let title = d
+                        .events
+                        .iter()
+                        .find(|e| e.id == eid)
+                        .map(|e| e.title.clone())
+                        .unwrap_or_else(|| "event".into());
+                    d.events.retain(|e| e.id != eid);
+                    p.status = "approved".into();
+                    p.result = format!("Deleted “{title}”");
+                }
+                _ => return Err("Unknown proposal action.".to_string()),
+            }
+            p.resolved_at = Some(now());
+            p.result.clone()
+        };
+        d.add_memory(
+            "episodic",
+            MemoryItem {
+                id: new_id("mem"),
+                category: "decision".into(),
+                title: truncate(&summary_title, 90),
+                text: format!("Student approved a Chalk calendar proposal: {outcome}."),
+                confidence: 0.9,
+                provenance: vec![Provenance {
+                    source: "calendar_proposal".into(),
+                    reference: Some(id.clone()),
+                    note: None,
+                    at: now(),
+                }],
+                ..Default::default()
+            },
+        );
+        Ok(())
+    });
+    match result {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => json_error(StatusCode::CONFLICT, e),
+    }
+}
+
+async fn proposal_decline(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let result = st.learners.update(&user.username, |d| {
+        let Some(p) = d.proposals.iter_mut().find(|p| p.id == id) else {
+            return Err("No proposal with that id.".to_string());
+        };
+        if p.status != "pending" {
+            return Err("That proposal has already been resolved.".to_string());
+        }
+        p.status = "declined".into();
+        p.resolved_at = Some(now());
+        p.result = "Declined by the student.".into();
+        Ok(())
+    });
+    match result {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::CONFLICT, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct MonthQuery {
+    month: Option<String>,
+}
+
+async fn calendar_sync_canvas(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<MonthQuery>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let Some(cfg) = &user.canvas else {
+        return json_error(StatusCode::CONFLICT, "Canvas isn't connected yet.");
+    };
+    let (year, month) = match canvas::parse_month(q.month.as_deref()) {
+        Ok(ym) => ym,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
+    let client = match Canvas::new(&cfg.base_url, &cfg.token) {
+        Ok(c) => c,
+        Err(e) => return json_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    };
+    let items = match client.assignments_in_month(year, month).await {
+        Ok(i) => i,
+        Err(e) => return json_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    };
+    let result = st.learners.update(&user.username, |data| {
+        let mut imported = 0;
+        let mut updated = 0;
+        let mut completed = 0;
+        for a in &items {
+            let Ok(due) = chrono::DateTime::parse_from_rfc3339(&a.due_at) else {
+                continue;
+            };
+            let local = due.with_timezone(&Local);
+            let date = local.format("%Y-%m-%d").to_string();
+            let time = local.format("%H:%M").to_string();
+            let external_id = format!("canvas:{}:{}:{}", a.course, a.title, a.due_at);
+            let completed_flag = matches!(a.status, "submitted" | "graded" | "excused");
+            let kind = {
+                let t = a.title.to_lowercase();
+                if t.contains("exam") || t.contains("midterm") || t.contains("final") {
+                    "exam"
+                } else {
+                    "assignment"
+                }
+            };
+            let subject_id = data
+                .subjects
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(&a.course))
+                .or_else(|| {
+                    let course = a.course.to_lowercase();
+                    data.subjects.iter().find(|s| {
+                        let name = s.name.to_lowercase();
+                        name.len() >= 3 && course.contains(&name)
+                    })
+                })
+                .map(|s| s.id.clone());
+            let notes = format!(
+                "Canvas · {} · {}{}",
+                a.course,
+                a.kind,
+                a.points.map(|p| format!(" · {p} pts")).unwrap_or_default()
+            );
+            if let Some(idx) = data
+                .events
+                .iter()
+                .position(|e| e.external_id.as_deref() == Some(&external_id))
+            {
+                let e = &mut data.events[idx];
+                e.title = a.title.clone();
+                e.date = date;
+                e.start_time = Some(time);
+                e.kind = kind.into();
+                e.subject_id = subject_id;
+                e.notes = notes;
+                e.completed = completed_flag;
+                e.source = "canvas".into();
+                e.updated_at = now();
+                updated += 1;
+                if completed_flag {
+                    completed += 1;
+                }
+            } else if !completed_flag {
+                data.events.push(CalendarEvent {
+                    id: new_id("ev"),
+                    title: a.title.clone(),
+                    date,
+                    start_time: Some(time),
+                    end_time: None,
+                    kind: kind.into(),
+                    subject_id,
+                    notes,
+                    source: "canvas".into(),
+                    updated_by: None,
+                    confirmed: false,
+                    recurrence: "none".into(),
+                    recurrence_until: None,
+                    reminder_minutes: Some(1440),
+                    completed: false,
+                    external_id: Some(external_id),
+                    created_at: now(),
+                    updated_at: now(),
+                });
+                imported += 1;
+            }
+        }
+        Ok((imported, updated, completed))
+    });
+    match result {
+        Ok((imported, updated, completed)) => Json(json!({
+            "imported": imported,
+            "updated": updated,
+            "completed": completed,
+            "month": format!("{year}-{month:02}"),
+        }))
+        .into_response(),
+        Err(e) => learner_error(e),
+    }
+}
+
+// ---- study sessions ------------------------------------------------------------------
+
+fn review_stats(data: &LearnerData) -> Value {
+    let cards: Vec<&ReviewItem> = data.review_items.iter().filter(|r| !r.archived).collect();
+    json!({
+        "total": cards.len(),
+        "due": data.due_reviews(None).len(),
+        "mastered": cards.iter().filter(|r| r.interval_days >= 21).count(),
+        "retention": study::retention_estimate(data),
+        "forecast": study::review_forecast(data, 14, None),
+    })
+}
+
+fn session_sort_key(s: &StudySession) -> (i32, String, i64) {
+    let bucket = match s.status.as_str() {
+        "active" => 0,
+        "paused" => 1,
+        "scheduled" => 2,
+        "completed" => 3,
+        _ => 4,
+    };
+    let date = s.scheduled_date.clone().unwrap_or_default();
+    (bucket, date, -(s.completed_at.unwrap_or(0)))
+}
+
+async fn sessions_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let mut sessions: Vec<StudySession> = data.sessions.clone();
+    sessions.sort_by_key(session_sort_key);
+    sessions.truncate(200);
+    let reviews: Vec<Value> = data
+        .review_items
+        .iter()
+        .filter(|r| !r.archived)
+        .map(|r| {
+            let val = json!({
+                "review": r,
+                "subjectName": data.subject(&r.subject_id).map(|s| s.name.clone()),
+                "isDue": r.due <= today_local(),
+            });
+            val
+        })
+        .collect();
+    Json(json!({
+        "sessions": sessions,
+        "reviews": reviews,
+        "reviewStats": review_stats(&data),
+        "suggestion": study::suggested_session(&data),
+        "active": data.sessions.iter().find(|s| matches!(s.status.as_str(), "active" | "paused")),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SessionInput {
+    subject_id: Option<String>,
+    title: Option<String>,
+    minutes: Option<i32>,
+    date: Option<String>,
+    time: Option<String>,
+    topics: Option<Vec<String>>,
+    force: Option<bool>,
+}
+
+async fn session_create(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<SessionInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    if let Some(t) = &body.time
+        && !t.trim().is_empty()
+        && !valid_time(t.trim())
+    {
+        return json_error(StatusCode::BAD_REQUEST, "Time must be HH:MM.");
+    }
+    let date = body
+        .date
+        .clone()
+        .filter(|d| learner::parse_date(d).is_some())
+        .unwrap_or_else(today_local);
+    if let Some(time) = body
+        .time
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        let data = match load_data(&st, &user.username) {
+            Ok(d) => d,
+            Err(r) => return r,
+        };
+        let minutes = body
+            .minutes
+            .unwrap_or(data.profile.session_minutes)
+            .clamp(5, 180);
+        let (h, m) = time.split_once(':').unwrap_or(("17", "00"));
+        let end = (h.parse::<i32>().unwrap_or(17) * 60 + m.parse::<i32>().unwrap_or(0) + minutes)
+            .clamp(0, 23 * 60 + 59);
+        let draft = CalendarEvent {
+            id: String::new(),
+            title: body.title.clone().unwrap_or_else(|| "Study session".into()),
+            date: date.clone(),
+            start_time: Some(time.to_string()),
+            end_time: Some(format!("{:02}:{:02}", end / 60, end % 60)),
+            ..Default::default()
+        };
+        let conflicts = learner::conflicts_for(&data, &draft, None);
+        if !conflicts.is_empty() && !body.force.unwrap_or(false) {
+            return conflict_response(&conflicts);
+        }
+    }
+    let result = st.learners.update(&user.username, |data| {
+        if let Some(id) = &body.subject_id
+            && data.subject(id).is_none()
+        {
+            return Err("Unknown subject.".to_string());
+        }
+        let topics: Vec<String> = body
+            .topics
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| truncate(&t, 80))
+            .filter(|t| !t.is_empty())
+            .take(6)
+            .collect();
+        let s = study::new_plan_session(
+            data,
+            body.subject_id.clone(),
+            body.title.clone(),
+            body.minutes,
+            Some(date),
+            body.time.clone().filter(|t| !t.trim().is_empty()),
+            topics,
+            "user",
+        );
+        let s_clone = s.clone();
+        data.sessions.push(s);
+        Ok(s_clone)
+    });
+    match result {
+        Ok(s) => Json(json!({ "session": s })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::BAD_REQUEST, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn session_start(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let result = st.learners.update(&user.username, |data| {
+        let Some(idx) = data.sessions.iter().position(|s| s.id == id) else {
+            return Err("No study session with that id.".to_string());
+        };
+        if data
+            .sessions
+            .iter()
+            .any(|s| s.id != id && matches!(s.status.as_str(), "active" | "paused"))
+        {
+            return Err("Finish or cancel the current session first.".into());
+        }
+        if data.sessions[idx].status == "completed" {
+            return Err("That session is already completed.".into());
+        }
+        if data.sessions[idx].status == "cancelled" {
+            return Err("That session was cancelled.".into());
+        }
+        if data.sessions[idx].status == "paused" {
+            data.sessions[idx].status = "active".into();
+            data.sessions[idx].last_resumed_at = Some(now());
+            data.sessions[idx].updated_at = now();
+        } else if data.sessions[idx].status == "scheduled" {
+            let subject = data.sessions[idx].subject_id.clone();
+            let minutes = data.sessions[idx].planned_minutes;
+            let topics = data.sessions[idx].topics.clone();
+            let plan = study::generate_plan(data, subject.as_deref(), minutes, &topics);
+            let ids = plan
+                .iter()
+                .filter_map(|p| p.review_item_id.clone())
+                .collect();
+            let s = &mut data.sessions[idx];
+            s.plan = plan;
+            s.source_review_ids = ids;
+            s.status = "active".into();
+            s.started_at = Some(now());
+            s.last_resumed_at = Some(now());
+            s.accumulated_secs = 0;
+            s.updated_at = now();
+        }
+        let subject = data.sessions[idx].subject_id.clone();
+        data.working.active_session = Some(id.clone());
+        data.working.current_subject = subject.clone();
+        data.working.current_thread = LearnerData::thread_key(subject.as_deref());
+        data.working.focus = format!("Studying: {}", data.sessions[idx].title);
+        data.working.updated_at = now();
+        Ok(data.sessions[idx].clone())
+    });
+    match result {
+        Ok(s) => Json(json!({ "session": s })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::CONFLICT, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn session_pause(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let result = st.learners.update(&user.username, |data| {
+        let Some(s) = data.session_mut(&id) else {
+            return Err("No study session with that id.".to_string());
+        };
+        if s.status != "active" {
+            return Err("That session isn't running.".to_string());
+        }
+        s.accumulated_secs = session_seconds(s);
+        s.last_resumed_at = None;
+        s.status = "paused".into();
+        s.updated_at = now();
+        Ok(s.clone())
+    });
+    match result {
+        Ok(s) => Json(json!({ "session": s })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::CONFLICT, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn session_resume(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let result = st.learners.update(&user.username, |data| {
+        let session = {
+            let Some(s) = data.session_mut(&id) else {
+                return Err("No study session with that id.".to_string());
+            };
+            if s.status != "paused" {
+                return Err("That session isn't paused.".to_string());
+            }
+            s.status = "active".into();
+            s.last_resumed_at = Some(now());
+            s.updated_at = now();
+            s.clone()
+        };
+        data.working.active_session = Some(id.clone());
+        data.working.updated_at = now();
+        Ok(session)
+    });
+    match result {
+        Ok(s) => Json(json!({ "session": s })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::CONFLICT, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ReflectionInput {
+    went_well: Option<String>,
+    was_hard: Option<String>,
+    strategy_used: Option<String>,
+    confidence_after: Option<f32>,
+    note: Option<String>,
+}
+
+async fn session_complete(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<ReflectionInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let reflection = learner::Reflection {
+        went_well: truncate(body.went_well.as_deref().unwrap_or(""), 500),
+        was_hard: truncate(body.was_hard.as_deref().unwrap_or(""), 500),
+        strategy_used: truncate(body.strategy_used.as_deref().unwrap_or(""), 200),
+        confidence_after: body.confidence_after.unwrap_or(0.5).clamp(0.0, 1.0),
+        note: truncate(body.note.as_deref().unwrap_or(""), 500),
+        at: now(),
+    };
+    let result = st.learners.update(&user.username, |data| {
+        study::complete_session(data, &id, reflection)
+    });
+    match result {
+        Ok(c) => Json(json!({
+            "completion": c,
+            "stats": overall_stats(&data_after_or_empty(&st, &user.username)),
+        }))
+        .into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::CONFLICT, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+fn data_after_or_empty(st: &AppState, username: &str) -> LearnerData {
+    st.learners
+        .read(username, |d| d.clone())
+        .unwrap_or_else(|_| LearnerData::fresh(username))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AttemptInput {
+    topic: Option<String>,
+    question: Option<String>,
+    correct: Option<bool>,
+    confidence: Option<f32>,
+    note: Option<String>,
+}
+
+async fn session_attempt(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<AttemptInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let Some(correct) = body.correct else {
+        return json_error(StatusCode::BAD_REQUEST, "correct is required.");
+    };
+    let result = st.learners.update(&user.username, |data| {
+        let Some(s) = data.session_mut(&id) else {
+            return Err("No study session with that id.".to_string());
+        };
+        if !matches!(s.status.as_str(), "active" | "paused") {
+            return Err("That session isn't running.".to_string());
+        }
+        let attempt = learner::Attempt {
+            id: new_id("att"),
+            topic: truncate(body.topic.as_deref().unwrap_or(""), 120),
+            question: truncate(body.question.as_deref().unwrap_or(""), 500),
+            correct,
+            confidence: body.confidence.unwrap_or(0.5).clamp(0.0, 1.0),
+            note: truncate(body.note.as_deref().unwrap_or(""), 300),
+            at: now(),
+            source: "runner".into(),
+        };
+        s.questions_answered += 1;
+        if correct {
+            s.questions_correct += 1;
+        }
+        s.attempts.push(attempt.clone());
+        s.updated_at = now();
+        Ok((s.clone(), attempt))
+    });
+    match result {
+        Ok((s, attempt)) => Json(json!({ "session": s, "attempt": attempt })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::CONFLICT, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct StepInput {
+    step_id: Option<String>,
+    done: Option<bool>,
+}
+
+async fn session_step(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<StepInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let Some(step_id) = body.step_id.filter(|s| !s.is_empty()) else {
+        return json_error(StatusCode::BAD_REQUEST, "stepId is required.");
+    };
+    let result = st.learners.update(&user.username, |data| {
+        let Some(s) = data.session_mut(&id) else {
+            return Err("No study session with that id.".to_string());
+        };
+        let Some(step) = s.plan.iter_mut().find(|p| p.id == step_id) else {
+            return Err("No plan step with that id.".to_string());
+        };
+        step.done = body.done.unwrap_or(!step.done);
+        if step.done
+            && !step.topic.is_empty()
+            && !s
+                .covered_topics
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&step.topic))
+        {
+            s.covered_topics.push(step.topic.clone());
+        }
+        s.updated_at = now();
+        Ok(s.clone())
+    });
+    match result {
+        Ok(s) => Json(json!({ "session": s })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn session_cancel(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let result = st.learners.update(&user.username, |data| {
+        let Some(s) = data.session_mut(&id) else {
+            return Err("No study session with that id.".to_string());
+        };
+        if s.status == "completed" {
+            return Err(
+                "Completed sessions are kept as a record and cannot be cancelled.".to_string(),
+            );
+        }
+        if s.status == "active" {
+            s.accumulated_secs = session_seconds(s);
+            s.last_resumed_at = None;
+        }
+        s.status = "cancelled".into();
+        s.updated_at = now();
+        if data.working.active_session.as_deref() == Some(&id) {
+            data.working.active_session = None;
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::CONFLICT, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PlanWeekInput {
+    max_sessions: Option<usize>,
+}
+
+async fn session_plan_week(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<PlanWeekInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let max = body.max_sessions.unwrap_or(4).clamp(1, 5);
+    let result = st.learners.update(&user.username, |data| {
+        let slots = study::weekly_plan_slots(data, max);
+        let mut created = Vec::new();
+        for slot in slots {
+            let s = study::new_plan_session(
+                data,
+                Some(slot.subject_id),
+                Some(slot.title),
+                Some(slot.minutes),
+                Some(slot.date),
+                Some(slot.time),
+                Vec::new(),
+                "user",
+            );
+            let s_clone = s.clone();
+            data.sessions.push(s);
+            created.push(s_clone);
+        }
+        Ok(created)
+    });
+    match result {
+        Ok(created) => Json(json!({
+            "created": created,
+            "message": if created.is_empty() {
+                "Not enough review or exam data yet. Add a few review cards or schedule one diagnostic session first."
+            } else {
+                "Planned realistic short sessions around what is actually due. You can edit or cancel any of them."
+            },
+        })).into_response(),
+        Err(e) => learner_error(e),
+    }
+}
+
+// ---- reviews -------------------------------------------------------------------------
+
+fn now_review_stats(data: &LearnerData) -> Value {
+    review_stats(data)
+}
+
+async fn reviews_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let items: Vec<Value> = data
+        .review_items
+        .iter()
+        .filter(|r| !r.archived)
+        .map(|r| {
+            json!({
+                "review": r,
+                "subjectName": data.subject(&r.subject_id).map(|s| s.name.clone()),
+                "isDue": r.due <= today_local(),
+                "overdueDays": learner::days_between(&r.due, &today_local()).max(0),
+            })
+        })
+        .collect();
+    Json(json!({ "items": items, "stats": now_review_stats(&data) })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ReviewInput {
+    subject_id: Option<String>,
+    topic: Option<String>,
+    question: Option<String>,
+    answer: Option<String>,
+    due: Option<String>,
+}
+
+async fn review_create(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<ReviewInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let Some(subject_id) = body.subject_id.filter(|s| !s.is_empty()) else {
+        return json_error(StatusCode::BAD_REQUEST, "Choose a subject.");
+    };
+    let Some(question) = body
+        .question
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_error(StatusCode::BAD_REQUEST, "A review card needs a question.");
+    };
+    let Some(answer) = body
+        .answer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_error(StatusCode::BAD_REQUEST, "A review card needs an answer.");
+    };
+    let result = st.learners.update(&user.username, |data| {
+        if data.subject(&subject_id).is_none() {
+            return Err("Unknown subject.".to_string());
+        }
+        let due = body
+            .due
+            .clone()
+            .filter(|d| learner::parse_date(d).is_some())
+            .unwrap_or_else(today_local);
+        let r = ReviewItem {
+            id: new_id("rev"),
+            subject_id,
+            topic: truncate(body.topic.as_deref().unwrap_or("General"), 100),
+            question: truncate(question, 500),
+            answer: truncate(answer, 1000),
+            due,
+            interval_days: 1,
+            ease: 2.5,
+            repetitions: 0,
+            lapses: 0,
+            last_reviewed: None,
+            history: Vec::new(),
+            source: "user".into(),
+            archived: false,
+            created_at: now(),
+            updated_at: now(),
+        };
+        let out = r.clone();
+        data.review_items.push(r);
+        Ok(out)
+    });
+    match result {
+        Ok(r) => Json(json!({ "review": r })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::BAD_REQUEST, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ReviewPatch {
+    topic: Option<String>,
+    question: Option<String>,
+    answer: Option<String>,
+    due: Option<String>,
+    archived: Option<bool>,
+}
+
+async fn review_patch(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<ReviewPatch>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let result = st.learners.update(&user.username, |data| {
+        let Some(r) = data.review_items.iter_mut().find(|r| r.id == id) else {
+            return Err("No review card with that id.".to_string());
+        };
+        if let Some(t) = &body.topic {
+            r.topic = truncate(t, 100);
+        }
+        if let Some(q) = &body.question {
+            if q.trim().is_empty() {
+                return Err("Question cannot be empty.".into());
+            }
+            r.question = truncate(q, 500);
+        }
+        if let Some(a) = &body.answer {
+            if a.trim().is_empty() {
+                return Err("Answer cannot be empty.".into());
+            }
+            r.answer = truncate(a, 1000);
+        }
+        if let Some(d) = &body.due {
+            if learner::parse_date(d).is_none() {
+                return Err("Due date must be YYYY-MM-DD.".into());
+            }
+            r.due = d.clone();
+        }
+        if let Some(a) = body.archived {
+            r.archived = a;
+        }
+        r.updated_at = now();
+        Ok(r.clone())
+    });
+    match result {
+        Ok(r) => Json(json!({ "review": r })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn review_delete(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let result = st.learners.update(&user.username, |data| {
+        let before = data.review_items.len();
+        data.review_items.retain(|r| r.id != id);
+        if data.review_items.len() == before {
+            return Err("No review card with that id.".to_string());
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct GradeInput {
+    grade: Option<String>,
+    session_id: Option<String>,
+}
+
+async fn review_grade(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<GradeInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let grade = body.grade.unwrap_or_default();
+    if !matches!(grade.as_str(), "again" | "hard" | "good" | "easy") {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Grade must be again, hard, good or easy.",
+        );
+    }
+    let result = st.learners.update(&user.username, |data| {
+        let Some(idx) = data.review_items.iter().position(|r| r.id == id) else {
+            return Err("No review card with that id.".to_string());
+        };
+        let session_id = body.session_id.clone().filter(|s| !s.is_empty());
+        let topic = data.review_items[idx].topic.clone();
+        let question = data.review_items[idx].question.clone();
+        let correct =
+            study::grade_review(&mut data.review_items[idx], &grade, session_id.as_deref());
+        let review = data.review_items[idx].clone();
+        let session = session_id.and_then(|sid| {
+            let s = data.session_mut(&sid)?;
+            if !matches!(s.status.as_str(), "active" | "paused") {
+                return None;
+            }
+            s.questions_answered += 1;
+            if correct {
+                s.questions_correct += 1;
+            }
+            if !topic.is_empty()
+                && !s
+                    .covered_topics
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(&topic))
+            {
+                s.covered_topics.push(topic.clone());
+            }
+            s.attempts.push(learner::Attempt {
+                id: new_id("att"),
+                topic,
+                question,
+                correct,
+                confidence: 0.5,
+                note: format!("review card graded {grade}"),
+                at: now(),
+                source: "review".into(),
+            });
+            s.updated_at = now();
+            Some(s.clone())
+        });
+        Ok((review, session, correct))
+    });
+    match result {
+        Ok((review, session, correct)) => {
+            Json(json!({ "review": review, "session": session, "correct": correct }))
+                .into_response()
+        }
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+// ---- research / progress / today -------------------------------------------------------
+
+async fn study_science() -> Json<Value> {
+    Json(json!({
+        "techniques": study::techniques(),
+        "review": study::review_text(),
+    }))
+}
+
+async fn progress(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let subjects: Vec<Value> = data
+        .active_subjects()
+        .iter()
+        .map(|s| subject_summary(&data, s))
+        .collect();
+    let mut milestones = data.milestones.clone();
+    milestones.sort_by(|a, b| b.earned_at.cmp(&a.earned_at));
+    let recent: Vec<Value> = data
+        .completed_sessions()
+        .into_iter()
+        .rev()
+        .take(12)
+        .map(|s| session_summary_json(&data, s))
+        .collect();
+    // 14-day activity, computed from completed sessions only.
+    let mut activity = Vec::new();
+    let all_completed = data.completed_sessions();
+    for offset in (0..14).rev() {
+        let date = add_days(&today_local(), -offset);
+        let sessions: Vec<&StudySession> = all_completed
+            .iter()
+            .copied()
+            .filter(|s| s.completed_at.map(ts_date).as_deref() == Some(&date))
+            .collect();
+        activity.push(json!({
+            "date": date,
+            "minutes": sessions.iter().map(|s| session_seconds(s) / 60).sum::<i64>(),
+            "sessions": sessions.len(),
+        }));
+    }
+    Json(json!({
+        "stats": overall_stats(&data),
+        "subjects": subjects,
+        "forecast": study::review_forecast(&data, 14, None),
+        "activity": activity,
+        "milestones": milestones,
+        "recentSessions": recent,
+        "reviewStats": now_review_stats(&data),
+        "retentionNote": "Retention is a transparent heuristic based on elapsed time, scheduled interval and observed review accuracy — not a guarantee.",
+        "canvasConnected": user.canvas.is_some(),
+    })).into_response()
+}
+
+fn session_summary_json(data: &LearnerData, s: &StudySession) -> Value {
+    let accuracy = (s.questions_answered > 0)
+        .then(|| s.questions_correct as f32 / s.questions_answered as f32);
+    json!({
+        "id": s.id,
+        "title": s.title,
+        "subjectId": s.subject_id,
+        "subjectName": s.subject_id.as_deref().and_then(|id| data.subject(id)).map(|x| x.name.clone()),
+        "status": s.status,
+        "date": s.scheduled_date,
+        "completedAt": s.completed_at,
+        "minutes": session_seconds(s) / 60,
+        "plannedMinutes": s.planned_minutes,
+        "questions": s.questions_answered,
+        "correct": s.questions_correct,
+        "accuracy": accuracy,
+        "confidenceAfter": s.confidence_after,
+        "summary": s.summary,
+        "reflection": s.reflection,
+    })
+}
+
+fn event_start_ts(e: &CalendarEvent) -> Option<i64> {
+    let d = learner::parse_date(&e.date)?;
+    let (h, m) = match e.start_time.as_deref() {
+        Some(t) if valid_time(t) => {
+            let (h, m) = t.split_once(':')?;
+            (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?)
+        }
+        _ => (9, 0),
+    };
+    let naive = d.and_hms_opt(h, m, 0)?;
+    Local
+        .from_local_datetime(&naive)
+        .single()
+        .map(|x| x.timestamp())
+}
+
+fn upcoming_items(data: &LearnerData) -> Vec<Value> {
+    let mut items: Vec<(String, String, Value)> = Vec::new();
+    for e in data.upcoming_events(10) {
+        if e.completed {
+            continue;
+        }
+        let subject = e.subject_id.as_deref().and_then(|id| data.subject(id));
+        items.push((
+            e.date.clone(),
+            e.start_time.clone().unwrap_or_else(|| "23:59".into()),
+            json!({
+                "type": "event",
+                "id": e.id,
+                "title": e.title,
+                "date": e.date,
+                "startTime": e.start_time,
+                "endTime": e.end_time,
+                "kind": e.kind,
+                "subjectId": e.subject_id,
+                "subjectName": subject.map(|s| s.name.clone()),
+                "color": subject.map(|s| s.color.clone()),
+                "source": e.source,
+                "confirmed": e.confirmed,
+                "completed": e.completed,
+                "recurrence": e.recurrence,
+            }),
+        ));
+    }
+    let today = today_local();
+    for s in &data.sessions {
+        let Some(d) = &s.scheduled_date else { continue };
+        if d < &today || d > &add_days(&today, 10) {
+            continue;
+        }
+        if !matches!(s.status.as_str(), "scheduled" | "active" | "paused") {
+            continue;
+        }
+        let subject = s.subject_id.as_deref().and_then(|id| data.subject(id));
+        items.push((
+            d.clone(),
+            s.scheduled_time.clone().unwrap_or_else(|| "23:58".into()),
+            json!({
+                "type": "session",
+                "id": s.id,
+                "title": s.title,
+                "date": d,
+                "startTime": s.scheduled_time,
+                "kind": "study",
+                "subjectId": s.subject_id,
+                "subjectName": subject.map(|x| x.name.clone()),
+                "color": subject.map(|x| x.color.clone()),
+                "source": "session",
+                "confirmed": s.created_by != "ai",
+                "status": s.status,
+                "minutes": s.planned_minutes,
+            }),
+        ));
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    items.into_iter().take(10).map(|(_, _, v)| v).collect()
+}
+
+fn reminder_items(data: &LearnerData) -> Vec<Value> {
+    let mut out = Vec::new();
+    let now_ts = now();
+    for e in data.upcoming_events(2) {
+        if e.completed {
+            continue;
+        }
+        let Some(start) = event_start_ts(&e) else {
+            continue;
+        };
+        let minutes = (start - now_ts) / 60;
+        if minutes < 0 || minutes > 24 * 60 {
+            continue;
+        }
+        out.push(json!({
+            "eventId": e.id,
+            "title": e.title,
+            "kind": e.kind,
+            "date": e.date,
+            "startTime": e.start_time,
+            "startsInMinutes": minutes,
+            "reminderMinutes": e.reminder_minutes.unwrap_or(60),
+            "source": e.source,
+            "confirmed": e.confirmed,
+        }));
+    }
+    out.sort_by_key(|v| v["startsInMinutes"].as_i64().unwrap_or(i64::MAX));
+    out
+}
+
+async fn today(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let (date_label, _) = study::local_today();
+    let hour = Local::now().hour();
+    let greeting = if hour < 12 {
+        "Good morning"
+    } else if hour < 18 {
+        "Good afternoon"
+    } else {
+        "Good evening"
+    };
+    let name = if data.profile.preferred_name.trim().is_empty() {
+        user.display_name.clone()
+    } else {
+        data.profile.preferred_name.clone()
+    };
+    let due_reviews: Vec<Value> = data
+        .due_reviews(None)
+        .iter()
+        .take(8)
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "subjectId": r.subject_id,
+                "subjectName": data.subject(&r.subject_id).map(|s| s.name.clone()),
+                "topic": r.topic,
+                "question": r.question,
+                "due": r.due,
+                "intervalDays": r.interval_days,
+            })
+        })
+        .collect();
+    let active = data
+        .sessions
+        .iter()
+        .find(|s| matches!(s.status.as_str(), "active" | "paused"))
+        .cloned();
+    let pending: Vec<Value> = data
+        .proposals
+        .iter()
+        .filter(|p| p.status == "pending")
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "action": p.action,
+                "reason": p.reason,
+                "summary": tools::proposal_summary(&data, p),
+                "createdAt": p.created_at,
+            })
+        })
+        .collect();
+    let mut milestones = data.milestones.clone();
+    milestones.sort_by(|a, b| b.earned_at.cmp(&a.earned_at));
+    let goals: Vec<&Goal> = data
+        .profile
+        .goals
+        .iter()
+        .filter(|g| g.status == "active")
+        .collect();
+    Json(json!({
+        "greeting": greeting,
+        "name": name,
+        "dateLabel": date_label,
+        "onboardingCompleted": data.onboarding_completed,
+        "stats": overall_stats(&data),
+        "suggestion": study::suggested_session(&data),
+        "dueReviews": due_reviews,
+        "upcoming": upcoming_items(&data),
+        "activeSession": active,
+        "goals": goals,
+        "milestones": milestones.into_iter().take(5).collect::<Vec<_>>(),
+        "proposals": pending,
+        "reminders": if data.settings.reminders_enabled { reminder_items(&data) } else { Vec::new() },
+        "encouragement": study::contextual_encouragement(&data),
+        "canvasConnected": user.canvas.is_some(),
+        "reviewStats": now_review_stats(&data),
+    })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SettingsPatch {
+    ai_calendar_write: Option<bool>,
+    celebrations: Option<bool>,
+    tutor_style: Option<String>,
+    week_start: Option<i32>,
+    reminders_enabled: Option<bool>,
+}
+
+async fn settings_patch(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<SettingsPatch>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    if let Some(s) = &body.tutor_style
+        && !matches!(s.as_str(), "concise" | "balanced" | "detailed")
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Tutor style must be concise, balanced or detailed.",
+        );
+    }
+    let result = st.learners.update(&user.username, |data| {
+        if let Some(v) = body.ai_calendar_write {
+            data.settings.ai_calendar_write = v;
+        }
+        if let Some(v) = body.celebrations {
+            data.settings.celebrations = v;
+        }
+        if let Some(v) = &body.tutor_style {
+            data.settings.tutor_style = v.clone();
+        }
+        if let Some(v) = body.week_start {
+            data.settings.week_start = if v == 1 { 1 } else { 0 };
+        }
+        if let Some(v) = body.reminders_enabled {
+            data.settings.reminders_enabled = v;
+        }
+        Ok(data.settings.clone())
+    });
+    match result {
+        Ok(s) => Json(json!({ "settings": s })).into_response(),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn export(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let payload = json!({
+        "format": "chalk-learner-export",
+        "version": learner::DATA_VERSION,
+        "exportedAt": now(),
+        "user": {
+            "username": user.username,
+            "displayName": user.display_name,
+            "canvasConnected": user.canvas.is_some(),
+            "createdAt": user.created_at,
+        },
+        "profile": data.profile,
+        "onboarding": data.onboarding,
+        "onboardingCompleted": data.onboarding_completed,
+        "settings": data.settings,
+        "subjects": data.subjects,
+        "threads": data.threads,
+        "memories": data.memories,
+        "documents": data.documents,
+        "working": data.working,
+        "reviewItems": data.review_items,
+        "sessions": data.sessions,
+        "events": data.events,
+        "proposals": data.proposals,
+        "milestones": data.milestones,
+    });
+    let mut resp = Json(payload).into_response();
+    let filename = format!("chalk-{}-{}.json", user.username, today_local());
+    if let Ok(v) = format!("attachment; filename=\"{filename}\"").parse() {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+    }
     resp
 }
 
 // ---- Canvas (read-only) --------------------------------------------------------------
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CanvasSave {
+    #[serde(alias = "base_url")]
     base_url: String,
     /// Leave blank to keep the token that's already saved (e.g. when only changing the address).
     #[serde(default)]
@@ -203,8 +3608,14 @@ struct CanvasSave {
 
 /// Saves the user's Canvas address + access token after proving they work with a
 /// read-only request (GET /api/v1/users/self).
-async fn canvas_save(State(st): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<CanvasSave>) -> Response {
-    let Some((_, user)) = auth::current_user(&st, &headers) else { return unauthorized() };
+async fn canvas_save(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<CanvasSave>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
 
     let base_url = match canvas::normalize_base_url(&body.base_url) {
         Ok(u) => u,
@@ -212,18 +3623,22 @@ async fn canvas_save(State(st): State<Arc<AppState>>, headers: HeaderMap, Json(b
     };
     let mut token = body.token.trim().to_string();
     if token.is_empty() {
-        // Only reuse the saved token for the same Canvas address; never hand an old
-        // token to a different host.
         match &user.canvas {
             Some(c) if c.base_url == base_url => token = c.token.clone(),
             Some(_) => {
-                return json_error(StatusCode::BAD_REQUEST, "You changed the Canvas address, so paste a token for it.");
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "You changed the Canvas address, so paste a token for it.",
+                );
             }
             None => return json_error(StatusCode::BAD_REQUEST, "Paste your Canvas access token."),
         }
     }
     if token.len() > 512 || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return json_error(StatusCode::BAD_REQUEST, "That doesn't look like a Canvas access token.");
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "That doesn't look like a Canvas access token.",
+        );
     }
 
     let client = match Canvas::new(&base_url, &token) {
@@ -237,7 +3652,10 @@ async fn canvas_save(State(st): State<Arc<AppState>>, headers: HeaderMap, Json(b
 
     if let Err(e) = st.store.set_canvas(&user.username, &base_url, &token) {
         eprintln!("could not save canvas config: {e}");
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Couldn't save that. Check the Chalk server log.");
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Couldn't save that. Check the Chalk server log.",
+        );
     }
     Json(json!({ "ok": true, "canvas_user": canvas_name, "base_url": base_url, "token_hint": token_hint(&token) }))
         .into_response()
@@ -245,25 +3663,30 @@ async fn canvas_save(State(st): State<Arc<AppState>>, headers: HeaderMap, Json(b
 
 /// Forgets the saved Canvas address + token.
 async fn canvas_disconnect(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let Some((_, user)) = auth::current_user(&st, &headers) else { return unauthorized() };
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
     match st.store.clear_canvas(&user.username) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => {
             eprintln!("could not clear canvas config: {e}");
-            json_error(StatusCode::INTERNAL_SERVER_ERROR, "Couldn't save that. Check the Chalk server log.")
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Couldn't save that. Check the Chalk server log.",
+            )
         }
     }
 }
 
-#[derive(Deserialize)]
-struct MonthQuery {
-    /// `YYYY-MM`; defaults to the current month.
-    month: Option<String>,
-}
-
 /// The logged-in user's Canvas items due in a month (same data the chat tool reads).
-async fn canvas_assignments(State(st): State<Arc<AppState>>, headers: HeaderMap, Query(q): Query<MonthQuery>) -> Response {
-    let Some((_, user)) = auth::current_user(&st, &headers) else { return unauthorized() };
+async fn canvas_assignments(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<MonthQuery>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
     let Some(cfg) = &user.canvas else {
         return json_error(StatusCode::CONFLICT, "Canvas isn't connected yet.");
     };
@@ -276,24 +3699,9 @@ async fn canvas_assignments(State(st): State<Arc<AppState>>, headers: HeaderMap,
         Err(e) => return json_error(StatusCode::BAD_GATEWAY, e.to_string()),
     };
     match client.assignments_in_month(year, month).await {
-        Ok(items) => Json(json!({ "month": format!("{year}-{month:02}"), "items": items })).into_response(),
+        Ok(items) => {
+            Json(json!({ "month": format!("{year}-{month:02}"), "items": items })).into_response()
+        }
         Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
     }
-}
-
-// ---- chat ----------------------------------------------------------------------------
-
-/// Runs the conversation through the agent loop (Ollama + read-only tools) and
-/// streams the reply back as NDJSON.
-async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, Json(req): Json<ChatRequest>) -> Response {
-    let Some((_, user)) = auth::current_user(&st, &headers) else { return unauthorized() };
-
-    // The browser may only supply the visible conversation; system/tool turns are ours.
-    if req.messages.is_empty() || req.messages.iter().any(|m| m.role != "user" && m.role != "assistant") {
-        return json_error(StatusCode::BAD_REQUEST, "Bad conversation.");
-    }
-
-    let canvas = user.canvas.as_ref().and_then(|c| Canvas::new(&c.base_url, &c.token).ok());
-    let ctx = AgentCtx { user_name: user.display_name, canvas };
-    agent::stream_chat(st, ctx, req.messages)
 }

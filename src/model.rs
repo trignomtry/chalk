@@ -1,0 +1,729 @@
+//! Model provider abstraction.
+//!
+//! Chalk talks to a model through one streamed interface. Two adapters are
+//! implemented: Ollama's native `/api/chat` and the OpenAI-compatible
+//! `/v1/chat/completions` protocol (LM Studio, llama.cpp server, vLLM, hosted
+//! providers, …). Persistent student data lives in `learner.rs` and never moves
+//! through this module, so changing `MODEL_PROVIDER`/`MODEL_URL`/`MODEL` cannot
+//! lose conversations, memory, calendar events or study progress.
+
+use std::{env, time::Duration};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    Ollama,
+    OpenAi,
+}
+
+impl Provider {
+    pub fn label(self) -> &'static str {
+        match self {
+            Provider::Ollama => "Ollama",
+            Provider::OpenAi => "OpenAI-compatible",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ModelClient {
+    pub http: reqwest::Client,
+    pub provider: Provider,
+    pub base_url: String,
+    pub model: String,
+    /// Ollama context window hint. The model may support more; this keeps
+    /// multi-turn tutoring + tool schemas inside a workable window.
+    pub context: u32,
+    /// Maximum generated tokens for a normal tutor reply.
+    pub max_tokens: u32,
+    /// Ask Ollama thinking models to skip hidden reasoning by default; visible
+    /// thinking remains supported when enabled.
+    pub think: bool,
+    api_key: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ModelReply {
+    pub content: String,
+    pub thinking: String,
+    /// OpenAI-shaped: {id, type: "function", function: {name, arguments: "{...}"}}
+    pub tool_calls: Vec<Value>,
+}
+
+pub enum ModelEvent {
+    Content(String),
+    Thinking(String),
+    Done(ModelReply),
+    Error(String),
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelStatus {
+    pub provider: String,
+    pub provider_label: String,
+    pub model: String,
+    pub endpoint: String,
+    pub reachable: bool,
+    pub model_installed: bool,
+    pub error: Option<String>,
+}
+
+impl ModelClient {
+    pub fn from_env(http: reqwest::Client) -> Self {
+        let provider = match env::var("MODEL_PROVIDER")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase()
+            .as_str()
+        {
+            "openai" | "openai-compatible" | "openai_compatible" | "compatible" => Provider::OpenAi,
+            _ => Provider::Ollama,
+        };
+        let ollama_url = env::var("OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".into());
+        let base_url = env::var("MODEL_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| match provider {
+                Provider::Ollama => ollama_url,
+                Provider::OpenAi => "http://127.0.0.1:1234/v1".into(),
+            })
+            .trim_end_matches('/')
+            .to_string();
+        let model = env::var("MODEL").unwrap_or_else(|_| match provider {
+            Provider::Ollama => "gemma4:e2b".into(),
+            Provider::OpenAi => "local-model".into(),
+        });
+        let api_key = env::var("MODEL_API_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let context = env::var("MODEL_CONTEXT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(16_384)
+            .clamp(2048, 131_072);
+        let max_tokens = env::var("MODEL_MAX_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(900)
+            .clamp(128, 8192);
+        let think = env::var("MODEL_THINK").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+        Self {
+            http,
+            provider,
+            base_url,
+            model,
+            api_key,
+            context,
+            max_tokens,
+            think,
+        }
+    }
+
+    fn openai_url(&self) -> String {
+        let b = self.base_url.trim_end_matches('/');
+        if b.ends_with("/chat/completions") {
+            b.to_string()
+        } else if b.ends_with("/v1") {
+            format!("{b}/chat/completions")
+        } else {
+            format!("{b}/v1/chat/completions")
+        }
+    }
+
+    fn ollama_chat_url(&self) -> String {
+        format!("{}/api/chat", self.base_url.trim_end_matches('/'))
+    }
+
+    /// Start a streamed completion. The returned receiver yields content deltas,
+    /// then exactly one `Done` or `Error`.
+    pub fn stream(&self, messages: Vec<Value>, tools: Vec<Value>) -> mpsc::Receiver<ModelEvent> {
+        let (tx, rx) = mpsc::channel(128);
+        let this = self.clone();
+        tokio::spawn(async move {
+            let result = match this.provider {
+                Provider::Ollama => this.ollama_stream(messages, tools, &tx).await,
+                Provider::OpenAi => this.openai_stream(messages, tools, &tx).await,
+            };
+            if let Err(e) = result {
+                let _ = tx.send(ModelEvent::Error(e)).await;
+            }
+        });
+        rx
+    }
+
+    /// Non-streaming completion for summaries and background maintenance.
+    pub async fn complete(&self, messages: Vec<Value>) -> Result<String, String> {
+        let fut = async {
+            match self.provider {
+                Provider::Ollama => self.ollama_complete(messages).await,
+                Provider::OpenAi => self.openai_complete(messages).await,
+            }
+        };
+        match tokio::time::timeout(Duration::from_secs(120), fut).await {
+            Ok(r) => r,
+            Err(_) => Err("The model took too long to answer.".into()),
+        }
+    }
+
+    pub async fn status(&self) -> ModelStatus {
+        let mut status = ModelStatus {
+            provider: match self.provider {
+                Provider::Ollama => "ollama".into(),
+                Provider::OpenAi => "openai".into(),
+            },
+            provider_label: self.provider.label().into(),
+            model: self.model.clone(),
+            endpoint: self.base_url.clone(),
+            reachable: false,
+            model_installed: false,
+            error: None,
+        };
+        match self.provider {
+            Provider::Ollama => {
+                let url = format!("{}/api/tags", self.base_url.trim_end_matches('/'));
+                match self.http.get(url).send().await {
+                    Ok(resp) => {
+                        if !resp.status().is_success() {
+                            status.error = Some(format!("Ollama returned HTTP {}", resp.status()));
+                        } else if let Ok(v) = resp.json::<Value>().await {
+                            status.reachable = true;
+                            let latest = format!("{}:latest", self.model);
+                            status.model_installed = v["models"].as_array().is_some_and(|models| {
+                                models.iter().any(|m| {
+                                    m["name"]
+                                        .as_str()
+                                        .is_some_and(|n| n == self.model || n == latest)
+                                })
+                            });
+                        } else {
+                            status.error = Some("Ollama sent an unexpected reply.".into());
+                        }
+                    }
+                    Err(e) => {
+                        status.error = Some(format!("Can't reach Ollama: {}", e.without_url()))
+                    }
+                }
+            }
+            Provider::OpenAi => {
+                let url = if self.base_url.ends_with("/v1") {
+                    format!("{}/models", self.base_url)
+                } else if self.base_url.ends_with("/chat/completions") {
+                    // Not a model-list endpoint; a minimal successful completion is
+                    // too expensive just for a status dot. Report the configured URL.
+                    status.error = Some("Status check isn't available for this exact endpoint; chat will verify it.".into());
+                    return status;
+                } else {
+                    format!("{}/v1/models", self.base_url)
+                };
+                let mut req = self.http.get(url);
+                if let Some(k) = &self.api_key {
+                    req = req.bearer_auth(k);
+                }
+                match req.send().await {
+                    Ok(resp) => {
+                        if resp.status().is_success() {
+                            status.reachable = true;
+                            status.model_installed = true;
+                            if let Ok(v) = resp.json::<Value>().await {
+                                if let Some(items) = v["data"].as_array() {
+                                    status.model_installed = items.is_empty()
+                                        || items.iter().any(|m| {
+                                            m["id"]
+                                                .as_str()
+                                                .is_some_and(|id| id.contains(&self.model))
+                                        });
+                                }
+                            }
+                        } else {
+                            status.error =
+                                Some(format!("The model server returned HTTP {}", resp.status()));
+                        }
+                    }
+                    Err(e) => {
+                        status.error =
+                            Some(format!("Can't reach the model server: {}", e.without_url()))
+                    }
+                }
+            }
+        }
+        status
+    }
+
+    // ---- Ollama adapter ---------------------------------------------------------------
+
+    async fn ollama_stream(
+        &self,
+        messages: Vec<Value>,
+        tools: Vec<Value>,
+        tx: &mpsc::Sender<ModelEvent>,
+    ) -> Result<(), String> {
+        let mut body = json!({
+            "model": self.model,
+            "messages": messages.iter().map(to_ollama_message).collect::<Vec<_>>(),
+            "stream": true,
+        });
+        if !tools.is_empty() {
+            body["tools"] = Value::Array(tools);
+        }
+        body["options"] = json!({ "num_ctx": self.context, "num_predict": self.max_tokens });
+        // Ollama accepts `think` for reasoning-capable models. Off by default:
+        // hidden reasoning can multiply latency on local CPU inference without
+        // improving the short, grounded replies this tutor needs.
+        body["think"] = json!(self.think);
+        let resp = self
+            .http
+            .post(self.ollama_chat_url())
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                format!(
+                    "Can't reach Ollama at {} ({})",
+                    self.base_url,
+                    e.without_url()
+                )
+            })?;
+        if !resp.status().is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            let err = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_string))
+                .unwrap_or_else(|| {
+                    if text.is_empty() {
+                        format!("Ollama returned HTTP error")
+                    } else {
+                        text
+                    }
+                });
+            return Err(err);
+        }
+
+        let mut reply = ModelReply::default();
+        let mut buf = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut finished = false;
+        let mut resp = resp;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Lost connection to Ollama: {e}"))?
+        {
+            buf.extend_from_slice(&chunk);
+            while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=pos).collect();
+                let text = match std::str::from_utf8(&line) {
+                    Ok(s) => s.trim(),
+                    Err(_) => continue,
+                };
+                if text.is_empty() {
+                    continue;
+                }
+                let v: Value = match serde_json::from_str(text) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                if let Some(err) = v["error"].as_str() {
+                    return Err(err.to_string());
+                }
+                if let Some(c) = v["message"]["content"].as_str().filter(|s| !s.is_empty()) {
+                    reply.content.push_str(c);
+                    if tx.send(ModelEvent::Content(c.to_string())).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                if let Some(t) = v["message"]["thinking"].as_str().filter(|s| !s.is_empty()) {
+                    reply.thinking.push_str(t);
+                    if tx.send(ModelEvent::Thinking(t.to_string())).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                if let Some(calls) = v["message"]["tool_calls"].as_array() {
+                    for call in calls {
+                        let normalized = normalize_tool_call(call);
+                        let key = format!(
+                            "{}|{}",
+                            normalized["function"]["name"].as_str().unwrap_or(""),
+                            normalized["function"]["arguments"].as_str().unwrap_or("")
+                        );
+                        if seen.insert(key) {
+                            reply.tool_calls.push(normalized);
+                        }
+                    }
+                }
+                if v["done"].as_bool().unwrap_or(false) {
+                    finished = true;
+                }
+            }
+        }
+        // Flush a final line that had no newline.
+        if !buf.is_empty()
+            && let Ok(text) = std::str::from_utf8(&buf)
+        {
+            let text = text.trim();
+            if !text.is_empty()
+                && let Ok(v) = serde_json::from_str::<Value>(text)
+            {
+                if let Some(c) = v["message"]["content"].as_str().filter(|s| !s.is_empty()) {
+                    reply.content.push_str(c);
+                    let _ = tx.send(ModelEvent::Content(c.to_string())).await;
+                }
+                if let Some(calls) = v["message"]["tool_calls"].as_array() {
+                    for call in calls {
+                        reply.tool_calls.push(normalize_tool_call(call));
+                    }
+                }
+            }
+        }
+        let _ = finished;
+        let _ = tx.send(ModelEvent::Done(reply)).await;
+        Ok(())
+    }
+
+    async fn ollama_complete(&self, messages: Vec<Value>) -> Result<String, String> {
+        let body = json!({
+            "model": self.model,
+            "messages": messages.iter().map(to_ollama_message).collect::<Vec<_>>(),
+            "stream": false,
+            "options": { "num_ctx": self.context, "num_predict": 420 },
+            "think": self.think,
+        });
+        let resp = self
+            .http
+            .post(self.ollama_chat_url())
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("Can't reach Ollama: {}", e.without_url()))?;
+        if !resp.status().is_success() {
+            return Err(format!("Model server returned HTTP {}", resp.status()));
+        }
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Bad reply from Ollama: {e}"))?;
+        v["message"]["content"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "Ollama returned no text.".into())
+    }
+
+    // ---- OpenAI-compatible adapter ----------------------------------------------------
+
+    async fn openai_stream(
+        &self,
+        messages: Vec<Value>,
+        tools: Vec<Value>,
+        tx: &mpsc::Sender<ModelEvent>,
+    ) -> Result<(), String> {
+        let mut body = json!({
+            "model": self.model,
+            "messages": messages.iter().map(to_openai_message).collect::<Vec<_>>(),
+            "stream": true,
+        });
+        if !tools.is_empty() {
+            body["tools"] = Value::Array(tools);
+            body["tool_choice"] = json!("auto");
+        }
+        body["max_tokens"] = json!(self.max_tokens);
+        let mut req = self.http.post(self.openai_url()).json(&body);
+        if let Some(k) = &self.api_key {
+            req = req.bearer_auth(k);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Can't reach the model server ({})", e.without_url()))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            let err = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| {
+                    v["error"]["message"]
+                        .as_str()
+                        .map(str::to_string)
+                        .or_else(|| v["error"].as_str().map(str::to_string))
+                })
+                .unwrap_or_else(|| {
+                    if text.trim().is_empty() {
+                        format!("Model server returned HTTP {status}")
+                    } else {
+                        text
+                    }
+                });
+            return Err(err);
+        }
+
+        let mut reply = ModelReply::default();
+        let mut buf = String::new();
+        let mut tool_parts: Vec<(usize, String, String, String)> = Vec::new(); // index, id, name, args
+        let mut resp = resp;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Lost connection to the model server: {e}"))?
+        {
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(pos) = buf.find('\n') {
+                let line: String = buf.drain(..=pos).collect();
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let data = line.strip_prefix("data:").map(str::trim).unwrap_or(line);
+                if data == "[DONE]" {
+                    continue;
+                }
+                let v: Value = match serde_json::from_str(data) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                if let Some(err) = v["error"]["message"].as_str().or(v["error"].as_str()) {
+                    return Err(err.to_string());
+                }
+                if let Some(choice) = v["choices"].as_array().and_then(|a| a.first()) {
+                    let delta = &choice["delta"];
+                    if let Some(c) = delta["content"].as_str().filter(|s| !s.is_empty()) {
+                        reply.content.push_str(c);
+                        if tx.send(ModelEvent::Content(c.to_string())).await.is_err() {
+                            return Ok(());
+                        }
+                    }
+                    let think = delta["reasoning_content"]
+                        .as_str()
+                        .or(delta["reasoning"].as_str());
+                    if let Some(t) = think.filter(|s| !s.is_empty()) {
+                        reply.thinking.push_str(t);
+                        if tx.send(ModelEvent::Thinking(t.to_string())).await.is_err() {
+                            return Ok(());
+                        }
+                    }
+                    if let Some(calls) = delta["tool_calls"].as_array() {
+                        for call in calls {
+                            let idx = call["index"].as_u64().unwrap_or(0) as usize;
+                            let id = call["id"].as_str().unwrap_or("").to_string();
+                            let name = call["function"]["name"].as_str().unwrap_or("").to_string();
+                            let args = call["function"]["arguments"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string();
+                            if let Some(slot) = tool_parts.iter_mut().find(|(i, _, _, _)| *i == idx)
+                            {
+                                if !id.is_empty() {
+                                    slot.1 = id;
+                                }
+                                if !name.is_empty() {
+                                    slot.2 = name;
+                                }
+                                slot.3.push_str(&args);
+                            } else {
+                                tool_parts.push((idx, id, name, args));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (idx, mut id, name, arguments) in tool_parts {
+            if id.is_empty() {
+                id = format!("call_{idx}");
+            }
+            if name.is_empty() {
+                continue;
+            }
+            let arguments = if arguments.trim().is_empty() {
+                "{}".to_string()
+            } else {
+                arguments
+            };
+            reply.tool_calls.push(json!({
+                "id": id,
+                "type": "function",
+                "function": { "name": name, "arguments": arguments }
+            }));
+        }
+        let _ = tx.send(ModelEvent::Done(reply)).await;
+        Ok(())
+    }
+
+    async fn openai_complete(&self, messages: Vec<Value>) -> Result<String, String> {
+        let body = json!({
+            "model": self.model,
+            "messages": messages.iter().map(to_openai_message).collect::<Vec<_>>(),
+            "stream": false,
+            "max_tokens": 420,
+        });
+        let mut req = self.http.post(self.openai_url()).json(&body);
+        if let Some(k) = &self.api_key {
+            req = req.bearer_auth(k);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Can't reach the model server ({})", e.without_url()))?;
+        if !resp.status().is_success() {
+            return Err(format!("Model server returned HTTP {}", resp.status()));
+        }
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Bad reply from the model server: {e}"))?;
+        v["choices"][0]["message"]["content"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "The model returned no text.".into())
+    }
+}
+
+fn normalize_tool_call(call: &Value) -> Value {
+    let name = call["function"]["name"].as_str().unwrap_or("").to_string();
+    let args = match &call["function"]["arguments"] {
+        Value::String(s) if !s.trim().is_empty() => s.clone(),
+        Value::Null => "{}".into(),
+        other if other.is_object() => other.to_string(),
+        _ => "{}".into(),
+    };
+    let id = call["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "call_{}",
+                crate::learner::new_id("t").trim_start_matches("t_")
+            )
+        });
+    json!({
+        "id": id,
+        "type": "function",
+        "function": { "name": name, "arguments": args }
+    })
+}
+
+fn tool_args_object(call: &Value) -> Value {
+    match &call["function"]["arguments"] {
+        Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+        other => other.clone(),
+    }
+}
+
+fn to_ollama_message(m: &Value) -> Value {
+    let role = m["role"].as_str().unwrap_or("user");
+    match role {
+        "assistant" if m["tool_calls"].is_array() => {
+            let calls: Vec<Value> = m["tool_calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| {
+                    json!({
+                        "function": {
+                            "name": c["function"]["name"],
+                            "arguments": tool_args_object(c),
+                        }
+                    })
+                })
+                .collect();
+            json!({ "role": "assistant", "content": m["content"].as_str().unwrap_or(""), "tool_calls": calls })
+        }
+        "tool" => json!({
+            "role": "tool",
+            "content": m["content"].as_str().unwrap_or(""),
+            "tool_name": m["tool_name"].as_str().unwrap_or(""),
+        }),
+        _ => json!({ "role": role, "content": m["content"].as_str().unwrap_or("") }),
+    }
+}
+
+fn to_openai_message(m: &Value) -> Value {
+    let role = m["role"].as_str().unwrap_or("user");
+    match role {
+        "assistant" if m["tool_calls"].is_array() => {
+            let calls: Vec<Value> = m["tool_calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| {
+                    json!({
+                        "id": c["id"],
+                        "type": "function",
+                        "function": {
+                            "name": c["function"]["name"],
+                            "arguments": c["function"]["arguments"].as_str().unwrap_or("{}"),
+                        }
+                    })
+                })
+                .collect();
+            json!({ "role": "assistant", "content": m["content"].as_str().unwrap_or(""), "tool_calls": calls })
+        }
+        "tool" => json!({
+            "role": "tool",
+            "tool_call_id": m["tool_call_id"].as_str().unwrap_or(""),
+            "content": m["content"].as_str().unwrap_or(""),
+        }),
+        _ => json!({ "role": role, "content": m["content"].as_str().unwrap_or("") }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_ollama_tool_calls() {
+        let c = json!({"function": {"name": "get_progress", "arguments": {"subject": "math"}}});
+        let n = normalize_tool_call(&c);
+        assert_eq!(n["function"]["name"], "get_progress");
+        assert_eq!(n["function"]["arguments"], "{\"subject\":\"math\"}");
+        assert!(n["id"].as_str().unwrap().starts_with("call_"));
+    }
+
+    #[test]
+    fn converts_tool_messages_for_both_protocols() {
+        let m = json!({"role":"tool","content":"result","tool_name":"x","tool_call_id":"call_1"});
+        assert_eq!(to_ollama_message(&m)["tool_name"], "x");
+        assert_eq!(to_openai_message(&m)["tool_call_id"], "call_1");
+
+        let a = json!({"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"x","arguments":"{\"a\":1}"}}]});
+        assert_eq!(
+            to_openai_message(&a)["tool_calls"][0]["function"]["arguments"],
+            "{\"a\":1}"
+        );
+        assert_eq!(
+            to_ollama_message(&a)["tool_calls"][0]["function"]["arguments"]["a"],
+            1
+        );
+    }
+
+    #[test]
+    fn openai_urls_are_normalized() {
+        let http = reqwest::Client::new();
+        let mk = |base: &str| ModelClient {
+            http: http.clone(),
+            provider: Provider::OpenAi,
+            base_url: base.into(),
+            model: "m".into(),
+            context: 8192,
+            max_tokens: 900,
+            think: false,
+            api_key: None,
+        };
+        assert_eq!(
+            mk("http://localhost:1234/v1").openai_url(),
+            "http://localhost:1234/v1/chat/completions"
+        );
+        assert_eq!(
+            mk("http://localhost:1234").openai_url(),
+            "http://localhost:1234/v1/chat/completions"
+        );
+        assert_eq!(
+            mk("https://x.example/v1/chat/completions").openai_url(),
+            "https://x.example/v1/chat/completions"
+        );
+    }
+}

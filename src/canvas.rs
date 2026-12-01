@@ -53,6 +53,7 @@ pub struct Assignment {
     pub url: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct Canvas {
     http: Client,
     /// `https://school.instructure.com` (origin only, no trailing slash).

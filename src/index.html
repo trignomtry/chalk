@@ -3,628 +3,1303 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Chalk</title>
 <style>
   :root {
-    --bg: #fafaf8; --panel: #ffffff; --text: #1d1d1b; --muted: #77756f;
-    --border: #e2e0da; --user: #1d1d1b; --user-text: #fafaf8; --bot: #efede7;
-    --accent: #2f6fed; --ok: #2e9e5b; --bad: #d64545; --warn: #d89a1c;
+    --bg: #f4f1e9;
+    --bg-soft: #ece8de;
+    --panel: #fffdf8;
+    --panel-2: #f6f2e9;
+    --panel-3: #efeadf;
+    --ink: #1f231e;
+    --muted: #6f756b;
+    --faint: #969b90;
+    --line: #ddd7ca;
+    --line-strong: #c9c1b1;
+    --accent: #1e6a59;
+    --accent-2: #2b8b74;
+    --accent-soft: #e1efe9;
+    --accent-ink: #0f4136;
+    --clay: #b5683f;
+    --clay-soft: #f5e6dc;
+    --gold: #a47a1f;
+    --gold-soft: #f5edd5;
+    --danger: #b0473f;
+    --danger-soft: #f7e5e2;
+    --ok: #2d8054;
+    --ok-soft: #e3f1e8;
+    --blue: #3c6fbe;
+    --blue-soft: #e6edf8;
+    --purple: #7357b8;
+    --purple-soft: #ece6f8;
+    --shadow: 0 20px 48px rgba(39, 43, 36, .09);
+    --shadow-sm: 0 6px 18px rgba(39, 43, 36, .07);
+    --r-lg: 20px;
+    --r-md: 14px;
+    --r-sm: 10px;
+    --sidebar-w: 264px;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #161615; --panel: #1f1f1d; --text: #ecebe6; --muted: #9a978f;
-      --border: #333330; --user: #ecebe6; --user-text: #161615; --bot: #2a2a27;
-      --accent: #6b9bff;
+      --bg: #141613;
+      --bg-soft: #10120f;
+      --panel: #1c1f1a;
+      --panel-2: #22261f;
+      --panel-3: #292e26;
+      --ink: #eeeee7;
+      --muted: #a3a89d;
+      --faint: #7c8176;
+      --line: #33382f;
+      --line-strong: #454b40;
+      --accent: #64b9a2;
+      --accent-2: #7bcdb5;
+      --accent-soft: #1c352d;
+      --accent-ink: #c8eee3;
+      --clay: #db9368;
+      --clay-soft: #3a2920;
+      --gold: #d3ad5c;
+      --gold-soft: #372f1e;
+      --danger: #e08379;
+      --danger-soft: #3b2522;
+      --ok: #73c598;
+      --ok-soft: #1d3326;
+      --blue: #86a9e8;
+      --blue-soft: #1d2a42;
+      --purple: #b5a0e8;
+      --purple-soft: #2b2440;
+      --shadow: 0 22px 52px rgba(0, 0, 0, .34);
+      --shadow-sm: 0 8px 20px rgba(0, 0, 0, .24);
     }
   }
   * { box-sizing: border-box; }
-  html, body { height: 100%; margin: 0; }
+  html, body { height: 100%; }
   body {
-    background: var(--bg); color: var(--text);
-    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    display: flex; flex-direction: column;
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 15px/1.55 var(--sans);
+    -webkit-font-smoothing: antialiased;
   }
   [hidden] { display: none !important; }
-  header {
-    display: flex; align-items: center; gap: 12px; padding: 12px 16px;
-    border-bottom: 1px solid var(--border); background: var(--panel);
+  h1, h2, h3, h4 { margin: 0; line-height: 1.2; letter-spacing: -.02em; }
+  h1 { font-size: 24px; } h2 { font-size: 19px; } h3 { font-size: 15px; }
+  p { margin: 0; }
+  a { color: var(--accent); }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  ::selection { background: var(--accent-soft); }
+  [hidden] { display: none !important; }
+
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+    border: 1px solid var(--line); background: var(--panel); color: var(--ink);
+    border-radius: 10px; padding: 8px 13px; font-size: 13.5px; font-weight: 560;
+    line-height: 1.2; text-decoration: none; transition: border-color .15s, background .15s, transform .1s;
+    white-space: nowrap;
   }
-  header h1 { font-size: 16px; margin: 0; font-weight: 650; }
-  #status { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; flex: 1; min-width: 0; }
-  #dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; }
-  #dot.ok { background: var(--ok); } #dot.bad { background: var(--bad); } #dot.warn { background: var(--warn); }
-  #status-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  #version { color: var(--muted); font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; flex: none; }
-  #who { color: var(--muted); font-size: 13px; white-space: nowrap; }
-  button, .btn {
-    font: inherit; cursor: pointer; border-radius: 8px; border: 1px solid var(--border);
-    background: var(--panel); color: var(--text); padding: 6px 12px; text-decoration: none; display: inline-block;
+  .btn:hover { border-color: var(--line-strong); background: var(--panel-2); }
+  .btn:active { transform: translateY(1px); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.primary:hover { background: var(--accent-2); border-color: var(--accent-2); }
+  @media (prefers-color-scheme: dark) { .btn.primary { color: #10211b; } }
+  .btn.soft { background: var(--accent-soft); border-color: transparent; color: var(--accent-ink); }
+  .btn.soft:hover { border-color: var(--accent); }
+  .btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
+  .btn.ghost:hover { background: var(--panel-2); color: var(--ink); }
+  .btn.danger { background: transparent; border-color: var(--danger); color: var(--danger); }
+  .btn.danger:hover { background: var(--danger-soft); }
+  .btn.small { padding: 5px 9px; font-size: 12.5px; border-radius: 8px; }
+  .btn.icon { padding: 7px; width: 34px; height: 34px; }
+  .btn svg { width: 16px; height: 16px; flex: none; }
+  .icon-btn {
+    width: 36px; height: 36px; display: inline-flex; align-items: center; justify-content: center;
+    border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--muted);
   }
-  button:hover, .btn:hover { border-color: var(--muted); }
-  .primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
-  #app { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-  #messages { flex: 1; overflow-y: auto; padding: 20px 16px; }
-  .wrap { max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
-  .msg { max-width: 85%; padding: 9px 13px; border-radius: 14px; white-space: pre-wrap; word-wrap: break-word; }
-  .msg.user { align-self: flex-end; background: var(--user); color: var(--user-text); border-bottom-right-radius: 4px; }
-  .msg.assistant { align-self: flex-start; background: var(--bot); border-bottom-left-radius: 4px; }
-  .msg.error { align-self: flex-start; background: transparent; border: 1px solid var(--bad); color: var(--bad); }
-  .msg.assistant.streaming::after { content: "▍"; color: var(--accent); animation: blink 1s steps(2) infinite; }
+  .icon-btn:hover { color: var(--ink); border-color: var(--line-strong); }
+  .icon-btn svg { width: 18px; height: 18px; }
+
+  input[type=text], input[type=password], input[type=url], input[type=date], input[type=time],
+  input[type=number], input[type=month], select, textarea {
+    width: 100%; background: var(--bg-soft); border: 1px solid var(--line);
+    border-radius: 10px; padding: 9px 11px; outline: none; min-height: 38px;
+  }
+  textarea { resize: vertical; min-height: 84px; line-height: 1.5; }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  input[type=range] { accent-color: var(--accent); width: 100%; }
+  input[type=checkbox] { accent-color: var(--accent); width: 16px; height: 16px; }
+  label.field { display: block; margin-top: 13px; }
+  label.field > span, .label { display: block; font-size: 12px; font-weight: 650; color: var(--muted); margin-bottom: 5px; letter-spacing: .01em; }
+  .hint { font-size: 12.5px; color: var(--muted); }
+  .muted { color: var(--muted); }
+  .faint { color: var(--faint); }
+  .mono { font-family: var(--mono); }
+  .check-row { display: flex; align-items: flex-start; gap: 9px; margin-top: 12px; font-size: 13.5px; color: var(--muted); }
+  .check-row input { margin-top: 3px; flex: none; }
+
+  .shell { display: flex; height: 100vh; height: 100dvh; overflow: hidden; }
+  .sidebar {
+    width: var(--sidebar-w); flex: none; background: var(--bg-soft); border-right: 1px solid var(--line);
+    display: flex; flex-direction: column; padding: 18px 13px 14px; z-index: 40;
+  }
+  .brand-row { display: flex; align-items: center; gap: 10px; padding: 2px 8px 18px; }
+  .brand-mark {
+    width: 36px; height: 36px; border-radius: 11px; display: grid; place-items: center;
+    background: linear-gradient(145deg, var(--accent), var(--accent-2)); color: #fff;
+    font-weight: 800; font-size: 19px; letter-spacing: -.06em; box-shadow: var(--shadow-sm);
+  }
+  @media (prefers-color-scheme: dark) { .brand-mark { color: #0e211a; } }
+  .brand { font-weight: 780; font-size: 18px; letter-spacing: -.03em; }
+  .brand-sub { font-size: 11.5px; color: var(--muted); margin-top: -1px; }
+  .user-mini {
+    display: flex; align-items: center; gap: 9px; padding: 9px 10px; margin-bottom: 12px;
+    border: 1px solid var(--line); border-radius: 12px; background: var(--panel); min-width: 0;
+  }
+  .avatar {
+    width: 30px; height: 30px; border-radius: 50%; flex: none; display: grid; place-items: center;
+    background: var(--accent-soft); color: var(--accent-ink); font-weight: 750; font-size: 13px;
+  }
+  .user-mini .name { font-weight: 650; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .user-mini .sub { font-size: 11.5px; color: var(--muted); }
+  .nav { flex: 1; overflow-y: auto; padding-right: 2px; }
+  .nav-section { font-size: 10.5px; font-weight: 750; letter-spacing: .11em; text-transform: uppercase; color: var(--faint); padding: 16px 10px 6px; display: flex; align-items: center; justify-content: space-between; }
+  .nav-section button { border: 0; background: transparent; color: var(--faint); width: 22px; height: 22px; border-radius: 6px; display: grid; place-items: center; }
+  .nav-section button:hover { background: var(--panel); color: var(--accent); }
+  .nav-item {
+    width: 100%; display: flex; align-items: center; gap: 10px; padding: 8px 10px; margin: 1px 0;
+    border: 1px solid transparent; border-radius: 10px; background: transparent; color: var(--muted);
+    font-size: 13.5px; font-weight: 560; text-align: left; text-decoration: none;
+  }
+  .nav-item svg { width: 17px; height: 17px; flex: none; opacity: .85; }
+  .nav-item:hover { background: var(--panel); color: var(--ink); }
+  .nav-item.active { background: var(--panel); color: var(--ink); border-color: var(--line); box-shadow: var(--shadow-sm); font-weight: 650; }
+  .nav-item.active svg { color: var(--accent); opacity: 1; }
+  .nav-item .count { margin-left: auto; font-size: 10.5px; font-weight: 700; color: var(--accent-ink); background: var(--accent-soft); border-radius: 99px; padding: 1px 6px; }
+  .nav-item .subj-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; margin: 0 5px; }
+  .sidebar-foot { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 8px; }
+  .sidebar-foot .nav-item { font-size: 13px; }
+
+  .main-wrap { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--bg); }
+  .topbar {
+    height: 66px; flex: none; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--bg) 82%, transparent);
+    backdrop-filter: blur(12px); display: flex; align-items: center; gap: 12px; padding: 0 22px; z-index: 20;
+  }
+  #menu-btn { display: none; }
+  .topbar-title { min-width: 0; flex: 1; }
+  .topbar-title h1 { font-size: 18px; font-weight: 720; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .topbar-title .sub { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
+  .topbar-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+  .model-pill {
+    display: flex; align-items: center; gap: 6px; border: 1px solid var(--line); background: var(--panel);
+    border-radius: 99px; padding: 5px 10px; font-size: 11.5px; color: var(--muted); max-width: 230px;
+    overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); flex: none; }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+  .dot.bad { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-soft); }
+  .dot.warn { background: var(--gold); box-shadow: 0 0 0 3px var(--gold-soft); }
+
+  #content { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
+  .view { display: none; flex: 1; min-height: 0; overflow-y: auto; }
+  .view.active { display: block; }
+  #view-chat.active { display: flex; flex-direction: column; overflow: hidden; }
+  .page { max-width: 1180px; margin: 0 auto; padding: 26px 28px 48px; }
+  .page.wide { max-width: 1320px; }
+  .page-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 18px; }
+  .page-toolbar .spacer { flex: 1; }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-lg);
+    box-shadow: 0 1px 0 rgba(255,255,255,.03);
+  }
+  .card-head { display: flex; align-items: center; gap: 10px; padding: 16px 18px 12px; border-bottom: 1px solid var(--line); }
+  .card-head h3 { font-size: 14.5px; font-weight: 720; flex: 1; }
+  .card-head .hint { font-size: 11.5px; }
+  .card-body { padding: 15px 18px 18px; }
+  .card-body.tight { padding: 8px 10px 10px; }
+  .card.flat { box-shadow: none; }
+
+  .hero {
+    position: relative; overflow: hidden; display: flex; align-items: flex-end; justify-content: space-between;
+    gap: 18px; padding: 26px 28px; border-radius: 24px; color: #f6f4ec;
+    background: linear-gradient(125deg, #1b4439 0%, #1f6a58 46%, #2e8b72 100%);
+    box-shadow: var(--shadow);
+  }
+  .hero::after {
+    content: ""; position: absolute; right: -60px; top: -90px; width: 330px; height: 330px; border-radius: 50%;
+    background: radial-gradient(circle, rgba(255,255,255,.17), transparent 68%); pointer-events: none;
+  }
+  .hero h2 { font-size: clamp(23px, 3vw, 33px); font-weight: 720; letter-spacing: -.035em; }
+  .hero .date { font-size: 13px; color: rgba(255,255,255,.72); margin-top: 4px; }
+  .hero .hero-actions { display: flex; gap: 8px; flex-wrap: wrap; position: relative; z-index: 1; }
+  .hero .btn { background: rgba(255,255,255,.12); border-color: rgba(255,255,255,.25); color: #fff; }
+  .hero .btn:hover { background: rgba(255,255,255,.2); }
+  .hero .btn.strong { background: #f3f1e8; color: #18362d; border-color: #f3f1e8; }
+  .hero .btn.strong:hover { background: #fff; }
+
+  .banner {
+    display: flex; align-items: center; gap: 12px; padding: 12px 15px; border-radius: 14px;
+    border: 1px solid var(--line); background: var(--panel); margin-top: 14px;
+  }
+  .banner .b-icon { width: 32px; height: 32px; border-radius: 9px; background: var(--accent-soft); color: var(--accent-ink); display: grid; place-items: center; flex: none; }
+  .banner > div:nth-child(2) { flex: 1; min-width: 0; }
+  .banner strong { font-size: 13.5px; }
+  .banner p { font-size: 12.5px; color: var(--muted); }
+  .banner.warn { border-color: color-mix(in srgb, var(--gold) 38%, var(--line)); background: var(--gold-soft); }
+
+  .stat-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-top: 16px; }
+  .stat {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 14px 15px;
+  }
+  .stat .k { font-size: 11px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--faint); }
+  .stat .v { font-size: 25px; font-weight: 720; letter-spacing: -.04em; margin-top: 3px; line-height: 1.1; }
+  .stat .s { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+
+  .dash-grid { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(280px, .9fr); gap: 16px; margin-top: 16px; align-items: start; }
+  .stack { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+
+  .list { display: flex; flex-direction: column; }
+  .list-row {
+    display: flex; align-items: center; gap: 12px; padding: 11px 18px; border-bottom: 1px solid var(--line);
+    min-width: 0; background: transparent; border-left: 0; border-right: 0; border-top: 0; text-align: left; width: 100%;
+  }
+  .list-row:last-child { border-bottom: 0; }
+  .list-row:hover { background: var(--panel-2); }
+  .list-row .when { flex: none; width: 78px; font-size: 11.5px; color: var(--muted); line-height: 1.35; }
+  .list-row .when strong { display: block; color: var(--ink); font-size: 12.5px; font-weight: 680; }
+  .list-row .main { flex: 1; min-width: 0; }
+  .list-row .title { font-size: 13.5px; font-weight: 620; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .list-row .sub { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .list-row .right { flex: none; display: flex; align-items: center; gap: 6px; }
+  .empty-state { padding: 26px 18px; text-align: center; color: var(--muted); font-size: 13px; }
+  .empty-state .big { font-size: 26px; margin-bottom: 6px; opacity: .6; }
+
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--line);
+    border-radius: 99px; padding: 1px 7px; font-size: 10.5px; font-weight: 650; color: var(--muted);
+    white-space: nowrap; background: var(--panel);
+  }
+  .badge.accent { color: var(--accent-ink); background: var(--accent-soft); border-color: transparent; }
+  .badge.gold { color: var(--gold); background: var(--gold-soft); border-color: transparent; }
+  .badge.danger { color: var(--danger); background: var(--danger-soft); border-color: transparent; }
+  .badge.blue { color: var(--blue); background: var(--blue-soft); border-color: transparent; }
+  .badge.purple { color: var(--purple); background: var(--purple-soft); border-color: transparent; }
+  .badge.ok { color: var(--ok); background: var(--ok-soft); border-color: transparent; }
+  .badge.outline { background: transparent; }
+  .source-dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; background: var(--faint); flex: none; }
+  .source-dot.user { background: var(--muted); } .source-dot.ai { background: var(--purple); }
+  .source-dot.canvas { background: var(--blue); } .source-dot.session { background: var(--accent); }
+
+  .suggestion { background: linear-gradient(160deg, var(--panel), var(--accent-soft)); border-color: color-mix(in srgb, var(--accent) 24%, var(--line)); }
+  .suggestion .eyebrow { font-size: 10.5px; letter-spacing: .11em; text-transform: uppercase; color: var(--accent-ink); font-weight: 750; }
+  .suggestion h3 { margin-top: 6px; font-size: 17px; }
+  .suggestion .reason { font-size: 12.5px; color: var(--muted); margin-top: 5px; }
+  .suggestion .actions { display: flex; gap: 7px; margin-top: 13px; flex-wrap: wrap; }
+
+  .progress { height: 7px; border-radius: 99px; background: var(--panel-3); overflow: hidden; }
+  .progress > span { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--accent), var(--accent-2)); }
+  .progress.gold > span { background: linear-gradient(90deg, var(--gold), #d0a347); }
+  .progress.blue > span { background: linear-gradient(90deg, var(--blue), #6d97db); }
+
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--line);
+    border-radius: 99px; background: var(--panel); color: var(--muted); padding: 4px 9px; font-size: 11.5px;
+  }
+  .chip strong { color: var(--ink); font-weight: 650; }
+  .chip.role { cursor: pointer; }
+  .chip.role:hover { border-color: var(--accent); color: var(--accent-ink); background: var(--accent-soft); }
+  .chip .x { border: 0; background: transparent; color: var(--faint); padding: 0; font-size: 13px; line-height: 1; }
+  .chip .x:hover { color: var(--danger); }
+
+  .segmented { display: inline-flex; padding: 3px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px; gap: 2px; }
+  #memory-tabs { flex-wrap: wrap; }
+  .segmented button { border: 0; background: transparent; color: var(--muted); border-radius: 7px; padding: 5px 10px; font-size: 12px; font-weight: 600; }
+  .segmented button.active { background: var(--panel); color: var(--ink); box-shadow: var(--shadow-sm); }
+
+  /* chat */
+  .chat-head { flex: none; padding: 14px 24px 10px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 12px; background: var(--bg); }
+  .chat-head .avatar { width: 38px; height: 38px; font-size: 15px; border-radius: 12px; }
+  .chat-head h2 { font-size: 16px; }
+  .chat-head .sub { font-size: 11.5px; color: var(--muted); margin-top: 1px; }
+  .chat-head .actions { margin-left: auto; display: flex; gap: 6px; }
+  .chat-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 20px 18px 8px; }
+  .chat-inner { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+  .load-earlier { align-self: center; margin-bottom: 2px; }
+  .msg-row { display: flex; gap: 10px; align-items: flex-start; }
+  .msg-row.user { flex-direction: row-reverse; }
+  .msg-avatar { width: 28px; height: 28px; border-radius: 9px; flex: none; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent-ink); font-weight: 750; font-size: 12px; margin-top: 1px; }
+  .msg-row.user .msg-avatar { background: var(--ink); color: var(--bg); }
+  .msg-wrap { max-width: min(78%, 660px); min-width: 0; }
+  .msg-row.user .msg-wrap { display: flex; flex-direction: column; align-items: flex-end; }
+  .msg-bubble {
+    padding: 10px 14px; border-radius: 16px; background: var(--panel); border: 1px solid var(--line);
+    font-size: 14.5px; line-height: 1.58; overflow-wrap: anywhere;
+  }
+  .msg-row.user .msg-bubble { background: var(--ink); color: var(--bg); border-color: var(--ink); border-bottom-right-radius: 5px; }
+  .msg-row.assistant .msg-bubble { border-bottom-left-radius: 5px; }
+  .msg-meta { font-size: 10.5px; color: var(--faint); margin-top: 4px; padding: 0 3px; }
+  .msg-bubble p { margin: 0 0 7px; } .msg-bubble p:last-child { margin-bottom: 0; }
+  .msg-bubble ul { margin: 4px 0 7px; padding-left: 19px; } .msg-bubble li { margin: 2px 0; }
+  .msg-bubble code { background: var(--panel-3); border-radius: 5px; padding: 1px 5px; font-family: var(--mono); font-size: .9em; }
+  .msg-bubble pre { background: var(--panel-3); border-radius: 8px; padding: 10px; overflow-x: auto; font-family: var(--mono); font-size: .86em; }
+  .msg-bubble pre code { background: none; padding: 0; }
+  .msg-bubble a { color: var(--accent); }
+  .msg-bubble h3, .msg-bubble h4 { margin: 10px 0 4px; font-size: 14.5px; }
+  .thinking { font-size: 12px; color: var(--muted); margin-bottom: 7px; }
+  .thinking summary { cursor: pointer; font-weight: 600; }
+  .thinking div { margin-top: 4px; white-space: pre-wrap; font-style: italic; }
+  .tool-line { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); padding: 2px 0; }
+  .tool-line .dot { width: 6px; height: 6px; box-shadow: none; }
+  .tool-line.running .dot { background: var(--gold); animation: pulse 1.2s infinite; }
+  .tool-line.done .dot { background: var(--ok); }
+  .tool-line.error .dot { background: var(--danger); }
+  @keyframes pulse { 50% { opacity: .35; } }
+  .streaming .msg-bubble::after { content: "▍"; color: var(--accent); animation: blink 1s steps(2) infinite; margin-left: 2px; }
   @keyframes blink { 50% { opacity: 0; } }
-  .thinking { color: var(--muted); font-size: 13px; font-style: italic; margin-bottom: 6px; }
-  .thinking summary { cursor: pointer; font-style: normal; }
-  .tool { display: block; color: var(--muted); font-size: 13px; margin: 2px 0 6px; }
-  .tool::before { content: "●"; margin-right: 6px; color: var(--muted); }
-  .tool.running::before { color: var(--warn); }
-  .tool.done::before { color: var(--ok); }
-  .tool.error::before { color: var(--bad); }
-  .empty { color: var(--muted); text-align: center; margin-top: 18vh; }
-  form#form { border-top: 1px solid var(--border); background: var(--panel); padding: 12px 16px; }
-  form#form .wrap { flex-direction: row; align-items: flex-end; gap: 8px; }
-  textarea {
-    flex: 1; resize: none; font: inherit; color: var(--text); background: var(--bg);
-    border: 1px solid var(--border); border-radius: 10px; padding: 9px 12px; max-height: 180px;
-  }
-  textarea:focus, input:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
-  #send { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; padding: 9px 16px; }
-  #send.stop { background: var(--bad); border-color: var(--bad); }
+  .chat-empty { text-align: center; padding: 7vh 10px 2vh; }
+  .chat-empty .mark { width: 50px; height: 50px; margin: 0 auto 12px; border-radius: 15px; background: var(--accent-soft); color: var(--accent-ink); display: grid; place-items: center; font-size: 24px; font-weight: 750; }
+  .chat-empty h2 { font-size: 21px; }
+  .chat-empty p { color: var(--muted); font-size: 13.5px; margin-top: 4px; }
+  .starter-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; max-width: 520px; margin: 18px auto 0; }
+  .starter { text-align: left; border: 1px solid var(--line); background: var(--panel); border-radius: 12px; padding: 10px 12px; font-size: 12.5px; color: var(--muted); }
+  .starter:hover { border-color: var(--accent); color: var(--accent-ink); background: var(--accent-soft); }
+  .chat-session { flex: none; max-width: 820px; margin: 0 auto; width: 100%; display: flex; align-items: center; gap: 8px; padding: 6px 16px 0; font-size: 11.5px; color: var(--muted); }
+  .composer-wrap { flex: none; border-top: 1px solid var(--line); background: var(--bg); padding: 10px 18px 16px; }
+  .composer { max-width: 820px; margin: 0 auto; display: flex; gap: 8px; align-items: flex-end; }
+  .composer textarea { flex: 1; min-height: 44px; max-height: 180px; border-radius: 13px; padding: 11px 13px; background: var(--panel); }
+  .composer .send { width: 44px; height: 44px; border-radius: 12px; background: var(--accent); color: #fff; border: 0; display: grid; place-items: center; flex: none; }
+  .composer .send:hover { background: var(--accent-2); }
+  .composer .send.stop { background: var(--danger); }
+  .composer .send svg { width: 19px; height: 19px; }
+  .composer-note { max-width: 820px; margin: 5px auto 0; font-size: 10.5px; color: var(--faint); display: flex; justify-content: space-between; gap: 12px; }
 
-  /* login */
-  #login { flex: 1; display: flex; align-items: center; justify-content: center; padding: 16px; }
-  #login .card { width: min(340px, 100%); }
-  #login h2 { margin: 0 0 4px; }
-  #login label { display: block; margin: 14px 0 0; font-size: 13px; color: var(--muted); }
-  #login input {
-    display: block; width: 100%; margin-top: 4px; font: inherit; color: var(--text); background: var(--panel);
-    border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px;
+  /* calendar */
+  .cal-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .cal-toolbar .month-label { font-size: 18px; font-weight: 720; min-width: 170px; letter-spacing: -.025em; }
+  .cal-layout { display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 16px; align-items: start; }
+  .cal-card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-lg); overflow: hidden; }
+  .cal-weekdays { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); border-bottom: 1px solid var(--line); background: var(--panel-2); }
+  .cal-weekdays div { padding: 8px 8px; font-size: 10.5px; text-transform: uppercase; letter-spacing: .08em; color: var(--faint); font-weight: 700; text-align: center; }
+  .cal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
+  .cal-cell { min-height: 112px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 5px 6px 6px; position: relative; background: var(--panel); cursor: pointer; }
+  .cal-cell:nth-child(7n) { border-right: 0; }
+  .cal-cell:hover { background: var(--panel-2); }
+  .cal-cell.outside { background: color-mix(in srgb, var(--panel-2) 55%, var(--panel)); }
+  .cal-cell.outside .daynum { color: var(--faint); }
+  .cal-cell.today .daynum { background: var(--accent); color: #fff; }
+  .cal-daynum { display: inline-flex; align-items: center; justify-content: center; width: 23px; height: 23px; border-radius: 50%; font-size: 11.5px; font-weight: 650; color: var(--muted); }
+  .cal-items { display: flex; flex-direction: column; gap: 2px; margin-top: 2px; }
+  .cal-item {
+    border: 1px solid transparent; border-left: 3px solid var(--item-color, var(--muted)); border-radius: 5px;
+    background: color-mix(in srgb, var(--item-color, var(--muted)) 9%, var(--panel));
+    padding: 2px 5px; font-size: 10.5px; line-height: 1.32; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    color: var(--ink); text-align: left; width: 100%;
   }
-  #login input:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
-  #login button[type=submit] { width: 100%; margin: 16px 0 8px; padding: 10px 20px; }
-  #login .switch { text-align: center; margin-top: 10px; }
-  #login .switch a { color: var(--accent); }
-  #auth-msg { min-height: 1.4em; color: var(--bad); font-size: 13px; }
-  .muted { color: var(--muted); font-size: 13px; }
+  .cal-item:hover { filter: brightness(.97); }
+  .cal-item .t { color: var(--muted); font-size: 9.5px; margin-right: 3px; }
+  .cal-item .source-dot { width: 4px; height: 4px; margin-right: 3px; vertical-align: middle; }
+  .cal-item.unconfirmed { border-style: dashed; border-left-style: solid; opacity: .9; }
+  .cal-item.completed { opacity: .55; text-decoration: line-through; }
+  .cal-item.session { --item-color: var(--accent); }
+  .cal-more { border: 0; background: transparent; color: var(--muted); font-size: 10px; text-align: left; padding: 1px 4px; }
+  .cal-more:hover { color: var(--accent); }
+  .legend { display: flex; flex-direction: column; gap: 7px; font-size: 12px; color: var(--muted); }
+  .legend .row { display: flex; align-items: center; gap: 8px; }
+  .legend .swatch { width: 9px; height: 9px; border-radius: 3px; background: var(--muted); flex: none; }
+  .proposal { padding: 12px 14px; border-bottom: 1px solid var(--line); }
+  .proposal:last-child { border-bottom: 0; }
+  .proposal .p-title { font-size: 13px; font-weight: 650; }
+  .proposal .p-reason { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
+  .proposal .p-actions { display: flex; gap: 6px; margin-top: 8px; }
 
-  /* canvas dialog */
+  /* study */
+  .study-grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(300px, .85fr); gap: 16px; align-items: start; margin-top: 16px; }
+  .runner { border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--line)); background: linear-gradient(160deg, var(--panel), var(--accent-soft)); border-radius: var(--r-lg); overflow: hidden; margin-bottom: 16px; }
+  .runner-head { display: flex; align-items: flex-start; gap: 18px; padding: 18px 20px; border-bottom: 1px solid color-mix(in srgb, var(--accent) 18%, var(--line)); flex-wrap: wrap; }
+  .runner-title { flex: 1; min-width: 220px; }
+  .runner-title .eyebrow { font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--accent-ink); font-weight: 750; }
+  .runner-title h2 { font-size: 21px; margin-top: 3px; }
+  .runner-title .meta { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .runner-clock { text-align: right; flex: none; }
+  .runner-clock .time { font: 600 34px/1 var(--mono); letter-spacing: -.05em; }
+  .runner-clock .status { font-size: 11px; color: var(--muted); margin-top: 4px; }
+  .runner-actions { display: flex; gap: 7px; flex-wrap: wrap; margin-left: auto; }
+  .runner-body { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(250px, .7fr); gap: 18px; padding: 18px 20px 20px; }
+  .plan-step { display: flex; gap: 10px; padding: 9px 0; border-bottom: 1px solid color-mix(in srgb, var(--line) 70%, transparent); }
+  .plan-step:last-child { border-bottom: 0; }
+  .plan-step .step-check { margin-top: 3px; }
+  .plan-step.done .step-title { text-decoration: line-through; color: var(--muted); }
+  .step-title { font-size: 13px; font-weight: 650; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .step-desc { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .step-kind { font-size: 9.5px; letter-spacing: .06em; text-transform: uppercase; font-weight: 750; color: var(--accent-ink); background: var(--accent-soft); border-radius: 99px; padding: 1px 6px; }
+  .runner-side { display: flex; flex-direction: column; gap: 14px; }
+  .mini-panel { border: 1px solid var(--line); border-radius: 14px; background: var(--panel); padding: 13px 14px; }
+  .mini-panel h4 { font-size: 12px; font-weight: 720; margin-bottom: 8px; }
+  .review-card { border: 1px solid var(--line); border-radius: 13px; background: var(--panel); padding: 13px 14px; }
+  .review-card .q { font-size: 13.5px; font-weight: 620; }
+  .review-card .a { font-size: 12.5px; color: var(--muted); margin-top: 5px; padding-top: 6px; border-top: 1px dashed var(--line); }
+  .grade-row { display: flex; gap: 5px; margin-top: 9px; flex-wrap: wrap; }
+  .grade-row .btn { flex: 1; min-width: 48px; padding: 5px 6px; font-size: 11.5px; }
+  .session-row { display: flex; gap: 10px; align-items: flex-start; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  .session-row:last-child { border-bottom: 0; }
+  .session-row .s-main { flex: 1; min-width: 0; }
+  .session-row .s-title { font-size: 13.5px; font-weight: 650; }
+  .session-row .s-sub { font-size: 11.5px; color: var(--muted); margin-top: 1px; }
+  .session-row .s-actions { flex: none; display: flex; gap: 5px; }
+  .reflection-box { margin-top: 6px; font-size: 11.5px; color: var(--muted); border-left: 2px solid var(--line); padding-left: 8px; }
+  .timer-live { font-variant-numeric: tabular-nums; }
+
+  /* memory / progress / research */
+  .memory-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .memory-card { border: 1px solid var(--line); border-radius: 14px; background: var(--panel); padding: 14px 15px; min-width: 0; }
+  .memory-card.archived { opacity: .58; }
+  .memory-card .m-head { display: flex; align-items: flex-start; gap: 8px; }
+  .memory-card .m-title { font-size: 13.5px; font-weight: 680; flex: 1; min-width: 0; line-height: 1.35; }
+  .memory-card .m-text { font-size: 12.5px; color: var(--muted); margin-top: 5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .memory-card .m-foot { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-top: 10px; font-size: 10.5px; color: var(--faint); }
+  .memory-card .m-actions { display: flex; gap: 4px; margin-left: auto; }
+  .memory-card .conf { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 10px; color: var(--faint); }
+  .memory-card .conf .progress { flex: 1; height: 5px; }
+  .memory-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+  .memory-toolbar .search { flex: 1; min-width: 180px; max-width: 330px; }
+  .memory-toolbar .search input { min-height: 34px; padding: 6px 10px; }
+  .profile-panel { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, .9fr); gap: 16px; align-items: start; }
+  .profile-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 16px; }
+  .fact .fk { font-size: 10.5px; text-transform: uppercase; letter-spacing: .07em; color: var(--faint); font-weight: 700; }
+  .fact .fv { font-size: 13px; margin-top: 2px; }
+  .hypothesis { border: 1px solid var(--line); border-radius: 12px; padding: 11px 12px; margin-top: 8px; background: var(--panel); }
+  .hypothesis .h-statement { font-size: 12.5px; }
+  .hypothesis .h-meta { display: flex; align-items: center; gap: 7px; margin-top: 6px; font-size: 10.5px; color: var(--faint); flex-wrap: wrap; }
+  .hypothesis .h-actions { display: flex; gap: 4px; margin-top: 7px; flex-wrap: wrap; }
+  .conv-card { border: 1px solid var(--line); border-radius: 13px; padding: 13px 14px; background: var(--panel); margin-bottom: 10px; }
+  .conv-card .c-head { display: flex; align-items: center; gap: 8px; }
+  .conv-card .c-title { font-weight: 650; font-size: 13px; flex: 1; }
+  .conv-card .c-summary { font-size: 12.5px; color: var(--muted); margin-top: 6px; white-space: pre-wrap; }
+  .activity { display: flex; align-items: flex-end; gap: 6px; height: 110px; padding-top: 8px; }
+  .activity .bar-wrap { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; gap: 4px; height: 100%; }
+  .activity .bar { width: 100%; max-width: 26px; border-radius: 4px 4px 2px 2px; background: linear-gradient(180deg, var(--accent-2), var(--accent)); min-height: 2px; }
+  .activity .bar-label { font-size: 9px; color: var(--faint); }
+  .forecast { display: flex; align-items: flex-end; gap: 5px; height: 94px; padding-top: 6px; }
+  .forecast .fbar { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; gap: 3px; height: 100%; }
+  .forecast .fbar .b { width: 100%; max-width: 22px; border-radius: 3px 3px 1px 1px; background: var(--blue); min-height: 2px; opacity: .8; }
+  .forecast .fbar .l { font-size: 8.5px; color: var(--faint); }
+  .subject-card { border: 1px solid var(--line); border-radius: 14px; background: var(--panel); padding: 15px 16px; }
+  .subject-card .s-head { display: flex; align-items: center; gap: 8px; }
+  .subject-card .s-name { font-size: 14px; font-weight: 700; flex: 1; }
+  .subject-card .s-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
+  .subject-card .s-grid .k { font-size: 9.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--faint); font-weight: 700; }
+  .subject-card .s-grid .v { font-size: 13px; font-weight: 650; }
+  .milestone { display: flex; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+  .milestone:last-child { border-bottom: 0; }
+  .milestone .mi { width: 28px; height: 28px; border-radius: 9px; background: var(--gold-soft); color: var(--gold); display: grid; place-items: center; flex: none; font-size: 13px; }
+  .milestone .mt { font-size: 12.5px; font-weight: 650; }
+  .milestone .md { font-size: 11.5px; color: var(--muted); }
+  .research-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .research-card { text-align: left; border: 1px solid var(--line); background: var(--panel); border-radius: 15px; padding: 15px 16px; }
+  .research-card:hover { border-color: var(--accent); box-shadow: var(--shadow-sm); }
+  .research-card h3 { font-size: 14px; font-weight: 700; }
+  .research-card p { font-size: 12px; color: var(--muted); margin-top: 5px; }
+  .research-card .r-foot { display: flex; align-items: center; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
+  .review-note { border: 1px solid var(--line); background: var(--panel-2); border-radius: 14px; padding: 14px 16px; font-size: 12.5px; color: var(--muted); }
+
+  /* markdown */
+  .markdown { font-size: 13.5px; line-height: 1.65; }
+  .markdown h1 { font-size: 24px; margin: 8px 0 12px; }
+  .markdown h2 { font-size: 18px; margin: 24px 0 8px; }
+  .markdown h3 { font-size: 15px; margin: 18px 0 6px; }
+  .markdown p { margin: 0 0 10px; }
+  .markdown ul, .markdown ol { margin: 4px 0 12px; padding-left: 20px; }
+  .markdown li { margin: 3px 0; }
+  .markdown blockquote { border-left: 3px solid var(--accent); margin: 10px 0; padding: 2px 0 2px 12px; color: var(--muted); }
+  .markdown code { font-family: var(--mono); background: var(--panel-3); border-radius: 4px; padding: 1px 4px; font-size: .9em; }
+  .markdown table { border-collapse: collapse; width: 100%; margin: 10px 0 16px; font-size: 12.5px; }
+  .markdown th, .markdown td { border: 1px solid var(--line); padding: 6px 8px; text-align: left; vertical-align: top; }
+  .markdown th { background: var(--panel-2); font-weight: 650; }
+  .markdown a { word-break: break-word; }
+  .markdown hr { border: 0; border-top: 1px solid var(--line); margin: 18px 0; }
+
+  /* dialogs */
   dialog {
-    width: min(640px, calc(100vw - 24px)); max-height: calc(100vh - 40px); padding: 18px 20px;
-    border: 1px solid var(--border); border-radius: 14px; background: var(--panel); color: var(--text);
+    width: min(620px, calc(100vw - 24px)); max-height: calc(100vh - 36px); padding: 0; overflow: hidden;
+    border: 1px solid var(--line); border-radius: 18px; background: var(--panel); color: var(--ink);
+    box-shadow: var(--shadow);
   }
-  dialog::backdrop { background: rgba(0, 0, 0, .4); }
-  .dlg-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-  .dlg-head h2 { margin: 0; font-size: 18px; }
-  dialog label { display: block; margin: 12px 0 0; font-size: 13px; color: var(--muted); }
-  dialog input[type=text], dialog input[type=password], dialog input[type=url] {
-    display: block; width: 100%; margin-top: 4px; font: inherit; color: var(--text); background: var(--bg);
-    border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+  dialog.wide { width: min(820px, calc(100vw - 24px)); }
+  dialog.xl { width: min(980px, calc(100vw - 20px)); }
+  dialog::backdrop { background: rgba(12, 16, 12, .45); backdrop-filter: blur(3px); }
+  .dlg-head { display: flex; align-items: flex-start; gap: 12px; padding: 18px 20px 12px; border-bottom: 1px solid var(--line); }
+  .dlg-head h2 { font-size: 18px; }
+  .dlg-head .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .dlg-head .x { margin-left: auto; }
+  .dlg-body { padding: 16px 20px 20px; overflow-y: auto; max-height: calc(100vh - 160px); }
+  .dlg-foot { display: flex; align-items: center; gap: 8px; padding: 13px 20px; border-top: 1px solid var(--line); background: var(--panel-2); flex-wrap: wrap; }
+  .dlg-foot .spacer { flex: 1; }
+  .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 14px; }
+  .form-grid .full { grid-column: 1 / -1; }
+  .error-box { border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--line)); background: var(--danger-soft); color: var(--danger); border-radius: 10px; padding: 9px 11px; font-size: 12.5px; margin-top: 10px; white-space: pre-wrap; }
+  .conflict-list { margin: 6px 0 0; padding-left: 17px; font-size: 12px; }
+  .success-box { border: 1px solid color-mix(in srgb, var(--ok) 30%, var(--line)); background: var(--ok-soft); color: var(--ok); border-radius: 10px; padding: 9px 11px; font-size: 12.5px; margin-top: 10px; }
+  .settings-section { border-bottom: 1px solid var(--line); padding: 14px 0; }
+  .settings-section:first-child { padding-top: 0; }
+  .settings-section:last-child { border-bottom: 0; padding-bottom: 0; }
+  .settings-section h3 { font-size: 13px; font-weight: 720; margin-bottom: 2px; }
+  .settings-section .sub { font-size: 11.5px; color: var(--muted); margin-bottom: 9px; }
+  .setting-row { display: flex; align-items: center; gap: 12px; padding: 8px 0; }
+  .setting-row .txt { flex: 1; min-width: 0; }
+  .setting-row .txt strong { display: block; font-size: 12.5px; font-weight: 620; }
+  .setting-row .txt span { display: block; font-size: 11.5px; color: var(--muted); }
+  .setting-row select { width: auto; min-width: 150px; }
+  .switch { position: relative; width: 40px; height: 23px; flex: none; }
+  .switch input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; }
+  .switch span { position: absolute; inset: 0; border-radius: 99px; background: var(--panel-3); border: 1px solid var(--line); transition: .15s; pointer-events: none; }
+  .switch span::after { content: ""; position: absolute; width: 17px; height: 17px; border-radius: 50%; background: var(--panel); box-shadow: 0 1px 3px rgba(0,0,0,.18); left: 2px; top: 2px; transition: .15s; }
+  .switch input:checked + span { background: var(--accent); border-color: var(--accent); }
+  .switch input:checked + span::after { transform: translateX(17px); background: #fff; }
+  .model-box { border: 1px solid var(--line); border-radius: 12px; padding: 11px 12px; background: var(--bg-soft); font-size: 12px; }
+  .model-box .row { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 3px 0; }
+  .model-box code { font-family: var(--mono); font-size: 11px; overflow-wrap: anywhere; }
+  .kbd { font: 10px var(--mono); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 3px; color: var(--muted); }
+
+  /* onboarding */
+  #dialog-onboarding { width: min(760px, calc(100vw - 20px)); }
+  .ob-head { padding: 22px 26px 14px; background: linear-gradient(125deg, var(--accent-soft), var(--panel)); border-bottom: 1px solid var(--line); }
+  .ob-kicker { font-size: 10.5px; letter-spacing: .12em; text-transform: uppercase; color: var(--accent-ink); font-weight: 750; }
+  .ob-head h2 { font-size: 23px; margin-top: 4px; }
+  .ob-head p { font-size: 12.5px; color: var(--muted); margin-top: 4px; }
+  .ob-progress { height: 5px; border-radius: 99px; background: var(--panel-3); margin-top: 15px; overflow: hidden; }
+  .ob-progress span { display: block; height: 100%; background: var(--accent); border-radius: inherit; transition: width .2s; }
+  .ob-step-label { font-size: 10.5px; color: var(--muted); margin-top: 5px; }
+  .ob-body { padding: 18px 26px 22px; overflow-y: auto; max-height: 58vh; }
+  .ob-step h3 { font-size: 15px; margin-bottom: 3px; }
+  .ob-step > p { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .ob-foot { display: flex; align-items: center; gap: 8px; padding: 13px 26px; border-top: 1px solid var(--line); background: var(--panel-2); }
+  .ob-foot .spacer { flex: 1; }
+  .ob-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
+  .ob-chips button { border: 1px solid var(--line); background: var(--bg-soft); border-radius: 99px; padding: 3px 9px; font-size: 11.5px; color: var(--muted); }
+  .ob-chips button:hover { border-color: var(--accent); color: var(--accent-ink); }
+  .radio-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 6px; }
+  .radio-card { border: 1px solid var(--line); border-radius: 11px; padding: 10px; background: var(--bg-soft); cursor: pointer; }
+  .radio-card input { display: none; }
+  .radio-card:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
+  .radio-card strong { display: block; font-size: 12.5px; }
+  .radio-card span { display: block; font-size: 10.5px; color: var(--muted); margin-top: 2px; }
+
+  /* auth */
+  .auth-screen { min-height: 100vh; min-height: 100dvh; display: grid; grid-template-columns: 1.08fr .92fr; background: var(--bg); }
+  .auth-art {
+    position: relative; overflow: hidden; padding: 52px; display: flex; flex-direction: column; justify-content: space-between;
+    color: #f2f0e7; background: radial-gradient(circle at 18% 15%, rgba(255,255,255,.12), transparent 34%), linear-gradient(150deg, #173a31 0%, #1e5b4b 55%, #2c7e68 100%);
   }
-  .row { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
-  #canvas-msg { min-height: 1.4em; margin: 8px 0 0; font-size: 13px; }
-  #canvas-msg.bad { color: var(--bad); } #canvas-msg.ok { color: var(--ok); }
-  #assign { margin-top: 16px; border-top: 1px solid var(--border); padding-top: 12px; }
-  #assign h3 { margin: 0; font-size: 15px; flex: 1; }
-  #month { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 4px 8px; }
-  #assign-list { margin-top: 8px; max-height: 40vh; overflow-y: auto; }
-  .day { margin: 12px 0 4px; font-size: 12px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
-  .item { display: flex; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--border); align-items: baseline; }
-  .item .t { flex: none; width: 64px; color: var(--muted); font-size: 13px; }
-  .item .main { flex: 1; min-width: 0; }
-  .item .main a { color: var(--text); }
-  .item .sub { color: var(--muted); font-size: 12px; }
-  .badge { flex: none; font-size: 11px; padding: 1px 7px; border-radius: 99px; border: 1px solid var(--border); color: var(--muted); }
-  .badge.good { color: var(--ok); border-color: var(--ok); }
-  .badge.late { color: var(--bad); border-color: var(--bad); }
+  .auth-art::after { content: ""; position: absolute; width: 560px; height: 560px; border: 1px solid rgba(255,255,255,.12); border-radius: 50%; right: -230px; bottom: -260px; box-shadow: 0 0 0 80px rgba(255,255,255,.025), 0 0 0 160px rgba(255,255,255,.018); }
+  .auth-brand { display: flex; align-items: center; gap: 11px; font-size: 20px; font-weight: 760; letter-spacing: -.03em; }
+  .auth-brand .brand-mark { background: #f4f1e8; color: #17483b; box-shadow: none; }
+  .auth-copy { max-width: 520px; position: relative; z-index: 1; }
+  .auth-copy h1 { font-size: clamp(34px, 4.2vw, 55px); line-height: 1.02; letter-spacing: -.055em; font-weight: 720; }
+  .auth-copy p { margin-top: 16px; font-size: 15px; line-height: 1.6; color: rgba(255,255,255,.72); max-width: 450px; }
+  .auth-points { display: flex; flex-direction: column; gap: 10px; margin-top: 24px; }
+  .auth-point { display: flex; align-items: center; gap: 9px; font-size: 13px; color: rgba(255,255,255,.82); }
+  .auth-point .dot { background: #cfe9de; box-shadow: 0 0 0 3px rgba(255,255,255,.08); }
+  .auth-foot { font-size: 11.5px; color: rgba(255,255,255,.48); position: relative; z-index: 1; }
+  .auth-form-wrap { display: flex; align-items: center; justify-content: center; padding: 30px; }
+  .auth-card { width: min(380px, 100%); }
+  .auth-card h2 { font-size: 27px; letter-spacing: -.04em; }
+  .auth-card .sub { font-size: 13px; color: var(--muted); margin-top: 4px; }
+  .auth-card label { display: block; margin-top: 16px; font-size: 12px; font-weight: 650; color: var(--muted); }
+  .auth-card input { margin-top: 5px; padding: 11px 12px; background: var(--panel); }
+  .auth-card .submit { width: 100%; margin-top: 20px; padding: 11px 18px; }
+  .auth-switch { text-align: center; margin-top: 14px; font-size: 12.5px; color: var(--muted); }
+  .auth-switch a { font-weight: 600; }
+  #auth-msg { min-height: 1.4em; color: var(--danger); font-size: 12.5px; margin-top: 10px; }
+
+  /* toast / confetti */
+  #toasts { position: fixed; right: 18px; top: 78px; display: flex; flex-direction: column; gap: 8px; z-index: 200; max-width: min(360px, calc(100vw - 28px)); }
+  .toast { border: 1px solid var(--line); background: var(--panel); box-shadow: var(--shadow); border-radius: 12px; padding: 10px 12px; font-size: 12.5px; display: flex; gap: 8px; align-items: flex-start; animation: toastIn .18s ease-out; }
+  .toast .ic { width: 22px; height: 22px; border-radius: 7px; background: var(--accent-soft); color: var(--accent-ink); display: grid; place-items: center; flex: none; font-size: 12px; }
+  .toast.error { border-color: color-mix(in srgb, var(--danger) 35%, var(--line)); }
+  .toast.error .ic { background: var(--danger-soft); color: var(--danger); }
+  @keyframes toastIn { from { opacity: 0; transform: translateY(-5px); } }
+  #confetti { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 300; }
+  .celebration { text-align: center; padding: 8px 6px 2px; }
+  .celebration .mark { width: 62px; height: 62px; margin: 0 auto 12px; border-radius: 20px; display: grid; place-items: center; background: var(--gold-soft); color: var(--gold); font-size: 30px; }
+  .celebration h2 { font-size: 24px; }
+  .celebration p { color: var(--muted); font-size: 13px; margin-top: 5px; }
+
+  .mobile-scrim { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.35); z-index: 35; }
+  @media (max-width: 1080px) {
+    .dash-grid { grid-template-columns: 1fr; }
+    .cal-layout { grid-template-columns: 1fr; }
+    .study-grid { grid-template-columns: 1fr; }
+    .runner-body { grid-template-columns: 1fr; }
+    .profile-panel { grid-template-columns: 1fr; }
+    .stat-grid { grid-template-columns: repeat(2, 1fr); }
+  }
+  @media (max-width: 860px) {
+    .shell { display: block; }
+    .sidebar { position: fixed; inset: 0 auto 0 0; transform: translateX(-102%); transition: transform .2s ease; height: 100dvh; width: min(300px, 84vw); box-shadow: var(--shadow); }
+    .sidebar.open { transform: none; }
+    .mobile-scrim.open { display: block; }
+    #menu-btn { display: inline-flex; }
+    .topbar { padding: 0 14px; gap: 9px; }
+    .model-pill { max-width: 130px; }
+    .main-wrap { height: 100dvh; }
+    .page { padding: 18px 14px 40px; }
+    .hero { padding: 20px; flex-direction: column; align-items: flex-start; }
+    .form-grid { grid-template-columns: 1fr; }
+    .memory-grid, .research-grid { grid-template-columns: 1fr; }
+    .cal-cell { min-height: 86px; }
+    .cal-item { font-size: 9.5px; }
+    .auth-screen { grid-template-columns: 1fr; }
+    .auth-art { display: none; }
+    .starter-grid { grid-template-columns: 1fr; }
+    .msg-wrap { max-width: 86%; }
+    .chat-head { padding: 11px 14px 9px; }
+    .chat-scroll { padding: 16px 12px 8px; }
+    .composer-wrap { padding: 8px 12px 12px; }
+    .radio-cards { grid-template-columns: 1fr; }
+    .topbar-actions .avatar { width: 32px; height: 32px; }
+    .runner-head { padding: 15px; }
+    .runner-body { padding: 15px; }
+  }
+  @media (max-width: 520px) {
+    .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .stat .v { font-size: 21px; }
+    .cal-toolbar .month-label { min-width: 130px; font-size: 16px; }
+    .memory-toolbar .search { max-width: none; }
+    .topbar-title h1 { font-size: 16px; }
+    .model-pill { display: none; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: .001ms !important; transition-duration: .001ms !important; }
+  }
 </style>
 </head>
 <body>
-<header>
-  <h1>Chalk</h1>
-  <div id="status"><span id="dot"></span><span id="status-text">checking…</span></div>
-  <span id="version" title="Commit this server is running"></span>
-  <span id="who" hidden></span>
-  <button id="canvas-btn" type="button" hidden>Canvas</button>
-  <button id="clear" type="button" hidden>New chat</button>
-  <button id="logout" type="button" hidden>Log out</button>
-</header>
+<canvas id="confetti" aria-hidden="true"></canvas>
+<div id="toasts" aria-live="polite"></div>
 
-<section id="login" hidden>
-  <form class="card" id="auth-form">
-    <h2 id="auth-title">Log in to Chalk</h2>
-    <div class="muted" id="auth-sub">Log in to chat, and to let Chalk look at your Canvas assignments.</div>
-    <label>Username
-      <input id="auth-user" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required>
-    </label>
-    <label>Password
-      <input id="auth-pass" type="password" autocomplete="current-password" required>
-    </label>
-    <div class="muted" id="auth-hint" style="margin-top:8px" hidden>Username: 3–20 letters, numbers or underscores. Password: at least 8 characters.</div>
-    <button id="auth-submit" type="submit" class="primary">Log in</button>
-    <div id="auth-msg" role="alert"></div>
-    <div class="muted switch"><span id="auth-switch-text">New here?</span> <a href="#" id="auth-switch">Create an account</a></div>
-  </form>
+<section id="auth-screen" class="auth-screen" hidden>
+  <div class="auth-art">
+    <div class="auth-brand"><div class="brand-mark">C</div><span>Chalk</span></div>
+    <div class="auth-copy">
+      <h1>Study that<br>actually sticks.</h1>
+      <p>A personal tutor that remembers what matters, spaces your practice, and keeps the plan honest.</p>
+      <div class="auth-points">
+        <div class="auth-point"><span class="dot"></span> Subject tutors with shared memory</div>
+        <div class="auth-point"><span class="dot"></span> Retrieval, spacing and real progress</div>
+        <div class="auth-point"><span class="dot"></span> Calendar and sessions you control</div>
+      </div>
+    </div>
+    <div class="auth-foot">Your data stays on your Chalk server. The model can be replaced at any time.</div>
+  </div>
+  <div class="auth-form-wrap">
+    <form class="auth-card" id="auth-form">
+      <h2 id="auth-title">Welcome back</h2>
+      <div class="sub" id="auth-sub">Log in to your study workspace.</div>
+      <label>Username
+        <input id="auth-user" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required>
+      </label>
+      <label>Password
+        <input id="auth-pass" type="password" autocomplete="current-password" required>
+      </label>
+      <div class="hint" id="auth-hint" style="margin-top:8px" hidden>Username: 3–20 letters, numbers or underscores. Password: at least 8 characters.</div>
+      <button id="auth-submit" class="btn primary submit" type="submit">Log in</button>
+      <div id="auth-msg" role="alert"></div>
+      <div class="auth-switch"><span id="auth-switch-text">New here?</span> <a href="#" id="auth-switch">Create an account</a></div>
+    </form>
+  </div>
 </section>
 
-<div id="app" hidden>
-  <div id="messages"><div class="wrap" id="log"></div></div>
-
-  <form id="form">
-    <div class="wrap">
-      <textarea id="input" rows="1" placeholder="Message… (Enter to send, Shift+Enter for a new line)" autofocus></textarea>
-      <button id="send" type="submit">Send</button>
+<div id="shell" class="shell" hidden>
+  <div id="mobile-scrim" class="mobile-scrim"></div>
+  <aside id="sidebar" class="sidebar">
+    <div class="brand-row">
+      <div class="brand-mark">C</div>
+      <div><div class="brand">Chalk</div><div class="brand-sub">Your study workspace</div></div>
     </div>
-  </form>
+    <div class="user-mini" id="user-mini"></div>
+    <nav class="nav" id="nav">
+      <button class="nav-item" data-nav="today"><span data-ic="sun"></span>Today</button>
+      <button class="nav-item" data-nav="chat" data-tutor="general"><span data-ic="spark"></span>Ask Chalk</button>
+      <div class="nav-section"><span>Subjects</span><button id="add-subject-btn" title="Add a subject" aria-label="Add a subject"><span data-ic="plus"></span></button></div>
+      <div id="subject-nav"></div>
+      <div class="nav-section"><span>Workspace</span></div>
+      <button class="nav-item" data-nav="calendar"><span data-ic="calendar"></span>Calendar</button>
+      <button class="nav-item" data-nav="study"><span data-ic="timer"></span>Study</button>
+      <button class="nav-item" data-nav="memory"><span data-ic="brain"></span>Memory</button>
+      <button class="nav-item" data-nav="progress"><span data-ic="chart"></span>Progress</button>
+      <button class="nav-item" data-nav="research"><span data-ic="flask"></span>Study science</button>
+    </nav>
+    <div class="sidebar-foot">
+      <button class="nav-item" id="settings-btn"><span data-ic="settings"></span>Settings</button>
+      <button class="nav-item" id="logout-btn"><span data-ic="logout"></span>Log out</button>
+    </div>
+  </aside>
+
+  <div class="main-wrap">
+    <header class="topbar">
+      <button id="menu-btn" class="icon-btn" aria-label="Open navigation"><span data-ic="menu"></span></button>
+      <div class="topbar-title"><h1 id="top-title">Today</h1><div class="sub" id="top-sub"></div></div>
+      <div class="topbar-actions">
+        <button class="model-pill" id="model-pill" title="Model connection"><span class="dot" id="model-dot"></span><span id="model-label">checking model…</span></button>
+        <button class="avatar" id="top-profile" title="Edit profile" aria-label="Edit profile"></button>
+      </div>
+    </header>
+
+    <main id="content">
+      <section id="view-today" class="view">
+        <div class="page">
+          <div id="today-hero"></div>
+          <div id="onboarding-banner"></div>
+          <div id="active-banner"></div>
+          <div id="today-encouragement"></div>
+          <div id="today-stats" class="stat-grid"></div>
+          <div class="dash-grid">
+            <div class="stack">
+              <section class="card">
+                <div class="card-head"><h3>Up next</h3><span class="hint">Real dates, clearly sourced</span></div>
+                <div id="up-next" class="list"></div>
+              </section>
+              <section class="card">
+                <div class="card-head"><h3>Due for retrieval</h3><span class="hint" id="today-review-count"></span></div>
+                <div id="today-reviews" class="list"></div>
+              </section>
+              <section class="card">
+                <div class="card-head"><h3>Goals</h3><button class="btn small ghost" id="today-add-goal">Add goal</button></div>
+                <div id="today-goals" class="list"></div>
+              </section>
+            </div>
+            <aside class="stack">
+              <section class="card suggestion" id="suggestion-card"></section>
+              <section class="card">
+                <div class="card-head"><h3>Chalk suggests</h3><span class="hint" id="proposal-count"></span></div>
+                <div id="today-proposals"></div>
+              </section>
+              <section class="card">
+                <div class="card-head"><h3>Milestones</h3></div>
+                <div id="today-milestones" class="card-body" style="padding-top:6px"></div>
+              </section>
+            </aside>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-chat" class="view">
+        <div class="chat-head">
+          <div class="avatar" id="chat-avatar">C</div>
+          <div style="min-width:0"><h2 id="chat-title">Ask Chalk</h2><div class="sub" id="chat-sub">Shared memory across every subject</div></div>
+          <div class="actions" id="chat-actions"></div>
+        </div>
+        <div class="chat-scroll" id="chat-log">
+          <div class="chat-inner" id="chat-messages"></div>
+        </div>
+        <div id="chat-session-chip" class="chat-session" hidden></div>
+        <div class="composer-wrap">
+          <form class="composer" id="chat-form">
+            <textarea id="chat-input" rows="1" placeholder="Ask anything, or paste a problem…" autocomplete="off"></textarea>
+            <button class="send" id="chat-send" type="submit" aria-label="Send"><span data-ic="send"></span></button>
+          </form>
+          <div class="composer-note"><span>Enter to send · Shift+Enter for a new line</span><span id="chat-note">Your conversation is saved.</span></div>
+        </div>
+      </section>
+
+      <section id="view-calendar" class="view">
+        <div class="page wide">
+          <div class="cal-toolbar">
+            <button class="icon-btn" id="cal-prev" aria-label="Previous month"><span data-ic="left"></span></button>
+            <button class="btn small" id="cal-today">Today</button>
+            <button class="icon-btn" id="cal-next" aria-label="Next month"><span data-ic="right"></span></button>
+            <div class="month-label" id="cal-label"></div>
+            <div style="flex:1"></div>
+            <button class="btn small" id="cal-sync"><span data-ic="sync"></span>Sync Canvas</button>
+            <button class="btn primary small" id="cal-new"><span data-ic="plus"></span>New event</button>
+          </div>
+          <div class="cal-layout">
+            <section class="cal-card">
+              <div class="cal-weekdays" id="cal-weekdays"></div>
+              <div class="cal-grid" id="cal-grid"></div>
+            </section>
+            <aside class="stack">
+              <section class="card">
+                <div class="card-head"><h3>Chalk's proposals</h3><span class="hint" id="cal-proposal-count"></span></div>
+                <div id="cal-proposals"></div>
+              </section>
+              <section class="card">
+                <div class="card-head"><h3>Calendar key</h3></div>
+                <div class="card-body legend">
+                  <div class="row"><span class="swatch" style="background:var(--blue)"></span>Assignment</div>
+                  <div class="row"><span class="swatch" style="background:var(--danger)"></span>Exam</div>
+                  <div class="row"><span class="swatch" style="background:var(--accent)"></span>Study session</div>
+                  <div class="row"><span class="swatch" style="background:var(--gold)"></span>Commitment</div>
+                  <div class="row"><span class="source-dot user"></span>Added by you</div>
+                  <div class="row"><span class="source-dot ai"></span>Suggested by Chalk</div>
+                  <div class="row"><span class="source-dot canvas"></span>From Canvas</div>
+                  <div class="row"><span style="width:14px;height:8px;border:1px dashed var(--line-strong);border-radius:2px"></span>Inferred or unconfirmed</div>
+                </div>
+              </section>
+              <section class="card">
+                <div class="card-head"><h3>Canvas</h3></div>
+                <div class="card-body" id="cal-canvas-note"></div>
+              </section>
+            </aside>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-study" class="view">
+        <div class="page">
+          <div class="page-toolbar">
+            <div class="chips" id="study-stats"></div>
+            <div class="spacer"></div>
+            <button class="btn small" id="study-plan-week"><span data-ic="spark"></span>Plan my week</button>
+            <button class="btn primary small" id="study-new"><span data-ic="plus"></span>New session</button>
+          </div>
+          <div id="runner"></div>
+          <div class="study-grid">
+            <section class="card">
+              <div class="card-head"><h3>Sessions</h3><span class="hint" id="session-count"></span></div>
+              <div id="session-list"></div>
+            </section>
+            <section class="card">
+              <div class="card-head"><h3>Review queue</h3><div class="segmented" id="review-tabs"><button data-review-tab="due" class="active">Due</button><button data-review-tab="all">All</button></div></div>
+              <div id="review-queue"></div>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-memory" class="view">
+        <div class="page">
+          <div class="memory-toolbar">
+            <div class="segmented" id="memory-tabs">
+              <button data-memory-tab="core" class="active">Core</button>
+              <button data-memory-tab="subject">Subject</button>
+              <button data-memory-tab="episodic">Episodic</button>
+              <button data-memory-tab="working">Working</button>
+              <button data-memory-tab="profile">Profile</button>
+              <button data-memory-tab="documents">Documents</button>
+              <button data-memory-tab="threads">Conversations</button>
+            </div>
+            <div class="search"><input type="text" id="memory-search" placeholder="Search remembered information…" autocomplete="off"></div>
+            <label class="hint" style="display:flex;align-items:center;gap:5px"><input type="checkbox" id="memory-show-archived"> Archived</label>
+            <button class="btn small primary" id="memory-add"><span data-ic="plus"></span>Add memory</button>
+          </div>
+          <div id="memory-body"></div>
+        </div>
+      </section>
+
+      <section id="view-progress" class="view">
+        <div class="page" id="progress-body"></div>
+      </section>
+
+      <section id="view-research" class="view">
+        <div class="page">
+          <div class="page-toolbar">
+            <div>
+              <h2 style="font-size:19px">Evidence, translated into practice</h2>
+              <p class="hint">Every technique below is used conditionally. Chalk adapts from your actual work.</p>
+            </div>
+            <div class="spacer"></div>
+            <div class="search" style="min-width:200px"><input type="text" id="research-search" placeholder="Search techniques…" autocomplete="off"></div>
+            <button class="btn small primary" id="research-full">Read the research review</button>
+          </div>
+          <div class="review-note" id="research-note"></div>
+          <div id="research-list" class="research-grid" style="margin-top:14px"></div>
+        </div>
+      </section>
+    </main>
+  </div>
 </div>
 
-<dialog id="canvas-dialog">
-  <div class="dlg-head"><h2>Canvas</h2><button id="canvas-close" type="button">Close</button></div>
-  <div class="muted" style="margin-top:6px">Chalk only <b>reads</b> your Canvas data. It never submits, edits or deletes anything.</div>
-  <form id="canvas-form" autocomplete="off">
-    <label>Canvas address
-      <input id="canvas-url" type="text" placeholder="https://yourschool.instructure.com" spellcheck="false">
-    </label>
-    <label>Access token <span id="token-hint"></span>
-      <input id="canvas-token" type="password" placeholder="Paste your token" spellcheck="false">
-    </label>
-    <div class="muted" style="margin-top:6px">In Canvas: Account → Settings → Approved Integrations → “+ New Access Token”.</div>
-    <div class="row">
-      <button id="canvas-save" type="submit" class="primary">Save</button>
-      <button id="canvas-disconnect" type="button" hidden>Disconnect</button>
+<!-- Onboarding -->
+<dialog id="dialog-onboarding">
+  <form id="onboarding-form">
+    <div class="ob-head">
+      <div class="ob-kicker">First setup</div>
+      <h2>Let's make Chalk fit you.</h2>
+      <p>These are starting hypotheses, not labels. Everything can be edited later.</p>
+      <div class="ob-progress"><span id="ob-progress" style="width:25%"></span></div>
+      <div class="ob-step-label" id="ob-step-label">Step 1 of 4 · About you</div>
     </div>
-    <div id="canvas-msg"></div>
+    <div class="ob-body">
+      <div class="ob-step" data-ob-step="1">
+        <h3>About you</h3>
+        <p>What should Chalk call you, and what are you working toward?</p>
+        <label class="field"><span>Preferred name</span><input id="ob-name" type="text" maxlength="40" placeholder="What should I call you?"></label>
+        <label class="field"><span>Grade, year or level</span><input id="ob-grade" type="text" maxlength="60" placeholder="e.g. Grade 11, first-year university"></label>
+        <label class="field"><span>Goals this term</span><textarea id="ob-goals" rows="4" placeholder="One per line. e.g. Pass calculus with a B or better&#10;Finish the biology research paper&#10;Stop cramming the night before"></textarea><div class="hint">Concrete goals become commitments Chalk can remember and celebrate when you actually complete them.</div></label>
+      </div>
+      <div class="ob-step" data-ob-step="2" hidden>
+        <h3>Subjects and starting point</h3>
+        <p>This creates a separate tutor for each subject. They share core memory.</p>
+        <label class="field"><span>Your subjects</span><input id="ob-subjects" type="text" placeholder="e.g. Calculus, Biology, English"></label>
+        <div class="ob-chips" id="ob-subject-chips"></div>
+        <label class="field"><span>Which feel like strengths right now?</span><input id="ob-strengths" type="text" placeholder="e.g. English, Biology"></label>
+        <label class="field"><span>Which need the most work?</span><input id="ob-challenges" type="text" placeholder="e.g. Calculus"></label>
+        <label class="field"><span>Biggest current challenge</span><input id="ob-challenge" type="text" maxlength="200" placeholder="e.g. I understand in class then forget it"></label>
+      </div>
+      <div class="ob-step" data-ob-step="3" hidden>
+        <h3>How you learn and work</h3>
+        <p>Preferences guide the first explanation. Actual performance will change what Chalk does.</p>
+        <label class="field"><span>How do you usually study?</span><input id="ob-habits" type="text" maxlength="300" placeholder="e.g. reread notes, practice problems, flashcards"></label>
+        <label class="field"><span>What kind of explanation helps first?</span>
+          <select id="ob-explain">
+            <option value="step-by-step">Step-by-step</option>
+            <option value="big-picture">Big picture, then details</option>
+            <option value="examples">Concrete examples</option>
+            <option value="socratic">Questions that make me think</option>
+            <option value="visual">Diagrams and visual structure</option>
+          </select>
+        </label>
+        <label class="field"><span>What motivates you?</span><input id="ob-motivation" type="text" maxlength="200" placeholder="e.g. seeing progress, grades, curiosity, future goals"></label>
+        <label class="field"><span>How do you like to organize?</span><input id="ob-org" type="text" maxlength="200" placeholder="e.g. a detailed plan, a loose checklist, deadlines"></label>
+        <label class="field"><span>How much structure do you want?</span>
+          <div class="radio-cards">
+            <label class="radio-card"><input type="radio" name="ob-structure" value="structured" checked><strong>Structured</strong><span>Clear plan and times</span></label>
+            <label class="radio-card"><input type="radio" name="ob-structure" value="balanced"><strong>Balanced</strong><span>Plan, with room to move</span></label>
+            <label class="radio-card"><input type="radio" name="ob-structure" value="flexible"><strong>Flexible</strong><span>Light structure</span></label>
+          </div>
+        </label>
+        <label class="field"><span>Default session length</span>
+          <select id="ob-minutes"><option value="15">15 minutes</option><option value="25" selected>25 minutes</option><option value="45">45 minutes</option><option value="60">60 minutes</option><option value="90">90 minutes</option></select>
+        </label>
+      </div>
+      <div class="ob-step" data-ob-step="4" hidden>
+        <h3>Calendar and control</h3>
+        <p>Chalk can plan around real deadlines, but it should never move your life without permission.</p>
+        <label class="check-row" style="font-size:13px;color:var(--ink)"><input type="checkbox" id="ob-calendar" checked> <span>I'm okay with Chalk adding study sessions and changing my calendar when it has a reason. I can turn this off anytime.</span></label>
+        <div class="review-note" style="margin-top:14px">Even with permission, changes that affect existing plans are shown as proposals you can approve. Canvas dates are marked as inferred until you confirm them. Nothing leaves this Chalk server.</div>
+      </div>
+    </div>
+    <div class="ob-foot">
+      <button type="button" class="btn ghost" id="ob-skip">Skip for now</button>
+      <div class="spacer"></div>
+      <button type="button" class="btn" id="ob-back" hidden>Back</button>
+      <button type="button" class="btn primary" id="ob-next">Next</button>
+      <button type="submit" class="btn primary" id="ob-submit" hidden>Start studying</button>
+    </div>
   </form>
-  <section id="assign" hidden>
-    <div class="row" style="margin-top:0"><h3>Due dates</h3><input id="month" type="month"></div>
-    <div id="assign-list"></div>
-  </section>
 </dialog>
 
-<script>
-const $ = (id) => document.getElementById(id);
-const log = $("log"), scroller = $("messages"), input = $("input"), sendBtn = $("send");
+<!-- Profile -->
+<dialog id="dialog-profile" class="wide">
+  <form id="profile-form">
+    <div class="dlg-head"><div><h2>Student profile</h2><div class="sub">Editable facts and preferences. Hypotheses are separate and stay provisional.</div></div><button type="button" class="icon-btn x" data-close><span data-ic="x"></span></button></div>
+    <div class="dlg-body">
+      <div class="form-grid">
+        <label class="field"><span>Preferred name</span><input id="pf-name" type="text" maxlength="40"></label>
+        <label class="field"><span>Grade / level</span><input id="pf-grade" type="text" maxlength="60"></label>
+        <label class="field full"><span>Study habits</span><input id="pf-habits" type="text" maxlength="300"></label>
+        <label class="field"><span>Explanation preference</span><input id="pf-explain" type="text" maxlength="80"></label>
+        <label class="field"><span>Motivation</span><input id="pf-motivation" type="text" maxlength="200"></label>
+        <label class="field"><span>Organization</span><input id="pf-org" type="text" maxlength="200"></label>
+        <label class="field"><span>Structure</span><select id="pf-structure"><option value="structured">Structured</option><option value="balanced">Balanced</option><option value="flexible">Flexible</option></select></label>
+        <label class="field"><span>Default session length (minutes)</span><input id="pf-minutes" type="number" min="10" max="90"></label>
+        <label class="field full"><span>Biggest current challenge</span><input id="pf-challenge" type="text" maxlength="200"></label>
+        <label class="field full"><span>Reported strengths</span><input id="pf-strengths" type="text" placeholder="Comma separated"></label>
+        <label class="field full"><span>Reported challenges</span><input id="pf-challenges" type="text" placeholder="Comma separated"></label>
+      </div>
+    </div>
+    <div class="dlg-foot"><button type="button" class="btn ghost" id="pf-goals-btn">Manage goals</button><div class="spacer"></div><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn primary">Save profile</button></div>
+  </form>
+</dialog>
 
-let history = [];       // [{role, content}] sent to the server on every turn
-let controller = null;  // AbortController for the in-flight request
-let me = { logged_in: false };
+<!-- Memory -->
+<dialog id="dialog-memory" class="wide">
+  <form id="memory-form">
+    <div class="dlg-head"><div><h2 id="memory-dlg-title">Add memory</h2><div class="sub">You can inspect, correct, or delete anything Chalk remembers.</div></div><button type="button" class="icon-btn x" data-close><span data-ic="x"></span></button></div>
+    <div class="dlg-body">
+      <input type="hidden" id="mem-id">
+      <div class="form-grid">
+        <label class="field"><span>System</span><select id="mem-system"><option value="core">Core — personal facts, preferences, goals</option><option value="subject">Subject — course knowledge, misconceptions</option><option value="episodic">Episodic — events and decisions</option></select></label>
+        <label class="field" id="mem-subject-wrap"><span>Subject</span><select id="mem-subject"></select></label>
+        <label class="field"><span>Title</span><input id="mem-title" type="text" maxlength="150" placeholder="Short label"></label>
+        <label class="field"><span>Category</span><select id="mem-category"><option value="preference">Preference</option><option value="goal">Goal</option><option value="commitment">Commitment</option><option value="academic">Academic</option><option value="misconception">Misconception</option><option value="resource">Resource</option><option value="progress">Progress</option><option value="event">Event</option><option value="decision">Decision</option><option value="person">Person</option></select></label>
+        <label class="field full"><span>Memory</span><textarea id="mem-text" maxlength="1600" placeholder="State the fact plainly. Avoid guesses."></textarea></label>
+        <label class="field full"><span>Confidence <b id="mem-conf-label">70%</b></span><input id="mem-confidence" type="range" min="0" max="100" value="70"><div class="hint">How strongly the evidence supports this. One statement is not proof.</div></label>
+        <label class="check-row"><input type="checkbox" id="mem-pinned"> Pin to keep it in context</label>
+        <label class="check-row" id="mem-archived-row" hidden><input type="checkbox" id="mem-archived"> Archived</label>
+      </div>
+      <div id="mem-provenance" class="hint" style="margin-top:10px"></div>
+    </div>
+    <div class="dlg-foot"><button type="button" class="btn danger" id="mem-delete" hidden>Delete</button><div class="spacer"></div><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn primary">Save memory</button></div>
+  </form>
+</dialog>
 
-// ---- session ------------------------------------------------------------------------
+<!-- Subject -->
+<dialog id="dialog-subject">
+  <form id="subject-form">
+    <div class="dlg-head"><div><h2 id="subject-dlg-title">Add a subject</h2><div class="sub">Each subject gets its own tutor and conversation, sharing core memory.</div></div><button type="button" class="icon-btn x" data-close><span data-ic="x"></span></button></div>
+    <div class="dlg-body">
+      <input type="hidden" id="subj-id">
+      <div class="form-grid">
+        <label class="field"><span>Subject name</span><input id="subj-name" type="text" maxlength="60" placeholder="e.g. Organic Chemistry" required></label>
+        <label class="field"><span>Symbol</span><input id="subj-emoji" type="text" maxlength="4" placeholder="Optional"></label>
+        <label class="field full"><span>What this course covers</span><textarea id="subj-description" maxlength="400" placeholder="e.g. Reactions, mechanisms, lab reports"></textarea></label>
+        <label class="field full"><span>Notes for the tutor</span><textarea id="subj-notes" maxlength="800" placeholder="Anything the subject tutor should know: teacher style, exam format, topics coming up"></textarea></label>
+        <label class="check-row" id="subj-archived-row" hidden><input type="checkbox" id="subj-archived"> Archive this subject (keeps all memory and conversations)</label>
+      </div>
+    </div>
+    <div class="dlg-foot"><div class="spacer"></div><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn primary">Save subject</button></div>
+  </form>
+</dialog>
 
-async function loadMe() {
-  try {
-    const res = await fetch("/api/me", { cache: "no-store" });
-    me = await res.json();
-  } catch (e) {
-    me = { logged_in: false, login_enabled: true, offline: true };
-  }
-  applyMe();
-}
+<!-- Calendar event -->
+<dialog id="dialog-event">
+  <form id="event-form">
+    <div class="dlg-head"><div><h2 id="event-dlg-title">New event</h2><div class="sub" id="event-source"></div></div><button type="button" class="icon-btn x" data-close><span data-ic="x"></span></button></div>
+    <div class="dlg-body">
+      <input type="hidden" id="ev-id">
+      <label class="field"><span>Title</span><input id="ev-title" type="text" maxlength="180" required placeholder="e.g. Calculus problem set"></label>
+      <div class="form-grid">
+        <label class="field"><span>Date</span><input id="ev-date" type="date" required></label>
+        <label class="field"><span>Kind</span><select id="ev-kind"><option value="assignment">Assignment</option><option value="exam">Exam</option><option value="study">Study</option><option value="commitment">Commitment</option><option value="other">Other</option></select></label>
+        <label class="field"><span>Start (optional)</span><input id="ev-start" type="time"></label>
+        <label class="field"><span>End (optional)</span><input id="ev-end" type="time"></label>
+        <label class="field"><span>Subject</span><select id="ev-subject"></select></label>
+        <label class="field"><span>Repeat</span><select id="ev-recurrence"><option value="none">Does not repeat</option><option value="daily">Daily</option><option value="weekly">Weekly</option><option value="weekdays">Weekdays</option></select></label>
+        <label class="field"><span>Repeat until (optional)</span><input id="ev-until" type="date"></label>
+        <label class="field"><span>Reminder</span><select id="ev-reminder"><option value="">None</option><option value="10">10 minutes before</option><option value="30">30 minutes before</option><option value="60">1 hour before</option><option value="1440">1 day before</option><option value="2880">2 days before</option></select></label>
+        <label class="field full"><span>Notes</span><textarea id="ev-notes" maxlength="1000" rows="2"></textarea></label>
+        <label class="check-row"><input type="checkbox" id="ev-confirmed"> Date and time confirmed by me</label>
+        <label class="check-row"><input type="checkbox" id="ev-completed"> Completed</label>
+      </div>
+      <div id="ev-conflict"></div>
+    </div>
+    <div class="dlg-foot"><button type="button" class="btn danger" id="ev-delete" hidden>Delete</button><div class="spacer"></div><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn primary" id="ev-save">Save event</button></div>
+  </form>
+</dialog>
 
-function applyMe() {
-  const on = !!me.logged_in;
-  $("app").hidden = !on;
-  $("login").hidden = on;
-  $("who").hidden = !on;
-  $("canvas-btn").hidden = !on;
-  $("clear").hidden = !on;
-  $("logout").hidden = !on;
-  if (on) {
-    $("who").textContent = me.user.display_name;
-    $("canvas-btn").textContent = me.canvas && me.canvas.connected ? "Canvas ✓" : "Connect Canvas";
-    if (!log.children.length) { showEmpty(); refreshStatus(); }
-    input.focus();
-  } else {
-    history = [];
-    log.innerHTML = "";
-    $("auth-msg").textContent = me.offline ? "Can't reach the Chalk server." : "";
-    $("auth-user").focus();
-  }
-}
+<!-- Day list -->
+<dialog id="dialog-day">
+  <div class="dlg-head"><div><h2 id="day-title">Day</h2><div class="sub">Everything on this date</div></div><button type="button" class="icon-btn x" data-close><span data-ic="x"></span></button></div>
+  <div class="dlg-body" id="day-body"></div>
+</dialog>
 
-// ---- sign up / log in ---------------------------------------------------------------
+<!-- Session -->
+<dialog id="dialog-session">
+  <form id="session-form">
+    <div class="dlg-head"><div><h2>New study session</h2><div class="sub">Chalk builds a plan from due reviews, weak areas and upcoming exams.</div></div><button type="button" class="icon-btn x" data-close><span data-ic="x"></span></button></div>
+    <div class="dlg-body">
+      <div class="form-grid">
+        <label class="field"><span>Subject</span><select id="session-subject"><option value="">General</option></select></label>
+        <label class="field"><span>Minutes</span><input id="session-minutes" type="number" min="5" max="180" value="25"></label>
+        <label class="field full"><span>Title (optional)</span><input id="session-title" type="text" maxlength="160" placeholder="Chalk will suggest one"></label>
+        <label class="field"><span>Date</span><input id="session-date" type="date"></label>
+        <label class="field"><span>Time (optional)</span><input id="session-time" type="time"></label>
+        <label class="field full"><span>Topics to focus on (optional)</span><input id="session-topics" type="text" placeholder="Comma separated. Chalk uses due reviews by default."></label>
+      </div>
+      <div class="hint" style="margin-top:8px">The plan is generated at the start from what is actually due, not from a script.</div>
+    </div>
+    <div class="dlg-foot"><div class="spacer"></div><button type="button" class="btn" data-close>Cancel</button><button type="button" class="btn" id="session-schedule">Schedule</button><button type="button" class="btn primary" id="session-startnow">Start now</button></div>
+  </form>
+</dialog>
 
-let authMode = "login";
+<!-- Reflection -->
+<dialog id="dialog-reflection">
+  <form id="reflection-form">
+    <div class="dlg-head"><div><h2>Quick reflection</h2><div class="sub">A short honest look is how the next session gets better.</div></div><button type="button" class="icon-btn x" data-close><span data-ic="x"></span></button></div>
+    <div class="dlg-body">
+      <input type="hidden" id="ref-session">
+      <label class="field"><span>How confident do you feel now? <b id="ref-conf-label">60%</b></span><input id="ref-confidence" type="range" min="0" max="100" value="60"></label>
+      <label class="field"><span>What went well?</span><textarea id="ref-well" rows="2" placeholder="Even small things count."></textarea></label>
+      <label class="field"><span>What was hard or still unclear?</span><textarea id="ref-hard" rows="2" placeholder="This directly shapes the next plan."></textarea></label>
+      <label class="field"><span>What did you actually do?</span>
+        <select id="ref-strategy">
+          <option value="Retrieval practice">Retrieval practice (recall / practice questions)</option>
+          <option value="Spaced review">Spaced review of older material</option>
+          <option value="Interleaved practice">Interleaved practice (mixed problem types)</option>
+          <option value="Worked examples">Worked examples</option>
+          <option value="Self-explanation">Self-explanation</option>
+          <option value="Rereading or highlighting">Rereading or highlighting</option>
+          <option value="Other">Other</option>
+        </select>
+      </label>
+      <label class="field"><span>Anything else? (optional)</span><input id="ref-note" type="text" maxlength="500"></label>
+    </div>
+    <div class="dlg-foot"><div class="spacer"></div><button type="button" class="btn" data-close>Not yet</button><button type="submit" class="btn primary">Complete session</button></div>
+  </form>
+</dialog>
 
-function setAuthMode(mode) {
-  authMode = mode;
-  const signup = mode === "signup";
-  $("auth-title").textContent = signup ? "Create your account" : "Log in to Chalk";
-  $("auth-sub").textContent = signup
-    ? "Pick a username and password. You can connect Canvas after."
-    : "Log in to chat, and to let Chalk look at your Canvas assignments.";
-  $("auth-submit").textContent = signup ? "Create account" : "Log in";
-  $("auth-pass").autocomplete = signup ? "new-password" : "current-password";
-  $("auth-hint").hidden = !signup;
-  $("auth-switch-text").textContent = signup ? "Already have an account?" : "New here?";
-  $("auth-switch").textContent = signup ? "Log in" : "Create an account";
-  $("auth-msg").textContent = "";
-}
+<!-- Completion -->
+<dialog id="dialog-completion">
+  <div class="dlg-head"><div><h2>Session complete</h2><div class="sub">Recorded, reflected on, and folded into the plan.</div></div><button type="button" class="icon-btn x" data-close><span data-ic="x"></span></button></div>
+  <div class="dlg-body" id="completion-body"></div>
+  <div class="dlg-foot"><div class="spacer"></div><button type="button" class="btn primary" id="completion-ok">Back to study</button></div>
+</dialog>
 
-$("auth-switch").addEventListener("click", (e) => {
-  e.preventDefault();
-  setAuthMode(authMode === "login" ? "signup" : "login");
-  $("auth-user").focus();
-});
+<!-- Goal -->
+<dialog id="dialog-goal">
+  <form id="goal-form">
+    <div class="dlg-head"><div><h2>Add a goal</h2><div class="sub">A real commitment. Chalk celebrates it only when you complete it.</div></div><button type="button" class="icon-btn x" data-close><span data-ic="x"></span></button></div>
+    <div class="dlg-body">
+      <label class="field"><span>Goal</span><input id="goal-text" type="text" maxlength="160" required placeholder="e.g. Finish the history essay"></label>
+      <div class="form-grid">
+        <label class="field"><span>Type</span><select id="goal-category"><option value="academic">Academic</option><option value="habit">Habit</option><option value="personal">Personal</option></select></label>
+        <label class="field"><span>Target date (optional)</span><input id="goal-date" type="date"></label>
+      </div>
+    </div>
+    <div class="dlg-foot"><div class="spacer"></div><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn primary">Add goal</button></div>
+  </form>
+</dialog>
 
-$("auth-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const btn = $("auth-submit");
-  btn.disabled = true;
-  $("auth-msg").textContent = "";
-  try {
-    const res = await fetch(authMode === "signup" ? "/api/signup" : "/api/login", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: $("auth-user").value, password: $("auth-pass").value }),
-    });
-    const text = await res.text();
-    let data = null;
-    try { data = JSON.parse(text); } catch {}
-    if (!res.ok) throw new Error((data && data.error) || ("Something went wrong (HTTP " + res.status + ")."));
-    $("auth-pass").value = "";
-    me = data;
-    applyMe();
-  } catch (err) {
-    $("auth-msg").textContent = err.message;
-  } finally {
-    btn.disabled = false;
-  }
-});
+<!-- Hypothesis -->
+<dialog id="dialog-hypothesis">
+  <form id="hypothesis-form">
+    <div class="dlg-head"><div><h2>Revise hypothesis</h2><div class="sub">Only keep what actually fits. Confidence should reflect evidence.</div></div><button type="button" class="icon-btn x" data-close><span data-ic="x"></span></button></div>
+    <div class="dlg-body">
+      <input type="hidden" id="hyp-id">
+      <label class="field"><span>Statement</span><textarea id="hyp-statement" rows="3"></textarea></label>
+      <div class="form-grid">
+        <label class="field"><span>Area</span><input id="hyp-area" type="text" maxlength="40"></label>
+        <label class="field"><span>Status</span><select id="hyp-status"><option value="hypothesis">Hypothesis</option><option value="supported">Supported</option><option value="revised">Revised</option><option value="retired">Retired</option></select></label>
+        <label class="field full"><span>Confidence <b id="hyp-conf-label">50%</b></span><input id="hyp-confidence" type="range" min="0" max="100" value="50"></label>
+      </div>
+    </div>
+    <div class="dlg-foot"><button type="button" class="btn danger" id="hyp-delete">Delete</button><div class="spacer"></div><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn primary">Save hypothesis</button></div>
+  </form>
+</dialog>
 
-async function api(path, opts) {
-  const res = await fetch(path, opts);
-  if (res.status === 401) { await loadMe(); throw new Error("Please log in again."); }
-  const text = await res.text();
-  let data = null;
-  try { data = text ? JSON.parse(text) : null; } catch {}
-  if (!res.ok) throw new Error((data && data.error) || text || ("HTTP " + res.status));
-  return data;
-}
+<!-- Summary -->
+<dialog id="dialog-summary">
+  <form id="summary-form">
+    <div class="dlg-head"><div><h2>Conversation summary</h2><div class="sub">This compact summary carries older turns forward. Correct it if it is wrong.</div></div><button type="button" class="icon-btn x" data-close><span data-ic="x"></span></button></div>
+    <div class="dlg-body">
+      <input type="hidden" id="sum-tutor">
+      <label class="field"><span>Summary</span><textarea id="sum-text" rows="8" maxlength="4000"></textarea></label>
+      <div class="hint">The tutor still has the original messages and can retrieve specifics; this summary is not a replacement for them.</div>
+    </div>
+    <div class="dlg-foot"><div class="spacer"></div><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn primary">Save summary</button></div>
+  </form>
+</dialog>
 
-// ---- chat ---------------------------------------------------------------------------
+<!-- Subject manager -->
+<dialog id="dialog-subjects" class="wide">
+  <div class="dlg-head"><div><h2>Subject tutors</h2><div class="sub">Archived subjects keep their conversations, memory and review cards.</div></div><button type="button" class="icon-btn x" data-close><span data-ic="x"></span></button></div>
+  <div class="dlg-body" id="subject-manager-body"></div>
+  <div class="dlg-foot"><div class="spacer"></div><button type="button" class="btn" id="subject-manager-add"><span data-ic="plus"></span>Add subject</button><button type="button" class="btn primary" data-close>Done</button></div>
+</dialog>
 
-function showEmpty() {
-  log.innerHTML = '<div class="empty">Say something to <span id="model-name">the model</span>.</div>';
-}
+<!-- Document / note -->
+<dialog id="dialog-document" class="wide">
+  <form id="document-form">
+    <div class="dlg-head"><div><h2 id="document-dlg-title">Add a note</h2><div class="sub">Course notes and links live on this server, independent of the model.</div></div><button type="button" class="icon-btn x" data-close><span data-ic="x"></span></button></div>
+    <div class="dlg-body">
+      <input type="hidden" id="doc-id">
+      <div class="form-grid">
+        <label class="field"><span>Title</span><input id="doc-title" type="text" maxlength="180" required placeholder="e.g. Chain rule summary"></label>
+        <label class="field"><span>Subject</span><select id="doc-subject"></select></label>
+        <label class="field"><span>Kind</span><select id="doc-kind"><option value="note">Note</option><option value="link">Link / resource</option></select></label>
+        <label class="field"><span>URL (optional)</span><input id="doc-url" type="url" placeholder="https://…"></label>
+        <label class="field full"><span>Notes / content</span><textarea id="doc-content" rows="9" maxlength="20000" placeholder="Paste or write the material you want your tutors to be able to retrieve."></textarea></label>
+      </div>
+      <div class="hint" style="margin-top:7px">Tutors can search these notes with the search_documents tool. Keep copyrighted material to what you are allowed to store.</div>
+    </div>
+    <div class="dlg-foot"><button type="button" class="btn danger" id="doc-delete" hidden>Delete</button><div class="spacer"></div><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn primary">Save document</button></div>
+  </form>
+</dialog>
 
-function scrollDown() { scroller.scrollTop = scroller.scrollHeight; }
+<!-- Review card -->
+<dialog id="dialog-review">
+  <form id="review-form">
+    <div class="dlg-head"><div><h2 id="review-dlg-title">Add review card</h2><div class="sub">Retrieval cards work best when the question can be answered from memory.</div></div><button type="button" class="icon-btn x" data-close><span data-ic="x"></span></button></div>
+    <div class="dlg-body">
+      <input type="hidden" id="rev-id">
+      <div class="form-grid">
+        <label class="field"><span>Subject</span><select id="rev-subject"></select></label>
+        <label class="field"><span>Topic</span><input id="rev-topic" type="text" maxlength="100" placeholder="e.g. Cell respiration"></label>
+        <label class="field full"><span>Question</span><textarea id="rev-question" rows="2" maxlength="500" placeholder="Ask one specific thing."></textarea></label>
+        <label class="field full"><span>Answer</span><textarea id="rev-answer" rows="2" maxlength="1000" placeholder="Concise answer, with the reason if useful."></textarea></label>
+        <label class="field"><span>Next due</span><input id="rev-due" type="date"></label>
+      </div>
+    </div>
+    <div class="dlg-foot"><button type="button" class="btn danger" id="rev-delete" hidden>Delete</button><div class="spacer"></div><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn primary">Save card</button></div>
+  </form>
+</dialog>
 
-function addMessage(role, text) {
-  const empty = log.querySelector(".empty");
-  if (empty) empty.remove();
-  const el = document.createElement("div");
-  el.className = "msg " + role;
-  el.textContent = text;
-  log.appendChild(el);
-  scrollDown();
-  return el;
-}
+<!-- Settings -->
+<dialog id="dialog-settings" class="wide">
+  <div class="dlg-head"><div><h2>Settings</h2><div class="sub">Preferences live with your data, not with the model.</div></div><button type="button" class="icon-btn x" data-close><span data-ic="x"></span></button></div>
+  <div class="dlg-body">
+    <div class="settings-section">
+      <h3>Student profile</h3>
+      <div class="sub">Name, goals, explanation preferences, session length.</div>
+      <button class="btn small" id="settings-profile">Edit profile</button>
+    </div>
+    <div class="settings-section">
+      <h3>Subjects</h3>
+      <div class="sub">Rename, add, archive or restore subject tutors. Archiving keeps all memory and conversations.</div>
+      <button class="btn small" id="settings-subjects">Manage subjects</button>
+    </div>
+    <div class="settings-section">
+      <h3>Tutor behaviour</h3>
+      <div class="setting-row"><div class="txt"><strong>Response style</strong><span>Concise is the default; choose more detail if you want fuller answers.</span></div>
+        <select id="set-style"><option value="concise">Concise</option><option value="balanced">Balanced</option><option value="detailed">Detailed</option></select>
+      </div>
+      <div class="setting-row"><div class="txt"><strong>Let Chalk change my calendar</strong><span>When off, Chalk can only propose changes for you to approve.</span></div><label class="switch"><input type="checkbox" id="set-calendar"><span></span></label></div>
+      <div class="setting-row"><div class="txt"><strong>Celebrations</strong><span>Confetti and milestone moments for real completed work.</span></div><label class="switch"><input type="checkbox" id="set-celebrations"><span></span></label></div>
+    </div>
+    <div class="settings-section">
+      <h3>Reminders</h3>
+      <div class="setting-row"><div class="txt"><strong>Browser notifications</strong><span>While Chalk is open, notify me before events with a reminder set.</span></div><label class="switch"><input type="checkbox" id="set-reminders"><span></span></label></div>
+      <div class="setting-row"><div class="txt"><strong>Calendar week starts on</strong><span>Changes the calendar layout.</span></div>
+        <select id="set-weekstart"><option value="0">Sunday</option><option value="1">Monday</option></select>
+      </div>
+    </div>
+    <div class="settings-section">
+      <h3>Canvas</h3>
+      <div class="sub" id="canvas-status">Checking…</div>
+      <div style="display:flex;gap:7px;flex-wrap:wrap"><button class="btn small" id="canvas-connect">Connect Canvas</button><button class="btn small danger" id="canvas-disconnect-settings" hidden>Disconnect</button></div>
+    </div>
+    <div class="settings-section">
+      <h3>Model connection</h3>
+      <div class="sub">The model is replaceable. Conversations, memory, subjects, sessions and calendar are stored separately.</div>
+      <div class="model-box" id="model-info"></div>
+      <button class="btn small ghost" id="model-refresh" style="margin-top:8px">Check connection</button>
+    </div>
+    <div class="settings-section">
+      <h3>Your data</h3>
+      <div class="sub">Everything you own, in one JSON file. Canvas tokens are not included.</div>
+      <a class="btn small" id="export-link" href="/api/export" download><span data-ic="download"></span>Export my data</a>
+    </div>
+  </div>
+  <div class="dlg-foot"><div class="spacer"></div><button type="button" class="btn primary" data-close>Done</button></div>
+</dialog>
 
-async function refreshStatus() {
-  const dot = $("dot"), text = $("status-text");
-  try {
-    const s = await (await fetch("/api/status")).json();
-    document.title = "Chalk · " + s.model;
-    $("version").textContent = s.version || "";
-    const name = document.getElementById("model-name");
-    if (name) name.textContent = s.model;
-    if (!s.ollama_up) {
-      dot.className = "bad";
-      text.textContent = "Ollama not reachable at " + s.ollama_url;
-    } else if (!s.model_installed) {
-      dot.className = "warn";
-      text.textContent = s.model + " not pulled — run: ollama pull " + s.model;
-    } else {
-      dot.className = "ok";
-      text.textContent = s.model + " · " + s.ollama_url;
-    }
-  } catch (e) {
-    dot.className = "bad";
-    text.textContent = "Chalk server not reachable";
-  }
-}
+<!-- Canvas -->
+<dialog id="dialog-canvas">
+  <form id="canvas-form">
+    <div class="dlg-head"><div><h2>Canvas</h2><div class="sub">Read-only. Chalk never submits, edits or deletes anything in Canvas.</div></div><button type="button" class="icon-btn x" data-close><span data-ic="x"></span></button></div>
+    <div class="dlg-body">
+      <label class="field"><span>Canvas address</span><input id="canvas-url" type="text" placeholder="https://yourschool.instructure.com" spellcheck="false"></label>
+      <label class="field"><span>Access token <span id="canvas-token-hint" class="hint"></span></span><input id="canvas-token" type="password" placeholder="Paste your token" spellcheck="false"></label>
+      <div class="hint" style="margin-top:6px">In Canvas: Account → Settings → Approved Integrations → “+ New Access Token”. The token is stored on your Chalk server and never sent to the browser.</div>
+      <div id="canvas-msg"></div>
+    </div>
+    <div class="dlg-foot"><button type="button" class="btn danger" id="canvas-disconnect" hidden>Disconnect</button><div class="spacer"></div><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn primary" id="canvas-save">Save</button></div>
+  </form>
+</dialog>
 
-function setBusy(busy) {
-  sendBtn.textContent = busy ? "Stop" : "Send";
-  sendBtn.classList.toggle("stop", busy);
-}
+<!-- Research detail -->
+<dialog id="dialog-research" class="wide">
+  <div class="dlg-head"><div><h2 id="research-dlg-title">Technique</h2><div class="sub" id="research-dlg-sub"></div></div><button type="button" class="icon-btn x" data-close><span data-ic="x"></span></button></div>
+  <div class="dlg-body markdown" id="research-body"></div>
+</dialog>
 
-const TOOL_LABELS = {
-  get_canvas_assignments: ["Checking Canvas", "Checked Canvas"],
-};
+<!-- Full research review -->
+<dialog id="dialog-review-text" class="xl">
+  <div class="dlg-head"><div><h2>Evidence-based learning</h2><div class="sub">Internal research review · last updated November 2026</div></div><button type="button" class="icon-btn x" data-close><span data-ic="x"></span></button></div>
+  <div class="dlg-body markdown" id="review-text-body"></div>
+</dialog>
 
-async function send(text) {
-  const turnHistory = history;   // "New chat" swaps this out; then this turn must not touch the new one
-  history.push({ role: "user", content: text });
-  addMessage("user", text);
+<!-- Celebration -->
+<dialog id="dialog-celebration">
+  <div class="dlg-head"><div><h2>Milestone</h2><div class="sub">A real achievement, recorded.</div></div><button type="button" class="icon-btn x" data-close><span data-ic="x"></span></button></div>
+  <div class="dlg-body" id="celebrate-body"></div>
+  <div class="dlg-foot"><div class="spacer"></div><button type="button" class="btn primary" id="celebrate-close">Nice</button></div>
+</dialog>
 
-  const bubble = addMessage("assistant", "");
-  bubble.classList.add("streaming");
-  let thinkingEl = null, contentEl = null, toolEl = null;
-  let thinking = "", content = "", segment = "";
-
-  function render() {
-    if (thinking) {
-      if (!thinkingEl) {
-        thinkingEl = document.createElement("details");
-        thinkingEl.className = "thinking";
-        thinkingEl.open = true;
-        thinkingEl.innerHTML = "<summary>thinking</summary><div></div>";
-        bubble.prepend(thinkingEl);
-      }
-      thinkingEl.lastChild.textContent = thinking;
-    }
-    if (segment) {
-      if (!contentEl) { contentEl = document.createElement("span"); bubble.appendChild(contentEl); }
-      contentEl.textContent = segment;
-      if (thinkingEl) thinkingEl.open = false;
-    }
-    scrollDown();
-  }
-
-  // The server runs read-only tools (e.g. Canvas lookups) on the model's behalf and
-  // reports progress as {"tool": {name, state: running|done|error, detail}}.
-  function showTool(t) {
-    contentEl = null; segment = "";   // text after a tool call goes in a fresh span
-    const labels = TOOL_LABELS[t.name] || [t.name, t.name];
-    if (t.state === "running") {
-      toolEl = document.createElement("div");
-      toolEl.className = "tool running";
-      toolEl.textContent = labels[0] + "…";
-      bubble.appendChild(toolEl);
-    } else {
-      if (!toolEl) { toolEl = document.createElement("div"); bubble.appendChild(toolEl); }
-      toolEl.className = "tool " + t.state;
-      toolEl.textContent = (t.state === "done" ? labels[1] : labels[0]) + (t.detail ? " — " + t.detail : "");
-      toolEl = null;
-    }
-    scrollDown();
-  }
-
-  controller = new AbortController();
-  setBusy(true);
-  let failed = null;
-
-  try {
-    const res = await fetch("/api/chat", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ messages: history }),
-      signal: controller.signal,
-    });
-
-    if (res.status === 401) { loadMe(); throw new Error("Please log in again."); }
-    if (!res.ok) {
-      let msg = await res.text();
-      try { msg = JSON.parse(msg).error || msg; } catch {}
-      throw new Error(msg || ("HTTP " + res.status));
-    }
-
-    // The server streams one JSON object per line (Ollama's format, plus tool events).
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    const handle = (line) => {
-      line = line.trim();
-      if (!line) return;
-      const obj = JSON.parse(line);
-      if (obj.error) throw new Error(obj.error);
-      if (obj.tool) { showTool(obj.tool); return; }
-      if (obj.message) {
-        if (obj.message.thinking) thinking += obj.message.thinking;
-        if (obj.message.content) { content += obj.message.content; segment += obj.message.content; }
-        render();
-      }
-    };
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      let nl;
-      while ((nl = buf.indexOf("\n")) >= 0) {
-        handle(buf.slice(0, nl));
-        buf = buf.slice(nl + 1);
-      }
-    }
-    handle(buf);
-  } catch (e) {
-    if (e.name !== "AbortError") failed = e.message || String(e);
-  } finally {
-    controller = null;
-    setBusy(false);
-    bubble.classList.remove("streaming");
-  }
-
-  if (history !== turnHistory) return;   // chat was cleared mid-stream
-  if (content) turnHistory.push({ role: "assistant", content });
-  else turnHistory.pop();                // no reply: forget the user turn so roles keep alternating
-  if (!content && !thinking && !bubble.querySelector(".tool")) bubble.remove();
-  if (failed) addMessage("error", failed);
-  refreshStatus();
-  input.focus();
-}
-
-$("form").addEventListener("submit", (e) => {
-  e.preventDefault();
-  if (controller) { controller.abort(); return; }
-  const text = input.value.trim();
-  if (!text) return;
-  input.value = "";
-  input.style.height = "auto";
-  send(text);
-});
-
-input.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-    e.preventDefault();
-    $("form").requestSubmit();
-  }
-});
-input.addEventListener("input", () => {
-  input.style.height = "auto";
-  input.style.height = Math.min(input.scrollHeight, 180) + "px";
-});
-
-$("clear").addEventListener("click", () => {
-  if (controller) controller.abort();
-  history = [];
-  showEmpty();
-  refreshStatus();
-  input.focus();
-});
-
-$("logout").addEventListener("click", async () => {
-  if (controller) controller.abort();
-  try { await fetch("/api/logout", { method: "POST" }); } catch {}
-  await loadMe();
-});
-
-// ---- Canvas -------------------------------------------------------------------------
-
-const dlg = $("canvas-dialog");
-
-function setCanvasMsg(text, kind) {
-  const el = $("canvas-msg");
-  el.textContent = text || "";
-  el.className = kind || "";
-}
-
-function currentMonth() {
-  const d = new Date();
-  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
-}
-
-function renderCanvasState() {
-  const c = me.canvas || { connected: false };
-  $("canvas-url").value = c.connected ? c.base_url : $("canvas-url").value;
-  $("canvas-token").value = "";
-  $("canvas-token").placeholder = c.connected ? "Saved (" + c.token_hint + ") — leave blank to keep" : "Paste your token";
-  $("canvas-disconnect").hidden = !c.connected;
-  $("assign").hidden = !c.connected;
-  $("canvas-btn").textContent = c.connected ? "Canvas ✓" : "Connect Canvas";
-}
-
-$("canvas-btn").addEventListener("click", () => {
-  setCanvasMsg("");
-  renderCanvasState();
-  dlg.showModal();
-  if (me.canvas && me.canvas.connected) {
-    if (!$("month").value) $("month").value = currentMonth();
-    loadAssignments();
-  } else {
-    $("canvas-url").focus();
-  }
-});
-$("canvas-close").addEventListener("click", () => dlg.close());
-
-$("canvas-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  setCanvasMsg("Checking with Canvas…");
-  $("canvas-save").disabled = true;
-  try {
-    const r = await api("/api/canvas", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ base_url: $("canvas-url").value, token: $("canvas-token").value }),
-    });
-    me.canvas = { connected: true, base_url: r.base_url, token_hint: r.token_hint };
-    renderCanvasState();
-    setCanvasMsg("Connected as " + r.canvas_user + ".", "ok");
-    if (!$("month").value) $("month").value = currentMonth();
-    loadAssignments();
-  } catch (err) {
-    setCanvasMsg(err.message, "bad");
-  } finally {
-    $("canvas-save").disabled = false;
-  }
-});
-
-$("canvas-disconnect").addEventListener("click", async () => {
-  if (!confirm("Forget your saved Canvas address and token?")) return;
-  try {
-    await api("/api/canvas", { method: "DELETE" });
-    me.canvas = { connected: false };
-    renderCanvasState();
-    $("assign-list").textContent = "";
-    setCanvasMsg("Disconnected. Your token has been deleted from Chalk.", "ok");
-  } catch (err) {
-    setCanvasMsg(err.message, "bad");
-  }
-});
-
-$("month").addEventListener("change", loadAssignments);
-
-async function loadAssignments() {
-  const list = $("assign-list");
-  list.textContent = "Loading…";
-  try {
-    const r = await api("/api/canvas/assignments?month=" + encodeURIComponent($("month").value || currentMonth()));
-    renderAssignments(r.items);
-  } catch (err) {
-    list.textContent = "";
-    const d = document.createElement("div");
-    d.className = "muted";
-    d.textContent = err.message;
-    list.appendChild(d);
-  }
-}
-
-function renderAssignments(items) {
-  const list = $("assign-list");
-  list.textContent = "";
-  if (!items.length) {
-    const d = document.createElement("div");
-    d.className = "muted";
-    d.textContent = "Nothing due this month.";
-    list.appendChild(d);
-    return;
-  }
-  const now = Date.now();
-  let lastDay = null;
-  for (const a of items) {
-    const due = new Date(a.due_at);
-    const day = due.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" });
-    if (day !== lastDay) {
-      const h = document.createElement("div");
-      h.className = "day";
-      h.textContent = day;
-      list.appendChild(h);
-      lastDay = day;
-    }
-    const row = document.createElement("div");
-    row.className = "item";
-
-    const t = document.createElement("div");
-    t.className = "t";
-    t.textContent = due.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-
-    const main = document.createElement("div");
-    main.className = "main";
-    let title;
-    if (a.url && a.url.startsWith("https://")) {
-      title = document.createElement("a");
-      title.href = a.url; title.target = "_blank"; title.rel = "noopener noreferrer";
-    } else {
-      title = document.createElement("span");
-    }
-    title.textContent = a.title;
-    const sub = document.createElement("div");
-    sub.className = "sub";
-    sub.textContent = a.course + (a.kind !== "assignment" ? " · " + a.kind : "") + (a.points != null ? " · " + a.points + " pts" : "");
-    main.append(title, sub);
-
-    const overdue = due.getTime() < now && ["not submitted", "missing", "late"].includes(a.status);
-    const badge = document.createElement("span");
-    badge.className = "badge" + (overdue ? " late" : ["submitted", "graded", "excused"].includes(a.status) ? " good" : "");
-    badge.textContent = overdue ? "overdue" : a.status;
-
-    row.append(t, main, badge);
-    list.appendChild(row);
-  }
-}
-
-// ---- boot ---------------------------------------------------------------------------
-
-loadMe();
-refreshStatus();
-</script>
+<script src="/app.js" defer></script>
 </body>
 </html>

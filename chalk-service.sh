@@ -49,10 +49,17 @@ load_env() {
     set +a
   fi
   PORT="${PORT:-8087}"
-  MODEL="${MODEL:-gemma4:e2b}"
-  OLLAMA_URL="${OLLAMA_URL:-http://127.0.0.1:11434}"
+  MODEL_PROVIDER="${MODEL_PROVIDER:-ollama}"
+  if [ "$MODEL_PROVIDER" = "ollama" ]; then
+    MODEL="${MODEL:-gemma4:e2b}"
+    OLLAMA_URL="${OLLAMA_URL:-http://127.0.0.1:11434}"
+  else
+    MODEL="${MODEL:-local-model}"
+    MODEL_URL="${MODEL_URL:-http://127.0.0.1:1234/v1}"
+    export MODEL_URL
+  fi
   CHECK_INTERVAL="${CHECK_INTERVAL:-60}"
-  export PORT MODEL OLLAMA_URL
+  export PORT MODEL MODEL_PROVIDER OLLAMA_URL
 }
 
 # ---- install / uninstall / status ----------------------------------------------------------
@@ -75,7 +82,9 @@ cmd_install() {
   command -v cargo >/dev/null 2>&1 || die "Rust (cargo) isn't installed. Install it with:
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 then open a new terminal and re-run this."
-  command -v ollama >/dev/null 2>&1 || die "Ollama isn't installed. Get it from https://ollama.com/download"
+  if [ "$MODEL_PROVIDER" = "ollama" ]; then
+    command -v ollama >/dev/null 2>&1 || die "Ollama isn't installed. Get it from https://ollama.com/download"
+  fi
   git rev-parse --verify -q '@{u}' >/dev/null 2>&1 \
     || die "This checkout's branch doesn't track a remote branch. Run: git branch --set-upstream-to=origin/main"
   # launchd has no terminal, so a fetch that needs to ask for a password would hang forever.
@@ -217,7 +226,10 @@ local_ollama() {
 }
 ollama_up() { curl -fsS -m 3 -o /dev/null "$OLLAMA_URL/api/version" 2>/dev/null; }
 
+provider_is_ollama() { [ "${MODEL_PROVIDER:-ollama}" = "ollama" ]; }
+
 ensure_ollama() {
+  provider_is_ollama || return 0
   local_ollama || return 0
   ollama_up && return 0
   if [ -n "$OLLAMA_PID" ] && kill -0 "$OLLAMA_PID" 2>/dev/null; then return 0; fi  # still starting
@@ -229,6 +241,7 @@ ensure_ollama() {
 }
 
 ensure_model() {
+  provider_is_ollama || return 0
   local_ollama || return 0
   ollama_up || return 0
   ollama show "$MODEL" >/dev/null 2>&1 && return 0
