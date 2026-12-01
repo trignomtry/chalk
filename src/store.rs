@@ -1,4 +1,5 @@
-//! Tiny persistent store: users, their saved Canvas credentials, and login sessions.
+//! Tiny persistent store: accounts (username + password hash), their saved Canvas
+//! credentials, and login sessions.
 //!
 //! Everything lives in one JSON file (default `data/chalk.json`, override with
 //! `CHALK_DATA`), written atomically and readable only by the account running Chalk
@@ -33,9 +34,14 @@ pub struct CanvasConfig {
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct User {
-    /// Vortice username, lowercase. This is the stable account id.
+    /// Lowercase username. This is the stable account id.
     pub username: String,
+    /// The username as the person typed it (letters/digits/underscore only).
     pub display_name: String,
+    /// Argon2id hash in PHC string format. Empty for accounts left over from the old
+    /// Vortice login: those have no password, so they can't log in and can't be claimed.
+    #[serde(default)]
+    pub password_hash: String,
     #[serde(default)]
     pub canvas: Option<CanvasConfig>,
     pub created_at: i64,
@@ -59,6 +65,11 @@ struct Db {
 pub struct Store {
     path: PathBuf,
     db: Mutex<Db>,
+}
+
+pub enum CreateError {
+    Taken,
+    Io(io::Error),
 }
 
 fn random_hex(bytes: usize) -> String {
@@ -123,20 +134,49 @@ impl Store {
         fs::rename(&tmp, &self.path)
     }
 
-    /// Records a successful Vortice login (creating the user on first sight) and
-    /// returns a new session id.
-    pub fn login(&self, username: &str, display_name: &str) -> io::Result<String> {
+    /// Creates an account. The name check and the insert happen under one lock, so two
+    /// people can't both get the same username. Names of old passwordless accounts
+    /// count as taken.
+    pub fn create_user(&self, username: &str, display_name: &str, password_hash: &str) -> Result<(), CreateError> {
+        let mut db = self.lock();
+        if db.users.contains_key(username) {
+            return Err(CreateError::Taken);
+        }
+        let t = now();
+        db.users.insert(
+            username.to_string(),
+            User {
+                username: username.to_string(),
+                display_name: display_name.to_string(),
+                password_hash: password_hash.to_string(),
+                canvas: None,
+                created_at: t,
+                last_login: t,
+            },
+        );
+        if let Err(e) = self.persist(&db) {
+            db.users.remove(username);
+            return Err(CreateError::Io(e));
+        }
+        Ok(())
+    }
+
+    /// The account's password hash, or `None` if there's no such account or it has no password.
+    pub fn password_hash(&self, username: &str) -> Option<String> {
+        let db = self.lock();
+        let h = &db.users.get(username)?.password_hash;
+        (!h.is_empty()).then(|| h.clone())
+    }
+
+    /// Starts a login session for an existing account and returns its id.
+    pub fn start_session(&self, username: &str) -> io::Result<String> {
         let mut db = self.lock();
         let t = now();
         db.sessions.retain(|_, s| s.expires_at > t);
-        let user = db.users.entry(username.to_string()).or_insert_with(|| User {
-            username: username.to_string(),
-            display_name: display_name.to_string(),
-            canvas: None,
-            created_at: t,
-            last_login: t,
-        });
-        user.display_name = display_name.to_string();
+        let user = db
+            .users
+            .get_mut(username)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown user"))?;
         user.last_login = t;
 
         let sid = random_token();
@@ -151,7 +191,13 @@ impl Store {
         if s.expires_at <= now() {
             return None;
         }
-        db.users.get(&s.username).cloned()
+        // Accounts without a password (left over from the old Vortice login) are inert.
+        db.users.get(&s.username).filter(|u| !u.password_hash.is_empty()).cloned()
+    }
+
+    /// How many accounts exist without a password (left over from the old Vortice login).
+    pub fn passwordless_accounts(&self) -> usize {
+        self.lock().users.values().filter(|u| u.password_hash.is_empty()).count()
     }
 
     pub fn end_session(&self, sid: &str) {

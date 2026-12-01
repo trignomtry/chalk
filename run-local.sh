@@ -6,15 +6,13 @@
 #   SKIP_PULL=1 ./run-local.sh          # don't `git pull`
 #   MODEL=gemma4:e4b PORT=9000 ./run-local.sh
 #
-# Login with Vortice needs VORTICE_PUBLIC_KEY (see README). Put it in a file named
-# .env next to this script (it is git-ignored) or export it before running.
-# Defaults assume Vortice at https://www.vortice.app and Chalk at https://chalk.vortice.app;
-# for a purely local run also set VORTICE_URL / PUBLIC_URL there (see README).
+# Optional settings (COOKIE_SECURE=1, CHALK_DATA=…, …) can go in a file named .env next
+# to this script; it is git-ignored. See the README for the full list.
 set -eu
 
 cd "$(dirname "$0")"
 
-# Optional local settings (VORTICE_PUBLIC_KEY=…, VORTICE_URL=…, PUBLIC_URL=…).
+# Load optional local settings from .env.
 if [ -f .env ]; then
   set -a
   # shellcheck disable=SC1091

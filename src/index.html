@@ -70,9 +70,18 @@
 
   /* login */
   #login { flex: 1; display: flex; align-items: center; justify-content: center; padding: 16px; }
-  #login .card { max-width: 380px; text-align: center; }
-  #login h2 { margin: 0 0 6px; }
-  #login .btn { margin: 14px 0 6px; padding: 10px 20px; }
+  #login .card { width: min(340px, 100%); }
+  #login h2 { margin: 0 0 4px; }
+  #login label { display: block; margin: 14px 0 0; font-size: 13px; color: var(--muted); }
+  #login input {
+    display: block; width: 100%; margin-top: 4px; font: inherit; color: var(--text); background: var(--panel);
+    border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px;
+  }
+  #login input:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
+  #login button[type=submit] { width: 100%; margin: 16px 0 8px; padding: 10px 20px; }
+  #login .switch { text-align: center; margin-top: 10px; }
+  #login .switch a { color: var(--accent); }
+  #auth-msg { min-height: 1.4em; color: var(--bad); font-size: 13px; }
   .muted { color: var(--muted); font-size: 13px; }
 
   /* canvas dialog */
@@ -117,12 +126,20 @@
 </header>
 
 <section id="login" hidden>
-  <div class="card">
-    <h2>Welcome to Chalk</h2>
-    <div class="muted">Log in to chat, and to let Chalk look at your Canvas assignments.</div>
-    <a id="login-link" class="btn primary" href="/auth/login">Log in with Vortice</a>
-    <div id="login-note" class="muted"></div>
-  </div>
+  <form class="card" id="auth-form">
+    <h2 id="auth-title">Log in to Chalk</h2>
+    <div class="muted" id="auth-sub">Log in to chat, and to let Chalk look at your Canvas assignments.</div>
+    <label>Username
+      <input id="auth-user" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required>
+    </label>
+    <label>Password
+      <input id="auth-pass" type="password" autocomplete="current-password" required>
+    </label>
+    <div class="muted" id="auth-hint" style="margin-top:8px" hidden>Username: 3–20 letters, numbers or underscores. Password: at least 8 characters.</div>
+    <button id="auth-submit" type="submit" class="primary">Log in</button>
+    <div id="auth-msg" role="alert"></div>
+    <div class="muted switch"><span id="auth-switch-text">New here?</span> <a href="#" id="auth-switch">Create an account</a></div>
+  </form>
 </section>
 
 <div id="app" hidden>
@@ -190,17 +207,65 @@ function applyMe() {
   if (on) {
     $("who").textContent = me.user.display_name;
     $("canvas-btn").textContent = me.canvas && me.canvas.connected ? "Canvas ✓" : "Connect Canvas";
-    if (!log.children.length) showEmpty();
+    if (!log.children.length) { showEmpty(); refreshStatus(); }
     input.focus();
   } else {
     history = [];
     log.innerHTML = "";
-    $("login-link").hidden = !me.login_enabled;
-    $("login-note").textContent = me.offline
-      ? "Can't reach the Chalk server."
-      : me.login_enabled ? "" : "Login isn't set up yet. Set VORTICE_PUBLIC_KEY and restart Chalk (see the README).";
+    $("auth-msg").textContent = me.offline ? "Can't reach the Chalk server." : "";
+    $("auth-user").focus();
   }
 }
+
+// ---- sign up / log in ---------------------------------------------------------------
+
+let authMode = "login";
+
+function setAuthMode(mode) {
+  authMode = mode;
+  const signup = mode === "signup";
+  $("auth-title").textContent = signup ? "Create your account" : "Log in to Chalk";
+  $("auth-sub").textContent = signup
+    ? "Pick a username and password. You can connect Canvas after."
+    : "Log in to chat, and to let Chalk look at your Canvas assignments.";
+  $("auth-submit").textContent = signup ? "Create account" : "Log in";
+  $("auth-pass").autocomplete = signup ? "new-password" : "current-password";
+  $("auth-hint").hidden = !signup;
+  $("auth-switch-text").textContent = signup ? "Already have an account?" : "New here?";
+  $("auth-switch").textContent = signup ? "Log in" : "Create an account";
+  $("auth-msg").textContent = "";
+}
+
+$("auth-switch").addEventListener("click", (e) => {
+  e.preventDefault();
+  setAuthMode(authMode === "login" ? "signup" : "login");
+  $("auth-user").focus();
+});
+
+$("auth-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = $("auth-submit");
+  btn.disabled = true;
+  $("auth-msg").textContent = "";
+  try {
+    const res = await fetch(authMode === "signup" ? "/api/signup" : "/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: $("auth-user").value, password: $("auth-pass").value }),
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = JSON.parse(text); } catch {}
+    if (!res.ok) throw new Error((data && data.error) || ("Something went wrong (HTTP " + res.status + ")."));
+    $("auth-pass").value = "";
+    me = data;
+    applyMe();
+  } catch (err) {
+    $("auth-msg").textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 async function api(path, opts) {
   const res = await fetch(path, opts);
@@ -405,7 +470,7 @@ $("clear").addEventListener("click", () => {
 
 $("logout").addEventListener("click", async () => {
   if (controller) controller.abort();
-  try { await fetch("/auth/logout", { method: "POST" }); } catch {}
+  try { await fetch("/api/logout", { method: "POST" }); } catch {}
   await loadMe();
 });
 

@@ -24,8 +24,8 @@ pub struct AppState {
     pub ollama_url: String,
     pub model: String,
     pub store: store::Store,
-    /// `None` when `VORTICE_PUBLIC_KEY` isn't set (login disabled).
-    pub vortice: Option<auth::Vortice>,
+    pub auth: auth::AuthConfig,
+    pub limiter: auth::Limiter,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -54,7 +54,7 @@ async fn main() {
         eprintln!("Could not open data file {data_path}: {e}");
         std::process::exit(1);
     });
-    let vortice = auth::Vortice::from_env();
+    auth::warm_up();
 
     let state = Arc::new(AppState {
         // No overall timeout: chat responses are long-lived streams.
@@ -65,7 +65,8 @@ async fn main() {
         ollama_url: ollama_url.clone(),
         model: model.clone(),
         store,
-        vortice,
+        auth: auth::AuthConfig::from_env(),
+        limiter: auth::Limiter::default(),
     });
 
     let app = Router::new()
@@ -75,9 +76,9 @@ async fn main() {
         .route("/api/chat", post(chat))
         .route("/api/canvas", post(canvas_save).delete(canvas_disconnect))
         .route("/api/canvas/assignments", get(canvas_assignments))
-        .route("/auth/login", get(auth::login))
-        .route("/auth/vortice/callback", get(auth::callback))
-        .route("/auth/logout", post(auth::logout))
+        .route("/api/signup", post(auth::signup))
+        .route("/api/login", post(auth::login))
+        .route("/api/logout", post(auth::logout))
         .with_state(state.clone());
 
     let addr: SocketAddr = format!("{bind}:{port}")
@@ -95,14 +96,17 @@ async fn main() {
     println!("  model:  {model}");
     println!("  ollama: {ollama_url}");
     println!("  data:   {}", state.store.path().display());
-    match &state.vortice {
-        Some(v) => {
-            println!("  login:  Vortice at {} (app {})", v.url, v.public_key);
-            println!("          callback host to register with Vortice: {}", v.callback_host());
-        }
-        None => println!("  login:  DISABLED — set VORTICE_PUBLIC_KEY (see README)"),
+    let legacy = state.store.passwordless_accounts();
+    if legacy > 0 {
+        println!(
+            "  note:   {legacy} account(s) in the data file have no password (left over from the old Vortice \
+             login). They can't log in and their usernames stay reserved; delete them from the file to free the names."
+        );
     }
-    axum::serve(listener, app).await.expect("server error");
+    // `ConnectInfo` gives the handlers the caller's address, used for rate limiting.
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .await
+        .expect("server error");
 }
 
 // ---- helpers -------------------------------------------------------------------------
@@ -158,25 +162,26 @@ async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
     }
 }
 
-/// Who am I, and is Canvas connected? Never includes the Canvas token itself.
-async fn me(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let login_enabled = st.vortice.is_some();
-    let mut resp = match auth::current_user(&st, &headers) {
-        None => Json(json!({ "logged_in": false, "login_enabled": login_enabled })).into_response(),
-        Some((_, user)) => {
-            let canvas = match &user.canvas {
-                Some(c) => json!({ "connected": true, "base_url": c.base_url, "token_hint": token_hint(&c.token) }),
-                None => json!({ "connected": false }),
-            };
-            Json(json!({
-                "logged_in": true,
-                "login_enabled": login_enabled,
-                "user": { "username": user.username, "display_name": user.display_name },
-                "canvas": canvas,
-            }))
-            .into_response()
-        }
+/// The profile JSON the UI uses. Never includes the password hash or the Canvas token.
+pub fn me_json(user: &store::User) -> Value {
+    let canvas = match &user.canvas {
+        Some(c) => json!({ "connected": true, "base_url": c.base_url, "token_hint": token_hint(&c.token) }),
+        None => json!({ "connected": false }),
     };
+    json!({
+        "logged_in": true,
+        "user": { "username": user.username, "display_name": user.display_name },
+        "canvas": canvas,
+    })
+}
+
+/// Who am I, and is Canvas connected?
+async fn me(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let body = match auth::current_user(&st, &headers) {
+        None => json!({ "logged_in": false }),
+        Some((_, user)) => me_json(&user),
+    };
+    let mut resp = Json(body).into_response();
     resp.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     resp
 }
