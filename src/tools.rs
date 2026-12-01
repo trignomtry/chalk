@@ -538,11 +538,12 @@ pub fn definitions(ctx: &ToolContext) -> Vec<Value> {
     if ctx.canvas.is_some() {
         tools.push(tool(
             "get_canvas_assignments",
-            "Read-only. List the student's Canvas assignments, quizzes and graded discussions due in one calendar month, soonest first.",
+            "Read-only. List the student's Canvas assignments, quizzes and graded discussions due in one calendar month (or the next N days), soonest first.",
             json!({
                 "type": "object",
                 "properties": {
-                    "month": { "type": "string", "description": "YYYY-MM. Defaults to the current month." }
+                    "month": { "type": "string", "description": "YYYY-MM. Defaults to the current month." },
+                    "days": { "type": "integer", "description": "Instead of a month: everything due in the next N days (1-60)." }
                 }
             }),
         ));
@@ -2913,6 +2914,21 @@ async fn canvas_assignments(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     let Some(canvas) = &ctx.canvas else {
         return ToolOutcome::err("Canvas isn't connected for this student.");
     };
+    let days = args
+        .get("days")
+        .and_then(|d| d.as_i64().or_else(|| d.as_str().and_then(|s| s.trim().parse().ok())))
+        .filter(|d| *d > 0);
+    if let Some(days) = days {
+        let days = days.clamp(1, 60);
+        let (start, end) = canvas::days_window(days);
+        return match canvas.assignments_between(start, end).await {
+            Ok(items) => ToolOutcome::ok(
+                format!("{} due in the next {days} days", items.len()),
+                canvas::format_items_for_model(&items, &format!("the next {days} days")),
+            ),
+            Err(e) => ToolOutcome::err(format!("Canvas error: {e}")),
+        };
+    }
     let (year, month) = match canvas::parse_month(Some(str_arg(args, "month"))) {
         Ok(ym) => ym,
         Err(e) => return ToolOutcome::err(e),

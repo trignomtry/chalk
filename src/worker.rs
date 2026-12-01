@@ -290,6 +290,38 @@ async fn execute_job(st: Arc<AppState>, username: &str, job_id: &str) -> Result<
 
 // ---- document processing ---------------------------------------------------------------
 
+/// Queues the background job that reads a new or changed document: extraction,
+/// classification, syllabus-date proposals, requirement subtasks, tutor context and
+/// study material. Shared by uploads and the Canvas import. Returns the job id and
+/// whether a job was actually created (an identical one may already be queued).
+pub(crate) fn enqueue_document_job(
+    data: &mut LearnerData,
+    doc: &learner::Document,
+    source: &str,
+) -> (String, bool) {
+    let reason = if source == "canvas" {
+        "Course material was imported from Canvas and needs reading and links to your subjects and tasks."
+    } else {
+        "A new file was uploaded and needs extraction, classification and links to your subjects and tasks."
+    };
+    let mut job = BackgroundJob::new(
+        JOB_DOCUMENT_PROCESS,
+        &format!("Process “{}”", doc.title),
+        reason,
+        1200,
+    );
+    job.subject_id = doc.subject_id.clone();
+    job.document_id = Some(doc.id.clone());
+    // The content hash is part of the key so an edited document is processed again.
+    job.dedupe_key = format!(
+        "document_process:{}:{}",
+        doc.id,
+        doc.hash.chars().take(8).collect::<String>()
+    );
+    job.source = source.into();
+    workspace::ensure_job(data, job)
+}
+
 async fn process_document(st: Arc<AppState>, username: &str, job_id: &str) -> Result<(), String> {
     let doc = st
         .learners
@@ -436,10 +468,12 @@ async fn apply_extracted(
                     return Err("The document was deleted while it was being processed.".to_string());
                 };
                 d.content = text.clone();
-                if let Some(title) = &better_title {
-                    if d.title.len() < 30 {
-                        d.title = truncate(title, 100);
-                    }
+                // Canvas items already have the teacher's own title; keep it.
+                if let Some(title) = &better_title
+                    && d.source != "canvas"
+                    && d.title.len() < 30
+                {
+                    d.title = truncate(title, 100);
                 }
                 d.doc_type = doc_type.clone();
                 d.text_chars = text.chars().count();
@@ -824,8 +858,12 @@ async fn apply_extracted(
 
     let (waiting, artifacts) = result;
     let _ = st.learners.update(username, |data| {
-        for (key, kind, title, body, priority) in &notifications {
-            workspace::notify(data, key, kind, title, body, *priority);
+        // A Canvas import can bring in dozens of documents at once; it reports once for
+        // the whole course instead of notifying per file.
+        if doc.source != "canvas" {
+            for (key, kind, title, body, priority) in &notifications {
+                workspace::notify(data, key, kind, title, body, *priority);
+            }
         }
         if waiting {
             let q = workspace::job(data, job_id)

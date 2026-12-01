@@ -135,7 +135,14 @@ pub fn extract(file_name: &str, mime: &str, bytes: &[u8]) -> ExtractedFile {
             }
         }
     }
-    out.text.truncate(240_000);
+    if out.text.len() > 240_000 {
+        // `String::truncate` panics inside a multi-byte character.
+        let mut cut = 240_000;
+        while !out.text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.text.truncate(cut);
+    }
     out.doc_type = classify(file_name, &out.text);
     out
 }
