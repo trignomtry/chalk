@@ -10,7 +10,9 @@ fn test_state(tag: &str) -> Arc<AppState> {
     let http = reqwest::Client::builder().build().unwrap();
     Arc::new(AppState {
         http: http.clone(),
-        model: crate::model::ModelClient::from_env(http),
+        model: std::sync::RwLock::new(crate::model::ModelClient::from_env(http)),
+        inference: Arc::new(crate::runtime::Inference::new(dir.join("models"))),
+        installer: crate::models::Installer::default(),
         version: None,
         store: crate::store::Store::open(dir.join("chalk.json")).unwrap(),
         learners: LearnerStore::open(dir.join("learners")).unwrap(),

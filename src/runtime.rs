@@ -1236,7 +1236,7 @@ mod tests {
                                 break;
                             }
                             ModelEvent::Error(error) => panic!("stream failed: {error}"),
-                            ModelEvent::Thinking(_) => {}
+                            ModelEvent::Thinking(_) | ModelEvent::Status(_) => {}
                         }
                     }
                     assert!(!streamed.trim().is_empty(), "stream returned no text");

@@ -157,19 +157,16 @@ Notes:
 
 1. The browser sends only the new user message, the tutor id and (optionally) the active session id.
 2. Chalk appends the message to the persistent thread immediately.
-3. For the model, Chalk constructs a compact working context:
-   - a system prompt with the real date, active subject, profile and hypotheses;
-   - retrieved core/subject/episodic memories with confidence and provenance;
-   - the rolling summary of older conversation;
-   - the last ~10 stored messages;
-   - structured shared tutor context (exam topics, teacher emphasis, struggles, constraints, material);
-   - the observable background queue and prepared material counts;
-   - real due-review, streak, upcoming-exam and calendar state;
-   - the evidence-based tutoring policy and tool instructions.
-4. Tool calls run on the server; results are treated as data, not instructions.
-5. The reply is streamed with a small NDJSON protocol (`content`, `thinking`, `tool`, `ui`, `error`, `done`) and stored. After enough turns, a background summary call folds the oldest turns into the rolling summary. If the model is offline, a deterministic extractive fallback keeps context management working.
+3. Chalk classifies the request (`src/intent.rs`) and builds a deliberately **small** working context for the model:
+   - a short role and rules block (an action agent for *All classes*, a grounded tutor for a class), the real date and a weekday-to-date table so "Friday" is never guessed;
+   - the student's classes, a compact **library inventory** (files, decks, quizzes with ids and status) and, for tutors, the **passages from that class's materials that match the question**;
+   - the next 10 days of the calendar, due review cards and the active study session;
+   - a few retrieved memories and structured shared tutor context;
+   - the rolling summary of older conversation and the last 8 stored messages.
+4. Only the 8–12 tools that fit the request are offered, with one-sentence descriptions. Everything else (older turns, other memories, other files) is reachable through search tools, not pasted into the prompt.
+5. The reply streams back as events: reasoning, each tool step with a human label, outcome cards, and the final line. What Chalk *did* is stored with the reply, so the timeline looks the same after a reload.
 
-The full message history is still in `data/learners/<username>.json`; the chat UI can load earlier messages, and the Memory → Conversations tab shows the summary used for older context.
+Reasoning runs at the model's maximum, with a safety valve: if a round reasons for far too long without answering it is cut and retried once without reasoning, and a request that gets no response from the model at all is stopped with a clear message instead of waiting indefinitely.
 
 ## Memory systems
 
@@ -333,15 +330,22 @@ src/learner.rs       learner data types, per-user atomic store, memory retrieval
 src/study.rs         evidence library, plan generation, review scheduling, weekly planning, completion/milestones
 src/model.rs         provider-independent streamed chat interface (Ollama + OpenAI-compatible + in-process mistral.rs)
 src/runtime.rs       embedded mistral.rs engine, ./models cache, automatic Ollama model import
-src/agent.rs         context reconstruction, rolling summaries, tutor prompt, tool loop streaming
+src/agent.rs         action-first agent loop: prompt, tool selection, tool-call enforcement, step/outcome events
+src/intent.rs        request classification, per-request tool subset, safe fallback actions
+src/models.rs        model catalog, per-account model choice, Ollama installer
+src/runtime.rs       embedded mistral.rs engine: loading, 24-hour keep-warm, automatic load retries
+src/resources.rs     chunked BM25 retrieval over files/decks/quizzes, /api/library, resource tools
+src/canvas_tools.rs  Canvas course tools and the import pipeline
 src/tools.rs         all tutor tools and their real backend effects
 src/workspace.rs     job queue, notifications, recommendations, shared context, This Week
 src/worker.rs        persistent background worker and job executors
 src/docs.rs          file storage, text extraction, classification, date/requirement extraction
 src/materials.rs     grounded flashcards, quizzes, grading and duplicate prevention
 src/canvas.rs        read-only Canvas client
-src/index.html       layout, views, dialogs, styling
-src/app.js          client rendering and API interaction
+src/index.html       markup
+src/style.css        design system, shell, agent pane and library
+src/app.js           state, API, agent pane, library, settings (window.Chalk)
+src/overlays.js/.css Plan, Study (flashcards, quiz, timed session), documents, What Chalk knows
 src/study_science_review.md   full research review, embedded by the server
 ```
 

@@ -2163,7 +2163,26 @@ fn week_overview(ctx: &ToolContext) -> ToolOutcome {
             ));
         }
     }
-    ToolOutcome::ok("Week overview loaded.", s)
+    // The one-line result the student sees: the top items, not "Week overview loaded".
+    let top: Vec<String> = week["priority"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .take(3)
+        .map(|item| {
+            let title = item["title"].as_str().unwrap_or("").trim();
+            let date = item["date"].as_str().unwrap_or("").trim();
+            if date.is_empty() { title.to_string() } else { format!("{title} ({date})") }
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    let summary = if top.is_empty() {
+        "Nothing urgent this week".to_string()
+    } else {
+        format!("Coming up: {}", top.join("; "))
+    };
+    ToolOutcome::ok(summary, s)
 }
 
 fn study_materials(ctx: &ToolContext) -> ToolOutcome {

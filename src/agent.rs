@@ -57,6 +57,7 @@ const TURN_DEADLINE: Duration = Duration::from_secs(12 * 60);
 /// round only ran these, successfully, Chalk stops there instead of paying for another model turn
 /// to restate it — faster, and the result is exactly what the tool did rather than a paraphrase.
 const TERMINAL_TOOLS: &[&str] = &[
+    "get_week_overview",
     "prepare_exam_or_workflow",
     "generate_study_materials",
     "create_study_session",
@@ -868,11 +869,43 @@ async fn drive(
             break;
         };
 
+        // Some small models write the call as text that the engine's parser misses; recover it.
+        let mut reply = reply;
+        if reply.tool_calls.is_empty() {
+            let raw = if buffered.is_empty() { reply.content.as_str() } else { buffered.as_str() };
+            if raw.contains("<tool_call>") || raw.contains("<function=") {
+                let parsed = crate::model::parse_text_tool_calls(raw);
+                if !parsed.is_empty() {
+                    reply.tool_calls = parsed;
+                }
+            }
+        }
+        if std::env::var("CHALK_DEBUG_PROMPT").is_ok() {
+            eprintln!(
+                "--- round {round}: content={:?} tool_calls={} thinking_chars={}",
+                buffered.chars().take(400).collect::<String>(),
+                reply.tool_calls.len(),
+                round_thinking
+            );
+        }
+
         // ---- the model answered in words -------------------------------------------------
         if reply.tool_calls.is_empty() {
             let text = buffered.trim().to_string();
             if intent.actionable && !used_tools {
-                if nudges < MAX_NUDGES && !offered.is_empty() {
+                // A model that said nothing at all (it only "thought", often in circles) won't be
+                // helped by being asked again — that costs a whole extra reasoning round. If
+                // there is an obvious safe action, take it now; otherwise nudge.
+                let silent = text.is_empty();
+                let has_fallback = intent::fallback_call(
+                    intent,
+                    message,
+                    data,
+                    ctx.subject_id.as_deref(),
+                    ctx.canvas.is_some(),
+                )
+                .is_some();
+                if nudges < MAX_NUDGES && !offered.is_empty() && !(silent && has_fallback) {
                     nudges += 1;
                     let names: Vec<&str> = offered.iter().map(tool_name).filter(|n| *n != "ask_student").take(6).collect();
                     messages.push(json!({ "role": "assistant", "content": text }));
@@ -902,11 +935,10 @@ async fn drive(
                     let Some(terminal) = run_calls(ctx, tool_ctx, data, &mut messages, &mut out, &[call], &mut seen_calls, &mut repeats, tx).await else {
                         return out;
                     };
-                    used_tools = true;
-                    if terminal {
-                        break 'rounds;
-                    }
-                    continue;
+                    // The model couldn't act on its own, so a further model turn to "summarise"
+                    // would only invite a made-up answer: the step's own result is the answer.
+                    let _ = terminal;
+                    break 'rounds;
                 }
                 // Nothing safe to do without more information.
                 if intent.has(intent::Group::Prepare) && !data.active_subjects().is_empty() {

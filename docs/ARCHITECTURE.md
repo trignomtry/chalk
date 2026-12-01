@@ -57,9 +57,11 @@ state with `label` and `detail`, `artifact`, `ask`), so one renderer serves both
 * `POST /api/models/select {model}` → per-account active Ollama model, or the server-wide mistral.rs model; starts the install/download if missing; returns the same listing as `GET /api/models` plus `ready:boolean`.
 * `POST /api/models/provider {provider}` → switches between `ollama` and the in-process `mistralrs` engine. The choice is saved and survives restarts.
 * `POST /api/models/install {model}`→ server-side `ollama pull` or mistral.rs model load/download, progress in `GET /api/models`.
-* `GET  /api/canvas/courses`        → `[{id,name,code,term,imported:bool,items?}]`
+* `GET  /api/canvas/courses`        → `[{id,name,code,term,imported:bool,importedAt?,items?,subjectId?}]`
 * `POST /api/canvas/import {courseId?}` → imports class materials (syllabus, modules, pages, files) into the library
-  as subject-linked documents (background job; `GET /api/canvas/import` reports progress).
+  as subject-linked documents (background job). `GET /api/canvas/import` →
+  `{running,courseName?,done,total,imported,unchanged,skipped,errors:[],finishedAt?,coursesDone,coursesTotal}`.
+  The agent tools are `canvas_list_courses`, `canvas_course_overview`, `canvas_read`, `canvas_import_course` (`course:"all"` imports every class).
 * Existing endpoints keep working: `/api/bootstrap /api/week /api/calendar /api/sessions /api/reviews
   /api/materials /api/files /api/documents /api/memory /api/profile /api/settings …`.
 

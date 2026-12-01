@@ -296,11 +296,16 @@ impl ModelClient {
         if self.provider == Provider::MistralRs {
             if let Some(engine) = &self.engine {
                 let think = think_override.unwrap_or(self.think);
+                // mistral.rs turns "tool choice required" into a hard error whenever a small
+                // model answers without a parseable call, which fails the whole request after
+                // all the thinking. Chalk enforces tool use itself (nudge, then fallback), so the
+                // engine is always left on automatic.
+                let _ = require_tool;
                 return engine.stream(
                     &self.model,
                     messages,
                     tools,
-                    require_tool,
+                    false,
                     think,
                     self.max_tokens,
                 );
@@ -811,6 +816,82 @@ impl ModelClient {
     }
 }
 
+/// Tool calls a small model wrote as plain text because the engine's parser didn't recognise
+/// them. Handles the Hermes/Qwen JSON form
+/// (`<tool_call>{"name":"x","arguments":{…}}</tool_call>`) and the Qwen 3.5 XML form
+/// (`<tool_call><function=x><parameter=k>v</parameter></function></tool_call>`).
+pub fn parse_text_tool_calls(text: &str) -> Vec<Value> {
+    let mut calls = Vec::new();
+    let mut rest = text;
+    // Everything between <tool_call> tags; if the closing tag is missing, to the end.
+    while let Some(start) = rest.find("<tool_call>") {
+        let after = &rest[start + "<tool_call>".len()..];
+        let (body, next) = match after.find("</tool_call>") {
+            Some(end) => (&after[..end], &after[end + "</tool_call>".len()..]),
+            None => (after, ""),
+        };
+        if let Some(call) = parse_one_text_call(body.trim()) {
+            calls.push(call);
+        }
+        rest = next;
+    }
+    // A bare <function=…> block with no <tool_call> wrapper.
+    if calls.is_empty() && text.contains("<function=") {
+        if let Some(call) = parse_one_text_call(text.trim()) {
+            calls.push(call);
+        }
+    }
+    calls
+}
+
+fn parse_one_text_call(body: &str) -> Option<Value> {
+    // JSON form.
+    if let Some(open) = body.find('{') {
+        let candidate = body[open..].trim().trim_end_matches("</tool_call>").trim();
+        if let Ok(v) = serde_json::from_str::<Value>(candidate) {
+            let name = v["name"].as_str().or(v["function"]["name"].as_str())?;
+            let args = if v["arguments"].is_object() || v["arguments"].is_string() {
+                v["arguments"].clone()
+            } else if v["parameters"].is_object() {
+                v["parameters"].clone()
+            } else {
+                json!({})
+            };
+            return Some(normalize_tool_call(&json!({
+                "function": { "name": name, "arguments": args }
+            })));
+        }
+    }
+    // XML form.
+    let f = body.find("<function=")?;
+    let after = &body[f + "<function=".len()..];
+    let name_end = after.find('>')?;
+    let name = after[..name_end].trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut args = serde_json::Map::new();
+    let mut rest = &after[name_end + 1..];
+    while let Some(p) = rest.find("<parameter=") {
+        let after_p = &rest[p + "<parameter=".len()..];
+        let key_end = after_p.find('>')?;
+        let key = after_p[..key_end].trim().to_string();
+        let value_part = &after_p[key_end + 1..];
+        let (value, next) = match value_part.find("</parameter>") {
+            Some(e) => (&value_part[..e], &value_part[e + "</parameter>".len()..]),
+            None => (value_part, ""),
+        };
+        let value = value.trim();
+        // Numbers, booleans, arrays and objects arrive as their JSON text.
+        let parsed = serde_json::from_str::<Value>(value).unwrap_or_else(|_| json!(value));
+        args.insert(key, parsed);
+        rest = next;
+    }
+    Some(normalize_tool_call(&json!({
+        "function": { "name": name, "arguments": Value::Object(args) }
+    })))
+}
+
 fn normalize_tool_call(call: &Value) -> Value {
     let name = call["function"]["name"].as_str().unwrap_or("").to_string();
     let args = match &call["function"]["arguments"] {
@@ -918,6 +999,27 @@ mod tests {
         }
         assert_eq!(Provider::from_id("mistral.rs"), Some(Provider::MistralRs));
         assert_eq!(Provider::from_id("openai_compatible"), Some(Provider::OpenAi));
+    }
+
+    #[test]
+    fn parses_text_tool_calls_in_both_qwen_forms() {
+        let json_form = "Let me do that.\n<tool_call>\n{\"name\": \"get_week_overview\", \"arguments\": {}}\n</tool_call>";
+        let c = parse_text_tool_calls(json_form);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0]["function"]["name"], "get_week_overview");
+
+        let xml = "<tool_call>\n<function=prepare_exam_or_workflow>\n<parameter=subject>\nGovernment\n</parameter>\n<parameter=limit>\n3\n</parameter>\n</function>\n</tool_call>";
+        let c = parse_text_tool_calls(xml);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0]["function"]["name"], "prepare_exam_or_workflow");
+        let args: Value = serde_json::from_str(c[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["subject"], "Government");
+        assert_eq!(args["limit"], 3);
+
+        assert!(parse_text_tool_calls("Just words, no call.").is_empty());
+        // Unclosed tag still parses.
+        let open = "<tool_call>{\"name\":\"x\",\"arguments\":{\"a\":1}}";
+        assert_eq!(parse_text_tool_calls(open).len(), 1);
     }
 
     #[test]

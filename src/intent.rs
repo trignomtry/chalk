@@ -303,7 +303,16 @@ pub fn fallback_call(
         return subject.map(|s| ("prepare_exam_or_workflow", json!({ "subject_id": s })));
     }
     if intent.has(Group::Canvas) && canvas_connected {
-        if any_word(&m, &["import", "pull", "sync", "bring", "fetch"]) || any(&m, &["my classes", "my courses"]) {
+        if any_word(&m, &["import", "pull", "sync", "bring", "fetch", "add"]) {
+            // Pull the materials of every class (or the one named) into the library.
+            let course = subject
+                .as_deref()
+                .and_then(|id| data.subject(id))
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| "all".to_string());
+            return Some(("canvas_import_course", json!({ "course": course })));
+        }
+        if any(&m, &["my classes", "my courses"]) {
             return Some(("canvas_list_courses", json!({})));
         }
         return Some(("get_canvas_assignments", json!({})));
