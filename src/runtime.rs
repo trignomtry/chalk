@@ -20,8 +20,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use hf_hub::{Repo, RepoType, api::sync::ApiBuilder};
@@ -37,6 +38,16 @@ use tokio::sync::{mpsc, Mutex as AsyncMutex, RwLock};
 use crate::model::{ModelEvent, ModelReply, Think};
 
 pub const DEFAULT_MISTRAL_MODEL: &str = crate::models::DEFAULT_MODEL;
+
+/// A loaded model stays resident (and is kept warm) for this long after it was last used, then
+/// is released so an idle machine gets its RAM back. The next message reloads it automatically.
+const KEEP_WARM: Duration = Duration::from_secs(24 * 60 * 60);
+/// While warm, a one-token request this often keeps the weights from being paged out.
+const WARM_PING_EVERY: Duration = Duration::from_secs(8 * 60);
+/// A load that fails (almost always "not enough free memory right now") is retried on its own.
+const MAX_AUTO_RETRIES: u32 = 30;
+/// How long a chat waits for a model that is still loading before giving up.
+const LOAD_WAIT: Duration = Duration::from_secs(6 * 60);
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -112,6 +123,10 @@ struct Inner {
     importing: Mutex<bool>,
     download: Mutex<DownloadInfo>,
     download_gate: AsyncMutex<()>,
+    /// Last time a chat (or summary) used the model; drives the 24-hour keep-warm window.
+    last_used: Mutex<Instant>,
+    /// Consecutive automatic retries of a failed load.
+    retries: AtomicU32,
 }
 
 /// Cheap to clone; all clones share one engine and one loaded model.
@@ -143,8 +158,78 @@ impl Inference {
                 importing: Mutex::new(false),
                 download: Mutex::new(DownloadInfo::default()),
                 download_gate: AsyncMutex::new(()),
+                last_used: Mutex::new(Instant::now()),
+                retries: AtomicU32::new(0),
             }),
         }
+    }
+
+    /// Record that the model was just used.
+    fn touch(&self) {
+        *self.inner.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.inner
+            .last_used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed()
+    }
+
+    /// Background upkeep, started once at launch:
+    ///
+    /// * keeps a loaded model warm for 24 hours after its last use (a tiny request every few
+    ///   minutes so the OS doesn't page the weights out), then releases it;
+    /// * retries a failed load by itself — on a busy 8 GB machine the usual cause is simply that
+    ///   there wasn't enough free memory at that moment.
+    pub fn start_upkeep(&self) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut last_ping = Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                let status = this.status();
+                match status.phase.as_str() {
+                    "ready" => {
+                        this.inner.retries.store(0, Ordering::SeqCst);
+                        if this.idle_for() > KEEP_WARM {
+                            this.unload();
+                        } else if last_ping.elapsed() >= WARM_PING_EVERY
+                            && this.idle_for() >= WARM_PING_EVERY
+                        {
+                            last_ping = Instant::now();
+                            if let Some(id) = status.model.as_deref() {
+                                if let Some(model) = this.loaded_model(id).await {
+                                    let request = RequestBuilder::new()
+                                        .add_message(TextMessageRole::User, "ok")
+                                        .set_sampler_max_len(1)
+                                        .enable_thinking(false);
+                                    let _ = model.send_chat_request(request).await;
+                                }
+                            }
+                        }
+                    }
+                    "error" => {
+                        let tries = this.inner.retries.fetch_add(1, Ordering::SeqCst);
+                        if tries < MAX_AUTO_RETRIES
+                            && let Some(id) = status.model
+                        {
+                            this.ensure_loaded(&id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    async fn loaded_model(&self, id: &str) -> Option<Arc<Model>> {
+        let guard = self.inner.loaded.read().await;
+        guard
+            .as_ref()
+            .filter(|l| same_id(&l.id, id))
+            .map(|l| l.model.clone())
     }
 
     pub fn models_dir(&self) -> &Path {
@@ -271,32 +356,47 @@ impl Inference {
         });
     }
 
+    /// The loaded model, waiting for it if it is still loading or downloading. A failed load is
+    /// retried (see `start_upkeep`) instead of being reported on the first miss.
     async fn ready_model(&self, id: &str) -> Result<Arc<Model>, String> {
-        if let Some(loaded) = self.inner.loaded.read().await.as_ref()
-            && same_id(&loaded.id, id)
-        {
-            return Ok(loaded.model.clone());
+        self.touch();
+        let deadline = Instant::now() + LOAD_WAIT;
+        let mut kicked = false;
+        loop {
+            if let Some(model) = self.loaded_model(id).await {
+                self.touch();
+                return Ok(model);
+            }
+            let status = self.status();
+            let same = status.model.as_deref().is_some_and(|m| same_id(m, id));
+            if status.busy && same {
+                // Still loading/downloading: keep waiting.
+            } else if status.error.is_some() && same {
+                let tries = self.inner.retries.load(Ordering::SeqCst);
+                if tries >= MAX_AUTO_RETRIES || Instant::now() >= deadline {
+                    return Err(format!(
+                        "Chalk couldn't load {}: {} Close a few other apps to free up memory; Chalk keeps retrying in the background.",
+                        label_for(id),
+                        status.error.unwrap_or_default().trim_end_matches('.').to_string() + "."
+                    ));
+                }
+                // Let the upkeep loop (or this call) retry; don't hammer the loader.
+                if !kicked {
+                    kicked = true;
+                    self.inner.retries.fetch_add(1, Ordering::SeqCst);
+                    self.ensure_loaded(id);
+                }
+            } else {
+                self.ensure_loaded(id);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "{} is still loading. This only happens after a restart; send your message again in a minute.",
+                    label_for(id)
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(700)).await;
         }
-        let status = self.status();
-        if let Some(error) = status.error {
-            return Err(format!("mistral.rs couldn't load {}: {error}", label_for(id)));
-        }
-        if status.busy {
-            return Err(format!(
-                "mistral.rs is still {} {}. This only happens on the first run; the model menu shows when it's ready.",
-                if status.phase == "downloading" {
-                    "downloading"
-                } else {
-                    "loading"
-                },
-                label_for(id)
-            ));
-        }
-        self.ensure_loaded(id);
-        Err(format!(
-            "mistral.rs is starting {}. This only happens once; try again when the model menu shows it's ready.",
-            label_for(id)
-        ))
     }
 
     /// Stream a chat request through the embedded engine.
@@ -313,7 +413,25 @@ impl Inference {
         let this = self.clone();
         let id = id.to_string();
         tokio::spawn(async move {
-            let model = match this.ready_model(&id).await {
+            // While the model loads (first message after a restart) keep the chat informed
+            // instead of leaving it silent.
+            let model = {
+                let wait = this.ready_model(&id);
+                tokio::pin!(wait);
+                loop {
+                    tokio::select! {
+                        r = &mut wait => break r,
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                            let st = this.status();
+                            let what = if st.phase == "downloading" { "Downloading" } else { "Loading" };
+                            if tx.send(ModelEvent::Status(format!("{what} {}…", label_for(&id)))).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            };
+            let model = match model {
                 Ok(m) => m,
                 Err(e) => {
                     let _ = tx.send(ModelEvent::Error(e)).await;

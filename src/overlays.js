@@ -232,9 +232,10 @@ function armed(s, el, armedLabel, run) {
   }, 4000);
 }
 
+// Close the sheet first (so the agent pane is interactive again), then drop the request into it.
 function afterAsk(s, text, opts) {
-  C.ask(text, opts);
   s.close();
+  Promise.resolve(C.ask(text, opts)).catch((e) => toast(errText(e), 'error'));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1019,7 +1020,6 @@ function sessionPicker(s) {
   s.focus(active ? '[data-act=open]' : (sug ? '[data-act=start-sug]' : 'select[name=subject]'));
 }
 
-
 // ---------------------------------------------------------------------------------------
 // PLAN: a calm week list (default) or month grid, AI suggestions on top, one-tap Prepare
 // params: { date?, eventId?, proposalId?, view?: 'week'|'month' }
@@ -1080,12 +1080,10 @@ function itemRow(it, today) {
   const sub = [cls, it.type === 'session' ? `Study session${it.minutes ? ` · ${it.minutes} min` : ''}` : meta.label, it.source === 'canvas' ? 'Canvas' : '', it.recurring ? 'Repeats' : ''].filter(Boolean).join(' · ');
   const time = it.start ? F.time(it.start) + (it.end ? ` – ${F.time(it.end)}` : '') : 'All day';
   return `<li class="ov-ev${it.completed ? ' is-done' : ''}${it.kind === 'exam' ? ' is-exam' : ''}" style="--c:${esc(color)}">
-    ${canCheck ? `<button type="button" class="ov-tick" data-act="tick" data-id="${esc(it.id)}" data-date="${esc(it.date)}" aria-pressed="${it.completed}" aria-label="${it.completed ? 'Mark not done' : 'Mark done'}: ${esc(it.title)}">${ico(it.completed ? 'checkCircle' : 'circle', 20)}</button>` : `<span class="ov-tick-gap" aria-hidden="true">${ico('timer', 15)}</span>`}
+    ${canCheck ? `<button type="button" class="ov-tick" data-act="tick" data-id="${esc(it.id)}" data-date="${esc(it.date)}" aria-pressed="${it.completed}" aria-label="${it.completed ? 'Mark not done' : 'Mark done'}: ${esc(it.title)}">${ico(it.completed ? 'checkCircle' : 'circle', 20)}</button>` : `<span class="ov-tick-gap" aria-hidden="true">${ico(it.type === 'session' ? 'timer' : 'repeat', 15)}</span>`}
     <button type="button" class="ov-ev-body" data-act="open-item" data-type="${it.type}" data-id="${esc(it.id)}" data-date="${esc(it.date)}">
       <span class="ov-ev-time">${esc(time)}</span>
-      <span class="ov-ev-text"><strong>${esc(it.title)}</strong><span class="ov-ev-sub">${esc(sub)}</span></span>
-      ${!it.confirmed ? `<span class="ov-chip ov-chip-warn" title="Chalk guessed this date. Open it to confirm.">Date to confirm</span>` : ''}
-      ${it.type === 'session' && it.status === 'completed' ? '<span class="ov-chip ov-chip-ok">Done</span>' : ''}
+      <span class="ov-ev-text"><strong>${esc(it.title)}</strong><span class="ov-ev-sub">${esc(sub)}</span>${!it.confirmed || (it.type === 'session' && it.status === 'completed') ? `<span class="ov-ev-tags">${!it.confirmed ? chip('Date to confirm', 'warn') : ''}${it.type === 'session' && it.status === 'completed' ? chip('Done', 'ok') : ''}</span>` : ''}</span>
     </button>
     ${canPrep ? btn('Prepare', 'prepare', { small: true, kind: 'soft', data: { title: it.title }, title: `Ask Chalk to get you ready for ${it.title}` }) : ''}
     ${canStart ? btn(it.status === 'scheduled' ? 'Start' : 'Continue', 'start-session', { small: true, kind: 'soft', data: { id: it.id } }) : ''}
@@ -1446,8 +1444,6 @@ const planOverlay = createOverlay('plan', (s) => {
   boot();
 });
 
-/*@@PLAN@@*/
-
 // ---------------------------------------------------------------------------------------
 // DOC: read a library item (file, note, link, Canvas import), find in it, edit it, act on it
 // params: { id } | { new: true, subjectId?, kind: 'note'|'link' }
@@ -1690,8 +1686,6 @@ function docForm(s, d) {
   s.focus('input[name=title]');
 }
 
-/*@@DOC@@*/
-
 // ---------------------------------------------------------------------------------------
 // KNOWS: "What Chalk knows about me": About me, Memory, Progress, How Chalk helps
 // params: { section?: 'about'|'memory'|'progress'|'science' }
@@ -1715,7 +1709,7 @@ const knowsOverlay = createOverlay('knows', (s) => {
   s.actions('');
   const want = KNOWS_ALIAS[lc(s.params.section || s.params.tab || 'about')] || 'about';
   s.k = { tab: '', cache: {}, mem: { type: 'all', q: '', archived: false, editing: '', adding: false, summary: '', limit: 20 }, redo: false, sci: { q: '' } };
-  s.html(`<div class="ov-tabs ov-seg" role="tablist" aria-label="Sections">${KNOWS_TABS.map(([id, label]) => `<button type="button" role="tab" id="ov-tab-${id}" data-act="tab" data-t="${id}" aria-selected="false" tabindex="-1">${esc(label)}</button>`).join('')}</div><div class="ov-pane" data-region="pane" role="tabpanel" tabindex="-1" aria-live="polite"></div>`);
+  s.html(`<div class="ov-tabs ov-seg" role="tablist" aria-label="Sections">${KNOWS_TABS.map(([id, label]) => `<button type="button" role="tab" id="ov-tab-${id}" data-act="tab" data-t="${id}" aria-selected="false" tabindex="-1">${esc(label)}</button>`).join('')}</div><div class="ov-pane" data-region="pane" role="tabpanel" tabindex="-1"></div>`);
   s.acts.tab = (b) => knowsTab(s, b.dataset.t, true);
   s.keyHandler = (e) => {
     const tab = e.target.closest && e.target.closest('[role=tab]');
@@ -1737,6 +1731,7 @@ function knowsTab(s, tab, focusTab) {
   s.qa('[role=tab]').forEach((b) => { const on = b.dataset.t === tab; b.setAttribute('aria-selected', String(on)); b.tabIndex = on ? 0 : -1; b.classList.toggle('is-on', on); });
   if (focusTab) { const b = s.q(`#ov-tab-${tab}`); if (b) b.focus({ preventScroll: true }); }
   kPane(s).setAttribute('aria-labelledby', `ov-tab-${tab}`);
+  if (focusTab) s.say(`${(KNOWS_TABS.find((x) => x[0] === tab) || [0, tab])[1]} section`);
   kPane(s).innerHTML = skel(5);
   const run = { about: kAbout, memory: kMemory, progress: kProgress, science: kScience }[tab];
   run(s);
@@ -2307,8 +2302,6 @@ function sciRender(s, full) {
       </details></li>`;
   }).join('')}</ul>` : empty({ icon: 'search', title: 'No methods match', text: 'Try a different word.' });
 }
-
-/*@@KNOWS@@*/
 
 // ---------------------------------------------------------------------------------------
 // registration

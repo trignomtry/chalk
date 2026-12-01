@@ -33,7 +33,7 @@ saved_provider() {
 }
 
 MODEL_PROVIDER="${MODEL_PROVIDER:-$(saved_provider || true)}"
-export MODEL_PROVIDER="${MODEL_PROVIDER:-ollama}"
+export MODEL_PROVIDER="${MODEL_PROVIDER:-mistralrs}"
 export PORT="${PORT:-8087}"
 # The embedded mistral.rs engine is a large dependency; two jobs keeps release builds within
 # 8 GB of RAM. Override with CARGO_BUILD_JOBS on a bigger machine.

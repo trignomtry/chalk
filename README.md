@@ -1,6 +1,6 @@
 # Chalk
 
-Chalk is a local-first AI study workspace: subject tutors, persistent memory, adaptive study sessions, a calendar you and the AI can edit together, and a research-backed learning engine. It runs on your own machine with Rust + Axum and a single-page web UI. No build step or JavaScript framework is needed.
+Chalk is a local-first **study agent**. You tell it what you need ("get me ready for Friday's government exam", "pull my classes from Canvas", "quiz me on chapter 4") and it *does* it: it reads your Canvas classes and class materials, builds flashcards and quizzes from your own files, schedules study sessions and keeps one library of study resources that a tutor for each class reads from. The screen shows what Chalk did, not a wall of chat. It runs on your own machine with Rust + Axum and a single-page web UI; no build step or JavaScript framework is needed.
 
 ```bash
 ./run-local.sh
@@ -8,43 +8,41 @@ Chalk is a local-first AI study workspace: subject tutors, persistent memory, ad
 
 Then open <http://localhost:8087>.
 
-One-time requirements on the machine that runs Chalk: [Rust](https://rustup.rs) 1.94 or newer (the repo pins the toolchain in `rust-toolchain.toml`, so rustup installs it automatically). The default local setup uses [Ollama](https://ollama.com/download); you can also run models **inside Chalk** with mistral.rs (no separate server, no Ollama), or point Chalk at an OpenAI-compatible model server. The first build compiles the embedded inference engine; it takes several minutes (10–20 on an older CPU) and is cached afterwards.
+One-time requirements on the machine that runs Chalk: [Rust](https://rustup.rs) 1.94 or newer (the repo pins the toolchain in `rust-toolchain.toml`, so rustup installs it automatically). By default Chalk runs its model **inside the app** with mistral.rs (no separate server, no Ollama needed); you can also switch to [Ollama](https://ollama.com/download) or point Chalk at an OpenAI-compatible model server. The first build compiles the embedded inference engine; it takes several minutes (10–20 on an older CPU) and is cached afterwards.
 
-## What is here
+## How it works
 
-- **This Week, one workspace.** The landing page is a chronological, prioritized academic week: today's schedule, assignments, exams, study sessions, prepared materials, recent files, recommendations, progress and an observable background queue. Chalk and every subject tutor live in a persistent right-hand rail, so opening a tutor never means leaving the academic overview.
+**One screen.** The page has two panes and nothing else to learn:
+
+- **The agent** (left, can go full screen with **Focus** or `Ctrl/Cmd+Shift+F`, `Esc` to leave). Type a goal. Each request becomes a *task card*: a live list of the steps Chalk is taking ("Checking Canvas for what's due", "Making flashcards and a quiz for Government"), then outcome cards you can open (a deck, a quiz, a study session, a calendar change) and a one-line result. In *All classes* the agent is action-only; pick a class chip and it becomes that class's **tutor**, which teaches and quizzes from your own materials of that class. Its reasoning is available, collapsed, under each task.
+- **Study resources** (right): *Up next* (exams and deadlines with a one-tap **Prepare**), *Ready to study* (flashcard decks and quizzes) and *Class materials* (your files, notes and Canvas imports, with a drop zone). Everything the agent makes lands here.
+
+Calendar, flashcards/quiz/timed sessions, documents and "What Chalk knows about me" open as side sheets from those panes, and Settings holds the model, Canvas and permissions.
+
+**The agent acts through tools.** For each message Chalk classifies the request (`src/intent.rs`), offers the small model only the 8–12 tools that make sense (instead of the full toolbox), insists on a tool call for action requests, and if the model still answers in words runs the obvious safe tool itself. A missing detail becomes a one-tap question card (`ask_student`), never a guess. Tools that already return a complete result (for example "Made 12 flashcards and 9 quiz questions") end the task immediately, so there is no extra model turn just to restate them.
+
+**Tutors read your materials.** Class materials are chunked and searched locally; the passages that match each question are placed in the tutor's prompt, and the tutor also has `search_resources`, `read_resource`, `list_resources`, `create_flashcards` and `create_quiz`. Cards and questions are checked against the cited source text before they are saved, so they stay grounded in what you actually uploaded or imported.
+
+**Canvas, read-only.** Connect Canvas once in Settings. Chalk can list your classes, read the syllabus, modules, pages, files and announcements, and import a class's materials into the library. It only ever issues GET requests.
+
+**Models.** Chalk runs Qwen 3.5 2B by default inside the app (mistral.rs) at the maximum reasoning level, and you can switch models or engines from the model menu. See [Model independence](#model-independence).
+
+### What is under the hood
+
 - **A real background agent.** A server-side worker owns a persistent job queue (pending, running, waiting for information, completed, failed, skipped, cancelled). It plans work from exams, deadlines, missed sessions, uploaded files, quiz misses and Canvas changes, runs bounded retries, deduplicates jobs, records artifacts, and goes explicitly idle rather than inventing activity. It keeps running when the browser is closed.
 - **Shared academic context for tutors.** Structured tutor context (exam topics and dates, teacher emphasis, observed struggles, constraints and source material) is stored separately from chat summaries. The general agent, document pipeline and subject tutors all read and contribute to it, so a student never has to repeat the same fact to a different agent.
 - **Automatic study preparation.** For an upcoming exam, Chalk retrieves the student's own files and notes, extracts grounded facts, generates a persistent flashcard deck and practice quiz with explanations and source excerpts, updates the subject tutor, and prepares a conflict-free study session. If it has no usable source, it asks for material instead of inventing questions.
-- **Spaced flashcards and quizzes.** Decks are backed by the existing SM-2-inspired review schedule. Multiple-choice and short-answer quizzes are persistent; results update topic-level performance, review cards, subject memory and the next recommendation.
+- **Spaced flashcards and quizzes.** Decks are backed by an SM-2-inspired review schedule. Multiple-choice and short-answer quizzes are persistent; results update topic-level performance, review cards, subject memory and the next recommendation.
 - **Universal Dropbox.** Drop a PDF, Word document, PowerPoint, spreadsheet, text/markdown file, HTML page, image or notes file anywhere in Chalk. Originals are stored locally; text extraction, subject inference, document classification, assignment/syllabus date extraction, requirement checklists, tutor context and study-material generation run asynchronously. Duplicate files are reused by content hash.
 - **Feedback that changes behaviour.** Accepted and dismissed recommendations, completed and missed sessions, quiz outcomes and time preferences are recorded. Chalk adjusts session length, advance notice and recommendation ordering within bounded, inspectable rules. It never rewrites its own code or permissions.
-- **Onboarding and an adaptive profile.** Goals, subjects, study habits, explanation preferences, motivation, organisation and desired structure are captured once. They become low-confidence hypotheses, not permanent labels. Every hypothesis can be confirmed, revised or deleted, and sessions adjust confidence.
-- **Four memory systems.** Core (personal facts, preferences, goals, commitments), subject (course knowledge, misconceptions, resources), episodic (important events and decisions) and working (current tutor, active session, focus and open questions). All persist independently of the model.
-- **Memory retrieval and correction.** Relevant items are retrieved locally by lexical relevance, recency and confidence. Near-duplicates are merged with provenance. The Memory view shows every item, confidence, sources and timestamps; you can edit, pin, archive or delete it. Rolling conversation summaries can also be inspected and corrected.
-- **Persistent conversations.** The browser never has to replay the whole chat. Chalk stores each thread, sends the last ~10 turns plus a rolling summary and retrieved memories to the model, and keeps the full history for the UI. When the model context is reset or reconstructed, the conversation continues.
-- **Separate subject tutors.** Each subject has its own tutor, thread, review cards, shared structured context and memory. Core memory is shared across all tutors. Tutors can teach, explain, quiz, diagnose misconceptions and adapt to session outcomes.
-- **Evidence-based study science.** A structured internal library of techniques with evidence ratings, conditions, caveats and citations, plus a substantial research review (`src/study_science_review.md`). The tutor can call `search_study_science` / `get_study_technique`; the Study science page exposes the same library.
-- **Study sessions with a real lifecycle.** Create, schedule, start, pause, resume, finish and cancel. AI-prepared sessions are labeled `suggested` until started when calendar writing is off, and `scheduled` when it is on. The server records elapsed time and attempts, generates a time-bounded plan from due reviews and weak areas, and logs questions/accuracy/confidence. Completing a session requires a short reflection.
-- **Spaced retrieval.** Review cards use an explainable SM-2-inspired schedule (interval, ease, repetitions, lapses, due date, history). Misses reset to tomorrow; successful recall lengthens the interval.
-- **Interactive calendar.** Month view, events, recurring commitments, study sessions, deadlines, conflict detection, reminder data, completion tracking and Canvas import. Every event records its source (`user`, `ai`, `canvas`, `session`) and whether its date is confirmed or inferred. AI calendar changes can be executed only when permission is on; otherwise they are proposals that you approve or decline. Prepared sessions move when their exam date changes.
-- **Canvas, read-only.** Connect a Canvas address and access token; Chalk imports assignments, quizzes and graded discussions as *inferred* calendar dates. It only ever sends GET requests. The background worker checks Canvas status changes and surfaces newly missing or returned work without reading a score the planner API does not provide.
-- **Data ownership.** Accounts live in `data/chalk.json`; each student's learning data lives in `data/learners/<username>.json`; uploaded originals live in `data/learners/files/<username>/`. Atomic writes, mode 0600. Export your complete learning data as JSON from Settings.
+- **Four memory systems** (core, subject, episodic, working), all persistent, inspectable and editable under *What Chalk knows*.
+- **Persistent conversations.** Chalk stores each thread (including what it *did* for each reply), sends the last few turns plus a rolling summary and retrieved memories to the model, and keeps the full history for the UI.
+- **Evidence-based study science.** A structured library of techniques with evidence ratings and citations (`src/study_science_review.md`); tutors can call `search_study_science` / `get_study_technique`.
+- **Study sessions with a real lifecycle**, an **interactive calendar** with AI proposals you approve, and **data ownership**: accounts in `data/chalk.json`, each student's data in `data/learners/<username>.json`, uploads in `data/learners/files/<username>/`, atomic writes, mode 0600, full JSON export from Settings.
 
-## This Week and proactive work
+## Proactive work
 
-`This Week` is the default view. It is built from real records, not a generated dashboard:
-
-- today's date, schedule and active session;
-- every event and study session in the current week, grouped chronologically;
-- a prioritized list where exams and overdue work outrank ordinary deadlines;
-- expandable task rows with source, notes, requirement subtasks, linked files, observed weak topics and prepared materials;
-- prepared decks and quizzes with due counts and one-click review;
-- recent files and their processing status;
-- recommendations, tutor suggestions, progress and an activity panel;
-- one consolidated update strip, with overload and calendar-conflict detection.
-
-The right rail keeps the general Chalk agent and every subject tutor available without navigating away. It has two tabs: **Chat** (thread, tutor switcher, active-session chip, composer) and **At work** (queue, prepared resources, unread updates and a plain-language explanation of how the agent is adapting). On narrow screens it becomes a drawer.
+The background agent and the *This Week* data it builds (priorities, recommendations, prepared materials, a consolidated update strip with overload and conflict detection) feed the **Up next** list and the small "Chalk noticed" suggestions at the top of the agent.
 
 ### Background queue
 
@@ -118,14 +116,14 @@ Three adapters are included:
 
 | Provider | Protocol | Typical use |
 |---|---|---|
-| `ollama` (default) | Ollama `/api/chat` | local Ollama models |
-| `mistralrs` | in-process `mistralrs` crate | models run inside Chalk; weights in `./models` |
+| `ollama` | Ollama `/api/chat` | local Ollama models |
+| `mistralrs` (default) | in-process `mistralrs` crate | models run inside Chalk; weights in `./models` |
 | `openai` | OpenAI-compatible `/v1/chat/completions` | LM Studio, llama.cpp server, vLLM, hosted compatible APIs |
 
 **Switching engines** happens in the model menu at the top of the app (or Settings → Runs with). Ollama and mistral.rs are both local; switching keeps every conversation, memory, calendar event and study record. Chalk saves the engine you picked and uses it on the next start.
 
 ```bash
-# Ollama (default)
+# Ollama
 MODEL=gemma4:e2b ./run-local.sh
 
 # mistral.rs runs inside the Chalk process. Models live in ./models.
@@ -307,7 +305,7 @@ Put variables in `.env` next to the scripts; both scripts load it.
 |---|---|---|
 | `PORT` | `8087` | HTTP port |
 | `BIND` | `127.0.0.1` | Use `0.0.0.0` to expose on the network (put HTTPS in front for public use) |
-| `MODEL_PROVIDER` | `ollama` | `ollama`, `mistralrs` (in-process) or `openai`; the engine picked in the app wins unless this is set |
+| `MODEL_PROVIDER` | `mistralrs` | `mistralrs` (in-process, default), `ollama` or `openai`; the engine picked in the app wins unless this is set |
 | `MODEL` | `qwen3.5:2b` (Ollama/mistral.rs) / `local-model` (OpenAI) | Model name |
 | `OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama endpoint |
 | `MISTRALRS_MODELS` | `./models` | Where mistral.rs keeps imported GGUF and downloaded models (git-ignored) |

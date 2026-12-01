@@ -53,7 +53,7 @@ impl Provider {
     }
 }
 
-/// The default engine is selected with `MODEL_PROVIDER`; mistral.rs runs in-process.
+/// The default engine is mistral.rs (in-process); `MODEL_PROVIDER` or the app's engine picker overrides it.
 #[derive(Clone)]
 pub struct ModelClient {
     pub http: reqwest::Client,
@@ -120,6 +120,8 @@ pub struct ModelReply {
 }
 
 pub enum ModelEvent {
+    /// "Loading Qwen 3.5 · 2B…" while the engine waits for the model; never part of the answer.
+    Status(String),
     Content(String),
     Thinking(String),
     Done(ModelReply),
@@ -143,7 +145,9 @@ impl ModelClient {
         let provider = env::var("MODEL_PROVIDER")
             .ok()
             .and_then(|p| Provider::from_id(&p))
-            .unwrap_or(Provider::Ollama);
+            // mistral.rs runs inside Chalk, so it needs no separate server and can't "stop working"
+            // on its own: it is the default engine.
+            .unwrap_or(Provider::MistralRs);
         let ollama_url = env::var("OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".into());
         let base_url = env::var("MODEL_URL")
             .ok()
@@ -475,9 +479,9 @@ impl ModelClient {
             body["tools"] = Value::Array(tools);
         }
         body["options"] = json!({ "num_ctx": self.context, "num_predict": self.max_tokens });
-        // Keep the model resident between turns: reloading a 2–5 GB model on a CPU-only
-        // machine costs more than the answer itself.
-        body["keep_alive"] = json!("30m");
+        // Keep the model resident for 24 hours after its last use: reloading a 2–5 GB model on a
+        // CPU-only machine costs more than the answer itself.
+        body["keep_alive"] = json!("24h");
         // Reasoning at the maximum level the model offers (see `Think`).
         body["think"] = self.ollama_think();
         let resp = self
@@ -598,7 +602,7 @@ impl ModelClient {
             // Short background maintenance (rolling summaries): a reasoning pass would eat the
             // whole token budget and return nothing.
             "think": false,
-            "keep_alive": "30m",
+            "keep_alive": "24h",
         });
         let resp = self
             .http

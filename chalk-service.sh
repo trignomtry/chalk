@@ -58,7 +58,7 @@ load_env() {
   fi
   PORT="${PORT:-8087}"
   MODEL_PROVIDER="${MODEL_PROVIDER:-$(saved_provider || true)}"
-  MODEL_PROVIDER="${MODEL_PROVIDER:-ollama}"
+  MODEL_PROVIDER="${MODEL_PROVIDER:-mistralrs}"
   if [ "$MODEL_PROVIDER" = "ollama" ]; then
     MODEL="${MODEL:-qwen3.5:2b}"
     OLLAMA_URL="${OLLAMA_URL:-http://127.0.0.1:11434}"
@@ -241,7 +241,7 @@ local_ollama() {
 }
 ollama_up() { curl -fsS -m 3 -o /dev/null "$OLLAMA_URL/api/version" 2>/dev/null; }
 
-provider_is_ollama() { [ "${MODEL_PROVIDER:-ollama}" = "ollama" ]; }
+provider_is_ollama() { [ "${MODEL_PROVIDER:-mistralrs}" = "ollama" ]; }
 
 ensure_ollama() {
   provider_is_ollama || return 0

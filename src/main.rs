@@ -193,6 +193,8 @@ async fn run(models_dir: PathBuf) {
         .build()
         .expect("failed to build HTTP client");
     let inference = Arc::new(runtime::Inference::new(models_dir));
+    // Keeps the model warm for 24 hours after its last use and retries failed loads by itself.
+    inference.start_upkeep();
 
     // A provider chosen in the UI is used when MODEL_PROVIDER isn't explicitly set; an
     // explicit environment value wins. The run scripts export the saved choice so restarts
@@ -2026,15 +2028,17 @@ async fn runnable_model(
         if engine.ready && engine.model.as_deref().is_some_and(|m| models::same_model(m, &wanted.model)) {
             return Ok((wanted, None));
         }
-        if let Some(e) = engine.error {
-            return Err(format!("mistral.rs couldn't load {}: {e}", models::catalog_label(&wanted.model)));
-        }
+        // Not loaded yet (first message after a restart, or the model was just switched). Start
+        // loading and let the chat wait for it rather than failing: the engine's stream waits for
+        // readiness and retries a failed load on its own.
         st.inference.ensure_loaded(&wanted.model);
-        return Err(format!(
-            "mistral.rs is {} {}. This only happens on the first run; the model menu shows when it's ready.",
-            if engine.phase == "downloading" { "downloading" } else { "loading" },
-            models::catalog_label(&wanted.model)
-        ));
+        let label = models::catalog_label(&wanted.model);
+        let note = if engine.phase == "downloading" {
+            format!("Downloading {label} first. This only happens once.")
+        } else {
+            format!("Loading {label}. The first message after a restart takes a minute.")
+        };
+        return Ok((wanted, Some(note)));
     }
     if wanted.provider != model::Provider::Ollama {
         return Ok((wanted, None));

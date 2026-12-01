@@ -6,7 +6,12 @@
 //! state), runs the model/tool loop, and streams our own NDJSON event protocol.
 //! The model can be replaced without changing any stored data.
 
-use std::{collections::HashSet, convert::Infallible, sync::Arc};
+use std::{
+    collections::HashSet,
+    convert::Infallible,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
     body::Body,
@@ -36,7 +41,17 @@ const MAX_THINKING_STORED: usize = 8000;
 /// Safety valve for runaway reasoning. Models run at maximum thinking, but a small local model
 /// can ramble for many minutes on an easy request. If a round has produced this much reasoning and
 /// still no answer or tool call, it is cut off and retried once with reasoning off.
-const THINK_BUDGET_ACTION: usize = 5000;
+const THINK_BUDGET_ACTION: usize = 3000;
+/// …or this long (seconds) in one round, whichever comes first.
+const THINK_SECS_ACTION: u64 = 150;
+const THINK_SECS_TEACH: u64 = 300;
+/// Nothing at all from the model for this long before its first token (load + prompt
+/// processing on a CPU can be slow, but not endless) → give up with a clear message.
+const FIRST_EVENT_TIMEOUT: Duration = Duration::from_secs(240);
+/// …and this long between events once it has started (a stalled generation).
+const EVENT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// No single request runs longer than this.
+const TURN_DEADLINE: Duration = Duration::from_secs(12 * 60);
 
 /// Tools whose own result line *is* the answer ("Made 12 flashcards and 9 quiz questions"). When a
 /// round only ran these, successfully, Chalk stops there instead of paying for another model turn
@@ -64,7 +79,7 @@ const TERMINAL_TOOLS: &[&str] = &[
 ];
 /// A tool result containing this phrase means the model is expected to do something next.
 const FOLLOW_UP_MARK: &str = "NEXT STEP:";
-const THINK_BUDGET_TEACH: usize = 9000;
+const THINK_BUDGET_TEACH: usize = 7000;
 
 pub struct AgentCtx {
     pub st: Arc<AppState>,
@@ -740,6 +755,7 @@ async fn drive(
     let stream_live = !intent.actionable;
     let mut live_text_sent = false;
     let mut fast_retry = false;
+    let turn_start = Instant::now();
 
     'rounds: for round in 0..MAX_ROUNDS {
         let last = round + 1 == MAX_ROUNDS;
@@ -756,10 +772,43 @@ async fn drive(
         let mut round_error: Option<String> = None;
         let mut round_thinking = 0usize;
         let budget = if intent.actionable { THINK_BUDGET_ACTION } else { THINK_BUDGET_TEACH };
+        let budget_secs = Duration::from_secs(if intent.actionable { THINK_SECS_ACTION } else { THINK_SECS_TEACH });
+        let round_start = Instant::now();
+        let mut got_any = false;
         let mut runaway = false;
-        while let Some(event) = rx.recv().await {
+        let mut last_status = String::new();
+        loop {
+            if turn_start.elapsed() > TURN_DEADLINE {
+                round_error = Some("That took too long, so Chalk stopped. Try again, or ask for something smaller.".into());
+                break;
+            }
+            let wait = if got_any { EVENT_IDLE_TIMEOUT } else { FIRST_EVENT_TIMEOUT };
+            let event = match tokio::time::timeout(wait, rx.recv()).await {
+                Ok(Some(event)) => event,
+                Ok(None) => break,
+                Err(_) => {
+                    round_error = Some(if got_any {
+                        "The model stopped responding partway through. Send your message again.".into()
+                    } else {
+                        "The model didn't respond in time. Send your message again; if this keeps happening, check the model menu.".into()
+                    });
+                    break;
+                }
+            };
             match event {
+                ModelEvent::Status(text) => {
+                    // Engine is still loading the model: tell the student, once per message.
+                    if text != last_status {
+                        last_status = text.clone();
+                        if !emit(tx, json!({ "type": "notice", "text": text })).await {
+                            out.stopped = true;
+                            out.visible = buffered;
+                            return out;
+                        }
+                    }
+                }
                 ModelEvent::Content(text) => {
+                    got_any = true;
                     buffered.push_str(&text);
                     if stream_live {
                         live_text_sent = true;
@@ -771,6 +820,7 @@ async fn drive(
                     }
                 }
                 ModelEvent::Thinking(text) => {
+                    got_any = true;
                     round_thinking += text.chars().count();
                     push_cap(&mut out.thinking, &text, MAX_THINKING_STORED);
                     if !emit(tx, json!({ "type": "thinking", "text": text })).await {
@@ -778,7 +828,10 @@ async fn drive(
                         out.visible = buffered;
                         return out;
                     }
-                    if think_override.is_none() && round_thinking > budget && buffered.trim().is_empty() {
+                    if think_override.is_none()
+                        && buffered.trim().is_empty()
+                        && (round_thinking > budget || round_start.elapsed() > budget_secs)
+                    {
                         runaway = true;
                         break;
                     }

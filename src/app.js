@@ -870,7 +870,7 @@ function buildModelMenu(menu) {
   const engine = S.model?.providerLabel || S.model?.provider || 'the model';
   const head = reachable === false && !engineBusy()
     ? `<div class="menu-note" style="color:var(--danger)">${S.model?.providerId === 'mistralrs'
-      ? 'mistral.rs isn’t ready. Pick the model again to retry loading, or switch to Ollama.'
+      ? `Chalk is still getting the model ready and retries on its own.${S.model?.error ? ` (${esc(String(S.model.error).slice(0, 160))})` : ''} If this stays, close a few memory-heavy apps.`
       : `Chalk can’t reach ${esc(engine)}. Start Ollama, then try again.`}</div>` : '';
   const loadingNote = S.model?.starting
     ? `<div class="menu-note">mistral.rs is ${S.model.phase === 'downloading' ? 'downloading' : 'loading'} ${esc(modelLabel(S.model, S.model.active))}. The first run takes a while; this page updates automatically.</div>`
@@ -994,7 +994,7 @@ function explainError(raw, status) {
   if (/unreachable|connection refused|error sending request|could not connect|couldn’t connect|connect(ion)? error|timed out|timeout|dns|failed to fetch|econn|not running|offline|can’t reach|cannot reach|network/.test(low)) {
     const engine = S.model?.providerLabel || S.model?.provider || 'the model engine';
     if (S.model?.providerId === 'mistralrs') {
-      return { text: 'mistral.rs isn’t ready. Open the model menu to see whether the model is downloading or loading, or switch back to Ollama.', detail: t };
+      return { text: 'The model took too long or isn’t ready yet. Chalk keeps retrying in the background; open the model menu to watch it, then send your message again.', detail: t };
     }
     return { text: `Chalk can’t reach ${engine} right now. Start Ollama (open the Ollama app, or run ollama serve), then retry.`, detail: t };
   }
@@ -1174,10 +1174,12 @@ class TaskView {
     this.thinkText = this.el.querySelector('.think-text');
     this.errEl = this.el.querySelector('.task-error');
     this.stopBtn = this.el.querySelector('[data-stop]');
-    this.q.textContent = proactive && !request ? 'Chalk started this for you' : request;
-    this.el.querySelector('.who').textContent = proactive && !request ? 'Chalk' : 'You';
+    // A reply with no request of its own: Chalk started it (proactive) or it continues an earlier task.
+    this.q.textContent = request || (proactive ? 'Chalk started this for you' : 'Follow-up');
+    this.el.querySelector('.who').textContent = request ? 'You' : 'Chalk';
     this.el.querySelector('.t').textContent = fmtTs(this.at);
     this.stopBtn.onclick = () => stopThread(this.th);
+    this.thinkEl.addEventListener('toggle', () => { if (this.thinkEl.open) this.thinkText.textContent = this.thinking; });
     this.reset();
   }
 
@@ -1329,7 +1331,8 @@ class TaskView {
   paintText() {
     if (this._raf) { cancelAnimationFrame(this._raf); this._raf = 0; }
     if (this.raw) this.resultEl.innerHTML = renderMarkdown(this.raw);
-    if (this.thinking && this.thinkText.textContent.length !== this.thinking.length) this.thinkText.textContent = this.thinking;
+    // Long max-effort reasoning: only paint it while the student is actually reading it.
+    if (this.thinking && this.thinkEl.open && this.thinkText.textContent.length !== this.thinking.length) this.thinkText.textContent = this.thinking;
   }
 
   setAsk(ev, active) {
@@ -1891,7 +1894,7 @@ function noticeItems() {
     if (n.read || !ok(n.subjectId) || S.ui.dismissedNotices.has(`note:${n.id}`)) continue;
     out.push({ type: 'note', id: n.id, key: `note:${n.id}`, text: n.title, why: n.body, kind: n.actionKind, ref: n.actionRef, label: n.actionLabel, subjectId: n.subjectId });
   }
-  return out.slice(0, 2);
+  return out.slice(0, isNarrow() ? 1 : 2); // one is plenty on a phone
 }
 
 function renderNotice() {
