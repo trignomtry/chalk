@@ -1,1 +1,462 @@
-//! Model registry and installer (stub — filled in by the model workstream).
+//! Model registry and installer.
+//!
+//! Chalk's default model is **Qwen 3.5 2B**. The server makes sure the default (and whatever a
+//! student selects) is installed in Ollama by running the pull itself and tracking progress, so
+//! nobody has to open a terminal. Each student picks their own active model; the choice is a
+//! plain string in their settings, so switching never touches conversations, memory or study data.
+//!
+//! Installing only applies to the Ollama provider. With an OpenAI-compatible server the single
+//! configured model is shown read-only.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use serde_json::{Value, json};
+
+use crate::model::{ModelClient, Provider};
+
+/// The model new accounts use and the one the server installs at startup.
+pub const DEFAULT_MODEL: &str = "qwen3.5:2b";
+
+pub struct CatalogEntry {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub size_gb: f32,
+    pub note: &'static str,
+}
+
+/// Curated Ollama models that support tools and reasoning. Anything else already installed in
+/// Ollama is listed too (after these).
+pub const CATALOG: &[CatalogEntry] = &[
+    CatalogEntry {
+        id: "qwen3.5:2b",
+        label: "Qwen 3.5 · 2B",
+        size_gb: 2.7,
+        note: "Fast, reasons well, calls tools reliably. The default.",
+    },
+    CatalogEntry {
+        id: "qwen3.5:4b",
+        label: "Qwen 3.5 · 4B",
+        size_gb: 3.3,
+        note: "Smarter on harder questions, slower on a CPU. Wants about 5 GB of free memory.",
+    },
+    CatalogEntry {
+        id: "gemma4:e2b",
+        label: "Gemma 4 · E2B",
+        size_gb: 4.6,
+        note: "Google's small model. Good writing, slower to start.",
+    },
+    CatalogEntry {
+        id: "qwen3.5:0.8b",
+        label: "Qwen 3.5 · 0.8B",
+        size_gb: 1.0,
+        note: "Tiny and quick. Weaker at multi-step work.",
+    },
+];
+
+pub fn catalog_entry(id: &str) -> Option<&'static CatalogEntry> {
+    CATALOG.iter().find(|c| c.id == id)
+}
+
+/// Lets `qwen3.5:2b` and `qwen3.5:2b:latest`-style spellings compare equal.
+pub fn same_model(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        let s = s.trim().to_lowercase();
+        s.strip_suffix(":latest").map(str::to_string).unwrap_or(s)
+    };
+    norm(a) == norm(b)
+}
+
+/// Only characters Ollama model names use. Keeps a pulled name from being anything odd.
+pub fn valid_model_name(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 100
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '-' | '_' | '/'))
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PullState {
+    pub status: String,
+    pub percent: f32,
+    pub error: Option<String>,
+    pub done: bool,
+    pub started: Option<Instant>,
+}
+
+/// Cheap to clone; clones share the same progress table.
+#[derive(Clone, Default)]
+pub struct Installer {
+    pulls: Arc<Mutex<HashMap<String, PullState>>>,
+}
+
+impl Installer {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, PullState>> {
+        self.pulls.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn state(&self, model: &str) -> Option<PullState> {
+        let map = self.lock();
+        map.iter()
+            .find(|(k, _)| same_model(k, model))
+            .map(|(_, v)| v.clone())
+    }
+
+    pub fn is_installing(&self, model: &str) -> bool {
+        self.state(model).is_some_and(|s| !s.done && s.error.is_none())
+    }
+
+    fn set(&self, model: &str, state: PullState) {
+        self.lock().insert(model.to_string(), state);
+    }
+
+    /// Starts a background `ollama pull` unless one is already running for this model.
+    /// Returns false if nothing was started.
+    pub fn start(&self, client: &ModelClient, model: &str) -> bool {
+        if client.provider != Provider::Ollama || !valid_model_name(model) {
+            return false;
+        }
+        if self.is_installing(model) {
+            return false;
+        }
+        self.set(
+            model,
+            PullState {
+                status: "Starting download".into(),
+                percent: 0.0,
+                error: None,
+                done: false,
+                started: Some(Instant::now()),
+            },
+        );
+        let client = client.clone();
+        let model = model.to_string();
+        let this = self.clone();
+        tokio::spawn(async move {
+            let result = pull(&client, &model, |status, pct| {
+                this.update(&model, |s| {
+                    s.status = status.to_string();
+                    s.percent = pct;
+                });
+            })
+            .await;
+            this.update(&model, |s| match result {
+                Ok(()) => {
+                    s.done = true;
+                    s.percent = 100.0;
+                    s.status = "Installed".into();
+                }
+                Err(e) => {
+                    s.error = Some(e);
+                    s.status = "Install failed".into();
+                }
+            });
+        });
+        true
+    }
+
+    fn update(&self, model: &str, f: impl FnOnce(&mut PullState)) {
+        let mut map = self.lock();
+        if let Some(s) = map.iter_mut().find(|(k, _)| same_model(k, model)).map(|(_, v)| v) {
+            f(s);
+        }
+    }
+}
+
+/// `ollama pull` through the HTTP API, reporting (status text, percent 0–100).
+async fn pull(
+    client: &ModelClient,
+    model: &str,
+    mut report: impl FnMut(&str, f32),
+) -> Result<(), String> {
+    let url = format!("{}/api/pull", client.base_url.trim_end_matches('/'));
+    let mut resp = client
+        .http
+        .post(url)
+        .json(&json!({ "model": model, "stream": true }))
+        .send()
+        .await
+        .map_err(|e| format!("Can't reach Ollama: {}", e.without_url()))?;
+    if !resp.status().is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        let msg = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v["error"].as_str().map(str::to_string))
+            .unwrap_or(text);
+        return Err(if msg.trim().is_empty() {
+            "Ollama refused the download.".into()
+        } else {
+            msg
+        });
+    }
+    let mut buf = Vec::new();
+    // Per-layer progress so the percentage covers the whole model, not one file.
+    let mut layers: HashMap<String, (f64, f64)> = HashMap::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Lost connection to Ollama: {e}"))?
+    {
+        buf.extend_from_slice(&chunk);
+        while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=pos).collect();
+            let Ok(v) = serde_json::from_slice::<Value>(&line) else {
+                continue;
+            };
+            if let Some(err) = v["error"].as_str() {
+                return Err(err.to_string());
+            }
+            let status = v["status"].as_str().unwrap_or("").to_string();
+            if let (Some(digest), Some(total)) = (v["digest"].as_str(), v["total"].as_f64()) {
+                let done = v["completed"].as_f64().unwrap_or(0.0);
+                layers.insert(digest.to_string(), (done, total));
+            }
+            let total: f64 = layers.values().map(|(_, t)| t).sum();
+            let done: f64 = layers.values().map(|(d, _)| d).sum();
+            let pct = if total > 0.0 { (done / total * 100.0) as f32 } else { 0.0 };
+            let label = if status.starts_with("pulling") && total > 0.0 {
+                format!(
+                    "Downloading {:.1} of {:.1} GB",
+                    done / 1e9,
+                    total / 1e9
+                )
+            } else if status.is_empty() {
+                "Installing".to_string()
+            } else {
+                let mut s = status.clone();
+                if let Some(c) = s.get_mut(0..1) {
+                    c.make_ascii_uppercase();
+                }
+                s
+            };
+            report(&label, pct.min(99.0));
+            if status == "success" {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Installed Ollama models as (name, size in bytes).
+pub async fn installed(client: &ModelClient) -> Result<Vec<(String, u64)>, String> {
+    let url = format!("{}/api/tags", client.base_url.trim_end_matches('/'));
+    let resp = client
+        .http
+        .get(url)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .map_err(|e| format!("Can't reach Ollama: {}", e.without_url()))?;
+    if !resp.status().is_success() {
+        return Err(format!("Ollama returned HTTP {}", resp.status()));
+    }
+    let v: Value = resp
+        .json()
+        .await
+        .map_err(|_| "Ollama sent an unexpected reply.".to_string())?;
+    Ok(v["models"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| {
+                    Some((
+                        m["name"].as_str()?.to_string(),
+                        m["size"].as_u64().unwrap_or(0),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Everything the model picker needs.
+pub async fn listing(
+    client: &ModelClient,
+    installer: &Installer,
+    active: &str,
+    default_model: &str,
+) -> Value {
+    let provider_is_ollama = client.provider == Provider::Ollama;
+    let mut reachable = true;
+    let mut error: Option<String> = None;
+    let installed_models = if provider_is_ollama {
+        match installed(client).await {
+            Ok(m) => m,
+            Err(e) => {
+                reachable = false;
+                error = Some(e);
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let is_installed = |id: &str| installed_models.iter().any(|(n, _)| same_model(n, id));
+
+    let mut models: Vec<Value> = Vec::new();
+    if provider_is_ollama {
+        for c in CATALOG {
+            models.push(model_row(
+                c.id,
+                c.label,
+                Some(c.size_gb),
+                c.note,
+                is_installed(c.id),
+                c.id == DEFAULT_MODEL,
+                installer.state(c.id),
+            ));
+        }
+        for (name, size) in &installed_models {
+            if CATALOG.iter().any(|c| same_model(c.id, name)) {
+                continue;
+            }
+            models.push(model_row(
+                name,
+                name,
+                Some((*size as f64 / 1e9) as f32),
+                "Installed on this machine.",
+                true,
+                false,
+                installer.state(name),
+            ));
+        }
+    } else {
+        models.push(model_row(
+            &client.model,
+            &client.model,
+            None,
+            "Served by your configured model server.",
+            reachable,
+            true,
+            None,
+        ));
+    }
+    json!({
+        "active": active,
+        "default": default_model,
+        "provider": client.provider.label(),
+        "reachable": reachable,
+        "error": error,
+        "thinking": client.think.label(),
+        "canInstall": provider_is_ollama && reachable,
+        "models": models,
+    })
+}
+
+fn model_row(
+    id: &str,
+    label: &str,
+    size_gb: Option<f32>,
+    note: &str,
+    installed: bool,
+    recommended: bool,
+    pull: Option<PullState>,
+) -> Value {
+    let installing = pull.as_ref().and_then(|p| {
+        if p.done || p.error.is_some() {
+            None
+        } else {
+            Some(json!({ "percent": p.percent.round(), "status": p.status }))
+        }
+    });
+    let failed = pull.as_ref().and_then(|p| p.error.clone());
+    json!({
+        "id": id,
+        "label": label,
+        "sizeGb": size_gb.map(|s| (s * 10.0).round() / 10.0),
+        "note": note,
+        "installed": installed,
+        "recommended": recommended,
+        "installing": installing,
+        "installError": failed,
+    })
+}
+
+/// Makes sure `model` is installed, starting the download if it isn't. Used at startup for the
+/// default model, and whenever a chat finds the chosen model missing.
+/// Returns `Ok(true)` when it is ready to use, `Ok(false)` when an install is now in progress.
+pub async fn ensure_installed(
+    client: &ModelClient,
+    installer: &Installer,
+    model: &str,
+) -> Result<bool, String> {
+    if client.provider != Provider::Ollama {
+        return Ok(true);
+    }
+    let have = installed(client).await?;
+    if have.iter().any(|(n, _)| same_model(n, model)) {
+        return Ok(true);
+    }
+    installer.start(client, model);
+    Ok(false)
+}
+
+/// At startup: wait (patiently) for Ollama, then install the default model if it's missing.
+pub fn spawn_default_install(client: ModelClient, installer: Installer) {
+    if client.provider != Provider::Ollama {
+        return;
+    }
+    tokio::spawn(async move {
+        let model = client.model.clone();
+        for attempt in 0..40 {
+            match ensure_installed(&client, &installer, &model).await {
+                Ok(true) => return,
+                Ok(false) => {
+                    println!("  installing model {model} (first run only)…");
+                    return;
+                }
+                Err(e) => {
+                    if attempt == 0 {
+                        println!("  waiting for Ollama to install {model}: {e}");
+                    }
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_is_in_the_catalog() {
+        assert!(catalog_entry(DEFAULT_MODEL).is_some());
+    }
+
+    #[test]
+    fn model_name_comparison_ignores_latest() {
+        assert!(same_model("qwen3.5:2b", "QWEN3.5:2b"));
+        assert!(same_model("llama3", "llama3:latest"));
+        assert!(!same_model("qwen3.5:2b", "qwen3.5:4b"));
+    }
+
+    #[test]
+    fn rejects_odd_model_names() {
+        assert!(valid_model_name("qwen3.5:2b"));
+        assert!(valid_model_name("hf.co/user/model-GGUF:Q4_K_M"));
+        assert!(!valid_model_name(""));
+        assert!(!valid_model_name("a b"));
+        assert!(!valid_model_name("x;rm -rf /"));
+    }
+
+    #[test]
+    fn installer_tracks_progress() {
+        let i = Installer::default();
+        assert!(!i.is_installing("m"));
+        i.set(
+            "m",
+            PullState {
+                status: "x".into(),
+                ..Default::default()
+            },
+        );
+        assert!(i.is_installing("m:latest"));
+    }
+}

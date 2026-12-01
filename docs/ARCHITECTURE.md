@@ -28,7 +28,7 @@ Secondary things are overlays/drawers opened from those two panes: **Plan** (cal
 ## Chat protocol — `POST /api/chat {message, tutor?: subjectId, sessionId?}` → NDJSON
 
 ```
-{"type":"start","model":"qwen3.5:2b","tutor":null}
+{"type":"start","model":"qwen3.5:2b","tutor":null,"note":null|"Qwen is installing (43%). Using gemma4:e2b until it's ready."}
 {"type":"thinking","text":"…"}                       // streamed reasoning, shown collapsed
 {"type":"tool","id":"call_1","name":"prepare_exam_or_workflow","label":"Preparing your Government exam",
    "state":"running","args":{…}}
@@ -37,13 +37,15 @@ Secondary things are overlays/drawers opened from those two panes: **Plan** (cal
    "subtitle":"…","subjectId":"…|null"}
 {"type":"ui","event":{"type":"refresh","target":"library|week|calendar|study|memory|files|settings"}}
 {"type":"content","text":"…"}                         // streamed reply text (final answer)
+{"type":"reset"}                                      // discard `content` streamed so far this task (the model chose to use tools instead)
+{"type":"notice","text":"…"}                          // a quiet system note (e.g. "this model can't call tools")
 {"type":"ask","question":"…","options":["…"]}         // the agent needs one answer from the student
 {"type":"error","error":"…"}
 {"type":"done","steps":3,"failed":0}
 ```
-Persisted assistant messages (`GET /api/thread?tutor=`) carry `actions`: the ordered list of
-`{kind:"tool",id,name,label,state,detail}`, `{kind:"artifact",…}`, `{kind:"ask",…}` so a reloaded timeline
-looks the same as the live one.
+Persisted assistant messages (`GET /api/thread?tutor=`) carry `actions` and `thinking` (string, may be absent):
+`actions` is the ordered list of the **same objects the stream sent** (`type` = `tool` in its final `done`/`error`
+state with `label` and `detail`, `artifact`, `ask`), so one renderer serves both the live and the reloaded timeline.
 
 ## REST additions
 
@@ -52,7 +54,8 @@ looks the same as the live one.
     files:[{id,subjectId,title,fileName,kind,source,docType,status,chars,pages,size,addedAt,url?}],
     decks:[{id,subjectId,title,cards,due,updatedAt}], quizzes:[{id,subjectId,title,questions,attempts,lastScore,updatedAt}]}`
 * `GET  /api/models`                → `{active,default,provider,thinking,canInstall,models:[{id,label,sizeGb,note,installed,recommended,installing:{percent,status}|null}]}`
-* `POST /api/models/select {model}` → per-account active model (`settings.model`); starts the install if missing.
+* `POST /api/models/select {model}` → per-account active model (`settings.model`); starts the install if missing;
+  returns the same listing as `GET /api/models` plus `ready:boolean`.
 * `POST /api/models/install {model}`→ server-side `ollama pull`, progress in `GET /api/models`.
 * `GET  /api/canvas/courses`        → `[{id,name,code,term,imported:bool,items?}]`
 * `POST /api/canvas/import {courseId?}` → imports class materials (syllabus, modules, pages, files) into the library

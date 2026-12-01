@@ -38,12 +38,49 @@ pub struct ModelClient {
     /// Ollama context window hint. The model may support more; this keeps
     /// multi-turn tutoring + tool schemas inside a workable window.
     pub context: u32,
-    /// Maximum generated tokens for a normal tutor reply.
+    /// Maximum generated tokens for one model turn. Thinking tokens count against it, so this
+    /// is generous by default (reasoning at the maximum setting is long).
     pub max_tokens: u32,
-    /// Ask Ollama thinking models to skip hidden reasoning by default; visible
-    /// thinking remains supported when enabled.
-    pub think: bool,
+    /// Reasoning effort. Chalk runs every model at the maximum its API exposes unless the
+    /// operator explicitly lowers it with `MODEL_THINK`.
+    pub think: Think,
     api_key: Option<String>,
+}
+
+/// How much hidden reasoning to ask the model for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Think {
+    Off,
+    /// The maximum the model supports: `think: true` for most Ollama models (Qwen 3.5, Gemma 4,
+    /// …), `"high"` for models with reasoning levels (gpt-oss), `reasoning_effort: "high"` for
+    /// OpenAI-compatible servers.
+    Max,
+    Low,
+    Medium,
+}
+
+impl Think {
+    fn parse(v: &str) -> Self {
+        match v.trim().to_lowercase().as_str() {
+            "0" | "off" | "false" | "no" | "none" => Think::Off,
+            "low" => Think::Low,
+            "medium" | "med" => Think::Medium,
+            _ => Think::Max,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Think::Off => "off",
+            Think::Low => "low",
+            Think::Medium => "medium",
+            Think::Max => "max",
+        }
+    }
+}
+
+/// Models that take a reasoning *level* instead of a boolean in Ollama.
+fn uses_reasoning_levels(model: &str) -> bool {
+    model.to_lowercase().contains("gpt-oss")
 }
 
 #[derive(Clone, Debug, Default)]
@@ -94,10 +131,13 @@ impl ModelClient {
             })
             .trim_end_matches('/')
             .to_string();
-        let model = env::var("MODEL").unwrap_or_else(|_| match provider {
-            Provider::Ollama => "gemma4:e2b".into(),
-            Provider::OpenAi => "local-model".into(),
-        });
+        let model = env::var("MODEL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| match provider {
+                Provider::Ollama => crate::models::DEFAULT_MODEL.into(),
+                Provider::OpenAi => "local-model".into(),
+            });
         let api_key = env::var("MODEL_API_KEY")
             .ok()
             .filter(|s| !s.trim().is_empty());
@@ -109,9 +149,13 @@ impl ModelClient {
         let max_tokens = env::var("MODEL_MAX_TOKENS")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(900)
-            .clamp(128, 8192);
-        let think = env::var("MODEL_THINK").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+            .unwrap_or(8192)
+            .clamp(512, 32_768);
+        let think = env::var("MODEL_THINK")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| Think::parse(&v))
+            .unwrap_or(Think::Max);
         Self {
             http,
             provider,
@@ -121,6 +165,36 @@ impl ModelClient {
             context,
             max_tokens,
             think,
+        }
+    }
+
+    /// The same server and settings with a different model (per-student model choice).
+    pub fn with_model(&self, model: &str) -> Self {
+        let mut c = self.clone();
+        let model = model.trim();
+        if !model.is_empty() {
+            c.model = model.to_string();
+        }
+        c
+    }
+
+    /// The `think` value for Ollama's `/api/chat`.
+    fn ollama_think(&self) -> Value {
+        match self.think {
+            Think::Off => json!(false),
+            Think::Max if uses_reasoning_levels(&self.model) => json!("high"),
+            Think::Low if uses_reasoning_levels(&self.model) => json!("low"),
+            Think::Medium if uses_reasoning_levels(&self.model) => json!("medium"),
+            _ => json!(true),
+        }
+    }
+
+    fn openai_effort(&self) -> Option<&'static str> {
+        match self.think {
+            Think::Off => None,
+            Think::Low => Some("low"),
+            Think::Medium => Some("medium"),
+            Think::Max => Some("high"),
         }
     }
 
@@ -141,13 +215,18 @@ impl ModelClient {
 
     /// Start a streamed completion. The returned receiver yields content deltas,
     /// then exactly one `Done` or `Error`.
-    pub fn stream(&self, messages: Vec<Value>, tools: Vec<Value>) -> mpsc::Receiver<ModelEvent> {
+    pub fn stream(
+        &self,
+        messages: Vec<Value>,
+        tools: Vec<Value>,
+        require_tool: bool,
+    ) -> mpsc::Receiver<ModelEvent> {
         let (tx, rx) = mpsc::channel(128);
         let this = self.clone();
         tokio::spawn(async move {
             let result = match this.provider {
                 Provider::Ollama => this.ollama_stream(messages, tools, &tx).await,
-                Provider::OpenAi => this.openai_stream(messages, tools, &tx).await,
+                Provider::OpenAi => this.openai_stream(messages, tools, require_tool, &tx).await,
             };
             if let Err(e) = result {
                 let _ = tx.send(ModelEvent::Error(e)).await;
@@ -271,10 +350,11 @@ impl ModelClient {
             body["tools"] = Value::Array(tools);
         }
         body["options"] = json!({ "num_ctx": self.context, "num_predict": self.max_tokens });
-        // Ollama accepts `think` for reasoning-capable models. Off by default:
-        // hidden reasoning can multiply latency on local CPU inference without
-        // improving the short, grounded replies this tutor needs.
-        body["think"] = json!(self.think);
+        // Keep the model resident between turns: reloading a 2–5 GB model on a CPU-only
+        // machine costs more than the answer itself.
+        body["keep_alive"] = json!("30m");
+        // Reasoning at the maximum level the model offers (see `Think`).
+        body["think"] = self.ollama_think();
         let resp = self
             .http
             .post(self.ollama_chat_url())
@@ -390,7 +470,10 @@ impl ModelClient {
             "messages": messages.iter().map(to_ollama_message).collect::<Vec<_>>(),
             "stream": false,
             "options": { "num_ctx": self.context, "num_predict": 420 },
-            "think": self.think,
+            // Short background maintenance (rolling summaries): a reasoning pass would eat the
+            // whole token budget and return nothing.
+            "think": false,
+            "keep_alive": "30m",
         });
         let resp = self
             .http
@@ -418,6 +501,7 @@ impl ModelClient {
         &self,
         messages: Vec<Value>,
         tools: Vec<Value>,
+        require_tool: bool,
         tx: &mpsc::Sender<ModelEvent>,
     ) -> Result<(), String> {
         let mut body = json!({
@@ -427,17 +511,36 @@ impl ModelClient {
         });
         if !tools.is_empty() {
             body["tools"] = Value::Array(tools);
-            body["tool_choice"] = json!("auto");
+            body["tool_choice"] = json!(if require_tool { "required" } else { "auto" });
         }
         body["max_tokens"] = json!(self.max_tokens);
-        let mut req = self.http.post(self.openai_url()).json(&body);
-        if let Some(k) = &self.api_key {
-            req = req.bearer_auth(k);
+        // Maximum reasoning. These two knobs are understood by vLLM / llama.cpp / LM Studio /
+        // OpenAI-style servers; a server that rejects them is retried without.
+        let mut extras = serde_json::Map::new();
+        if let Some(effort) = self.openai_effort() {
+            extras.insert("reasoning_effort".into(), json!(effort));
+            extras.insert("chat_template_kwargs".into(), json!({ "enable_thinking": true }));
         }
-        let resp = req
-            .send()
+        let send = |body: &Value| {
+            let mut req = self.http.post(self.openai_url()).json(body);
+            if let Some(k) = &self.api_key {
+                req = req.bearer_auth(k);
+            }
+            req.send()
+        };
+        let mut first_body = body.clone();
+        for (k, v) in &extras {
+            first_body[k] = v.clone();
+        }
+        let mut resp = send(&first_body)
             .await
             .map_err(|e| format!("Can't reach the model server ({})", e.without_url()))?;
+        if resp.status() == reqwest::StatusCode::BAD_REQUEST && !extras.is_empty() {
+            // Server doesn't know the reasoning parameters — retry plain.
+            resp = send(&body)
+                .await
+                .map_err(|e| format!("Can't reach the model server ({})", e.without_url()))?;
+        }
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -462,7 +565,6 @@ impl ModelClient {
         let mut reply = ModelReply::default();
         let mut buf = String::new();
         let mut tool_parts: Vec<(usize, String, String, String)> = Vec::new(); // index, id, name, args
-        let mut resp = resp;
         while let Some(chunk) = resp
             .chunk()
             .await
@@ -629,7 +731,13 @@ fn to_ollama_message(m: &Value) -> Value {
                     })
                 })
                 .collect();
-            json!({ "role": "assistant", "content": m["content"].as_str().unwrap_or(""), "tool_calls": calls })
+            let mut out = json!({ "role": "assistant", "content": m["content"].as_str().unwrap_or(""), "tool_calls": calls });
+            // Reasoning models (Qwen 3.5, …) do better across a tool loop when they can see
+            // their own earlier reasoning.
+            if let Some(t) = m["thinking"].as_str().filter(|t| !t.is_empty()) {
+                out["thinking"] = json!(t);
+            }
+            out
         }
         "tool" => json!({
             "role": "tool",
@@ -710,7 +818,7 @@ mod tests {
             model: "m".into(),
             context: 8192,
             max_tokens: 900,
-            think: false,
+            think: Think::Max,
             api_key: None,
         };
         assert_eq!(

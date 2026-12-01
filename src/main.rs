@@ -3,6 +3,7 @@ mod auth;
 mod canvas;
 mod canvas_tools;
 mod docs;
+mod intent;
 mod learner;
 mod materials;
 mod model;
@@ -58,13 +59,26 @@ fn static_asset(name: &str, embedded: &'static str) -> String {
 
 pub struct AppState {
     pub http: reqwest::Client,
+    /// The server's default model client. Students can pick another model; use `model_for`.
     pub model: ModelClient,
+    pub installer: models::Installer,
     /// Commit this build was made from (set by `run-local.sh` / `chalk-service.sh`), shown in the UI.
     pub version: Option<String>,
     pub store: store::Store,
     pub learners: learner::LearnerStore,
     pub auth: auth::AuthConfig,
     pub limiter: auth::Limiter,
+}
+
+impl AppState {
+    /// The model a student chats with: their saved choice, else the server default.
+    pub fn model_for(&self, selected: &str) -> ModelClient {
+        if self.model.provider == model::Provider::Ollama && !selected.trim().is_empty() {
+            self.model.with_model(selected)
+        } else {
+            self.model.clone()
+        }
+    }
 }
 
 #[tokio::main]
@@ -98,10 +112,14 @@ async fn main() {
         .build()
         .expect("failed to build HTTP client");
     let model = ModelClient::from_env(http.clone());
+    let installer = models::Installer::default();
+    // Install the default model in the background if Ollama doesn't have it yet.
+    models::spawn_default_install(model.clone(), installer.clone());
 
     let state = Arc::new(AppState {
         http,
         model: model.clone(),
+        installer,
         version: env::var("CHALK_VERSION").ok().filter(|v| !v.is_empty()),
         store,
         learners,
@@ -127,6 +145,9 @@ async fn main() {
         .route("/style.css", get(|| asset_response("style.css", STYLE_CSS, "text/css; charset=utf-8")))
         .route("/overlays.css", get(|| asset_response("overlays.css", OVERLAYS_CSS, "text/css; charset=utf-8")))
         .route("/api/status", get(status))
+        .route("/api/models", get(models_get))
+        .route("/api/models/select", post(models_select))
+        .route("/api/models/install", post(models_install))
         .route("/api/me", get(me))
         .route("/api/bootstrap", get(bootstrap))
         .route("/api/onboarding", post(onboarding))
@@ -517,8 +538,10 @@ async fn bootstrap(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         "model".into(),
         json!({
             "provider": st.model.provider.label(),
-            "model": st.model.model,
+            "model": st.model_for(&data.settings.model).model,
+            "default": st.model.model,
             "endpoint": st.model.base_url,
+            "thinking": st.model.think.label(),
         }),
     );
     Json(out).into_response()
@@ -1847,6 +1870,10 @@ async fn chat(
         .canvas
         .as_ref()
         .and_then(|c| Canvas::new(&c.base_url, &c.token).ok());
+    let (model, model_note) = match runnable_model(&st, &data.settings.model).await {
+        Ok(m) => m,
+        Err(e) => return json_error(StatusCode::SERVICE_UNAVAILABLE, e),
+    };
     let ctx = AgentCtx {
         st: st.clone(),
         username: user.username.clone(),
@@ -1854,8 +1881,134 @@ async fn chat(
         subject_id,
         session_id: req.session_id.filter(|s| !s.trim().is_empty()),
         canvas,
+        model,
+        model_note,
     };
     agent::stream_chat(ctx, message.to_string())
+}
+
+// ---- models ----------------------------------------------------------------------------
+
+/// The model this student chats with right now: their choice if it's installed; otherwise
+/// start installing it and use the default (or any installed model) in the meantime.
+async fn runnable_model(
+    st: &Arc<AppState>,
+    selected: &str,
+) -> Result<(ModelClient, Option<String>), String> {
+    let wanted = st.model_for(selected);
+    if wanted.provider != model::Provider::Ollama {
+        return Ok((wanted, None));
+    }
+    let have = match models::installed(&wanted).await {
+        Ok(h) => h,
+        // Can't list models (Ollama down): let the chat itself report the connection problem.
+        Err(_) => return Ok((wanted, None)),
+    };
+    let is_there = |id: &str| have.iter().any(|(n, _)| models::same_model(n, id));
+    if is_there(&wanted.model) {
+        return Ok((wanted, None));
+    }
+    st.installer.start(&wanted, &wanted.model);
+    let pct = st
+        .installer
+        .state(&wanted.model)
+        .map(|p| p.percent.round() as i32)
+        .unwrap_or(0);
+    let label = models::catalog_entry(&wanted.model)
+        .map(|c| c.label.to_string())
+        .unwrap_or_else(|| wanted.model.clone());
+    // Any installed model that can run tools will do for now; prefer the server default.
+    let fallback = std::iter::once(st.model.model.clone())
+        .chain(models::CATALOG.iter().map(|c| c.id.to_string()))
+        .find(|id| is_there(id) && !models::same_model(id, &wanted.model));
+    match fallback {
+        Some(id) => {
+            let note = format!("{label} is installing ({pct}%). Using {id} until it's ready.");
+            Ok((st.model_for(&id), Some(note)))
+        }
+        None => Err(format!(
+            "{label} is still installing ({pct}%). Chalk will be ready as soon as the download finishes — this only happens once."
+        )),
+    }
+}
+
+async fn models_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let active = st.model_for(&data.settings.model).model;
+    Json(models::listing(&st.model, &st.installer, &active, &st.model.model).await).into_response()
+}
+
+#[derive(Deserialize)]
+struct ModelInput {
+    model: String,
+}
+
+async fn models_select(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<ModelInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    if st.model.provider != model::Provider::Ollama {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "This server uses one configured model; it can't be switched here.",
+        );
+    }
+    let id = body.model.trim().to_string();
+    if !models::valid_model_name(&id) {
+        return json_error(StatusCode::BAD_REQUEST, "That isn't a valid model name.");
+    }
+    // Starts the download when the model isn't installed yet.
+    let ready = match models::ensure_installed(&st.model, &st.installer, &id).await {
+        Ok(r) => r,
+        Err(e) => return json_error(StatusCode::BAD_GATEWAY, e),
+    };
+    let saved = id.clone();
+    if let Err(e) = st.learners.update(&user.username, move |d| {
+        d.settings.model = saved;
+        Ok(())
+    }) {
+        return learner_error(e);
+    }
+    let active = st.model_for(&id).model;
+    let mut listing = models::listing(&st.model, &st.installer, &active, &st.model.model).await;
+    listing["ready"] = json!(ready);
+    Json(listing).into_response()
+}
+
+async fn models_install(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<ModelInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let id = body.model.trim().to_string();
+    if !models::valid_model_name(&id) {
+        return json_error(StatusCode::BAD_REQUEST, "That isn't a valid model name.");
+    }
+    if st.model.provider != model::Provider::Ollama {
+        return json_error(StatusCode::BAD_REQUEST, "Models can only be installed through Ollama.");
+    }
+    if let Err(e) = models::ensure_installed(&st.model, &st.installer, &id).await {
+        return json_error(StatusCode::BAD_GATEWAY, e);
+    }
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let active = st.model_for(&data.settings.model).model;
+    Json(models::listing(&st.model, &st.installer, &active, &st.model.model).await).into_response()
 }
 
 // ---- calendar ------------------------------------------------------------------------
@@ -3836,7 +3989,7 @@ async fn week(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
         );
         obj.insert(
             "model".into(),
-            json!({ "provider": st.model.provider.label(), "model": st.model.model }),
+            json!({ "provider": st.model.provider.label(), "model": st.model_for(&data.settings.model).model }),
         );
     }
     Json(out).into_response()

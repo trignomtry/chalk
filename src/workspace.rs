@@ -805,6 +805,7 @@ fn push_proactive(data: &mut LearnerData, text: &str, key: &str) -> bool {
         subject_id: None,
         proactive: true,
         context_key: Some(key.to_string()),
+        ..Default::default()
     });
     thread.updated_at = t;
     data.agent.last_proactive_at = t;
@@ -846,6 +847,7 @@ pub fn tutor_message(data: &mut LearnerData, subject_id: &str, text: &str, key: 
         subject_id: Some(subject_id.to_string()),
         proactive: true,
         context_key: Some(key.to_string()),
+        ..Default::default()
     });
     thread.updated_at = t;
     true

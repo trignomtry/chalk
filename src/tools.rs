@@ -552,6 +552,65 @@ pub fn definitions(ctx: &ToolContext) -> Vec<Value> {
     tools
 }
 
+/// Adds outcome cards (deck / quiz / session) to a result by looking the records up, so the UI can
+/// show what was made with a button to open it.
+fn attach_artifacts(
+    ctx: &ToolContext,
+    mut out: ToolOutcome,
+    deck: Option<&str>,
+    quiz: Option<&str>,
+    session: Option<&str>,
+) -> ToolOutcome {
+    let Ok(data) = ctx.st.learners.read(&ctx.username, |d| d.clone()) else {
+        return out;
+    };
+    if let Some(d) = deck
+        .and_then(|id| data.decks.iter().find(|d| d.id == id))
+        .filter(|d| !d.card_ids.is_empty())
+    {
+        let due = d
+            .card_ids
+            .iter()
+            .filter(|id| {
+                data.review_items
+                    .iter()
+                    .any(|r| &r.id == *id && !r.archived && r.due.as_str() <= today_local().as_str())
+            })
+            .count();
+        out = out.with_artifact(
+            "deck",
+            &d.id,
+            &d.title,
+            &format!("{} cards{}", d.card_ids.len(), if due > 0 { format!(" · {due} due") } else { String::new() }),
+            Some(d.subject_id.as_str()),
+        );
+    }
+    if let Some(q) = quiz.and_then(|id| data.quizzes.iter().find(|q| q.id == id)) {
+        out = out.with_artifact(
+            "quiz",
+            &q.id,
+            &q.title,
+            &format!("{} questions", q.questions.len()),
+            Some(q.subject_id.as_str()),
+        );
+    }
+    if let Some(s) = session.and_then(|id| data.session(id)) {
+        let when = match (&s.scheduled_date, &s.scheduled_time) {
+            (Some(d), Some(t)) => format!("{d} {t}"),
+            (Some(d), None) => d.clone(),
+            _ => "start any time".to_string(),
+        };
+        out = out.with_artifact(
+            "session",
+            &s.id,
+            &s.title,
+            &format!("{} min · {when}", s.planned_minutes),
+            s.subject_id.as_deref(),
+        );
+    }
+    out
+}
+
 pub(crate) fn tool(name: &str, description: &str, parameters: Value) -> Value {
     json!({
         "type": "function",
@@ -559,7 +618,7 @@ pub(crate) fn tool(name: &str, description: &str, parameters: Value) -> Value {
     })
 }
 
-fn str_arg<'a>(args: &'a Value, key: &str) -> &'a str {
+pub(crate) fn str_arg<'a>(args: &'a Value, key: &str) -> &'a str {
     args.get(key).and_then(Value::as_str).unwrap_or("").trim()
 }
 
@@ -1394,13 +1453,14 @@ fn create_event(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     });
     match out {
         Ok((title, when, conflicts)) => ToolOutcome::ok(
-            format!("Created: {title}"),
+            format!("Added to your calendar: {title}"),
             format!(
                 "Created “{title}” for {when} as an AI-sourced event{}. It is marked {} until the student confirms it.",
                 if conflicts > 0 { " despite a conflict (force was set)" } else { "" },
                 "unconfirmed"
             ),
         )
+        .with_artifact("event", "", &title, when.trim(), None)
         .with_ui(json!({ "type": "toast", "kind": "calendar", "text": format!("Added to calendar: {title}") }))
         .refresh("calendar")
         .refresh("today"),
@@ -1545,9 +1605,10 @@ fn propose_change(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     });
     match out {
         Ok((pid, summary)) => ToolOutcome::ok(
-            "Change proposed",
+            "Suggested a calendar change — waiting for your approval",
             format!("Proposal {pid} created: {summary}. The student must approve it in the calendar; the calendar was not changed."),
         )
+        .with_artifact("proposal", &pid, "Calendar change to approve", &summary, None)
         .with_ui(json!({ "type": "toast", "kind": "proposal", "text": format!("Chalk proposed a calendar change: {summary}") }))
         .refresh("calendar"),
         Err(e) if !e.starts_with("storage:") => ToolOutcome::err(e),
@@ -1627,13 +1688,19 @@ fn create_session(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         Ok((sid, title, minutes, conflicts.len()))
     });
     match out {
-        Ok((sid, title, minutes, conflicts)) => ToolOutcome::ok(
-            format!("Scheduled: {title}"),
-            format!(
-                "Created study session {sid}: “{title}”, {minutes} minutes on {date}{}. {} Plan steps were generated from due reviews and weak areas.",
-                if time.is_empty() { String::new() } else { format!(" at {time}") },
-                if conflicts > 0 { "Warning: this overlaps another calendar item." } else { "" }
+        Ok((sid, title, minutes, conflicts)) => attach_artifacts(
+            ctx,
+            ToolOutcome::ok(
+                format!("Scheduled: {title}"),
+                format!(
+                    "Created study session {sid}: “{title}”, {minutes} minutes on {date}{}. {} Plan steps were generated from due reviews and weak areas.",
+                    if time.is_empty() { String::new() } else { format!(" at {time}") },
+                    if conflicts > 0 { "Warning: this overlaps another calendar item." } else { "" }
+                ),
             ),
+            None,
+            None,
+            Some(&sid),
         )
         .with_ui(json!({ "type": "toast", "kind": "study", "text": format!("Study session created: {title}") }))
         .refresh("study")
@@ -2080,7 +2147,11 @@ fn celebrate(ctx: &ToolContext, args: &Value) -> ToolOutcome {
 pub(crate) fn resolve_subject_id(data: &LearnerData, args: &Value) -> Option<String> {
     let explicit = str_arg(args, "subject_id");
     if !explicit.is_empty() {
-        return data.subject(explicit).map(|s| s.id.clone());
+        // The model sometimes puts a class *name* in subject_id; accept that too.
+        return data
+            .subject(explicit)
+            .map(|s| s.id.clone())
+            .or_else(|| crate::intent::match_subject(data, explicit));
     }
     let name = str_arg(args, "subject");
     if !name.is_empty() {
@@ -2088,7 +2159,8 @@ pub(crate) fn resolve_subject_id(data: &LearnerData, args: &Value) -> Option<Str
             .active_subjects()
             .into_iter()
             .find(|s| s.name.eq_ignore_ascii_case(name))
-            .map(|s| s.id.clone());
+            .map(|s| s.id.clone())
+            .or_else(|| crate::intent::match_subject(data, name));
     }
     None
 }
@@ -2257,7 +2329,7 @@ fn generate_materials(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                 return ToolOutcome::ok("Material needed.", generated.note).refresh("week");
             }
             let mut details = generated.note.clone();
-            if let Some(id) = deck_id {
+            if let Some(id) = &deck_id {
                 details.push_str(&format!(" Deck id: {id}."));
             }
             if let Some(id) = &quiz_id {
@@ -2285,14 +2357,20 @@ fn generate_materials(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                 );
                 Ok(())
             });
-            ToolOutcome::ok(
-                format!(
-                    "Prepared {} cards and {} questions.",
-                    generated.new_cards, generated.new_questions
+            attach_artifacts(
+                ctx,
+                ToolOutcome::ok(
+                    format!(
+                        "Made {} flashcards and {} quiz questions.",
+                        generated.new_cards, generated.new_questions
+                    ),
+                    details,
                 ),
-                details,
+                deck_id.as_deref(),
+                quiz_id.as_deref(),
+                None,
             )
-            .with_ui(json!({ "type": "toast", "kind": "info", "text": "Study materials ready." }))
+            .refresh("library")
             .refresh("week")
         }
         Err(e) if !e.starts_with("storage:") => ToolOutcome::err(e),
@@ -2686,12 +2764,26 @@ fn prepare_exam(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             if let Some(id) = &quiz_id {
                 s.push_str(&format!("Practice quiz: {id}. Start it in This Week.\n"));
             }
-            s.push_str("The subject tutor now has this context. Report exactly these results; do not claim anything else was created.");
-            ToolOutcome::ok(
-                format!("Prepared {cards} cards and {questions} questions."),
-                s,
+            if cards < 6 {
+                s.push_str(&format!(
+                    "Only {cards} flashcards were extracted automatically. If you can, read the class files (search_resources / read_resource) and call create_flashcards to add more from them.\n"
+                ));
+            }
+            s.push_str("The subject tutor now has this context. Report exactly these results in one short sentence without ids; do not claim anything else was created.");
+            attach_artifacts(
+                ctx,
+                ToolOutcome::ok(
+                    format!(
+                        "Ready for {title}: {cards} flashcards, {questions} practice questions{}.",
+                        if session_id.is_some() { " and a study session" } else { "" }
+                    ),
+                    s,
+                ),
+                deck_id.as_deref(),
+                quiz_id.as_deref(),
+                session_id.as_deref(),
             )
-            .with_ui(json!({ "type": "toast", "kind": "info", "text": format!("{title} prep is ready.") }))
+            .refresh("library")
             .refresh("week")
         }
         Err(e) if !e.starts_with("storage:") => ToolOutcome::err(e),

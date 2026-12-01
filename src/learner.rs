@@ -366,6 +366,13 @@ pub struct StoredMessage {
     pub proactive: bool,
     #[serde(default)]
     pub context_key: Option<String>,
+    /// What Chalk *did* for this reply, in order: tool steps, outcome cards and questions.
+    /// Stored so a reloaded timeline looks like the live one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<serde_json::Value>,
+    /// The model's reasoning for this reply (capped), shown collapsed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thinking: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -660,6 +667,9 @@ pub struct Settings {
     pub quiet_start: String,
     #[serde(default = "crate::workspace::default_quiet_end")]
     pub quiet_end: String,
+    /// The model this student chats with. Empty = the server default.
+    #[serde(default)]
+    pub model: String,
 }
 
 fn default_concise() -> String {
@@ -680,6 +690,7 @@ impl Default for Settings {
             proactive_enabled: true,
             quiet_start: crate::workspace::default_quiet_start(),
             quiet_end: crate::workspace::default_quiet_end(),
+            model: String::new(),
         }
     }
 }
