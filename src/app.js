@@ -1049,6 +1049,7 @@ function getThread(key) {
     th = {
       key, el: host, loaded: false, loading: null, tasks: [], hasMore: false, start: 0,
       streaming: false, controller: null, queue: [], isTutor: key !== 'all',
+      turnId: null, activeTurn: null,
       changed() { if (this.key === S.scope) scrollEnd(); },
     };
     S.threads.set(key, th);
@@ -1073,6 +1074,7 @@ async function loadThread(key, { force = false } = {}) {
       const data = await api(`/api/thread?tutor=${encodeURIComponent(key === 'all' ? 'general' : key)}&limit=60`);
       th.start = data.start || 0;
       th.hasMore = !!data.hasMore;
+      th.activeTurn = data.activeTurn?.id || null;
       th.loaded = true;
       renderThread(th, data.messages || []);
     } catch (e) {
@@ -1106,12 +1108,23 @@ function renderThread(th, messages) {
   th.tasks = [];
   if (th.hasMore) th.el.appendChild(loadEarlierButton(th));
   const groups = groupMessages(messages);
+  const activeTurn = th.activeTurn || null;
+  th.activeTurn = null;
+  // The last task is still running on the server, so render it as a live card and attach
+  // instead of showing the (possibly stale) persisted reply underneath.
+  let pending = null;
   groups.forEach((g, i) => {
+    if (activeTurn && i === groups.length - 1) { pending = g; return; }
     const v = makePersistedView(th, g, i === groups.length - 1);
     th.tasks.push(v);
     th.el.appendChild(v.el);
   });
-  if (th === currentThread()) $('agent').classList.toggle('is-empty', th.tasks.length === 0);
+  if (th === currentThread()) $('agent').classList.toggle('is-empty', th.tasks.length === 0 && !activeTurn);
+  if (activeTurn) {
+    const v = addTask(th, pending?.user?.content || '');
+    if (pending?.user?.at) { v.at = pending.user.at; v.el.querySelector('.t').textContent = fmtTs(v.at); }
+    attachTurn(th, v, activeTurn);
+  }
   scrollEnd(true);
 }
 
@@ -1511,11 +1524,29 @@ async function sendMessage(text, th = currentThread(), { fromComposer = false } 
 function retryTask(view) {
   if (view.th.streaming) return;
   view.reset();
-  runTask(view.th, view);
+  if (view.attachedTurn) attachTurn(view.th, view, view.attachedTurn);
+  else runTask(view.th, view);
 }
 
-function stopThread(th) { try { th.controller?.abort(); } catch { /* already finished */ } }
-function abortAllStreams() { for (const th of S.threads.values()) stopThread(th); }
+function newTurnId() {
+  const raw = crypto.randomUUID?.() || `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+  return `turn_${raw.replace(/[^a-zA-Z0-9_-]/g, '')}`.slice(0, 60);
+}
+
+/** Stop means stop on the server too — aborting the local stream only detaches it now. */
+function stopThread(th) {
+  const id = th.turnId;
+  th.turnId = null;
+  if (id) {
+    fetch('/api/chat/stop', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin',
+      body: JSON.stringify({ turn: id }),
+    }).catch(() => {});
+  }
+  try { th.controller?.abort(); } catch { /* already finished */ }
+}
+/** Page unload only detaches; the server keeps the turn running. */
+function abortAllStreams() { for (const th of S.threads.values()) { try { th.controller?.abort(); } catch { /* already finished */ } } }
 
 let refreshTimer = null;
 const pendingRefresh = new Set();
@@ -1526,17 +1557,49 @@ function queueRefresh(...targets) {
 }
 const UI_REFRESH = { library: 'library', files: 'library', study: 'library', week: 'week', calendar: 'calendar', settings: 'subjects', memory: 'memory', profile: 'subjects' };
 
+/** Read an NDJSON response, one event per line. */
+async function readNdjson(res, onLine) {
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) { onLine(buf.slice(0, nl)); buf = buf.slice(nl + 1); }
+  }
+  buf += decoder.decode();
+  onLine(buf);
+}
+
+function readFailure(e) {
+  if (e.name === 'AbortError') return { aborted: true, failed: '', status: 0 };
+  return { aborted: false, failed: e.message || String(e), status: e.status || 0 };
+}
+
+function resetThreadUi(th) {
+  th.streaming = false;
+  th.controller = null;
+  th.turnId = null;
+  if (th.key === S.scope) { updateComposerState(); if (!$('composer-input').disabled && document.activeElement === document.body) $('composer-input').focus(); }
+}
+
 async function runTask(th, view) {
   th.streaming = true;
   th.controller = new AbortController();
+  th.turnId = newTurnId();
   view.begin();
   if (th.key === S.scope) updateComposerState();
   let failed = '';
   let failedStatus = 0;
   let aborted = false;
+  let accepted = false;
+  let networkFailed = false;
+  let turnId = th.turnId;
   const targets = new Set(['week', 'library']);
   try {
-    const body = { message: view.request, tutor: th.key === 'all' ? null : th.key };
+    const body = { message: view.request, tutor: th.key === 'all' ? null : th.key, turnId: th.turnId };
     const sid = sessionForSend(th);
     if (sid) body.sessionId = sid;
     const res = await fetch('/api/chat', {
@@ -1549,10 +1612,11 @@ async function runTask(th, view) {
       try { msg = JSON.parse(msg).error || msg; } catch { /* plain text */ }
       throw Object.assign(new Error(msg || `HTTP ${res.status}`), { status: res.status });
     }
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = '';
-    const handle = (line) => {
+    accepted = true;
+    const assigned = res.headers.get('x-chalk-turn');
+    if (assigned) th.turnId = assigned;
+    turnId = th.turnId;
+    await readNdjson(res, (line) => {
       line = line.trim();
       if (!line) return;
       let ev;
@@ -1560,37 +1624,88 @@ async function runTask(th, view) {
       if (ev.type === 'ui') { handleUiEvent(ev.event, targets); return; }
       if (ev.type === 'artifact') queueRefresh('library');
       view.handle(ev);
-    };
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      let nl;
-      while ((nl = buf.indexOf('\n')) >= 0) { handle(buf.slice(0, nl)); buf = buf.slice(nl + 1); }
-    }
-    buf += decoder.decode();
-    handle(buf);
+    });
   } catch (e) {
-    if (e.name === 'AbortError') aborted = true; else { failed = e.message || String(e); failedStatus = e.status || 0; }
+    ({ aborted, failed, status: failedStatus } = readFailure(e));
+    networkFailed = accepted && !aborted && !failedStatus;
   } finally {
-    th.streaming = false;
-    th.controller = null;
+    resetThreadUi(th);
+    if (networkFailed && turnId) {
+      // The server accepted the turn and is still running it: follow it instead of failing.
+      view.reset();
+      attachTurn(th, view, turnId);
+      return;
+    }
     if (!failed && !aborted && view.error) failed = view.error;
     if (failed) view.fail(failed, failedStatus);
     else if (aborted) view.stopped();
     else view.finish();
-    if (th.key === S.scope) { updateComposerState(); if (!$('composer-input').disabled && document.activeElement === document.body) $('composer-input').focus(); }
     refresh(...targets).catch(() => {});
     const next = th.queue.shift();
     if (next) setTimeout(() => sendMessage(next, th), 150);
   }
 }
 
-function handleUiEvent(event, targets) {
+/** After a reload: replay the running turn and follow it live until it finishes. */
+async function attachTurn(th, view, turnId) {
+  if (th.streaming) return;
+  th.streaming = true;
+  th.controller = new AbortController();
+  th.turnId = turnId;
+  view.attachedTurn = turnId;
+  view.begin();
+  if (th.key === S.scope) updateComposerState();
+  let failed = '';
+  let failedStatus = 0;
+  let aborted = false;
+  let gone = false;
+  let live = false;
+  const targets = new Set(['week', 'library']);
+  try {
+    const res = await fetch(`/api/chat/turn/${encodeURIComponent(turnId)}`, {
+      cache: 'no-store', credentials: 'same-origin', signal: th.controller.signal,
+    });
+    if (res.status === 401) { showAuth(); throw new Error('Please log in again.'); }
+    if (res.status === 404 || res.status === 410) { gone = true; return; }
+    if (!res.ok) {
+      let msg = await res.text();
+      try { msg = JSON.parse(msg).error || msg; } catch { /* plain text */ }
+      throw Object.assign(new Error(msg || `HTTP ${res.status}`), { status: res.status });
+    }
+    await readNdjson(res, (line) => {
+      line = line.trim();
+      if (!line) return;
+      let ev;
+      try { ev = JSON.parse(line); } catch { return; }
+      if (ev.type === 'resume') { live = true; return; }
+      if (ev.type === 'ui') { handleUiEvent(ev.event, targets, { quiet: !live }); return; }
+      if (ev.type === 'artifact') queueRefresh('library');
+      view.handle(ev);
+    });
+  } catch (e) {
+    ({ aborted, failed, status: failedStatus } = readFailure(e));
+  } finally {
+    resetThreadUi(th);
+    if (gone) {
+      // It finished while we were away; the saved reply is already in the history.
+      loadThread(th.key, { force: true }).catch(() => {});
+    } else {
+      if (!failed && !aborted && view.error) failed = view.error;
+      if (failed) view.fail(failed, failedStatus);
+      else if (aborted) view.stopped();
+      else view.finish();
+      refresh(...targets).catch(() => {});
+      const next = th.queue.shift();
+      if (next) setTimeout(() => sendMessage(next, th), 150);
+    }
+  }
+}
+
+function handleUiEvent(event, targets, { quiet = false } = {}) {
   if (!event || !event.type) return;
-  if (event.type === 'toast' && event.text) toast(event.text, event.kind === 'error' ? 'error' : 'info', 4200);
-  else if (event.type === 'celebration') toast(`${event.title || 'Nice work'}${event.detail ? ' · ' + event.detail : ''}`, 'success', 5200);
-  else if (event.type === 'refresh' && event.target) { targets.add(UI_REFRESH[event.target] || event.target); queueRefresh(UI_REFRESH[event.target] || event.target); }
+  if (event.type === 'refresh' && event.target) { targets.add(UI_REFRESH[event.target] || event.target); queueRefresh(UI_REFRESH[event.target] || event.target); }
+  else if (!quiet && event.type === 'toast' && event.text) toast(event.text, event.kind === 'error' ? 'error' : 'info', 4200);
+  else if (!quiet && event.type === 'celebration') toast(`${event.title || 'Nice work'}${event.detail ? ' · ' + event.detail : ''}`, 'success', 5200);
   window.dispatchEvent(new CustomEvent('chalk:ui', { detail: event }));
 }
 

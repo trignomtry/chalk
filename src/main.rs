@@ -13,6 +13,7 @@ mod runtime;
 mod store;
 mod study;
 mod tools;
+mod turn;
 mod worker;
 mod workspace;
 
@@ -78,6 +79,8 @@ pub struct AppState {
     pub learners: learner::LearnerStore,
     pub auth: auth::AuthConfig,
     pub limiter: auth::Limiter,
+    /// Chat turns currently running (or just finished) on this server.
+    pub turns: turn::Turns,
 }
 
 impl AppState {
@@ -245,6 +248,7 @@ async fn run(models_dir: PathBuf) {
         learners,
         auth: auth::AuthConfig::from_env(),
         limiter: auth::Limiter::default(),
+        turns: turn::Turns::default(),
     });
 
     // The proactive worker lives with the server, not an open browser tab.
@@ -295,6 +299,8 @@ async fn run(models_dir: PathBuf) {
         .route("/api/thread", get(thread_get))
         .route("/api/thread/summary", patch(thread_summary_patch))
         .route("/api/chat", post(chat))
+        .route("/api/chat/turn/{id}", get(chat_turn))
+        .route("/api/chat/stop", post(chat_stop))
         .route("/api/calendar", get(calendar_get).post(calendar_create))
         .route("/api/calendar/sync-canvas", post(calendar_sync_canvas))
         .route(
@@ -1946,6 +1952,11 @@ async fn thread_get(
     let messages: Vec<StoredMessage> = thread
         .map(|t| t.messages[start..end].to_vec())
         .unwrap_or_default();
+    let thread_key = LearnerData::thread_key(subject_id.as_deref());
+    let active_turn = st
+        .turns
+        .active(&user.username, &thread_key)
+        .map(|t| json!({ "id": t.id, "startedAt": t.started }));
     Json(json!({
         "tutor": subject_id.clone().unwrap_or_else(|| "general".into()),
         "subject": subject_id.as_deref().and_then(|id| data.subject(id)),
@@ -1954,6 +1965,7 @@ async fn thread_get(
         "total": total,
         "start": start,
         "hasMore": start > 0,
+        "activeTurn": active_turn,
     }))
     .into_response()
 }
@@ -1993,6 +2005,8 @@ struct ChatRequest {
     message: String,
     tutor: Option<String>,
     session_id: Option<String>,
+    /// Client-generated id so Stop works even before the response headers arrive.
+    turn_id: Option<String>,
 }
 
 async fn chat(
@@ -2026,6 +2040,19 @@ async fn chat(
         Ok(m) => m,
         Err(e) => return json_error(StatusCode::SERVICE_UNAVAILABLE, e),
     };
+    let thread_key = LearnerData::thread_key(subject_id.as_deref());
+    let turn = match st
+        .turns
+        .start(&user.username, &thread_key, req.turn_id.as_deref())
+    {
+        Ok(t) => t,
+        Err(_) => {
+            return json_error(
+                StatusCode::CONFLICT,
+                "Chalk is still working on this conversation. Wait for it to finish or press Stop.",
+            );
+        }
+    };
     let ctx = AgentCtx {
         st: st.clone(),
         username: user.username.clone(),
@@ -2036,7 +2063,54 @@ async fn chat(
         model,
         model_note,
     };
-    agent::stream_chat(ctx, message.to_string())
+    agent::stream_chat(ctx, message.to_string(), turn)
+}
+
+#[derive(Deserialize)]
+struct TurnQuery {
+    offset: Option<usize>,
+}
+
+/// Re-attach to a turn after a reload: replay what already happened, then go live.
+async fn chat_turn(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<TurnQuery>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let Some(turn) = st.turns.get(&user.username, &id) else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "That reply has finished. Reload the conversation to see it.",
+        );
+    };
+    turn.response(q.offset.unwrap_or(0))
+}
+
+#[derive(Deserialize)]
+struct StopTurnRequest {
+    turn: String,
+}
+
+/// The student pressed Stop. Keep the partial reply, but end the run.
+async fn chat_stop(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<StopTurnRequest>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    match st.turns.get(&user.username, &req.turn) {
+        Some(turn) => {
+            turn.cancel();
+            Json(json!({ "ok": true })).into_response()
+        }
+        None => json_error(StatusCode::NOT_FOUND, "That reply is no longer running."),
+    }
 }
 
 // ---- models ----------------------------------------------------------------------------

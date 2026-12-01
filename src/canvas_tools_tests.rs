@@ -18,6 +18,7 @@ fn test_state(tag: &str) -> Arc<AppState> {
         learners: LearnerStore::open(dir.join("learners")).unwrap(),
         auth: crate::auth::AuthConfig::from_env(),
         limiter: crate::auth::Limiter::default(),
+        turns: crate::turn::Turns::default(),
     })
 }
 

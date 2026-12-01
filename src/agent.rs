@@ -8,20 +8,13 @@
 
 use std::{
     collections::HashSet,
-    convert::Infallible,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use axum::{
-    body::Body,
-    http::{StatusCode, header},
-    response::Response,
-};
+use axum::response::Response;
 use chrono::{Datelike, Local};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
     AppState,
@@ -31,6 +24,7 @@ use crate::{
     model::{ModelClient, ModelEvent},
     resources, study,
     tools::{self, ToolContext},
+    turn::Turn,
 };
 
 const RECENT_MESSAGES: usize = 8;
@@ -95,23 +89,30 @@ pub struct AgentCtx {
     pub model_note: Option<String>,
 }
 
-type Tx = mpsc::Sender<Result<axum::body::Bytes, Infallible>>;
+/// Events go into the turn's replay buffer, not into a socket. A browser that
+/// reloads detaches; the run keeps going and can re-attach later.
+type Tx = Arc<Turn>;
 
-pub fn stream_chat(ctx: AgentCtx, message: String) -> Response {
-    let (tx, rx) = mpsc::channel(128);
-    tokio::spawn(async move { run(ctx, message, tx).await });
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/x-ndjson")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .body(Body::from_stream(ReceiverStream::new(rx)))
-        .expect("valid response")
+pub fn stream_chat(ctx: AgentCtx, message: String, turn: Arc<Turn>) -> Response {
+    let response = turn.response(0);
+    let run_turn = turn.clone();
+    tokio::spawn(async move {
+        let _done = TurnDone(run_turn.clone());
+        run(ctx, message, run_turn).await;
+    });
+    response
+}
+
+struct TurnDone(Arc<Turn>);
+
+impl Drop for TurnDone {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
 }
 
 async fn emit(tx: &Tx, v: Value) -> bool {
-    let mut line = v.to_string();
-    line.push('\n');
-    tx.send(Ok(axum::body::Bytes::from(line))).await.is_ok()
+    tx.emit(v)
 }
 
 async fn emit_error(tx: &Tx, msg: impl Into<String>) {
@@ -666,6 +667,9 @@ async fn run(ctx: AgentCtx, message: String, tx: Tx) {
             return;
         }
     };
+    if tx.is_cancelled() {
+        return;
+    }
     let data = ctx
         .st
         .learners
@@ -751,6 +755,7 @@ async fn drive(
     let mut nudges: u8 = 0;
     let mut seen_calls: HashSet<String> = HashSet::new();
     let mut repeats = 0;
+    let mut retried_network = false;
     // Action requests buffer the model's words until the round is known to be the final answer
     // (so narration like "Let me prepare that…" never reaches the student); explanations stream.
     let stream_live = !intent.actionable;
@@ -784,7 +789,15 @@ async fn drive(
                 break;
             }
             let wait = if got_any { EVENT_IDLE_TIMEOUT } else { FIRST_EVENT_TIMEOUT };
-            let event = match tokio::time::timeout(wait, rx.recv()).await {
+            let next = tokio::select! {
+                _ = tx.cancelled() => {
+                    out.stopped = true;
+                    out.visible = buffered;
+                    return out;
+                }
+                next = tokio::time::timeout(wait, rx.recv()) => next,
+            };
+            let event = match next {
                 Ok(Some(event)) => event,
                 Ok(None) => break,
                 Err(_) => {
@@ -856,6 +869,22 @@ async fn drive(
         }
         let Some(reply) = reply else {
             let e = round_error.unwrap_or_else(|| "The model stream ended without an answer.".into());
+            if !retried_network && transient_model_error(&e) {
+                // The engine occasionally drops a request. Retry the same round once before
+                // giving up; any words already streamed are replaced by the fresh answer.
+                retried_network = true;
+                eprintln!("chalk: transient model error, retrying: {e}");
+                if live_text_sent {
+                    live_text_sent = false;
+                    let _ = emit(tx, json!({ "type": "reset" })).await;
+                }
+                let _ = emit(
+                    tx,
+                    json!({ "type": "notice", "text": "The model connection hiccuped. Retrying once…" }),
+                )
+                .await;
+                continue 'rounds;
+            }
             if !tools.is_empty() && e.to_lowercase().contains("does not support tools") {
                 let _ = emit(
                     tx,
@@ -1093,6 +1122,14 @@ async fn run_calls(
     Some(all_terminal)
 }
 
+fn transient_model_error(error: &str) -> bool {
+    let error = error.to_lowercase();
+    error.contains("network error")
+        || error.contains("connection reset")
+        || error.contains("broken pipe")
+        || error.contains("unexpected eof")
+}
+
 /// Persists the turn (words + what was done) and sends the closing events.
 async fn finish(ctx: &AgentCtx, thread_key: &str, mut out: Outcome, tx: &Tx) {
     let mut text = out.visible.trim().to_string();
@@ -1124,6 +1161,7 @@ async fn finish(ctx: &AgentCtx, thread_key: &str, mut out: Outcome, tx: &Tx) {
 }
 
 async fn friendly_model_error(ctx: &AgentCtx, error: &str) -> String {
+    eprintln!("chalk: model error: {error}");
     let provider = ctx.st.current_model().provider.label();
     let lower = error.to_lowercase();
     if lower.contains("does not support tools") {
