@@ -1347,8 +1347,14 @@ struct SubjectInput {
     name: Option<String>,
     description: Option<String>,
     emoji: Option<String>,
+    /// `#rrggbb`
+    color: Option<String>,
     tutor_notes: Option<String>,
     archived: Option<bool>,
+}
+
+fn valid_hex_color(c: &str) -> bool {
+    c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|h| h.is_ascii_hexdigit())
 }
 
 async fn subject_create(
@@ -1379,7 +1385,21 @@ async fn subject_create(
         if data.subjects.len() >= 24 {
             return Err("That's a lot of subjects. Archive one first.".to_string());
         }
-        let s = data.add_subject(&name, body.description.as_deref().unwrap_or(""));
+        let mut s = data.add_subject(&name, body.description.as_deref().unwrap_or(""));
+        // add_subject returns a copy; apply the optional look to the stored subject as well.
+        let emoji = body.emoji.as_deref().map(|e| truncate(e.trim(), 4)).filter(|e| !e.is_empty());
+        let color = body.color.as_deref().filter(|c| valid_hex_color(c)).map(str::to_string);
+        if emoji.is_some() || color.is_some() {
+            if let Some(stored) = data.subjects.iter_mut().find(|x| x.id == s.id) {
+                if let Some(e) = &emoji {
+                    stored.emoji = e.clone();
+                }
+                if let Some(c) = &color {
+                    stored.color = c.clone();
+                }
+                s = stored.clone();
+            }
+        }
         data.add_memory(
             "core",
             MemoryItem {
@@ -1440,6 +1460,9 @@ async fn subject_patch(
         }
         if let Some(e) = &body.emoji {
             s.emoji = truncate(e, 4);
+        }
+        if let Some(c) = body.color.as_deref().filter(|c| valid_hex_color(c)) {
+            s.color = c.to_string();
         }
         if let Some(n) = &body.tutor_notes {
             s.tutor_notes = truncate(n, 800);

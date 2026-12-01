@@ -1975,6 +1975,14 @@ async fn import_course_tool(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         Ok(c) => c.clone(),
         Err(e) => return e,
     };
+    // "Import all my classes": every active course in one go.
+    let wanted = arg(args, "course").to_lowercase();
+    if matches!(
+        wanted.as_str(),
+        "all" | "everything" | "all courses" | "all classes" | "all my classes" | "all my courses"
+    ) {
+        return import_all_tool(ctx, canvas).await;
+    }
     let course = match resolve_course(ctx, &canvas, &arg(args, "course")).await {
         Ok(c) => c,
         Err(e) => return e,
@@ -1999,6 +2007,53 @@ async fn import_course_tool(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         Ok(mut reports) if !reports.is_empty() => report_outcome(&reports.remove(0)),
         _ => ToolOutcome::err("The import stopped unexpectedly. Try again."),
     }
+}
+
+/// Imports every active course (used for "pull in all my classes").
+async fn import_all_tool(ctx: &ToolContext, canvas: Canvas) -> ToolOutcome {
+    let courses = match canvas.courses().await {
+        Ok(c) => c,
+        Err(e) => return canvas_err(e),
+    };
+    if courses.is_empty() {
+        return ToolOutcome::err("This student has no active Canvas courses.");
+    }
+    let Some(guard) = begin_import(&ctx.username) else {
+        return ToolOutcome::err("A Canvas import is already running. Wait for it to finish.");
+    };
+    let (st, username) = (ctx.st.clone(), ctx.username.clone());
+    let handle = tokio::spawn(async move {
+        let _guard = guard;
+        let budget = Budget { per_course: TOOL_BUDGET, total: TOOL_BUDGET * 2 };
+        import_courses(&st, &username, &canvas, courses, budget).await
+    });
+    let Ok(reports) = handle.await else {
+        return ToolOutcome::err("The import stopped unexpectedly. Try again.");
+    };
+    let mut ok = 0;
+    let mut summaries = Vec::new();
+    let mut detail = String::new();
+    let mut out_ui: Vec<ToolOutcome> = Vec::new();
+    for r in &reports {
+        let o = report_outcome(r);
+        if o.ok {
+            ok += 1;
+        }
+        summaries.push(o.summary.clone());
+        detail.push_str(&format!("{}\n", o.model));
+        out_ui.push(o);
+    }
+    let summary = format!("Imported materials from {} of {} classes", ok, reports.len());
+    let mut result = ToolOutcome::ok(summary, format!("{}\n{detail}", summaries.join("\n"))).refresh("library");
+    // Keep each class's outcome card.
+    for o in out_ui {
+        for ev in o.ui {
+            if ev["type"] == "artifact" {
+                result.ui.push(ev);
+            }
+        }
+    }
+    result
 }
 
 // ---- REST ---------------------------------------------------------------------------------------------
