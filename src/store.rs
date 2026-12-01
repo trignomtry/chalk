@@ -63,6 +63,13 @@ struct Db {
     users: HashMap<String, User>,
     #[serde(default)]
     sessions: HashMap<String, Session>,
+    /// Engine selection made in the UI (`ollama` or `mistralrs`). Overrides `MODEL_PROVIDER`
+    /// on the next start so a switch survives restarts.
+    #[serde(default)]
+    model_provider: Option<String>,
+    /// The model the in-process mistral.rs engine should load.
+    #[serde(default)]
+    mistral_model: Option<String>,
 }
 
 pub struct Store {
@@ -264,6 +271,21 @@ impl Store {
         let mut db = self.lock();
         if let Some(user) = db.users.get_mut(username) {
             user.canvas = None;
+        }
+        self.persist(&db)
+    }
+
+    /// The engine and mistral.rs model saved from the UI, if any.
+    pub fn model_prefs(&self) -> (Option<String>, Option<String>) {
+        let db = self.lock();
+        (db.model_provider.clone(), db.mistral_model.clone())
+    }
+
+    pub fn set_model_prefs(&self, provider: &str, mistral_model: Option<&str>) -> io::Result<()> {
+        let mut db = self.lock();
+        db.model_provider = Some(provider.to_string());
+        if let Some(model) = mistral_model.filter(|m| !m.trim().is_empty()) {
+            db.mistral_model = Some(model.to_string());
         }
         self.persist(&db)
     }

@@ -1,5 +1,6 @@
 /target
 .ollama-serve.log
+/models
 /data
 .env
 /.service

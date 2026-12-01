@@ -1,13 +1,12 @@
 //! Model provider abstraction.
 //!
-//! Chalk talks to a model through one streamed interface. Two adapters are
-//! implemented: Ollama's native `/api/chat` and the OpenAI-compatible
-//! `/v1/chat/completions` protocol (LM Studio, llama.cpp server, vLLM, hosted
-//! providers, …). Persistent student data lives in `learner.rs` and never moves
-//! through this module, so changing `MODEL_PROVIDER`/`MODEL_URL`/`MODEL` cannot
-//! lose conversations, memory, calendar events or study progress.
+//! Chalk talks to a model through one streamed interface. Ollama uses its native `/api/chat`,
+//! OpenAI-compatible servers use `/v1/chat/completions`, and mistral.rs runs in-process through
+//! `runtime.rs`. Persistent student data lives in `learner.rs` and never moves through this
+//! module, so changing the engine or model cannot lose conversations, memory, calendar events
+//! or study progress.
 
-use std::{env, time::Duration};
+use std::{env, sync::Arc, time::Duration};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -17,6 +16,7 @@ use tokio::sync::mpsc;
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     Ollama,
+    MistralRs,
     OpenAi,
 }
 
@@ -24,11 +24,36 @@ impl Provider {
     pub fn label(self) -> &'static str {
         match self {
             Provider::Ollama => "Ollama",
+            Provider::MistralRs => "mistral.rs",
             Provider::OpenAi => "OpenAI-compatible",
         }
     }
+
+    /// Stable id used in the API, the UI and the saved server setting.
+    pub fn id(self) -> &'static str {
+        match self {
+            Provider::Ollama => "ollama",
+            Provider::MistralRs => "mistralrs",
+            Provider::OpenAi => "openai",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_lowercase().replace(['.', '-', '_'], "").as_str() {
+            "ollama" => Some(Provider::Ollama),
+            "mistralrs" | "mistral" => Some(Provider::MistralRs),
+            "openai" | "openaicompatible" | "compatible" => Some(Provider::OpenAi),
+            _ => None,
+        }
+    }
+
+    /// The two engines Chalk can start and switch between from the UI.
+    pub fn switchable(self) -> bool {
+        matches!(self, Provider::Ollama | Provider::MistralRs)
+    }
 }
 
+/// The default engine is selected with `MODEL_PROVIDER`; mistral.rs runs in-process.
 #[derive(Clone)]
 pub struct ModelClient {
     pub http: reqwest::Client,
@@ -44,6 +69,9 @@ pub struct ModelClient {
     /// Reasoning effort. Chalk runs every model at the maximum its API exposes unless the
     /// operator explicitly lowers it with `MODEL_THINK`.
     pub think: Think,
+    /// When the provider is mistral.rs, Chalk runs the model in-process. The engine is shared
+    /// by every clone of this client.
+    pub engine: Option<Arc<crate::runtime::Inference>>,
     api_key: Option<String>,
 }
 
@@ -112,21 +140,17 @@ pub struct ModelStatus {
 
 impl ModelClient {
     pub fn from_env(http: reqwest::Client) -> Self {
-        let provider = match env::var("MODEL_PROVIDER")
-            .unwrap_or_default()
-            .trim()
-            .to_lowercase()
-            .as_str()
-        {
-            "openai" | "openai-compatible" | "openai_compatible" | "compatible" => Provider::OpenAi,
-            _ => Provider::Ollama,
-        };
+        let provider = env::var("MODEL_PROVIDER")
+            .ok()
+            .and_then(|p| Provider::from_id(&p))
+            .unwrap_or(Provider::Ollama);
         let ollama_url = env::var("OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".into());
         let base_url = env::var("MODEL_URL")
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| match provider {
                 Provider::Ollama => ollama_url,
+                Provider::MistralRs => "in-process".into(),
                 Provider::OpenAi => "http://127.0.0.1:1234/v1".into(),
             })
             .trim_end_matches('/')
@@ -136,6 +160,7 @@ impl ModelClient {
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| match provider {
                 Provider::Ollama => crate::models::DEFAULT_MODEL.into(),
+                Provider::MistralRs => crate::models::DEFAULT_MODEL.into(),
                 Provider::OpenAi => "local-model".into(),
             });
         let api_key = env::var("MODEL_API_KEY")
@@ -165,7 +190,48 @@ impl ModelClient {
             context,
             max_tokens,
             think,
+            engine: None,
         }
+    }
+
+    pub fn with_engine(mut self, engine: Arc<crate::runtime::Inference>) -> Self {
+        self.engine = Some(engine);
+        self
+    }
+
+    /// The same settings pointed at another engine. The Ollama URL comes from `OLLAMA_URL`,
+    /// so switching never inherits the other engine's address. mistral.rs stays in-process.
+    pub fn for_provider(&self, provider: Provider) -> Self {
+        let mut c = self.clone();
+        c.provider = provider;
+        c.api_key = None;
+        match provider {
+            Provider::Ollama => {
+                c.base_url = env::var("OLLAMA_URL")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| "http://127.0.0.1:11434".into())
+                    .trim_end_matches('/')
+                    .to_string();
+                c.model = env::var("MODEL")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| crate::models::DEFAULT_MODEL.into());
+            }
+            Provider::MistralRs => {
+                // The engine runs in this process; there is no HTTP endpoint.
+                c.base_url = "in-process".into();
+                c.model = env::var("MISTRALRS_MODEL")
+                    .or_else(|_| env::var("MODEL"))
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| crate::models::DEFAULT_MODEL.into());
+            }
+            // The OpenAI-compatible endpoint is configured by the environment and is not
+            // switchable from the UI, so this is only used for the initial setup.
+            Provider::OpenAi => {}
+        }
+        c
     }
 
     /// The same server and settings with a different model (per-student model choice).
@@ -220,13 +286,37 @@ impl ModelClient {
         messages: Vec<Value>,
         tools: Vec<Value>,
         require_tool: bool,
+        think_override: Option<Think>,
     ) -> mpsc::Receiver<ModelEvent> {
         let (tx, rx) = mpsc::channel(128);
-        let this = self.clone();
+        if self.provider == Provider::MistralRs {
+            if let Some(engine) = &self.engine {
+                let think = think_override.unwrap_or(self.think);
+                return engine.stream(
+                    &self.model,
+                    messages,
+                    tools,
+                    require_tool,
+                    think,
+                    self.max_tokens,
+                );
+            }
+            let problem = "mistral.rs isn't attached to this server. Restart Chalk.";
+            tokio::spawn(async move {
+                let _ = tx.send(ModelEvent::Error(problem.into())).await;
+            });
+            return rx;
+        }
+        let mut this = self.clone();
+        if let Some(t) = think_override {
+            this.think = t;
+        }
         tokio::spawn(async move {
             let result = match this.provider {
                 Provider::Ollama => this.ollama_stream(messages, tools, &tx).await,
-                Provider::OpenAi => this.openai_stream(messages, tools, require_tool, &tx).await,
+                Provider::MistralRs | Provider::OpenAi => {
+                    this.openai_stream(messages, tools, require_tool, &tx).await
+                }
             };
             if let Err(e) = result {
                 let _ = tx.send(ModelEvent::Error(e)).await;
@@ -240,6 +330,10 @@ impl ModelClient {
         let fut = async {
             match self.provider {
                 Provider::Ollama => self.ollama_complete(messages).await,
+                Provider::MistralRs => match &self.engine {
+                    Some(engine) => engine.complete(&self.model, messages, 420).await,
+                    None => Err("mistral.rs isn't attached to this server. Restart Chalk.".into()),
+                },
                 Provider::OpenAi => self.openai_complete(messages).await,
             }
         };
@@ -251,10 +345,7 @@ impl ModelClient {
 
     pub async fn status(&self) -> ModelStatus {
         let mut status = ModelStatus {
-            provider: match self.provider {
-                Provider::Ollama => "ollama".into(),
-                Provider::OpenAi => "openai".into(),
-            },
+            provider: self.provider.id().into(),
             provider_label: self.provider.label().into(),
             model: self.model.clone(),
             endpoint: self.base_url.clone(),
@@ -288,6 +379,37 @@ impl ModelClient {
                     }
                 }
             }
+            Provider::MistralRs => {
+                let Some(engine) = &self.engine else {
+                    status.error = Some("mistral.rs isn't attached to this server. Restart Chalk.".into());
+                    return status;
+                };
+                let engine_status = engine.status();
+                status.reachable = engine_status.ready;
+                status.model_installed = engine_status.ready;
+                if let Some(error) = engine_status.error {
+                    status.error = Some(error);
+                } else if engine_status.busy {
+                    status.error = Some(format!(
+                        "mistral.rs is {} {}.",
+                        if engine_status.phase == "downloading" {
+                            "downloading"
+                        } else {
+                            "loading"
+                        },
+                        engine_status
+                            .model
+                            .as_deref()
+                            .map(crate::models::catalog_label)
+                            .unwrap_or_else(|| self.model.clone())
+                    ));
+                } else if !engine_status.ready {
+                    status.error = Some(format!(
+                        "mistral.rs hasn't loaded {}. Pick it in the model menu.",
+                        self.model
+                    ));
+                }
+            }
             Provider::OpenAi => {
                 let url = if self.base_url.ends_with("/v1") {
                     format!("{}/models", self.base_url)
@@ -310,7 +432,10 @@ impl ModelClient {
                             status.model_installed = true;
                             if let Ok(v) = resp.json::<Value>().await {
                                 if let Some(items) = v["data"].as_array() {
-                                    status.model_installed = items.is_empty()
+                                    // mistral.rs lists the loaded model under its real id; we only
+                                    // need to know that a model is ready.
+                                    status.model_installed = self.provider == Provider::MistralRs
+                                        || items.is_empty()
                                         || items.iter().any(|m| {
                                             m["id"]
                                                 .as_str()
@@ -783,6 +908,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn provider_ids_round_trip() {
+        for p in [Provider::Ollama, Provider::MistralRs, Provider::OpenAi] {
+            assert_eq!(Provider::from_id(p.id()), Some(p));
+        }
+        assert_eq!(Provider::from_id("mistral.rs"), Some(Provider::MistralRs));
+        assert_eq!(Provider::from_id("openai_compatible"), Some(Provider::OpenAi));
+    }
+
+    #[test]
     fn normalizes_ollama_tool_calls() {
         let c = json!({"function": {"name": "get_progress", "arguments": {"subject": "math"}}});
         let n = normalize_tool_call(&c);
@@ -819,6 +953,7 @@ mod tests {
             context: 8192,
             max_tokens: 900,
             think: Think::Max,
+            engine: None,
             api_key: None,
         };
         assert_eq!(

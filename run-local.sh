@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Pull the latest code, make sure Ollama + the model are ready, then run Chalk.
+# Pull the latest code, make sure the selected model engine is ready, then run Chalk.
 #
-#   ./run-local.sh                      # http://127.0.0.1:8087
+#   ./run-local.sh                      # http://127.0.0.1:8087 (engine saved in the app wins)
 #   BIND=0.0.0.0 ./run-local.sh         # reachable from other machines on your network
 #   SKIP_PULL=1 ./run-local.sh          # don't `git pull`
-#   MODEL=gemma4:e4b PORT=9000 ./run-local.sh
+#   MODEL_PROVIDER=mistralrs ./run-local.sh   # run the model inside Chalk (no Ollama)
+#   MODEL=qwen3.5:4b PORT=9000 ./run-local.sh
 #
 # For a machine that should run Chalk all the time and update itself from git, use
 # ./chalk-service.sh install instead (see the README).
@@ -23,11 +24,26 @@ if [ -f .env ]; then
   set +a
 fi
 
-export PORT="${PORT:-8087}"
+# The engine picked in the app is saved in the data file. Use it unless .env explicitly sets
+# MODEL_PROVIDER, so switching between Ollama and mistral.rs survives restarts.
+saved_provider() {
+  local file="${CHALK_DATA:-data/chalk.json}"
+  [ -f "$file" ] || return 1
+  sed -n 's/.*"model_provider"[[:space:]]*:[[:space:]]*"\([a-zA-Z.]*\)".*/\1/p' "$file" | head -n 1
+}
+
+MODEL_PROVIDER="${MODEL_PROVIDER:-$(saved_provider || true)}"
 export MODEL_PROVIDER="${MODEL_PROVIDER:-ollama}"
+export PORT="${PORT:-8087}"
+# The embedded mistral.rs engine is a large dependency; two jobs keeps release builds within
+# 8 GB of RAM. Override with CARGO_BUILD_JOBS on a bigger machine.
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 if [ "$MODEL_PROVIDER" = "ollama" ]; then
-  export MODEL="${MODEL:-gemma4:e2b}"
+  export MODEL="${MODEL:-qwen3.5:2b}"
   export OLLAMA_URL="${OLLAMA_URL:-http://127.0.0.1:11434}"
+elif [ "$MODEL_PROVIDER" = "mistralrs" ] || [ "$MODEL_PROVIDER" = "mistral.rs" ]; then
+  export MODEL="${MODEL:-qwen3.5:2b}"
+  export MISTRALRS_MODELS="${MISTRALRS_MODELS:-$PWD/models}"
 else
   export MODEL="${MODEL:-local-model}"
   export MODEL_URL="${MODEL_URL:-http://127.0.0.1:1234/v1}"
@@ -61,7 +77,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 3-4. Local Ollama server and model (skipped for OpenAI-compatible providers) ---
+# 3-4. Local model engine (skipped for OpenAI-compatible providers) ---------------------
 if [ "$MODEL_PROVIDER" = "ollama" ]; then
   command -v ollama >/dev/null 2>&1 || die "Ollama isn't installed. Get it from https://ollama.com/download
 (or: brew install ollama), then re-run this script."
@@ -91,6 +107,10 @@ if [ "$MODEL_PROVIDER" = "ollama" ]; then
     say "Pulling $MODEL (one-time download, several GB)"
     ollama pull "$MODEL" || die "Couldn't pull $MODEL."
   fi
+elif [ "$MODEL_PROVIDER" = "mistralrs" ] || [ "$MODEL_PROVIDER" = "mistral.rs" ]; then
+  mkdir -p "$MISTRALRS_MODELS"
+  say "mistral.rs runs inside Chalk; models are kept in $MISTRALRS_MODELS"
+  say "Existing Ollama models are reused automatically. Missing catalog models download from Hugging Face in the background."
 else
   say "Using an OpenAI-compatible model server at ${MODEL_URL} (model: $MODEL). Ollama is not required."
 fi
@@ -99,5 +119,5 @@ fi
 # Shown in the page header so you can tell which commit is running.
 CHALK_VERSION="$(git rev-parse --short=7 HEAD 2>/dev/null || true)"
 export CHALK_VERSION
-say "Building and starting Chalk (first build takes a minute or two)"
+say "Building and starting Chalk (first build compiles the embedded inference engine and takes several minutes)"
 cargo run --release

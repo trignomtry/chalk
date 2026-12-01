@@ -8,7 +8,7 @@ Chalk is a local-first AI study workspace: subject tutors, persistent memory, ad
 
 Then open <http://localhost:8087>.
 
-One-time requirements on the machine that runs Chalk: [Rust](https://rustup.rs) and, for the default local setup, [Ollama](https://ollama.com/download). If you use an OpenAI-compatible model server instead, Ollama is not required.
+One-time requirements on the machine that runs Chalk: [Rust](https://rustup.rs) 1.94 or newer (the repo pins the toolchain in `rust-toolchain.toml`, so rustup installs it automatically). The default local setup uses [Ollama](https://ollama.com/download); you can also run models **inside Chalk** with mistral.rs (no separate server, no Ollama), or point Chalk at an OpenAI-compatible model server. The first build compiles the embedded inference engine; it takes several minutes (10–20 on an older CPU) and is cached afterwards.
 
 ## What is here
 
@@ -114,16 +114,22 @@ Open Chalk and choose **Create an account**: a username (3–20 letters, numbers
 
 The model is an inference adapter, not a storage layer. The same data works with any supported provider; Chalk never writes conversations, memory, review state, calendar events or profile data into model-specific storage.
 
-Two adapters are included:
+Three adapters are included:
 
 | Provider | Protocol | Typical use |
 |---|---|---|
 | `ollama` (default) | Ollama `/api/chat` | local Ollama models |
+| `mistralrs` | in-process `mistralrs` crate | models run inside Chalk; weights in `./models` |
 | `openai` | OpenAI-compatible `/v1/chat/completions` | LM Studio, llama.cpp server, vLLM, hosted compatible APIs |
+
+**Switching engines** happens in the model menu at the top of the app (or Settings → Runs with). Ollama and mistral.rs are both local; switching keeps every conversation, memory, calendar event and study record. Chalk saves the engine you picked and uses it on the next start.
 
 ```bash
 # Ollama (default)
 MODEL=gemma4:e2b ./run-local.sh
+
+# mistral.rs runs inside the Chalk process. Models live in ./models.
+MODEL_PROVIDER=mistralrs MODEL=qwen3.5:2b ./run-local.sh
 
 # OpenAI-compatible local server (example: LM Studio on port 1234)
 MODEL_PROVIDER=openai \
@@ -142,10 +148,12 @@ MODEL_API_KEY=... \
 Notes:
 
 - Chalk needs a model that supports **tool calls** for memory, calendar, study and Canvas tools. Plain chat still works without them, but the full workspace does not.
-- For Ollama, `MODEL_CONTEXT` defaults to 16384 so the tutor prompt and tool schemas fit. Increase it if your model and machine support more. `MODEL_MAX_TOKENS` defaults to 900 generated tokens per reply.
-- Hidden reasoning is off by default for Ollama (`MODEL_THINK=1` enables it) because it can multiply local CPU latency. Reasoning content, when enabled, is streamed into the collapsible "thinking" section.
-- Changing `MODEL_PROVIDER`, `MODEL_URL` or `MODEL` changes only the next inference call. Existing data is untouched.
-- The model receives the current prompt: profile facts, retrieved memories, recent conversation, document excerpts and tool results that are relevant. If `MODEL_URL` points at a remote provider, that context leaves this machine. Use Ollama or a local compatible server if the material must stay local.
+- The mistral.rs engine is compiled into Chalk (no separate `mistralrs` binary or server process). It loads one model at a time and drops it when you switch back to Ollama, so it does not hold RAM in the background.
+- With mistral.rs, Chalk first **imports the models already in Ollama** by hard-linking their GGUF (and projector) files into `./models/ollama` (copying when the two locations are on different filesystems). Chalk loads the text weights only, which keeps an 8 GB machine usable; set `MISTRALRS_VISION=1` to load the projector too. Models that are not in Ollama download as pre-quantized GGUF files from Hugging Face into `./models/hub`; missing catalog models are fetched automatically in the background. `./models` is git-ignored.
+- For local engines, `MODEL_CONTEXT` defaults to 16384 so the tutor prompt and tool schemas fit; it also caps the mistral.rs context window. Increase it if your model and machine support more. `MODEL_MAX_TOKENS` defaults to 8192 generated tokens per reply.
+- Hidden reasoning runs at the maximum by default for every engine. Set `MODEL_THINK=off` (or `low`/`medium`) to reduce latency on a CPU.
+- Changing the engine or model changes only inference. Existing data is untouched.
+- The model receives the current prompt: profile facts, retrieved memories, recent conversation, document excerpts and tool results that are relevant. If you use a remote OpenAI-compatible provider, that context leaves this machine. Use Ollama or the in-process mistral.rs engine if the material must stay local.
 
 ## How context works
 
@@ -241,6 +249,8 @@ All endpoints are on the same server. Auth is the server-side session cookie.
 | `POST` | `/api/reviews/{id}/grade` | reschedule after retrieval |
 | `GET` | `/api/study-science` | research library and review |
 | `GET` | `/api/week` | prioritized This Week workspace, queue, resources and suggestions |
+| `GET` | `/api/models` | models, current engine, import/download/load status |
+| `POST` | `/api/models/select`, `/api/models/provider` | choose the model or switch between Ollama and mistral.rs |
 | `GET` | `/api/agent` | observable queue, prepared artifacts, pending question and adaptation state |
 | `POST` | `/api/agent/run` | ask the worker to look for useful work now |
 | `GET` | `/api/notifications` | durable notification inbox |
@@ -269,6 +279,7 @@ The Memory → Documents tab stores per-subject notes, summaries, rubrics or res
 - `data/chalk.json` — accounts, password hashes, sessions, Canvas credentials. Mode 0600, atomic writes.
 - `data/learners/<username>.json` — profile, hypotheses, goals, subjects, all conversation threads and summaries, memories, subject documents/notes, working memory, review cards/history, study sessions/reflections, calendar, proposals, milestones, background jobs, notifications, recommendations, shared tutor context, decks, quizzes, quiz attempts and adaptation state. Mode 0600, atomic writes, one file per student.
 - `data/learners/files/<username>/` — original uploaded files, mode 0700 directory / 0600 files. Extracted text and metadata live in the learner JSON; originals are never sent to the model unless explicitly chosen as context.
+- `models/` — mistral.rs models: GGUF files imported from Ollama and downloads from Hugging Face. Git-ignored; safe to delete (they are re-imported or re-downloaded).
 - Back up the whole `data/` directory. Export is available from Settings (`/api/export`) and excludes the Canvas token and password hash.
 - Canvas access tokens are stored in plain text in `data/chalk.json`, as before. The token is never sent to the model or the browser.
 
@@ -284,7 +295,7 @@ The Memory → Documents tab stores per-subject notes, summaries, rubrics or res
 ./chalk-service.sh uninstall
 ```
 
-It fast-forwards the tracked branch about once a minute, builds in the background, swaps in successful builds, keeps the last working version on failure, and can start/pull Ollama when `MODEL_PROVIDER=ollama`. With an OpenAI-compatible provider it skips Ollama and uses `MODEL_URL`. The running commit appears in Settings → Model connection and on `GET /api/status`.
+It fast-forwards the tracked branch about once a minute, builds in the background, swaps in successful builds, keeps the last working version on failure, and can start/pull Ollama when `MODEL_PROVIDER=ollama`. With the in-process mistral.rs provider no external model server is needed; with an OpenAI-compatible provider it skips Ollama and uses `MODEL_URL`. The running commit appears in Settings → Model connection and on `GET /api/status`.
 
 The service runs as a login-session agent, so the Mac must be logged in. Turn on automatic login if it should recover after a power cut. `git fetch` must work without a terminal (public repo, saved HTTPS credentials, or an unpassphrased SSH key). Only fast-forwards are applied. Logs and build state live in `.service/` (git-ignored). The data files and `.env` are shared with `run-local.sh`.
 
@@ -296,14 +307,18 @@ Put variables in `.env` next to the scripts; both scripts load it.
 |---|---|---|
 | `PORT` | `8087` | HTTP port |
 | `BIND` | `127.0.0.1` | Use `0.0.0.0` to expose on the network (put HTTPS in front for public use) |
-| `MODEL_PROVIDER` | `ollama` | `ollama` or `openai` (OpenAI-compatible) |
-| `MODEL` | `gemma4:e2b` (Ollama) / `local-model` (OpenAI) | Model name |
+| `MODEL_PROVIDER` | `ollama` | `ollama`, `mistralrs` (in-process) or `openai`; the engine picked in the app wins unless this is set |
+| `MODEL` | `qwen3.5:2b` (Ollama/mistral.rs) / `local-model` (OpenAI) | Model name |
 | `OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama endpoint |
+| `MISTRALRS_MODELS` | `./models` | Where mistral.rs keeps imported GGUF and downloaded models (git-ignored) |
+| `MISTRALRS_LOG` | unset | `1` prints mistral.rs engine logs to the server output |
+| `MISTRALRS_PREFETCH` | on | `0` disables the background download of missing catalog models |
+| `MISTRALRS_VISION` | off | `1` loads the model's vision/audio projector too (needs more RAM) |
 | `MODEL_URL` | from `OLLAMA_URL`, or `http://127.0.0.1:1234/v1` | OpenAI-compatible base URL |
 | `MODEL_API_KEY` | unset | Bearer key for OpenAI-compatible providers |
-| `MODEL_CONTEXT` | `16384` | Ollama num_ctx (and sensible context budget hint) |
-| `MODEL_MAX_TOKENS` | `900` | Max generated tokens per tutor reply |
-| `MODEL_THINK` | unset | `1` enables Ollama hidden reasoning (slower) |
+| `MODEL_CONTEXT` | `16384` | Ollama num_ctx and mistral.rs context cap |
+| `MODEL_MAX_TOKENS` | `8192` | Max generated tokens per tutor reply |
+| `MODEL_THINK` | `max` | `off`, `low`, `medium` or `max` reasoning effort |
 | `CHALK_DATA` | `data/chalk.json` | Accounts/session/Canvas file |
 | `CHALK_LEARNERS` | sibling `learners/` directory | Per-student learning data directory |
 | `COOKIE_SECURE` | unset | Always mark cookies Secure |
@@ -318,7 +333,8 @@ src/main.rs          HTTP routes, JSON payloads, persistence-facing handlers
 src/store.rs         accounts, password hashing, sessions, Canvas credentials
 src/learner.rs       learner data types, per-user atomic store, memory retrieval, calendar expansion/conflicts
 src/study.rs         evidence library, plan generation, review scheduling, weekly planning, completion/milestones
-src/model.rs         provider-independent streamed chat interface (Ollama + OpenAI-compatible)
+src/model.rs         provider-independent streamed chat interface (Ollama + OpenAI-compatible + in-process mistral.rs)
+src/runtime.rs       embedded mistral.rs engine, ./models cache, automatic Ollama model import
 src/agent.rs         context reconstruction, rolling summaries, tutor prompt, tool loop streaming
 src/tools.rs         all tutor tools and their real backend effects
 src/workspace.rs     job queue, notifications, recommendations, shared context, This Week
@@ -339,7 +355,7 @@ Persistent data is deliberately outside the model layer: swapping `src/model.rs`
 cargo test
 ```
 
-The tests cover username/password validation, password hashing, rate limiting, Canvas URL/parser safety, memory deduplication, recurrence expansion (including long-running events), calendar conflicts (including study sessions), session planning bounds, spaced-review scheduling, completion memory/milestones, weekly planning, model tool-call normalisation, the research library's citation completeness, file-name safety and hashing, Unicode text extraction, syllabus date/requirement extraction, grounded material generation, refusal to invent from thin sources, duplicate material prevention, job deduplication, prioritization, quiet hours and recommendation feedback.
+The tests cover username/password validation, password hashing, rate limiting, Canvas URL/parser safety, memory deduplication, recurrence expansion (including long-running events), calendar conflicts (including study sessions), session planning bounds, spaced-review scheduling, completion memory/milestones, weekly planning, model tool-call normalisation, the research library's citation completeness, file-name safety and hashing, Unicode text extraction, syllabus date/requirement extraction, grounded material generation, refusal to invent from thin sources, duplicate material prevention, job deduplication, prioritization, quiet hours and recommendation feedback. The ignored test `runtime::tests::loads_a_real_ollama_model` loads an existing Ollama model through the embedded mistral.rs engine; run it with `cargo test runtime::tests::loads_a_real_ollama_model -- --ignored`.
 
 ## Honest limitations
 

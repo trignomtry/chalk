@@ -1,12 +1,12 @@
 //! Model registry and installer.
 //!
-//! Chalk's default model is **Qwen 3.5 2B**. The server makes sure the default (and whatever a
-//! student selects) is installed in Ollama by running the pull itself and tracking progress, so
-//! nobody has to open a terminal. Each student picks their own active model; the choice is a
-//! plain string in their settings, so switching never touches conversations, memory or study data.
+//! Chalk's default model is **Qwen 3.5 2B**. With Ollama, the server pulls missing models and
+//! tracks progress, so nobody has to open a terminal. With the in-process mistral.rs engine the
+//! same ids map to local Ollama GGUFs or to pre-quantized Hugging Face downloads (see
+//! `runtime.rs`). Each student picks their own Ollama model; the mistral.rs model is server-wide.
+//! Either way the choice is plain data and never touches conversations, memory or study data.
 //!
-//! Installing only applies to the Ollama provider. With an OpenAI-compatible server the single
-//! configured model is shown read-only.
+//! With an OpenAI-compatible server the single configured model is shown read-only.
 
 use std::{
     collections::HashMap,
@@ -24,41 +24,65 @@ pub const DEFAULT_MODEL: &str = "qwen3.5:2b";
 pub struct CatalogEntry {
     pub id: &'static str,
     pub label: &'static str,
-    pub size_gb: f32,
+    pub size_gb: f64,
     pub note: &'static str,
+    /// Pre-quantized GGUF repository mistral.rs downloads when the model is not in Ollama.
+    pub download_repo: Option<&'static str>,
+    pub download_file: Option<&'static str>,
+    /// Vision/audio projector file for models that need one even for text (Gemma 4).
+    pub download_mmproj: Option<&'static str>,
 }
 
 /// Curated Ollama models that support tools and reasoning. Anything else already installed in
-/// Ollama is listed too (after these).
+/// Ollama is listed too (after these). The same ids are used by the in-process mistral.rs
+/// engine, which reuses the Ollama GGUF files or downloads the matching pre-quantized GGUF.
 pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         id: "qwen3.5:2b",
         label: "Qwen 3.5 · 2B",
         size_gb: 2.7,
         note: "Fast, reasons well, calls tools reliably. The default.",
+        download_repo: Some("unsloth/Qwen3.5-2B-GGUF"),
+        download_file: Some("Qwen3.5-2B-Q4_K_M.gguf"),
+        download_mmproj: None,
     },
     CatalogEntry {
         id: "qwen3.5:4b",
         label: "Qwen 3.5 · 4B",
         size_gb: 3.3,
         note: "Smarter on harder questions, slower on a CPU. Wants about 5 GB of free memory.",
+        download_repo: Some("unsloth/Qwen3.5-4B-GGUF"),
+        download_file: Some("Qwen3.5-4B-Q4_K_M.gguf"),
+        download_mmproj: None,
     },
     CatalogEntry {
         id: "gemma4:e2b",
         label: "Gemma 4 · E2B",
         size_gb: 4.6,
         note: "Google's small model. Good writing, slower to start.",
+        download_repo: Some("unsloth/gemma-4-E2B-it-GGUF"),
+        download_file: Some("gemma-4-E2B-it-Q4_K_M.gguf"),
+        download_mmproj: Some("mmproj-F16.gguf"),
     },
     CatalogEntry {
         id: "qwen3.5:0.8b",
         label: "Qwen 3.5 · 0.8B",
         size_gb: 1.0,
         note: "Tiny and quick. Weaker at multi-step work.",
+        download_repo: Some("unsloth/Qwen3.5-0.8B-GGUF"),
+        download_file: Some("Qwen3.5-0.8B-Q4_K_M.gguf"),
+        download_mmproj: None,
     },
 ];
 
 pub fn catalog_entry(id: &str) -> Option<&'static CatalogEntry> {
     CATALOG.iter().find(|c| c.id == id)
+}
+
+pub fn catalog_label(id: &str) -> String {
+    catalog_entry(id)
+        .map(|c| c.label.to_string())
+        .unwrap_or_else(|| id.to_string())
 }
 
 /// Lets `qwen3.5:2b` and `qwen3.5:2b:latest`-style spellings compare equal.
@@ -278,10 +302,13 @@ pub async fn installed(client: &ModelClient) -> Result<Vec<(String, u64)>, Strin
 pub async fn listing(
     client: &ModelClient,
     installer: &Installer,
+    inference: &crate::runtime::Inference,
     active: &str,
     default_model: &str,
 ) -> Value {
     let provider_is_ollama = client.provider == Provider::Ollama;
+    let provider_is_mistral = client.provider == Provider::MistralRs;
+    let engine = inference.status();
     let mut reachable = true;
     let mut error: Option<String> = None;
     let installed_models = if provider_is_ollama {
@@ -296,10 +323,79 @@ pub async fn listing(
     } else {
         Vec::new()
     };
-    let is_installed = |id: &str| installed_models.iter().any(|(n, _)| same_model(n, id));
+    let is_installed = |id: &str| {
+        if provider_is_mistral {
+            inference.local_model(id).is_some()
+                || inference.cached_in_hub(id)
+                || (engine.ready && same_model(&client.model, id))
+        } else {
+            installed_models.iter().any(|(n, _)| same_model(n, id))
+        }
+    };
 
     let mut models: Vec<Value> = Vec::new();
-    if provider_is_ollama {
+    if provider_is_mistral {
+        reachable = engine.ready;
+        if let Some(e) = engine.error.clone() {
+            error = Some(e);
+        } else if engine.busy {
+            error = Some(format!(
+                "mistral.rs is {} {}.",
+                if engine.phase == "downloading" {
+                    "downloading"
+                } else {
+                    "loading"
+                },
+                catalog_label(engine.model.as_deref().unwrap_or(active))
+            ));
+        }
+        for c in CATALOG {
+            let imported_size = inference.imported_size(c.id);
+            let from_ollama = inference.local_model(c.id).is_some();
+            let note = if from_ollama {
+                "Reuses the model file already on this machine from Ollama."
+            } else if inference.cached_in_hub(c.id) {
+                "Downloaded and ready in ./models."
+            } else {
+                c.note
+            };
+            let mut row = model_row(
+                c.id,
+                c.label,
+                imported_size.or(Some(c.size_gb)),
+                note,
+                is_installed(c.id),
+                c.id == runtime_default(),
+                None,
+            );
+            decorate_engine_row(&mut row, c.id, client, &engine);
+            if row.get("loading").is_none()
+                && engine
+                    .downloading
+                    .as_deref()
+                    .is_some_and(|d| same_model(d, c.id))
+            {
+                row["loading"] = json!({ "status": "Downloading for offline use…" });
+            }
+            models.push(row);
+        }
+        for imported in inference.imported_models() {
+            if CATALOG.iter().any(|c| same_model(c.id, &imported.id)) {
+                continue;
+            }
+            let mut row = model_row(
+                &imported.id,
+                &imported.label,
+                Some(imported.size_gb),
+                "Imported from Ollama.",
+                true,
+                false,
+                None,
+            );
+            decorate_engine_row(&mut row, &imported.id, client, &engine);
+            models.push(row);
+        }
+    } else if provider_is_ollama {
         for c in CATALOG {
             models.push(model_row(
                 c.id,
@@ -318,7 +414,7 @@ pub async fn listing(
             models.push(model_row(
                 name,
                 name,
-                Some((*size as f64 / 1e9) as f32),
+                Some(*size as f64 / 1e9),
                 "Installed on this machine.",
                 true,
                 false,
@@ -336,22 +432,88 @@ pub async fn listing(
             None,
         ));
     }
+
+    let mut providers = vec![
+        json!({
+            "id": "ollama",
+            "label": Provider::Ollama.label(),
+            "current": provider_is_ollama,
+            "available": true,
+        }),
+        json!({
+            "id": "mistralrs",
+            "label": Provider::MistralRs.label(),
+            "current": provider_is_mistral,
+            "available": true,
+            "modelsDir": engine.models_dir.clone(),
+        }),
+    ];
+    if client.provider == Provider::OpenAi {
+        providers.push(json!({
+            "id": "openai",
+            "label": Provider::OpenAi.label(),
+            "current": true,
+            "available": true,
+        }));
+    }
+
     json!({
         "active": active,
-        "default": default_model,
+        "default": if provider_is_mistral { runtime_default() } else { default_model },
         "provider": client.provider.label(),
+        "providerLabel": client.provider.label(),
+        "providerId": client.provider.id(),
+        "providers": providers,
         "reachable": reachable,
         "error": error,
         "thinking": client.think.label(),
-        "canInstall": provider_is_ollama && reachable,
+        "canInstall": provider_is_ollama && reachable
+            || provider_is_mistral && CATALOG.iter().any(|c| c.download_repo.is_some()),
+        "starting": provider_is_mistral && engine.busy,
+        "prefetching": provider_is_mistral && engine.downloading.is_some(),
+        "downloading": if provider_is_mistral { engine.downloading.clone() } else { None },
+        "downloadDone": if provider_is_mistral { engine.download_done } else { 0 },
+        "downloadTotal": if provider_is_mistral { engine.download_total } else { 0 },
+        "downloadError": if provider_is_mistral { engine.download_error.clone() } else { None },
+        "phase": if provider_is_mistral { engine.phase.clone() } else { "idle".into() },
+        "imported": engine.imported,
+        "modelsDir": if provider_is_mistral { engine.models_dir } else { String::new() },
         "models": models,
     })
+}
+
+fn runtime_default() -> &'static str {
+    crate::runtime::DEFAULT_MISTRAL_MODEL
+}
+
+/// Mark the row the engine is currently loading so the UI can show a spinner and status.
+fn decorate_engine_row(
+    row: &mut Value,
+    id: &str,
+    client: &ModelClient,
+    engine: &crate::runtime::EngineStatus,
+) {
+    if !same_model(id, &client.model) {
+        return;
+    }
+    row["active"] = json!(true);
+    if engine.busy {
+        row["loading"] = json!({
+            "status": if engine.phase == "downloading" {
+                "Downloading model (first run)…"
+            } else {
+                "Loading model into memory…"
+            }
+        });
+    } else if engine.ready {
+        row["installed"] = json!(true);
+    }
 }
 
 fn model_row(
     id: &str,
     label: &str,
-    size_gb: Option<f32>,
+    size_gb: Option<f64>,
     note: &str,
     installed: bool,
     recommended: bool,

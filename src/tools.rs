@@ -2326,7 +2326,11 @@ fn generate_materials(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     match out {
         Ok((generated, subject_id, deck_id, quiz_id)) => {
             if generated.needs_input {
-                return ToolOutcome::ok("Material needed.", generated.note).refresh("week");
+                return ToolOutcome::ok(
+                    "I need your class material first.",
+                    format!("NEXT STEP: {}\nCall ask_student to request notes or files. Do not invent questions.", generated.note),
+                )
+                .refresh("week");
             }
             let mut details = generated.note.clone();
             if let Some(id) = &deck_id {
@@ -2722,7 +2726,7 @@ fn prepare_exam(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             if needs_input {
                 return ToolOutcome::ok(
                     "Preparation needs material.",
-                    format!("{note}\nAsk the student to upload the review sheet or notes. Do not invent questions."),
+                    format!("NEXT STEP: {note}\nCall ask_student to ask for the review sheet or notes (offer options like \"I'll upload files\" / \"Import from Canvas\"). Do not invent questions."),
                 )
                 .refresh("week");
             }
@@ -2766,7 +2770,7 @@ fn prepare_exam(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             }
             if cards < 6 {
                 s.push_str(&format!(
-                    "Only {cards} flashcards were extracted automatically. If you can, read the class files (search_resources / read_resource) and call create_flashcards to add more from them.\n"
+                    "NEXT STEP: only {cards} flashcards were extracted automatically. Read the class files (search_resources / read_resource) and call create_flashcards to add more from them.\n"
                 ));
             }
             s.push_str("The subject tutor now has this context. Report exactly these results in one short sentence without ids; do not claim anything else was created.");

@@ -1020,13 +1020,1294 @@ function sessionPicker(s) {
 }
 
 
-const planOverlay = createOverlay('plan', (s) => s.html('plan stub'));
+// ---------------------------------------------------------------------------------------
+// PLAN: a calm week list (default) or month grid, AI suggestions on top, one-tap Prepare
+// params: { date?, eventId?, proposalId?, view?: 'week'|'month' }
+// ---------------------------------------------------------------------------------------
+
+const KIND_META = {
+  exam: { label: 'Exam', color: 'var(--danger)', tone: 'bad' },
+  assignment: { label: 'Due', color: 'var(--blue)', tone: 'info' },
+  study: { label: 'Study', color: 'var(--accent)', tone: 'accent' },
+  commitment: { label: 'Commitment', color: 'var(--gold)', tone: 'warn' },
+  other: { label: 'Event', color: 'var(--muted)', tone: '' },
+  session: { label: 'Study session', color: 'var(--accent)', tone: 'accent' },
+};
+const REMINDERS = [['', 'No reminder'], ['10', '10 minutes before'], ['30', '30 minutes before'], ['60', '1 hour before'], ['1440', '1 day before'], ['2880', '2 days before']];
+
+const planWeekStart = () => (Number((C.S.settings || {}).weekStart) === 1 ? 1 : 0);
+function startOfWeekISO(dateStr) {
+  const d = F.parseISO(dateStr) || new Date();
+  const diff = (d.getDay() - planWeekStart() + 7) % 7;
+  return F.isoDate(F.addDays(d, -diff));
+}
+function monthGrid(anchorStr) {
+  const a = F.parseISO(anchorStr) || new Date();
+  const first = new Date(a.getFullYear(), a.getMonth(), 1, 12);
+  const start = F.parseISO(startOfWeekISO(F.isoDate(first)));
+  const days = new Date(a.getFullYear(), a.getMonth() + 1, 0).getDate();
+  const offset = Math.round((first - start) / 86400000);
+  const weeks = Math.ceil((offset + days) / 7);
+  return { month: a.getMonth(), year: a.getFullYear(), start: F.isoDate(start), end: F.isoDate(F.addDays(start, weeks * 7 - 1)), cells: weeks * 7 };
+}
+function planRange(st) {
+  if (st.view === 'month') { const g = monthGrid(st.anchor); return { from: g.start, to: g.end }; }
+  const from = startOfWeekISO(st.anchor);
+  return { from, to: F.isoDate(F.addDays(F.parseISO(from), 6)) };
+}
+
+function planItems(data) {
+  const out = [];
+  for (const e of (data && data.events) || []) {
+    out.push({ type: 'event', id: e.id, date: e.date, title: e.title, kind: KIND_META[e.kind] ? e.kind : 'other', start: e.startTime || '', end: e.endTime || '', subjectId: e.subjectId || '', completed: !!e.completed, confirmed: e.confirmed !== false, source: e.source || 'user', recurring: !!(e.recurrence && e.recurrence !== 'none'), raw: e });
+  }
+  for (const x of (data && data.sessions) || []) {
+    if (!x.scheduledDate) continue;
+    out.push({ type: 'session', id: x.id, date: x.scheduledDate, title: x.title, kind: 'session', start: x.scheduledTime || '', end: '', subjectId: x.subjectId || '', completed: x.status === 'completed', confirmed: true, source: 'session', status: x.status, minutes: x.plannedMinutes, raw: x });
+  }
+  const rank = (i) => (i.kind === 'exam' ? 0 : i.kind === 'assignment' ? 1 : 2);
+  return out.sort((a, b) => a.date.localeCompare(b.date) || (a.start || '99:99').localeCompare(b.start || '99:99') || rank(a) - rank(b) || a.title.localeCompare(b.title));
+}
+
+function itemRow(it, today) {
+  const meta = KIND_META[it.kind] || KIND_META.other;
+  const color = subjectColor(it.subjectId) || meta.color;
+  const cls = it.subjectId ? subjectName(it.subjectId) : '';
+  const upcoming = it.date >= today && !it.completed;
+  const canPrep = it.type === 'event' && (it.kind === 'assignment' || it.kind === 'exam') && upcoming;
+  const canStart = it.type === 'session' && (it.status === 'scheduled' || it.status === 'active' || it.status === 'paused');
+  const canCheck = it.type === 'event' && !it.recurring;
+  const sub = [cls, it.type === 'session' ? `Study session${it.minutes ? ` · ${it.minutes} min` : ''}` : meta.label, it.source === 'canvas' ? 'Canvas' : '', it.recurring ? 'Repeats' : ''].filter(Boolean).join(' · ');
+  const time = it.start ? F.time(it.start) + (it.end ? ` – ${F.time(it.end)}` : '') : 'All day';
+  return `<li class="ov-ev${it.completed ? ' is-done' : ''}${it.kind === 'exam' ? ' is-exam' : ''}" style="--c:${esc(color)}">
+    ${canCheck ? `<button type="button" class="ov-tick" data-act="tick" data-id="${esc(it.id)}" data-date="${esc(it.date)}" aria-pressed="${it.completed}" aria-label="${it.completed ? 'Mark not done' : 'Mark done'}: ${esc(it.title)}">${ico(it.completed ? 'checkCircle' : 'circle', 20)}</button>` : `<span class="ov-tick-gap" aria-hidden="true">${ico('timer', 15)}</span>`}
+    <button type="button" class="ov-ev-body" data-act="open-item" data-type="${it.type}" data-id="${esc(it.id)}" data-date="${esc(it.date)}">
+      <span class="ov-ev-time">${esc(time)}</span>
+      <span class="ov-ev-text"><strong>${esc(it.title)}</strong><span class="ov-ev-sub">${esc(sub)}</span></span>
+      ${!it.confirmed ? `<span class="ov-chip ov-chip-warn" title="Chalk guessed this date. Open it to confirm.">Date to confirm</span>` : ''}
+      ${it.type === 'session' && it.status === 'completed' ? '<span class="ov-chip ov-chip-ok">Done</span>' : ''}
+    </button>
+    ${canPrep ? btn('Prepare', 'prepare', { small: true, kind: 'soft', data: { title: it.title }, title: `Ask Chalk to get you ready for ${it.title}` }) : ''}
+    ${canStart ? btn(it.status === 'scheduled' ? 'Start' : 'Continue', 'start-session', { small: true, kind: 'soft', data: { id: it.id } }) : ''}
+  </li>`;
+}
+
+function propSummary(p, events) {
+  const e = p.event || {};
+  const when = (x) => (x && x.date ? `${F.date(x.date, { weekday: 'short' })}${x.startTime ? ` at ${F.time(x.startTime)}` : ''}` : '');
+  const orig = p.eventId ? (events || []).find((x) => x.id === p.eventId) : null;
+  if (p.action === 'delete') return { head: `Remove “${(orig && orig.title) || e.title || 'this event'}”`, when: orig ? when(orig) : '' };
+  if (p.action === 'update') {
+    const title = e.title || (orig && orig.title) || 'this event';
+    if (orig && (orig.date !== e.date || (orig.startTime || '') !== (e.startTime || ''))) return { head: `Move “${title}”`, when: `${when(orig)} → ${when(e)}` };
+    return { head: `Update “${title}”`, when: when(e) };
+  }
+  const end = e.endTime ? ` – ${F.time(e.endTime)}` : '';
+  return { head: `Add “${e.title || 'event'}”`, when: `${when(e)}${end}` };
+}
+
+const planOverlay = createOverlay('plan', (s) => {
+  const p = s.params;
+  const today = F.todayISO();
+  const st = {
+    view: p.view === 'month' ? 'month' : 'week',
+    anchor: (p.date && F.parseISO(p.date) ? p.date : today),
+    selected: (p.date && F.parseISO(p.date) ? p.date : today),
+    data: null, proposals: [], mode: 'list', loadId: 0, flash: p.proposalId || '',
+  };
+  s.pl = st;
+  s.title('Plan');
+  s.html(skel(5));
+  s.dirty = null;
+
+  const setActions = () => {
+    if (st.mode !== 'list') { s.actions(''); return; }
+    const wrap = document.createElement('div');
+    wrap.className = 'ov-hdr-actions';
+    wrap.innerHTML = `${canvasConnected() ? btn('Sync Canvas', 'sync', { small: true, kind: 'ghost', icon: 'sync' }) : ''}${btn('Add', 'add', { small: true, kind: 'primary', icon: 'plus' })}`;
+    wrap.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-act]');
+      if (b && s.acts[b.dataset.act]) s.acts[b.dataset.act](b, e);
+    });
+    s.actions(wrap);
+  };
+
+  const load = async (quiet) => {
+    const id = ++st.loadId;
+    const { from, to } = planRange(st);
+    if (!quiet) s.view.setAttribute('aria-busy', 'true');
+    try {
+      const d = await api(`/api/calendar?from=${from}&to=${to}`);
+      if (!s.alive || id !== st.loadId) return;
+      st.data = d;
+      st.proposals = (d.proposals || []).filter((x) => x.status === 'pending');
+    } catch (e) {
+      if (!s.alive || id !== st.loadId) return;
+      if (!st.data) { failView(s, e, () => { s.html(skel(5)); load(); }); return; }
+      toast(errText(e), 'error');
+    } finally { if (s.alive) s.view.removeAttribute('aria-busy'); }
+    if (st.mode === 'list') renderList();
+  };
+  st.reload = load;
+
+  // ---- list rendering ----
+  const navLabel = () => {
+    if (st.view === 'month') { const g = monthGrid(st.anchor); return new Date(g.year, g.month, 1).toLocaleDateString(undefined, { month: 'long', year: 'numeric' }); }
+    const { from, to } = planRange(st);
+    const a = F.parseISO(from), b = F.parseISO(to);
+    const sameMonth = a.getMonth() === b.getMonth();
+    return `${F.date(from)} – ${sameMonth ? b.getDate() : F.date(to)}`;
+  };
+  const navSub = () => {
+    if (st.view !== 'week') return '';
+    const { from, to } = planRange(st);
+    if (today >= from && today <= to) return 'This week';
+    const diff = Math.round((F.parseISO(from) - F.parseISO(startOfWeekISO(today))) / 604800000);
+    return diff === 1 ? 'Next week' : diff === -1 ? 'Last week' : '';
+  };
+
+  const proposalsHTML = () => {
+    if (!st.proposals.length) return '';
+    const events = (st.data && st.data.events) || [];
+    return `<section class="ov-sugg" aria-label="Chalk suggestions"><h4 class="ov-h">${ico('spark', 14)}Chalk suggests</h4>${st.proposals.map((pr) => {
+      const sm = propSummary(pr, events);
+      return `<article class="ov-prop${st.flash === pr.id ? ' is-flash' : ''}" data-pid="${esc(pr.id)}" id="ov-prop-${esc(pr.id)}">
+        <div class="ov-prop-main"><strong>${esc(sm.head || pr.summary)}</strong>${sm.when ? `<span class="ov-prop-when">${esc(sm.when)}</span>` : ''}${pr.reason ? `<p>${esc(pr.reason)}</p>` : ''}</div>
+        <div class="ov-prop-actions">${btn('Approve', 'approve', { small: true, kind: 'primary', data: { id: pr.id } })}${btn('Not now', 'decline', { small: true, kind: 'ghost', data: { id: pr.id } })}</div>
+        <div class="ov-prop-msg" data-msg="${esc(pr.id)}" aria-live="polite"></div>
+      </article>`;
+    }).join('')}</section>`;
+  };
+
+  const toolbarHTML = () => `<div class="ov-plan-top">
+    <div class="ov-nav">
+      ${iconBtn('left', 'prev', st.view === 'month' ? 'Previous month' : 'Previous week')}
+      <div class="ov-nav-label"><h3>${esc(navLabel())}</h3>${navSub() ? `<span>${esc(navSub())}</span>` : ''}</div>
+      ${iconBtn('right', 'next', st.view === 'month' ? 'Next month' : 'Next week')}
+      ${btn('Today', 'today', { small: true })}
+    </div>
+    <div class="ov-seg" role="group" aria-label="Calendar view"><button type="button" data-act="view" data-v="week" aria-pressed="${st.view === 'week'}">Week</button><button type="button" data-act="view" data-v="month" aria-pressed="${st.view === 'month'}">Month</button></div>
+  </div>`;
+
+  const weekHTML = (items) => {
+    const { from } = planRange(st);
+    const byDate = new Map();
+    for (const it of items) { if (!byDate.has(it.date)) byDate.set(it.date, []); byDate.get(it.date).push(it); }
+    let html = '';
+    let any = false;
+    for (let i = 0; i < 7; i++) {
+      const date = F.isoDate(F.addDays(F.parseISO(from), i));
+      const list = byDate.get(date) || [];
+      if (list.length) any = true;
+      const isToday = date === today;
+      const rel = F.relativeDay(date);
+      const longName = F.parseISO(date).toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' });
+      html += `<section class="ov-day${isToday ? ' is-today' : ''}${date < today ? ' is-past' : ''}${list.length ? '' : ' is-empty'}" data-date="${date}" aria-label="${esc(longName)}">
+        <header class="ov-day-head"><h4>${isToday ? 'Today' : esc(F.parseISO(date).toLocaleDateString(undefined, { weekday: 'long' }))}<span>${esc(F.date(date))}${!isToday && (rel === 'Tomorrow' || rel === 'Yesterday') ? ` · ${esc(rel)}` : ''}</span></h4>${list.length ? '' : '<em>Nothing planned</em>'}<span class="ov-spacer"></span>${iconBtn('plus', 'add-day', `Add something on ${longName}`, { small: true, data: { date } })}</header>
+        ${list.length ? `<ul class="ov-evs">${list.map((it) => itemRow(it, today)).join('')}</ul>` : ''}
+      </section>`;
+    }
+    if (!any) {
+      html = `<div class="ov-plan-empty">${empty({ icon: 'calendar', title: 'A quiet week', text: 'Nothing is planned yet. Add a deadline or ask Chalk to build a plan.', actions: `${btn('Add something', 'add', { kind: 'primary' })}${btn('Plan my week', 'plan-week', { kind: 'ghost' })}` })}</div>${html}`;
+    }
+    return `<div class="ov-days">${html}</div>`;
+  };
+
+  const monthHTML = (items) => {
+    const g = monthGrid(st.anchor);
+    const byDate = new Map();
+    for (const it of items) { if (!byDate.has(it.date)) byDate.set(it.date, []); byDate.get(it.date).push(it); }
+    const names = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    const ws = planWeekStart();
+    const wd = names.slice(ws).concat(names.slice(0, ws));
+    let cells = '';
+    for (let i = 0; i < g.cells; i++) {
+      const d = F.addDays(F.parseISO(g.start), i);
+      const date = F.isoDate(d);
+      const list = byDate.get(date) || [];
+      const dots = list.slice(0, 4).map((it) => `<i style="background:${esc(subjectColor(it.subjectId) || (KIND_META[it.kind] || KIND_META.other).color)}"></i>`).join('');
+      const hasExam = list.some((it) => it.kind === 'exam');
+      cells += `<button type="button" class="ov-cal-cell${d.getMonth() !== g.month ? ' is-out' : ''}${date === today ? ' is-today' : ''}${date === st.selected ? ' is-sel' : ''}" data-act="pick-day" data-date="${date}" aria-pressed="${date === st.selected}" aria-label="${esc(F.dateLong(date))}${list.length ? `, ${plural(list.length, 'item', 'items')}` : ', nothing planned'}">
+        <span class="ov-cal-n">${d.getDate()}</span><span class="ov-cal-dots">${dots}${list.length > 4 ? `<b>+${list.length - 4}</b>` : ''}</span>${hasExam ? '<span class="ov-cal-flag" aria-hidden="true"></span>' : ''}
+      </button>`;
+    }
+    const sel = st.selected;
+    const selItems = byDate.get(sel) || [];
+    return `<div class="ov-cal"><div class="ov-cal-wd" aria-hidden="true">${wd.map((n) => `<span>${n}</span>`).join('')}</div><div class="ov-cal-grid">${cells}</div></div>
+      <section class="ov-sel" aria-live="polite"><header class="ov-day-head"><h4>${esc(F.relativeDay(sel) === 'Today' ? 'Today' : F.parseISO(sel).toLocaleDateString(undefined, { weekday: 'long' }))}<span>${esc(F.date(sel))}</span></h4><span class="ov-spacer"></span>${btn('Add event', 'add-day', { small: true, icon: 'plus', data: { date: sel } })}</header>
+      ${selItems.length ? `<ul class="ov-evs">${selItems.map((it) => itemRow(it, today)).join('')}</ul>` : '<p class="ov-hint ov-sel-empty">Nothing planned on this day.</p>'}</section>`;
+  };
+
+  const renderList = () => {
+    st.mode = 'list';
+    s.wide(false);
+    setActions();
+    const items = planItems(st.data);
+    s.html(`${toolbarHTML()}${proposalsHTML()}${st.view === 'week' ? weekHTML(items) : monthHTML(items)}`);
+    s.keyHandler = null;
+    if (st.flash) {
+      const el = s.q(`#ov-prop-${CSS.escape(st.flash)}`);
+      if (el) { el.scrollIntoView({ block: 'nearest' }); } else { toast('That suggestion was already handled.'); }
+      st.flash = '';
+    }
+  };
+  s.renderList = renderList;
+
+  // ---- navigation ----
+  const shift = (dir) => {
+    if (st.view === 'month') { const a = F.parseISO(st.anchor); const n = new Date(a.getFullYear(), a.getMonth() + dir, 1, 12); st.anchor = F.isoDate(n); st.selected = F.isoDate(n); }
+    else { st.anchor = F.isoDate(F.addDays(F.parseISO(startOfWeekISO(st.anchor)), 7 * dir)); }
+    load();
+    renderIfData();
+  };
+  const renderIfData = () => { if (st.data) { const lab = s.q('.ov-nav-label h3'); if (lab) lab.textContent = navLabel(); } };
+  s.acts.prev = () => shift(-1);
+  s.acts.next = () => shift(1);
+  s.acts.today = () => { st.anchor = today; st.selected = today; load(); renderIfData(); };
+  s.acts.view = (b) => { st.view = b.dataset.v; if (st.view === 'month') st.selected = st.selected || st.anchor; load(); renderList(); };
+  s.acts['pick-day'] = (b) => {
+    st.selected = b.dataset.date;
+    const d = F.parseISO(st.selected);
+    const g = monthGrid(st.anchor);
+    if (d.getMonth() !== g.month) { st.anchor = st.selected; load(); }
+    renderList();
+    s.focus(`[data-act=pick-day][data-date="${st.selected}"]`);
+  };
+  s.acts.add = () => openEditor(null, st.view === 'month' ? st.selected : (today >= planRange(st).from && today <= planRange(st).to ? today : planRange(st).from));
+  s.acts['add-day'] = (b) => openEditor(null, b.dataset.date);
+  s.acts['plan-week'] = () => afterAsk(s, 'Plan my study week.');
+  s.acts.prepare = (b) => afterAsk(s, `Get me ready for ${b.dataset.title}`);
+  s.acts['start-session'] = (b) => C.overlay.open('study', { kind: 'session', id: b.dataset.id });
+  s.acts['open-item'] = (b) => {
+    if (b.dataset.type === 'session') { C.overlay.open('study', { kind: 'session', id: b.dataset.id }); return; }
+    const ev = ((st.data && st.data.events) || []).find((e) => e.id === b.dataset.id && e.date === b.dataset.date) || ((st.data && st.data.events) || []).find((e) => e.id === b.dataset.id);
+    if (ev) openEditor({ ...ev, date: b.dataset.date || ev.date }, b.dataset.date);
+  };
+  s.acts.tick = (b) => busy(b, async () => {
+    const ev = ((st.data && st.data.events) || []).find((e) => e.id === b.dataset.id);
+    if (!ev) return;
+    try {
+      await api(`/api/calendar/${encodeURIComponent(ev.id)}`, { method: 'PATCH', body: { completed: !ev.completed } });
+      toast(ev.completed ? 'Marked not done.' : 'Marked done.', 'success', 2200);
+      C.refresh('week');
+      await load(true);
+    } catch (e) { toast(errText(e), 'error'); }
+  });
+  s.acts.sync = (b) => busy(b, async () => {
+    const a = F.parseISO(st.view === 'month' ? st.anchor : planRange(st).from) || new Date();
+    const month = `${a.getFullYear()}-${String(a.getMonth() + 1).padStart(2, '0')}`;
+    try {
+      const r = await api(`/api/calendar/sync-canvas?month=${encodeURIComponent(month)}`, { method: 'POST', body: {} });
+      toast(`Canvas sync: ${r.imported || 0} new, ${r.updated || 0} updated. Dates Chalk had to guess are marked to confirm.`, 'success', 6000);
+      C.refresh('week');
+      await load(true);
+    } catch (e) { toast(errText(e), 'error', 6000); }
+  });
+
+  // ---- proposals ----
+  const resolve = (b, path, force, okMsg) => busy(b, async () => {
+    const msg = s.q(`[data-msg="${CSS.escape(b.dataset.id)}"]`);
+    try {
+      await api(`/api/calendar/proposals/${encodeURIComponent(b.dataset.id)}/${path}`, { method: 'POST', body: path === 'approve' ? { force: !!force } : {} });
+      toast(okMsg, path === 'approve' ? 'success' : undefined);
+      C.refresh('week');
+      await load(true);
+    } catch (e) {
+      if (path === 'approve' && e.status === 409 && !force && msg) {
+        msg.innerHTML = `<div class="ov-notice ov-notice-warn">${esc(errText(e))} ${btn('Approve anyway', 'approve-force', { small: true, kind: 'danger', data: { id: b.dataset.id } })}</div>`;
+      } else toast(errText(e), 'error', 5500);
+    }
+  });
+  s.acts.approve = (b) => resolve(b, 'approve', false, 'Your plan is updated.');
+  s.acts['approve-force'] = (b) => resolve(b, 'approve', true, 'Your plan is updated.');
+  s.acts.decline = (b) => resolve(b, 'decline', false, 'Okay, skipped that one.');
+
+  // ---- editor ----
+  function openEditor(ev, date) {
+    st.mode = 'edit';
+    s.wide(false);
+    setActions();
+    const isNew = !ev || !ev.id;
+    const e = ev || {};
+    const src = e.source || 'user';
+    const srcText = isNew ? 'Pick a date and add what you know. You can change it any time.'
+      : src === 'canvas' ? 'From Canvas. Canvas is read-only, so changes stay here in Chalk.'
+        : src === 'ai' ? 'Suggested by Chalk. Edit anything that is off.' : 'Added by you.';
+    const unconfirmed = !isNew && e.confirmed === false;
+    s.html(`<form class="ov-evform" data-form="event" autocomplete="off" novalidate>
+      <button type="button" class="ov-back" data-act="back">${ico('left', 16)}<span>Back to plan</span></button>
+      <h3 class="ov-ed-title">${isNew ? 'New event' : 'Edit event'}</h3>
+      <p class="ov-sub">${esc(srcText)}${e.recurrence && e.recurrence !== 'none' ? ' This repeats, so changes apply to every occurrence.' : ''}</p>
+      <div class="ov-fields">
+        ${field('Title', `<input type="text" name="title" maxlength="180" required placeholder="e.g. Calculus problem set" value="${esc(e.title || '')}">`, { full: true })}
+        ${field('Date', `<input type="date" name="date" required value="${esc(e.date || date || F.todayISO())}">`)}
+        ${field('Type', `<select name="kind">${selectOptions([['assignment', 'Assignment (due)'], ['exam', 'Exam'], ['study', 'Study'], ['commitment', 'Commitment'], ['other', 'Other']], e.kind || 'assignment')}</select>`)}
+        ${field('Starts', `<input type="time" name="start" value="${esc(e.startTime || '')}">`, { hint: 'optional' })}
+        ${field('Ends', `<input type="time" name="end" value="${esc(e.endTime || '')}">`, { hint: 'optional' })}
+        ${field('Class', `<select name="subject">${classOptions(e.subjectId || '', 'No class')}</select>`, { full: true })}
+      </div>
+      ${unconfirmed ? `<label class="ov-check ov-check-warn"><input type="checkbox" name="confirmed"><span>This date and time are right. (Chalk guessed them.)</span></label>` : ''}
+      <details class="ov-more"${(e.notes || (e.recurrence && e.recurrence !== 'none') || e.reminderMinutes != null) ? ' open' : ''}><summary>More options</summary>
+        <div class="ov-fields">
+          ${field('Repeat', `<select name="recurrence" data-in="recur">${selectOptions([['none', 'Does not repeat'], ['daily', 'Every day'], ['weekdays', 'Weekdays'], ['weekly', 'Every week']], e.recurrence || 'none')}</select>`)}
+          <label class="ov-field" data-until${(e.recurrence && e.recurrence !== 'none') ? '' : ' hidden'}><span>Repeat until <em>optional</em></span><input type="date" name="until" value="${esc(e.recurrenceUntil || '')}"></label>
+          ${field('Reminder', `<select name="reminder">${selectOptions(REMINDERS.concat(e.reminderMinutes != null && !REMINDERS.some((r) => r[0] === String(e.reminderMinutes)) ? [[String(e.reminderMinutes), `${e.reminderMinutes} minutes before`]] : []), e.reminderMinutes == null ? '' : String(e.reminderMinutes))}</select>`)}
+          ${field('Notes', `<textarea name="notes" rows="2" maxlength="1000">${esc(e.notes || '')}</textarea>`, { full: true })}
+        </div>
+        ${isNew ? '' : `<label class="ov-check"><input type="checkbox" name="completed"${e.completed ? ' checked' : ''}><span>Mark as done</span></label>`}
+      </details>
+      <div id="ov-ed-msg" aria-live="polite"></div>
+      <div class="ov-ed-actions">
+        <button type="submit" class="btn primary"><span>${isNew ? 'Add to plan' : 'Save'}</span></button>
+        ${btn('Cancel', 'back', { kind: 'ghost' })}
+        <span class="ov-spacer"></span>
+        ${isNew ? '' : btn('Delete', 'delete', { kind: 'danger', small: true, data: { id: e.id } })}
+      </div>
+    </form>`);
+    s.keyHandler = null;
+    s.inputs.recur = (el) => { const u = s.q('[data-until]'); if (u) u.hidden = el.value === 'none'; };
+    s.acts.back = () => { renderList(); s.focus(); };
+    const payload = (form, force) => {
+      const fd = new FormData(form);
+      const body = {
+        title: trim(fd.get('title')), date: fd.get('date') || '', startTime: fd.get('start') || '', endTime: fd.get('end') || '',
+        kind: fd.get('kind') || 'assignment', subjectId: fd.get('subject') || '', notes: trim(fd.get('notes')),
+        recurrence: fd.get('recurrence') || 'none', recurrenceUntil: fd.get('recurrence') === 'none' ? '' : (fd.get('until') || ''),
+        reminderMinutes: fd.get('reminder') === '' || fd.get('reminder') == null ? null : Number(fd.get('reminder')), force: !!force,
+      };
+      if (isNew) body.confirmed = true;
+      else {
+        body.completed = !!form.querySelector('[name=completed]')?.checked;
+        if (unconfirmed && form.querySelector('[name=confirmed]')?.checked) body.confirmed = true;
+      }
+      return body;
+    };
+    const save = (form, force) => {
+      const msg = s.q('#ov-ed-msg');
+      const body = payload(form, force);
+      if (!body.title) { msg.innerHTML = '<p class="ov-notice ov-notice-bad" role="alert">Give it a title first.</p>'; form.querySelector('[name=title]').focus(); return; }
+      if (!body.date) { msg.innerHTML = '<p class="ov-notice ov-notice-bad" role="alert">Choose a date.</p>'; return; }
+      if (body.startTime && body.endTime && body.endTime <= body.startTime) { msg.innerHTML = '<p class="ov-notice ov-notice-bad" role="alert">The end time needs to be after the start time.</p>'; return; }
+      return busy(form.querySelector('[type=submit]'), async () => {
+        try {
+          if (isNew) await api('/api/calendar', { method: 'POST', body });
+          else await api(`/api/calendar/${encodeURIComponent(e.id)}`, { method: 'PATCH', body });
+          toast(isNew ? 'Added to your plan.' : 'Saved.', 'success');
+          C.refresh('week');
+          st.anchor = body.date <= planRange(st).to && body.date >= planRange(st).from ? st.anchor : body.date;
+          if (st.view === 'month') st.selected = body.date;
+          st.mode = 'list';
+          s.html(skel(5));
+          await load();
+          s.focus();
+        } catch (err) {
+          if (err.status === 409 && err.data && err.data.conflicts) {
+            msg.innerHTML = `<div class="ov-notice ov-notice-warn" role="alert"><strong>${esc(err.data.error || 'That overlaps with something else.')}</strong><ul>${err.data.conflicts.map((c) => `<li>${esc(c.title)} · ${esc(F.date(c.date))}${c.startTime ? ` ${esc(F.time(c.startTime))}` : ''}</li>`).join('')}</ul>${btn('Save anyway', 'force', { small: true, kind: 'danger' })}</div>`;
+            s.acts.force = () => save(form, true);
+          } else msg.innerHTML = `<p class="ov-notice ov-notice-bad" role="alert">${esc(errText(err))}</p>`;
+        }
+      });
+    };
+    s.forms.event = (form) => save(form, false);
+    s.acts.delete = (b) => armed(s, b, 'Tap again to delete', async () => {
+      try {
+        await api(`/api/calendar/${encodeURIComponent(e.id)}`, { method: 'DELETE' });
+        toast('Event deleted.');
+        C.refresh('week');
+        st.mode = 'list';
+        s.html(skel(5));
+        await load();
+      } catch (err) { toast(errText(err), 'error'); }
+    });
+    s.focus('input[name=title]');
+  }
+  s.openEditor = openEditor;
+
+  // ---- boot ----
+  const boot = async () => {
+    await load();
+    if (!s.alive || !st.data) return;
+    if (p.eventId) {
+      let ev = (st.data.events || []).find((x) => x.id === p.eventId);
+      if (!ev) {
+        try {
+          const wide = await api(`/api/calendar?from=${F.isoDate(F.addDays(new Date(), -90))}&to=${F.isoDate(F.addDays(new Date(), 400))}`);
+          ev = (wide.events || []).find((x) => x.id === p.eventId);
+        } catch { /* fall through */ }
+      }
+      if (!s.alive) return;
+      if (ev) {
+        if (!(F.parseISO(ev.date) && st.anchor === ev.date)) { st.anchor = ev.date; st.selected = ev.date; }
+        openEditor(ev, ev.date);
+        load(true);
+      } else toast('That event is no longer there.', 'error');
+    }
+  };
+  boot();
+});
+
 /*@@PLAN@@*/
 
-const docOverlay = createOverlay('doc', (s) => s.html('doc stub'));
+// ---------------------------------------------------------------------------------------
+// DOC: read a library item (file, note, link, Canvas import), find in it, edit it, act on it
+// params: { id } | { new: true, subjectId?, kind: 'note'|'link' }
+// ---------------------------------------------------------------------------------------
+
+const DOC_TYPES = { syllabus: 'Syllabus', review_guide: 'Review guide', assignment: 'Assignment', slides: 'Slides', notes: 'Notes', worksheet: 'Worksheet' };
+const MAX_READER_CHARS = 300000;
+
+function docSource(d) {
+  const tag = (x) => d.source === x || d.sourceKind === x || d.kind === x;
+  if (tag('canvas')) return 'canvas';
+  if (tag('ai') || tag('tutor') || tag('generated')) return 'ai';
+  if (d.sourceKind === 'upload' || d.kind === 'upload' || d.fileName) return 'upload';
+  return 'user';
+}
+function docKind(d) {
+  if (docSource(d) === 'canvas') return 'canvas';
+  if (d.kind === 'link' || d.sourceKind === 'link') return 'link';
+  if (docSource(d) === 'upload') return 'file';
+  return 'note';
+}
+const DOC_KIND_LABEL = { file: 'Uploaded file', canvas: 'From Canvas', note: 'Note', link: 'Link' };
+function docStatus(d) {
+  const x = d.processingStatus;
+  if (x === 'failed' || x === 'error') return 'failed';
+  if (x === 'skipped') return 'skipped';
+  if (x === 'pending' || (!x && docKind(d) === 'file' && !trim(d.content))) return 'pending';
+  return 'ready';
+}
+function fileSize(n) {
+  if (!n) return '';
+  if (n < 1024) return `${n} B`;
+  if (n < 1048576) return `${Math.round(n / 1024)} KB`;
+  return `${(n / 1048576).toFixed(1)} MB`;
+}
+
+const docOverlay = createOverlay('doc', (s) => {
+  s.actions('');
+  s.title(s.params.new ? 'Add to your library' : 'Document');
+  s.html(skel(5));
+  s.dirty = () => { if (s.needsRefresh) C.refresh('library'); };
+  s.acts.close = () => s.close();
+  if (s.params.new) { docForm(s, null); return undefined; }
+  return docLoad(s, s.params.id);
+});
+
+async function docLoad(s, id) {
+  s.html(skel(5));
+  let data;
+  try { data = await api('/api/files'); } catch (e) { failView(s, e, () => docLoad(s, id)); return; }
+  if (!s.alive) return;
+  const d = (data.documents || []).find((x) => x.id === id);
+  if (!d) {
+    s.title('Document');
+    s.actions('');
+    s.html(empty({ icon: 'file', title: 'That file isn’t here anymore', text: 'It may have been deleted.', actions: btn('Close', 'close', { kind: 'primary' }) }));
+    return;
+  }
+  s.doc = d;
+  docView(s);
+}
+
+function docView(s) {
+  const d = s.doc;
+  const kind = docKind(d);
+  const status = docStatus(d);
+  const cls = d.subjectName || (d.subjectId ? subjectName(d.subjectId) : '');
+  const color = subjectColor(d.subjectId);
+  const text = String(d.content || '');
+  const url = safeUrl(d.url);
+  const downloadable = kind === 'file' && typeof d.url === 'string' && d.url.startsWith('/');
+  s.title(d.title || 'Document');
+  const hdr = document.createElement('div');
+  hdr.className = 'ov-hdr-actions';
+  hdr.innerHTML = btn('Edit', 'edit', { small: true, kind: 'ghost', icon: 'edit' });
+  hdr.addEventListener('click', (e) => { const b = e.target.closest('[data-act]'); if (b && s.acts[b.dataset.act]) s.acts[b.dataset.act](b, e); });
+  s.actions(hdr);
+
+  const facts = [DOC_TYPES[d.docType] || '', d.pages ? plural(d.pages, 'page', 'pages') : '', d.size ? fileSize(d.size) : '', d.textChars ? `${d.textChars.toLocaleString()} characters` : '', d.createdAt ? `Added ${F.date(F.isoDate(new Date(d.createdAt * 1000)))}` : ''].filter(Boolean);
+  const statusChip = status === 'ready' ? '' : status === 'pending' ? chip('Reading…', 'warn') : status === 'failed' ? chip('Couldn’t read', 'bad') : chip('Not read', '');
+  const tutorOpt = d.subjectId ? { tutor: d.subjectId } : undefined;
+  const title = d.title || 'this document';
+
+  let reader;
+  if (status === 'pending') {
+    reader = `<div class="ov-notice ov-notice-warn" role="status"><strong>Chalk is still reading this file.</strong> It will show up here as soon as the text is extracted.${d.processingNote ? `<br>${esc(d.processingNote)}` : ''}<div class="ov-row">${btn('Check again', 'recheck', { small: true })}</div></div>`;
+  } else if (text.trim()) {
+    const shown = text.length > MAX_READER_CHARS ? text.slice(0, MAX_READER_CHARS) : text;
+    s.docText = shown;
+    reader = `<div class="ov-find" role="search"><input type="search" class="ov-find-in" placeholder="Find in this ${kind === 'note' ? 'note' : 'document'}" aria-label="Find in document" data-in="find" autocomplete="off"><span class="ov-find-count" aria-live="polite" data-find-count></span>${iconBtn('up', 'find-prev', 'Previous match', { small: true })}${iconBtn('down', 'find-next', 'Next match', { small: true })}</div>
+      <div class="ov-reader" tabindex="0" role="region" aria-label="Document text"></div>
+      ${text.length > MAX_READER_CHARS ? `<p class="ov-hint">Showing the first ${MAX_READER_CHARS.toLocaleString()} characters.</p>` : ''}`;
+  } else if (kind === 'link' && url) {
+    reader = '';
+  } else {
+    reader = `<div class="ov-notice">${esc(d.processingNote || (status === 'failed' ? 'Chalk couldn’t read any text from this file.' : 'There is no text to show for this item.'))}</div>`;
+  }
+
+  s.html(`<div class="ov-docview">
+    <div class="ov-chips ov-doc-chips">
+      ${cls ? `<span class="ov-chip ov-chip-class">${color ? `<i class="ov-dot" style="background:${esc(color)}"></i>` : ''}${esc(cls)}</span>` : chip('No class yet')}
+      ${chip(DOC_KIND_LABEL[kind] || 'Note', kind === 'canvas' ? 'info' : '')}${statusChip}
+    </div>
+    ${facts.length ? `<p class="ov-hint ov-doc-facts">${esc(facts.join(' · '))}</p>` : ''}
+    ${url ? `<p class="ov-doc-link">${ico('link', 15)}<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url.length > 70 ? `${url.slice(0, 70)}…` : url)}</a></p>` : ''}
+    ${downloadable ? `<p class="ov-doc-link">${ico('download', 15)}<a href="${esc(d.url)}" download>Download the original</a></p>` : ''}
+    <div class="ov-doc-ai" role="group" aria-label="Ask Chalk about this document">
+      ${btn('Make flashcards + quiz from this', 'ai-make', { kind: 'primary', icon: 'spark' })}
+      ${btn('Summarize this', 'ai-sum', { kind: 'soft' })}
+      ${btn('What will be on the test?', 'ai-test', { kind: 'soft' })}
+    </div>
+    ${reader}
+    <div class="ov-doc-foot">${btn('Delete this item', 'delete', { kind: 'ghost', small: true, cls: 'ov-quiet-danger' })}</div>
+  </div>`);
+  s.keyHandler = null;
+  s.acts.edit = () => docForm(s, d);
+  s.acts.recheck = (b) => busy(b, async () => { await docLoad(s, d.id); });
+  s.acts['ai-make'] = () => afterAsk(s, `Make flashcards and a quiz from “${title}”.`, tutorOpt);
+  s.acts['ai-sum'] = () => afterAsk(s, `Summarize “${title}” for me.`, tutorOpt);
+  s.acts['ai-test'] = () => afterAsk(s, `What will be on the test? Use “${title}” to tell me what to focus on.`, tutorOpt);
+  s.acts.delete = (b) => armed(s, b, 'Tap again to delete for good', async () => {
+    try {
+      await api(`/api/documents/${encodeURIComponent(d.id)}`, { method: 'DELETE' });
+      toast('Deleted.');
+      s.needsRefresh = false;
+      C.refresh('library', 'week');
+      s.close();
+    } catch (e) { toast(errText(e), 'error'); }
+  });
+  if (s.docText) docFind(s);
+}
+
+// in-page find: simple highlight search with next/previous
+function docFind(s) {
+  const reader = s.q('.ov-reader');
+  const input = s.q('.ov-find-in');
+  const count = s.q('[data-find-count]');
+  const text = s.docText;
+  const hay = text.toLowerCase();
+  let marks = [];
+  let cur = -1;
+  const paint = (query) => {
+    const q = lc(query).trim();
+    cur = -1;
+    if (!q) { reader.textContent = text; marks = []; count.textContent = ''; return; }
+    const parts = [];
+    let i = 0, idx, n = 0;
+    while ((idx = hay.indexOf(q, i)) !== -1 && n < 3000) {
+      parts.push(esc(text.slice(i, idx)), `<mark>${esc(text.slice(idx, idx + q.length))}</mark>`);
+      i = idx + q.length; n += 1;
+    }
+    parts.push(esc(text.slice(i)));
+    reader.innerHTML = parts.join('');
+    marks = Array.from(reader.querySelectorAll('mark'));
+    if (marks.length) go(0); else count.textContent = 'No matches';
+  };
+  const go = (i) => {
+    if (!marks.length) return;
+    if (cur >= 0 && marks[cur]) marks[cur].classList.remove('is-current');
+    cur = (i + marks.length) % marks.length;
+    const m = marks[cur];
+    m.classList.add('is-current');
+    count.textContent = `${cur + 1} of ${marks.length}${marks.length >= 3000 ? '+' : ''}`;
+    const r = reader.getBoundingClientRect();
+    const mr = m.getBoundingClientRect();
+    reader.scrollTop += (mr.top - r.top) - r.height / 2 + mr.height / 2;
+  };
+  paint('');
+  let timer = 0;
+  s.inputs.find = (el) => { clearTimeout(timer); timer = setTimeout(() => paint(el.value), 120); };
+  s.cleanups.push(() => clearTimeout(timer));
+  s.acts['find-next'] = () => go(cur + 1);
+  s.acts['find-prev'] = () => go(cur - 1);
+  s.on(input, 'keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); if (marks.length) go(e.shiftKey ? cur - 1 : cur + 1); }
+    else if (e.key === 'Escape' && input.value) { e.stopPropagation(); input.value = ''; paint(''); }
+  });
+}
+
+// create or edit a note / link / file's details
+function docForm(s, d) {
+  const isNew = !d;
+  const kind = d ? docKind(d) : (s.params.kind === 'link' ? 'link' : 'note');
+  const editableText = isNew || kind === 'note' || kind === 'link';
+  s.title(isNew ? 'Add to your library' : 'Edit details');
+  s.actions('');
+  s.keyHandler = null;
+  s.html(`<form class="ov-docform" data-form="doc" autocomplete="off" novalidate>
+    ${isNew ? '' : `<button type="button" class="ov-back" data-act="cancel">${ico('left', 16)}<span>Back</span></button>`}
+    <h3 class="ov-ed-title">${isNew ? 'Add something Chalk can study from' : 'Edit details'}</h3>
+    <p class="ov-sub">${isNew ? 'Notes and links are searchable by Chalk and by each class tutor.' : (editableText ? 'Change the title, the class or the text.' : 'You can rename this and move it to another class. The extracted text itself can’t be edited.')}</p>
+    ${isNew ? `<div class="ov-field"><span>What are you adding?</span><div class="ov-seg" role="radiogroup" aria-label="Kind"><label><input type="radio" name="kind" value="note" data-in="dockind"${kind === 'note' ? ' checked' : ''}><span>Note</span></label><label><input type="radio" name="kind" value="link" data-in="dockind"${kind === 'link' ? ' checked' : ''}><span>Link</span></label></div></div>` : ''}
+    <div class="ov-fields">
+      ${field('Title', `<input type="text" name="title" maxlength="180" placeholder="${kind === 'link' ? 'Optional. We’ll use the web address.' : 'e.g. Chain rule summary'}" value="${esc(d ? d.title : '')}">`, { full: true })}
+      ${field('Class', `<select name="subject">${classOptions(d ? (d.subjectId || '') : (s.params.subjectId || ''), 'No class')}</select>`, { full: true })}
+      <label class="ov-field ov-full" data-urlrow${kind === 'link' ? '' : ' hidden'}><span>Web address</span><input type="url" name="url" placeholder="https://…" value="${esc(d && d.url ? d.url : '')}"></label>
+      ${editableText ? `<label class="ov-field ov-full" data-textrow><span>Notes <em>optional</em></span><textarea name="content" rows="10" maxlength="20000" placeholder="Paste or write the material you want Chalk to learn from.">${esc(d ? d.content || '' : '')}</textarea></label>` : ''}
+    </div>
+    <div id="ov-doc-msg" aria-live="polite"></div>
+    <div class="ov-ed-actions"><button type="submit" class="btn primary"><span>${isNew ? 'Save to library' : 'Save'}</span></button>${btn('Cancel', isNew ? 'close' : 'cancel', { kind: 'ghost' })}</div>
+  </form>`);
+  s.inputs.dockind = (el) => {
+    if (!el.checked) return;
+    const u = s.q('[data-urlrow]');
+    if (u) u.hidden = el.value !== 'link';
+  };
+  s.acts.cancel = () => docView(s);
+  s.forms.doc = (form) => {
+    const fd = new FormData(form);
+    const msg = s.q('#ov-doc-msg');
+    const k = isNew ? (fd.get('kind') || 'note') : kind;
+    let title = trim(fd.get('title'));
+    const urlVal = trim(fd.get('url'));
+    const err = (t) => { msg.innerHTML = `<p class="ov-notice ov-notice-bad" role="alert">${esc(t)}</p>`; };
+    if (k === 'link') {
+      if (!safeUrl(urlVal)) { err('Add a web address that starts with http:// or https://.'); form.querySelector('[name=url]').focus(); return; }
+      if (!title) { try { title = new URL(urlVal).hostname.replace(/^www\./, ''); } catch { title = urlVal; } }
+    }
+    if (!title) { err('Give it a title so you can find it later.'); form.querySelector('[name=title]').focus(); return; }
+    const body = { title, subjectId: fd.get('subject') || '' };
+    if (editableText) { body.content = String(fd.get('content') || ''); if (k === 'link') body.url = urlVal; }
+    if (isNew) body.kind = k;
+    busy(form.querySelector('[type=submit]'), async () => {
+      try {
+        if (isNew) {
+          const r = await api('/api/documents', { method: 'POST', body: { ...body, url: k === 'link' ? urlVal : '' } });
+          toast('Saved to your library.', 'success');
+          C.refresh('library');
+          s.params = { id: r.document.id };
+          await docLoad(s, r.document.id);
+        } else {
+          await api(`/api/documents/${encodeURIComponent(d.id)}`, { method: 'PATCH', body });
+          toast('Saved.', 'success');
+          C.refresh('library');
+          await docLoad(s, d.id);
+        }
+      } catch (e) { err(errText(e)); }
+    });
+  };
+  s.focus('input[name=title]');
+}
+
 /*@@DOC@@*/
 
-const knowsOverlay = createOverlay('knows', (s) => s.html('knows stub'));
+// ---------------------------------------------------------------------------------------
+// KNOWS: "What Chalk knows about me": About me, Memory, Progress, How Chalk helps
+// params: { section?: 'about'|'memory'|'progress'|'science' }
+// ---------------------------------------------------------------------------------------
+
+const KNOWS_TABS = [['about', 'About me'], ['memory', 'Memory'], ['progress', 'Progress'], ['science', 'How Chalk helps']];
+const KNOWS_ALIAS = { about: 'about', me: 'about', profile: 'about', goals: 'about', memory: 'memory', memories: 'memory', progress: 'progress', stats: 'progress', science: 'science', methods: 'science', help: 'science', research: 'science' };
+const EXPLAIN_STYLES = [['step-by-step', 'Step by step'], ['big-picture', 'Big picture, then details'], ['examples', 'Concrete examples'], ['socratic', 'Questions that make me think'], ['visual', 'Diagrams and visual structure']];
+const STRUCTURES = [['structured', 'Structured', 'A clear plan with times'], ['balanced', 'Balanced', 'A plan with room to move'], ['flexible', 'Flexible', 'Light structure']];
+const MEM_TYPES = [['all', 'All'], ['core', 'About me'], ['subject', 'Classes'], ['episodic', 'Events'], ['working', 'Right now']];
+const MEM_TYPE_LABEL = { core: 'About me', subject: 'Class', episodic: 'Event', working: 'Right now' };
+const MEM_CATEGORIES = [['preference', 'Preference'], ['goal', 'Goal'], ['commitment', 'Commitment'], ['academic', 'Academic'], ['misconception', 'Misconception'], ['resource', 'Resource'], ['progress', 'Progress'], ['event', 'Event'], ['decision', 'Decision'], ['person', 'Person']];
+const SOURCE_LABELS = { calendar_proposal: 'Your plan', user: 'You', onboarding: 'Your setup', tutor: 'A chat', chat: 'A chat', agent: 'Chalk', study_session: 'A study session', session: 'A study session', quiz: 'A quiz', goal: 'A goal', canvas: 'Canvas', review: 'Flashcards', ai: 'Chalk' };
+const EVIDENCE = { strong: ['Strong evidence', 'ok'], moderate: ['Moderate evidence', 'warn'], emerging: ['Emerging evidence', 'info'], 'not-supported': ['Not well supported', 'bad'] };
+const cap = (x) => (x ? String(x).replaceAll('_', ' ').replace(/^./, (c) => c.toUpperCase()) : '');
+const confWord = (c) => (c >= 0.85 ? 'Very sure' : c >= 0.65 ? 'Fairly sure' : c >= 0.4 ? 'Not sure' : 'A guess');
+const confMeter = (c) => `<span class="ov-conf" title="${Math.round((c || 0) * 100)}% confident"><span class="ov-conf-bar"><i style="width:${Math.round((c || 0) * 100)}%"></i></span>${esc(confWord(c || 0))}</span>`;
+
+const knowsOverlay = createOverlay('knows', (s) => {
+  s.title('What Chalk knows about me');
+  s.actions('');
+  const want = KNOWS_ALIAS[lc(s.params.section || s.params.tab || 'about')] || 'about';
+  s.k = { tab: '', cache: {}, mem: { type: 'all', q: '', archived: false, editing: '', adding: false, summary: '', limit: 20 }, redo: false, sci: { q: '' } };
+  s.html(`<div class="ov-tabs ov-seg" role="tablist" aria-label="Sections">${KNOWS_TABS.map(([id, label]) => `<button type="button" role="tab" id="ov-tab-${id}" data-act="tab" data-t="${id}" aria-selected="false" tabindex="-1">${esc(label)}</button>`).join('')}</div><div class="ov-pane" data-region="pane" role="tabpanel" tabindex="-1" aria-live="polite"></div>`);
+  s.acts.tab = (b) => knowsTab(s, b.dataset.t, true);
+  s.keyHandler = (e) => {
+    const tab = e.target.closest && e.target.closest('[role=tab]');
+    if (!tab || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home' && e.key !== 'End')) return false;
+    const ids = KNOWS_TABS.map((x) => x[0]);
+    let i = ids.indexOf(tab.dataset.t);
+    i = e.key === 'Home' ? 0 : e.key === 'End' ? ids.length - 1 : (i + (e.key === 'ArrowRight' ? 1 : -1) + ids.length) % ids.length;
+    knowsTab(s, ids[i], true);
+    return true;
+  };
+  s.acts.close = () => s.close();
+  knowsTab(s, want, false);
+});
+
+const kPane = (s) => s.q('[data-region=pane]');
+
+function knowsTab(s, tab, focusTab) {
+  s.k.tab = tab;
+  s.qa('[role=tab]').forEach((b) => { const on = b.dataset.t === tab; b.setAttribute('aria-selected', String(on)); b.tabIndex = on ? 0 : -1; b.classList.toggle('is-on', on); });
+  if (focusTab) { const b = s.q(`#ov-tab-${tab}`); if (b) b.focus({ preventScroll: true }); }
+  kPane(s).setAttribute('aria-labelledby', `ov-tab-${tab}`);
+  kPane(s).innerHTML = skel(5);
+  const run = { about: kAbout, memory: kMemory, progress: kProgress, science: kScience }[tab];
+  run(s);
+}
+
+// load helper: fetch, ignore stale results, show a retryable error inside the pane
+async function kLoad(s, tab, path, key) {
+  try {
+    const d = await api(path);
+    if (!s.alive) return null;
+    s.k.cache[key || tab] = d;
+    if (s.k.tab !== tab) return null;
+    return d;
+  } catch (e) {
+    if (!s.alive || s.k.tab !== tab) return null;
+    kPane(s).innerHTML = `<div class="ov-error" role="alert"><strong>Couldn’t load this.</strong><p>${esc(errText(e))}</p><div class="ov-row">${btn('Try again', 'ktry', { small: true })}</div></div>`;
+    s.acts.ktry = () => knowsTab(s, tab, false);
+    return null;
+  }
+}
+
+// ---- About me -------------------------------------------------------------------------
+
+async function kAbout(s) {
+  const d = await kLoad(s, 'about', '/api/profile');
+  if (d) aboutRender(s);
+}
+
+function aboutRender(s) {
+  const d = s.k.cache.about;
+  const p = d.profile || {};
+  const goals = p.goals || [];
+  const active = goals.filter((g) => g.status === 'active');
+  const done = goals.filter((g) => g.status === 'completed');
+  const hyps = (p.hypotheses || []).filter((h) => h.status !== 'retired').concat((p.hypotheses || []).filter((h) => h.status === 'retired'));
+  const facts = [
+    ['Explanations that work', (EXPLAIN_STYLES.find((x) => x[0] === p.explanationStyle) || [0, p.explanationStyle])[1]],
+    ['Structure', cap(p.structure)],
+    ['Usual session', p.sessionMinutes ? `${p.sessionMinutes} minutes` : ''],
+    ['Strong in', (p.subjectsStrength || []).join(', ')],
+    ['Working on', (p.subjectsChallenge || []).join(', ')],
+    ['Biggest challenge', p.biggestChallenge],
+    ['How I study', p.studyHabits],
+    ['What motivates me', p.motivation],
+    ['How I organize', p.organization],
+  ].filter(([, v]) => trim(v));
+  const name = trim(p.preferredName);
+  const intro = !d.onboarding;
+  const dl = (rows) => `<dl class="ov-facts">${rows.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>`;
+  kPane(s).innerHTML = `
+    ${intro ? `<section class="ov-callout"><div><strong>Tell Chalk how you learn</strong><span class="ov-sub">Three short questions. It helps Chalk explain things your way. Skip anything you like.</span></div>${btn('Start', 'redo-open', { kind: 'primary' })}</section>` : ''}
+    <section class="ov-sec ov-first"><h4 class="ov-h">About me ${btn('Edit', 'profile-edit', { small: true, kind: 'ghost', icon: 'edit', cls: 'ov-h-btn' })}</h4>
+      <div class="ov-surface" data-region="profile">
+        ${name || p.gradeLevel ? `<p class="ov-me-name"><strong>${esc(name || 'Me')}</strong>${p.gradeLevel ? `<span>${esc(p.gradeLevel)}</span>` : ''}</p>` : ''}
+        ${facts.length ? `${dl(facts.slice(0, 5))}${facts.length > 5 ? `<details class="ov-more"><summary>${facts.length - 5} more</summary>${dl(facts.slice(5))}</details>` : ''}` : `<p class="ov-hint">Chalk doesn’t know much about you yet. Add a few details so it can explain things your way.</p>`}
+      </div>
+    </section>
+    <section class="ov-sec"><h4 class="ov-h">Goals</h4>
+      <ul class="ov-goals">${active.map((g) => `<li class="ov-goal"><button type="button" class="ov-tick" data-act="goal-done" data-id="${esc(g.id)}" aria-label="Mark done: ${esc(g.text)}">${ico('circle', 20)}</button><span class="ov-goal-text">${esc(g.text)}${g.targetDate ? `<em>by ${esc(F.date(g.targetDate))}</em>` : ''}</span>${iconBtn('trash', 'goal-del', `Delete goal: ${g.text}`, { small: true, data: { id: g.id } })}</li>`).join('')}</ul>
+      ${active.length ? '' : '<p class="ov-hint">No goals yet. A goal is a promise to yourself that Chalk can help you keep.</p>'}
+      <form class="ov-addgoal" data-form="goal" autocomplete="off"><input type="text" name="text" maxlength="160" placeholder="Add a goal, e.g. Finish the history essay" aria-label="New goal"><input type="date" name="date" aria-label="Target date (optional)" hidden><button type="button" class="ov-link" data-act="goal-date">Add a date</button><button type="submit" class="btn small primary"><span>Add</span></button></form>
+      ${done.length ? `<details class="ov-more"><summary>${esc(plural(done.length, 'goal', 'goals'))} done</summary><ul class="ov-goals is-done">${done.map((g) => `<li class="ov-goal"><span class="ov-tick is-on" aria-hidden="true">${ico('checkCircle', 20)}</span><span class="ov-goal-text">${esc(g.text)}</span>${iconBtn('trash', 'goal-del', `Delete goal: ${g.text}`, { small: true, data: { id: g.id } })}</li>`).join('')}</ul></details>` : ''}
+    </section>
+    <section class="ov-sec"><h4 class="ov-h">What Chalk has noticed about how you learn</h4>
+      ${hyps.length ? `<p class="ov-hint">These are guesses, not labels. Confirm what fits, fix what doesn’t.</p><ul class="ov-hyps">${(s.k.allHyps ? hyps : hyps.slice(0, 3)).map((h) => hypRow(s, h)).join('')}</ul>${hyps.length > 3 && !s.k.allHyps ? `<div class="ov-center">${btn(`Show ${hyps.length - 3} more`, 'hyp-more', { small: true, kind: 'ghost' })}</div>` : ''}` : '<p class="ov-hint">Nothing yet. As you study, Chalk will note what seems to work for you and ask you to confirm it.</p>'}
+    </section>
+    <section class="ov-sec ov-redo"><button type="button" class="ov-link" data-act="redo-open">Redo my learning profile</button></section>`;
+  bindAbout(s);
+}
+
+function hypRow(s, h) {
+  if (s.k.editingHyp === h.id) {
+    return `<li class="ov-hyp is-editing"><form data-form="hyp" data-id="${esc(h.id)}">
+      <label class="ov-field"><span>What Chalk noticed</span><textarea name="statement" rows="2" maxlength="300">${esc(h.statement)}</textarea></label>
+      <div class="ov-fields"><label class="ov-field"><span>Status</span><select name="status">${selectOptions([['hypothesis', 'Just a guess'], ['supported', 'Fits me'], ['revised', 'Partly right'], ['retired', 'Doesn’t fit']], h.status)}</select></label>
+      <label class="ov-field"><span>How sure? <output>${Math.round((h.confidence || 0) * 100)}%</output></span><input type="range" name="conf" min="0" max="100" value="${Math.round((h.confidence || 0) * 100)}" data-in="hypconf"></label></div>
+      <div class="ov-row"><button type="submit" class="btn small primary"><span>Save</span></button>${btn('Cancel', 'hyp-cancel', { small: true, kind: 'ghost' })}</div></form></li>`;
+  }
+  const label = { supported: ['Fits me', 'ok'], revised: ['Revised', 'info'], retired: ['Retired', ''] }[h.status];
+  return `<li class="ov-hyp${h.status === 'retired' ? ' is-retired' : ''}"><div class="ov-hyp-main"><p>${esc(h.statement)}</p><div class="ov-hyp-meta">${label ? chip(label[0], label[1]) : ''}${confMeter(h.confidence)}</div>
+    ${(h.evidence || []).length ? `<details class="ov-more"><summary>Why Chalk thinks so</summary><ul class="ov-plainlist ov-tight">${h.evidence.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></details>` : ''}</div>
+    <div class="ov-hyp-actions">${h.status === 'supported' ? '' : btn('Fits me', 'hyp-fit', { small: true, kind: 'soft', data: { id: h.id } })}${btn('Revise', 'hyp-edit', { small: true, kind: 'ghost', data: { id: h.id } })}${btn('Remove', 'hyp-del', { small: true, kind: 'ghost', cls: 'ov-quiet-danger', data: { id: h.id } })}</div></li>`;
+}
+
+function bindAbout(s) {
+  const reload = async (msg) => {
+    if (msg) toast(msg, 'success');
+    C.refresh('all');
+    const d = await api('/api/profile');
+    if (!s.alive) return;
+    s.k.cache.about = d;
+    if (s.k.tab === 'about') aboutRender(s);
+  };
+  const profile = () => (s.k.cache.about.profile || {});
+  s.acts['profile-edit'] = () => profileForm(s, reload);
+  s.acts['redo-open'] = () => redoForm(s, reload);
+  s.acts['goal-date'] = (b) => { const f = b.closest('form'); const inp = f.querySelector('[name=date]'); inp.hidden = !inp.hidden; b.textContent = inp.hidden ? 'Add a date' : 'No date'; if (!inp.hidden) inp.focus(); };
+  s.forms.goal = (form) => {
+    const fd = new FormData(form);
+    const text = trim(fd.get('text'));
+    if (!text) { form.querySelector('[name=text]').focus(); return; }
+    busy(form.querySelector('[type=submit]'), async () => {
+      try {
+        await api('/api/goals', { method: 'POST', body: { text, category: 'academic', targetDate: fd.get('date') || null } });
+        await reload('Goal added.');
+      } catch (e) { toast(errText(e), 'error'); }
+    });
+  };
+  s.acts['goal-done'] = (b) => busy(b, async () => {
+    try {
+      const r = await api(`/api/goals/${encodeURIComponent(b.dataset.id)}`, { method: 'PATCH', body: { status: 'completed' } });
+      await reload(r && r.milestone ? `${r.milestone.title}. Recorded.` : 'Goal completed.');
+    } catch (e) { toast(errText(e), 'error'); }
+  });
+  s.acts['goal-del'] = (b) => armed(s, b, 'Delete?', async () => {
+    try { await api(`/api/goals/${encodeURIComponent(b.dataset.id)}`, { method: 'DELETE' }); await reload('Goal deleted.'); }
+    catch (e) { toast(errText(e), 'error'); }
+  });
+  s.acts['hyp-more'] = () => { s.k.allHyps = true; aboutRender(s); };
+  s.acts['hyp-fit'] = (b) => busy(b, async () => {
+    const h = (profile().hypotheses || []).find((x) => x.id === b.dataset.id);
+    if (!h) return;
+    try { await api(`/api/profile/hypotheses/${encodeURIComponent(h.id)}`, { method: 'PATCH', body: { status: 'supported', confidence: Math.max(h.confidence || 0, 0.78) } }); await reload('Thanks. Chalk will lean on that.'); }
+    catch (e) { toast(errText(e), 'error'); }
+  });
+  s.acts['hyp-edit'] = (b) => { s.k.editingHyp = b.dataset.id; aboutRender(s); s.focus(`form[data-id="${CSS.escape(b.dataset.id)}"] textarea`); };
+  s.acts['hyp-cancel'] = () => { s.k.editingHyp = ''; aboutRender(s); };
+  s.inputs.hypconf = (el) => { const o = el.closest('label').querySelector('output'); if (o) o.textContent = `${el.value}%`; };
+  s.forms.hyp = (form) => {
+    const fd = new FormData(form);
+    const statement = trim(fd.get('statement'));
+    if (!statement) return;
+    busy(form.querySelector('[type=submit]'), async () => {
+      try {
+        await api(`/api/profile/hypotheses/${encodeURIComponent(form.dataset.id)}`, { method: 'PATCH', body: { statement, status: fd.get('status'), confidence: Number(fd.get('conf')) / 100 } });
+        s.k.editingHyp = '';
+        await reload('Updated.');
+      } catch (e) { toast(errText(e), 'error'); }
+    });
+  };
+  s.acts['hyp-del'] = (b) => armed(s, b, 'Remove?', async () => {
+    try { await api(`/api/profile/hypotheses/${encodeURIComponent(b.dataset.id)}`, { method: 'DELETE' }); await reload('Removed.'); }
+    catch (e) { toast(errText(e), 'error'); }
+  });
+}
+
+function profileForm(s, reload) {
+  const p = s.k.cache.about.profile || {};
+  const styleOpts = EXPLAIN_STYLES.concat(p.explanationStyle && !EXPLAIN_STYLES.some((x) => x[0] === p.explanationStyle) ? [[p.explanationStyle, p.explanationStyle]] : []);
+  const host = s.q('[data-region=profile]');
+  host.innerHTML = `<form data-form="profile" autocomplete="off">
+    <div class="ov-fields">
+      ${field('What should Chalk call you?', `<input type="text" name="name" maxlength="40" value="${esc(p.preferredName || '')}">`)}
+      ${field('Grade or level', `<input type="text" name="grade" maxlength="60" placeholder="e.g. Grade 11" value="${esc(p.gradeLevel || '')}">`)}
+      ${field('Explanations that work for me', `<select name="explain"><option value="">Not sure yet</option>${selectOptions(styleOpts, p.explanationStyle || '')}</select>`)}
+      ${field('Usual session length (minutes)', `<input type="number" name="minutes" min="10" max="90" value="${esc(p.sessionMinutes || 25)}">`)}
+      ${field('How much structure', `<select name="structure">${selectOptions(STRUCTURES.map((x) => [x[0], `${x[1]}: ${x[2]}`]), p.structure || 'balanced')}</select>`, { full: true })}
+      ${field('Strong in', `<input type="text" name="strengths" placeholder="Comma separated" value="${esc((p.subjectsStrength || []).join(', '))}">`)}
+      ${field('Working on', `<input type="text" name="challenges" placeholder="Comma separated" value="${esc((p.subjectsChallenge || []).join(', '))}">`)}
+      ${field('Biggest challenge right now', `<input type="text" name="challenge" maxlength="200" value="${esc(p.biggestChallenge || '')}">`, { full: true })}
+      ${field('How I usually study', `<input type="text" name="habits" maxlength="300" value="${esc(p.studyHabits || '')}">`, { full: true })}
+      ${field('What motivates me', `<input type="text" name="motivation" maxlength="200" value="${esc(p.motivation || '')}">`)}
+      ${field('How I like to organize', `<input type="text" name="org" maxlength="200" value="${esc(p.organization || '')}">`)}
+    </div>
+    <div class="ov-row"><button type="submit" class="btn primary small"><span>Save</span></button>${btn('Cancel', 'profile-cancel', { small: true, kind: 'ghost' })}</div>
+  </form>`;
+  s.acts['profile-cancel'] = () => aboutRender(s);
+  s.forms.profile = (form) => {
+    const fd = new FormData(form);
+    busy(form.querySelector('[type=submit]'), async () => {
+      try {
+        await api('/api/profile', { method: 'PATCH', body: {
+          preferredName: trim(fd.get('name')), gradeLevel: trim(fd.get('grade')), studyHabits: trim(fd.get('habits')), explanationStyle: fd.get('explain') || '',
+          motivation: trim(fd.get('motivation')), organization: trim(fd.get('org')), structure: fd.get('structure'), sessionMinutes: Number(fd.get('minutes')) || 25,
+          biggestChallenge: trim(fd.get('challenge')), subjectsStrength: splitList(fd.get('strengths')), subjectsChallenge: splitList(fd.get('challenges')),
+        } });
+        await reload('Saved.');
+      } catch (e) { toast(errText(e), 'error'); }
+    });
+  };
+  s.focus('[data-region=profile] input[name=name]');
+}
+
+// optional, three short steps (the old first-run questionnaire)
+function redoForm(s, reload) {
+  const p = s.k.cache.about.profile || {};
+  const goals = (p.goals || []).filter((g) => g.status === 'active').map((g) => g.text).join('\n');
+  const classes = (C.S.subjects || []).map((x) => x.name).join(', ');
+  const cal = !!(C.S.settings && C.S.settings.aiCalendarWrite);
+  const steps = ['About you', 'How you learn', 'Strengths and struggles'];
+  const pane = kPane(s);
+  pane.innerHTML = `<form class="ov-redo" data-form="redo" autocomplete="off">
+    <button type="button" class="ov-back" data-act="redo-cancel">${ico('left', 16)}<span>Back</span></button>
+    <div class="ov-eyebrow" data-step-label>Step 1 of 3 · ${steps[0]}</div>
+    <div class="ov-prog" aria-hidden="true"><span data-step-bar style="width:33%"></span></div>
+    <fieldset data-step="0"><legend class="ov-sr">${steps[0]}</legend>
+      <p class="ov-sub">Everything here is a starting point. Chalk changes its mind as it sees how you actually study.</p>
+      <div class="ov-fields">
+        ${field('What should Chalk call you?', `<input type="text" name="name" maxlength="40" value="${esc(p.preferredName || '')}">`)}
+        ${field('Grade or level', `<input type="text" name="grade" maxlength="60" placeholder="e.g. Grade 11, first-year" value="${esc(p.gradeLevel || '')}">`)}
+        ${field('Your classes', `<input type="text" name="subjects" placeholder="e.g. Calculus, Biology, English" value="${esc(classes)}">`, { full: true })}
+        ${field('Goals this term', `<textarea name="goals" rows="3" placeholder="One per line">${esc(goals)}</textarea>`, { full: true })}
+      </div>
+      <p class="ov-hint">Classes and goals you already have are kept. Nothing is duplicated.</p>
+    </fieldset>
+    <fieldset data-step="1" hidden><legend class="ov-sr">${steps[1]}</legend>
+      <div class="ov-fields">
+        ${field('How do you usually study?', `<input type="text" name="habits" maxlength="300" placeholder="e.g. reread notes, flashcards" value="${esc(p.studyHabits || '')}">`, { full: true })}
+        ${field('What kind of explanation helps first?', `<select name="explain">${selectOptions(EXPLAIN_STYLES, p.explanationStyle || 'step-by-step')}</select>`, { full: true })}
+        ${field('What motivates you?', `<input type="text" name="motivation" maxlength="200" value="${esc(p.motivation || '')}">`)}
+        ${field('How do you like to organize?', `<input type="text" name="org" maxlength="200" value="${esc(p.organization || '')}">`)}
+      </div>
+      <div class="ov-field"><span>How much structure do you want?</span><div class="ov-radios">${STRUCTURES.map(([v, l, d]) => `<label class="ov-radio"><input type="radio" name="structure" value="${v}"${(p.structure || 'balanced') === v ? ' checked' : ''}><span><strong>${l}</strong><em>${d}</em></span></label>`).join('')}</div></div>
+      ${field('Usual session length', `<select name="minutes">${selectOptions([[15, '15 minutes'], [25, '25 minutes'], [45, '45 minutes'], [60, '60 minutes'], [90, '90 minutes']], [15, 25, 45, 60, 90].includes(p.sessionMinutes) ? p.sessionMinutes : 25)}</select>`)}
+    </fieldset>
+    <fieldset data-step="2" hidden><legend class="ov-sr">${steps[2]}</legend>
+      <div class="ov-fields">
+        ${field('Which classes feel like strengths?', `<input type="text" name="strengths" placeholder="Comma separated" value="${esc((p.subjectsStrength || []).join(', '))}">`)}
+        ${field('Which need the most work?', `<input type="text" name="challenges" placeholder="Comma separated" value="${esc((p.subjectsChallenge || []).join(', '))}">`)}
+        ${field('Biggest challenge right now', `<input type="text" name="challenge" maxlength="200" placeholder="e.g. I understand in class, then forget it" value="${esc(p.biggestChallenge || '')}">`, { full: true })}
+      </div>
+      <label class="ov-check"><input type="checkbox" name="calendar"${cal ? ' checked' : ''}><span>Let Chalk add study sessions to my plan when it has a reason. Bigger changes always wait for my OK.</span></label>
+    </fieldset>
+    <div id="ov-redo-msg" aria-live="polite"></div>
+    <div class="ov-ed-actions">
+      ${btn('Back', 'redo-back', { kind: 'ghost' })}
+      ${btn('Next', 'redo-next', { kind: 'primary' })}
+      <button type="submit" class="btn primary" hidden><span>Update my profile</span></button>
+      <span class="ov-spacer"></span>
+      ${btn('Skip', 'redo-cancel', { kind: 'ghost', small: true })}
+    </div>
+  </form>`;
+  let step = 0;
+  const show = (n) => {
+    step = clamp(n, 0, 2);
+    pane.querySelectorAll('fieldset[data-step]').forEach((f) => { f.hidden = Number(f.dataset.step) !== step; });
+    pane.querySelector('[data-step-label]').textContent = `Step ${step + 1} of 3 · ${steps[step]}`;
+    pane.querySelector('[data-step-bar]').style.width = `${(step + 1) * 33.4}%`;
+    pane.querySelector('[data-act=redo-back]').hidden = step === 0;
+    pane.querySelector('[data-act=redo-next]').hidden = step === 2;
+    pane.querySelector('[type=submit]').hidden = step !== 2;
+    const first = pane.querySelector(`fieldset[data-step="${step}"] input, fieldset[data-step="${step}"] select, fieldset[data-step="${step}"] textarea`);
+    if (first) first.focus({ preventScroll: true });
+  };
+  show(0);
+  s.acts['redo-next'] = () => show(step + 1);
+  s.acts['redo-back'] = () => show(step - 1);
+  s.acts['redo-cancel'] = () => aboutRender(s);
+  s.forms.redo = (form) => {
+    if (step < 2) { show(step + 1); return; }
+    const fd = new FormData(form);
+    busy(form.querySelector('[type=submit]'), async () => {
+      try {
+        await api('/api/onboarding', { method: 'POST', body: {
+          preferredName: trim(fd.get('name')), gradeLevel: trim(fd.get('grade')), goals: String(fd.get('goals') || ''), subjects: trim(fd.get('subjects')),
+          strengths: trim(fd.get('strengths')), challenges: trim(fd.get('challenges')), studyHabits: trim(fd.get('habits')), explanationStyle: fd.get('explain') || 'step-by-step',
+          motivation: trim(fd.get('motivation')), organization: trim(fd.get('org')), structure: fd.get('structure') || 'balanced', sessionMinutes: Number(fd.get('minutes')) || 25,
+          biggestChallenge: trim(fd.get('challenge')), calendarPermission: !!fd.get('calendar'),
+        } });
+        await reload('Profile updated. Chalk will keep learning as you go.');
+      } catch (e) { form.querySelector('#ov-redo-msg').innerHTML = `<p class="ov-notice ov-notice-bad" role="alert">${esc(errText(e))}</p>`; }
+    });
+  };
+}
+
+// ---- Memory ---------------------------------------------------------------------------
+
+async function kMemory(s) {
+  const d = await kLoad(s, 'memory', '/api/memory');
+  if (d) memRender(s, true);
+}
+
+function memAll(s) {
+  const m = s.k.cache.memory || {};
+  const items = [];
+  for (const type of ['core', 'subject', 'episodic']) for (const x of (m[type] || [])) items.push({ ...x, type });
+  items.sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || (b.updatedAt || 0) - (a.updatedAt || 0));
+  const w = m.working;
+  if (w && (trim(w.focus) || (w.openQuestions || []).length)) {
+    items.unshift({ id: 'working', type: 'working', title: 'Right now', text: [trim(w.focus), (w.openQuestions || []).length ? `Open questions: ${w.openQuestions.join(' · ')}` : ''].filter(Boolean).join('\n'), confidence: null, updatedAt: w.updatedAt, provenance: [], working: w });
+  }
+  return items;
+}
+
+function memRender(s, full) {
+  const st = s.k.mem;
+  const all = memAll(s);
+  if (full) {
+    const counts = { all: all.filter((x) => !x.archived).length };
+    for (const t of ['core', 'subject', 'episodic', 'working']) counts[t] = all.filter((x) => x.type === t && !x.archived).length;
+    kPane(s).innerHTML = `
+      <div class="ov-memtop">
+        <div class="ov-searchbox">${ico('search', 16)}<input type="search" placeholder="Search what Chalk remembers" aria-label="Search memory" data-in="memq" value="${esc(st.q)}" autocomplete="off"></div>
+        ${btn('Add memory', 'mem-add', { small: true, kind: 'soft', icon: 'plus' })}
+      </div>
+      <div class="ov-filter" role="group" aria-label="Filter by type">${MEM_TYPES.map(([id, label]) => `<button type="button" class="ov-fchip${st.type === id ? ' is-on' : ''}" data-act="mem-type" data-t="${id}" aria-pressed="${st.type === id}">${esc(label)}${counts[id] ? `<b>${counts[id]}</b>` : ''}</button>`).join('')}</div>
+      <div data-region="memadd"></div>
+      <div data-region="memlist" aria-live="polite"></div>
+      <div data-region="memthreads"></div>`;
+    bindMemory(s);
+    if (st.adding) memAddForm(s);
+    memThreads(s);
+  }
+  const host = s.q('[data-region=memlist]');
+  if (!host) return;
+  const q = lc(st.q).trim();
+  const matches = (x) => !q || lc(`${x.title} ${x.text} ${x.category || ''} ${subjectName(x.subjectId)} ${(x.tags || []).join(' ')}`).includes(q);
+  const base = all.filter((x) => (st.type === 'all' || x.type === st.type) && matches(x));
+  const visible = base.filter((x) => st.archived || !x.archived);
+  const hidden = base.length - visible.length;
+  if (!visible.length) {
+    host.innerHTML = q
+      ? empty({ icon: 'search', title: 'No matches', text: 'Nothing Chalk remembers matches that.' })
+      : (all.filter((x) => !x.archived).length ? empty({ icon: 'brain', title: 'Nothing here', text: st.type === 'working' ? 'Nothing in focus right now.' : 'No memories of this type yet.', actions: btn('Add one', 'mem-add', { kind: 'soft', small: true }) })
+        : empty({ icon: 'brain', title: 'Chalk hasn’t saved anything yet', text: 'As you study it keeps durable facts here: how you like to learn, what trips you up, what you decide. You can add your own too.', actions: btn('Add a memory', 'mem-add', { kind: 'primary', small: true }) }));
+    if (hidden) host.insertAdjacentHTML('beforeend', `<p class="ov-hint ov-center">${esc(plural(hidden, 'archived item', 'archived items'))} hidden. ${btn('Show', 'mem-archived', { kind: 'ghost', small: true, cls: 'ov-inline' })}</p>`);
+    return;
+  }
+  const shown = visible.slice(0, st.limit);
+  host.innerHTML = `<ul class="ov-mems">${shown.map((x) => (st.editing === x.id ? memEditRow(s, x) : memRow(s, x))).join('')}</ul>${visible.length > shown.length ? `<div class="ov-center">${btn(`Show ${visible.length - shown.length} more`, 'mem-more', { small: true, kind: 'ghost' })}</div>` : ''}${hidden ? `<p class="ov-hint ov-center">${esc(plural(hidden, 'archived item', 'archived items'))} hidden. ${btn('Show', 'mem-archived', { kind: 'ghost', small: true, cls: 'ov-inline' })}</p>` : (st.archived && all.some((x) => x.archived) ? `<p class="ov-hint ov-center">${btn('Hide archived', 'mem-archived', { kind: 'ghost', small: true, cls: 'ov-inline' })}</p>` : '')}`;
+}
+
+function memRow(s, x) {
+  const cls = x.subjectId ? subjectName(x.subjectId) : '';
+  const last = (x.provenance || []).slice(-1)[0];
+  const src = last ? (SOURCE_LABELS[last.source] || cap(last.source)) : '';
+  const isWorking = x.type === 'working';
+  return `<li class="ov-mem${x.pinned ? ' is-pinned' : ''}${x.archived ? ' is-archived' : ''}" data-id="${esc(x.id)}">
+    <div class="ov-mem-head"><strong>${esc(x.title || 'Untitled')}</strong>${chip(MEM_TYPE_LABEL[x.type] || '', x.type === 'core' ? 'accent' : x.type === 'subject' ? 'info' : x.type === 'working' ? 'purple' : '')}${cls ? chip(cls) : ''}${x.pinned ? `<span class="ov-pinmark" title="Pinned">${ico('pin', 14)}</span>` : ''}${x.archived ? chip('Archived') : ''}</div>
+    <p class="ov-mem-text">${esc(x.text)}</p>
+    <div class="ov-mem-foot">
+      <span class="ov-mem-meta">${x.confidence != null ? confMeter(x.confidence) : ''}${src ? `<span>From ${esc(src.toLowerCase() === 'you' ? 'you' : src)}</span>` : ''}${x.updatedAt ? `<span>${esc(F.ts(x.updatedAt))}</span>` : ''}</span>
+      <span class="ov-mem-actions">
+        ${isWorking ? '' : iconBtn('pin', 'mem-pin', x.pinned ? 'Unpin' : 'Pin so Chalk always remembers it', { small: true, data: { id: x.id }, cls: x.pinned ? 'is-on' : '' })}
+        ${iconBtn('edit', 'mem-edit', 'Edit', { small: true, data: { id: x.id } })}
+        ${isWorking ? '' : iconBtn('archive', 'mem-archive', x.archived ? 'Bring back' : 'Archive (Chalk stops using it)', { small: true, data: { id: x.id }, cls: x.archived ? 'is-on' : '' })}
+        ${isWorking ? '' : iconBtn('trash', 'mem-del', 'Delete', { small: true, data: { id: x.id } })}
+      </span>
+    </div>
+    ${(x.provenance || []).length > 1 ? `<details class="ov-more"><summary>Where this came from (${x.provenance.length})</summary><ul class="ov-plainlist ov-tight">${x.provenance.map((p) => `<li>${esc(SOURCE_LABELS[p.source] || cap(p.source))}${p.note ? `: ${esc(p.note)}` : ''} <em>${esc(F.ts(p.at))}</em></li>`).join('')}</ul></details>` : ''}
+  </li>`;
+}
+
+function memEditRow(s, x) {
+  if (x.type === 'working') {
+    return `<li class="ov-mem is-editing"><form data-form="working">
+      <label class="ov-field"><span>What I’m focused on</span><textarea name="focus" rows="2" maxlength="500">${esc(x.working.focus || '')}</textarea></label>
+      <label class="ov-field"><span>Open questions <em>one per line</em></span><textarea name="qs" rows="3" maxlength="2000">${esc((x.working.openQuestions || []).join('\n'))}</textarea></label>
+      <div class="ov-row"><button type="submit" class="btn small primary"><span>Save</span></button>${btn('Cancel', 'mem-cancel', { small: true, kind: 'ghost' })}</div></form></li>`;
+  }
+  return `<li class="ov-mem is-editing" data-id="${esc(x.id)}"><form data-form="memedit" data-id="${esc(x.id)}">
+    <label class="ov-field"><span>Title</span><input type="text" name="title" maxlength="100" value="${esc(x.title || '')}"></label>
+    <label class="ov-field"><span>What Chalk remembers</span><textarea name="text" rows="3" maxlength="1600" required>${esc(x.text)}</textarea></label>
+    <div class="ov-fields">${field('Category', `<select name="category">${selectOptions(MEM_CATEGORIES.concat(x.category && !MEM_CATEGORIES.some((c) => c[0] === x.category) ? [[x.category, cap(x.category)]] : []), x.category || 'academic')}</select>`)}
+    <label class="ov-field"><span>How sure? <output>${Math.round((x.confidence || 0) * 100)}%</output></span><input type="range" name="conf" min="0" max="100" value="${Math.round((x.confidence || 0) * 100)}" data-in="hypconf"></label></div>
+    <label class="ov-check"><input type="checkbox" name="pinned"${x.pinned ? ' checked' : ''}><span>Pin it so Chalk always keeps it in mind</span></label>
+    <div class="ov-row"><button type="submit" class="btn small primary"><span>Save</span></button>${btn('Cancel', 'mem-cancel', { small: true, kind: 'ghost' })}</div></form></li>`;
+}
+
+function memAddForm(s) {
+  const host = s.q('[data-region=memadd]');
+  if (!host) return;
+  if (!s.k.mem.adding) { host.innerHTML = ''; return; }
+  host.innerHTML = `<form class="ov-memadd" data-form="memadd" autocomplete="off">
+    <label class="ov-field"><span>What should Chalk remember?</span><textarea name="text" rows="2" maxlength="1600" required placeholder="Say it plainly, e.g. I focus best before 10am."></textarea></label>
+    <div class="ov-fields">${field('It’s about', `<select name="system" data-in="memsys"><option value="core">Me</option><option value="subject">A class</option><option value="episodic">Something that happened</option></select>`)}
+    <label class="ov-field" data-clsrow hidden><span>Which class?</span><select name="subject">${classOptions('', 'Choose a class')}</select></label></div>
+    <details class="ov-more"><summary>More</summary><div class="ov-fields">${field('Title', '<input type="text" name="title" maxlength="100" placeholder="Short label (optional)">')}
+      ${field('Category', `<select name="category">${selectOptions(MEM_CATEGORIES, 'academic')}</select>`)}
+      <label class="ov-field ov-full"><span>How sure? <output>70%</output></span><input type="range" name="conf" min="0" max="100" value="70" data-in="hypconf"></label></div>
+      <label class="ov-check"><input type="checkbox" name="pinned"><span>Pin it</span></label></details>
+    <div id="ov-memadd-msg" aria-live="polite"></div>
+    <div class="ov-row"><button type="submit" class="btn small primary"><span>Save</span></button>${btn('Cancel', 'mem-add-cancel', { small: true, kind: 'ghost' })}</div></form>`;
+  s.focus('[data-region=memadd] textarea');
+}
+
+function memThreads(s) {
+  const host = s.q('[data-region=memthreads]');
+  if (!host) return;
+  const threads = ((s.k.cache.memory || {}).threads || []).slice().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  if (!threads.length) { host.innerHTML = ''; return; }
+  host.innerHTML = `<details class="ov-more ov-threads"><summary>Conversation summaries (${threads.length})</summary>
+    <p class="ov-hint">Chalk keeps a short summary of older turns so it can remember long chats. Fix it if it got something wrong.</p>
+    <ul class="ov-mems">${threads.map((t) => {
+    const key = t.subjectId || 'general';
+    if (s.k.mem.summary === key) return `<li class="ov-mem is-editing"><form data-form="summary" data-tutor="${esc(key)}"><strong>${esc(t.subjectName || 'Chalk')}</strong><label class="ov-field"><span class="ov-sr">Summary</span><textarea name="summary" rows="6" maxlength="4000">${esc(t.summary || '')}</textarea></label><div class="ov-row"><button type="submit" class="btn small primary"><span>Save</span></button>${btn('Cancel', 'sum-cancel', { small: true, kind: 'ghost' })}</div></form></li>`;
+    return `<li class="ov-mem"><div class="ov-mem-head"><strong>${esc(t.subjectName || 'Chalk')}</strong>${chip(plural(t.messageCount || 0, 'message', 'messages'))}</div><p class="ov-mem-text">${t.summary ? esc(t.summary) : '<em class="ov-hint">No summary yet. It appears once the chat has older turns.</em>'}</p><div class="ov-mem-foot"><span></span>${btn('Edit', 'sum-edit', { small: true, kind: 'ghost', icon: 'edit', data: { t: key } })}</div></li>`;
+  }).join('')}</ul></details>`;
+}
+
+function bindMemory(s) {
+  const st = s.k.mem;
+  const find = (id) => memAll(s).find((x) => x.id === id);
+  const reload = async (msg) => {
+    if (msg) toast(msg, 'success');
+    C.refresh('subjects');
+    const d = await api('/api/memory');
+    if (!s.alive) return;
+    s.k.cache.memory = d;
+    if (s.k.tab === 'memory') memRender(s, true);
+  };
+  const patch = (id, body) => api(`/api/memory/${encodeURIComponent(id)}`, { method: 'PATCH', body });
+  let t = 0;
+  s.inputs.memq = (el) => { clearTimeout(t); t = setTimeout(() => { st.q = el.value; st.limit = 20; memRender(s, false); }, 120); };
+  s.cleanups.push(() => clearTimeout(t));
+  s.acts['mem-more'] = () => { st.limit += 20; memRender(s, false); };
+  s.acts['mem-type'] = (b) => { st.type = b.dataset.t; st.limit = 20; memRender(s, true); s.focus(`[data-act=mem-type][data-t="${st.type}"]`); };
+  s.acts['mem-archived'] = () => { st.archived = !st.archived; memRender(s, false); };
+  s.acts['mem-add'] = () => { st.adding = true; memAddForm(s); };
+  s.acts['mem-add-cancel'] = () => { st.adding = false; memAddForm(s); };
+  s.inputs.memsys = (el) => { const r = s.q('[data-clsrow]'); if (r) r.hidden = el.value !== 'subject'; };
+  s.forms.memadd = (form) => {
+    const fd = new FormData(form);
+    const text = trim(fd.get('text'));
+    const msg = s.q('#ov-memadd-msg');
+    const system = fd.get('system');
+    if (text.length < 2) { msg.innerHTML = '<p class="ov-notice ov-notice-bad" role="alert">Write what Chalk should remember.</p>'; return; }
+    if (system === 'subject' && !fd.get('subject')) { msg.innerHTML = '<p class="ov-notice ov-notice-bad" role="alert">Choose which class this is about.</p>'; return; }
+    busy(form.querySelector('[type=submit]'), async () => {
+      try {
+        const r = await api('/api/memory', { method: 'POST', body: { system, text, title: trim(fd.get('title')), category: fd.get('category'), subjectId: system === 'core' ? null : (fd.get('subject') || null), confidence: Number(fd.get('conf')) / 100, pinned: !!fd.get('pinned') } });
+        st.adding = false;
+        await reload(r && r.merged ? 'Merged with something Chalk already knew.' : 'Remembered.');
+      } catch (e) { msg.innerHTML = `<p class="ov-notice ov-notice-bad" role="alert">${esc(errText(e))}</p>`; }
+    });
+  };
+  s.acts['mem-pin'] = (b) => busy(b, async () => {
+    const x = find(b.dataset.id); if (!x) return;
+    try { await patch(x.id, { pinned: !x.pinned }); await reload(x.pinned ? 'Unpinned.' : 'Pinned.'); } catch (e) { toast(errText(e), 'error'); }
+  });
+  s.acts['mem-archive'] = (b) => busy(b, async () => {
+    const x = find(b.dataset.id); if (!x) return;
+    try { await patch(x.id, { archived: !x.archived }); await reload(x.archived ? 'Brought back.' : 'Archived. Chalk won’t use it.'); } catch (e) { toast(errText(e), 'error'); }
+  });
+  s.acts['mem-del'] = (b) => armed(s, b, 'Delete?', async () => {
+    try { await api(`/api/memory/${encodeURIComponent(b.dataset.id)}`, { method: 'DELETE' }); await reload('Forgotten.'); } catch (e) { toast(errText(e), 'error'); }
+  });
+  s.acts['mem-edit'] = (b) => { st.editing = b.dataset.id; memRender(s, false); const f = s.q('.ov-mem.is-editing textarea'); if (f) f.focus(); };
+  s.acts['mem-cancel'] = () => { st.editing = ''; memRender(s, false); };
+  s.forms.memedit = (form) => {
+    const fd = new FormData(form);
+    const text = trim(fd.get('text'));
+    if (!text) return;
+    busy(form.querySelector('[type=submit]'), async () => {
+      try {
+        await patch(form.dataset.id, { title: trim(fd.get('title')), text, category: fd.get('category'), confidence: Number(fd.get('conf')) / 100, pinned: !!fd.get('pinned') });
+        st.editing = '';
+        await reload('Updated.');
+      } catch (e) { toast(errText(e), 'error'); }
+    });
+  };
+  s.forms.working = (form) => {
+    const fd = new FormData(form);
+    busy(form.querySelector('[type=submit]'), async () => {
+      try {
+        await api('/api/working', { method: 'PATCH', body: { focus: trim(fd.get('focus')), openQuestions: String(fd.get('qs') || '').split('\n').map((x) => x.trim()).filter(Boolean) } });
+        st.editing = '';
+        await reload('Updated.');
+      } catch (e) { toast(errText(e), 'error'); }
+    });
+  };
+  s.acts['sum-edit'] = (b) => { st.summary = b.dataset.t; memThreads(s); const el = s.q('[data-form=summary] textarea'); if (el) el.focus(); };
+  s.acts['sum-cancel'] = () => { st.summary = ''; memThreads(s); };
+  s.forms.summary = (form) => {
+    const fd = new FormData(form);
+    busy(form.querySelector('[type=submit]'), async () => {
+      try {
+        await api('/api/thread/summary', { method: 'PATCH', body: { tutor: form.dataset.tutor, summary: String(fd.get('summary') || '') } });
+        st.summary = '';
+        await reload('Summary updated.');
+        const det = s.q('.ov-threads'); if (det) det.open = true;
+      } catch (e) { toast(errText(e), 'error'); }
+    });
+  };
+}
+
+// ---- Progress -------------------------------------------------------------------------
+
+async function kProgress(s) {
+  const d = await kLoad(s, 'progress', '/api/progress');
+  if (!d) return;
+  const st = d.stats || {};
+  const subjects = d.subjects || [];
+  const quiet = !st.sessions && !st.cards && !(d.quizStats && d.quizStats.attempts);
+  if (quiet) {
+    kPane(s).innerHTML = empty({ icon: 'chart', title: 'Nothing to chart yet', text: 'Finish a study session or review a few flashcards and your streak, time and accuracy will show up here. No made-up numbers.', actions: `${btn('Start a study session', 'k-session', { kind: 'primary' })}${btn('Ask Chalk to make flashcards', 'k-cards', { kind: 'ghost' })}` });
+    s.acts['k-session'] = () => C.overlay.open('study', { kind: 'session' });
+    s.acts['k-cards'] = () => afterAsk(s, 'Make flashcards from my class materials.');
+    return;
+  }
+  const forecast = (d.forecast || []).slice(0, 7);
+  // the server reports cumulative "due on or before"; show what lands each day
+  const perDay = forecast.map((f, i) => ({ date: f.date, n: i === 0 ? f.due : Math.max(0, f.due - forecast[i - 1].due) }));
+  const maxN = Math.max(1, ...perDay.map((x) => x.n));
+  const totalSoon = perDay.reduce((a, x) => a + x.n, 0);
+  const strength = (m) => (m >= 0.75 ? ['Strong', 'ok'] : m >= 0.5 ? ['Building', 'info'] : ['Needs work', 'warn']);
+  kPane(s).innerHTML = `
+    <div class="ov-tiles">
+      <div class="ov-tile"><span>Streak</span><strong>${st.streak || 0}<em> ${st.streak === 1 ? 'day' : 'days'}</em></strong><small>${st.streak ? 'in a row' : 'Study today to start one'}</small></div>
+      <div class="ov-tile"><span>This week</span><strong>${st.last7Minutes || 0}<em> min</em></strong><small>${esc(`${st.minutes || 0} min total · ${plural(st.sessions || 0, 'session', 'sessions')}`)}</small></div>
+      <div class="ov-tile"><span>Accuracy</span><strong>${st.accuracy == null ? '—' : esc(pct(st.accuracy))}</strong><small>${st.accuracy == null ? 'Log answers in a session' : 'of answers you logged'}</small></div>
+    </div>
+    <section class="ov-sec"><h4 class="ov-h">Strength by class</h4>
+      ${subjects.length ? `<ul class="ov-strength">${subjects.map((x) => {
+    const has = (x.cards || x.sessions);
+    const [lab, tone] = has ? strength(x.mastery || 0) : ['Not enough yet', ''];
+    return `<li><div class="ov-str-head"><span class="ov-str-name"><i class="ov-dot" style="background:${esc(x.color || 'var(--faint)')}"></i>${esc(x.name)}</span>${chip(lab, tone)}</div>
+        <div class="ov-prog${has ? '' : ' is-empty'}" aria-hidden="true"><span style="width:${has ? Math.round((x.mastery || 0) * 100) : 0}%"></span></div>
+        <div class="ov-str-meta"><span>${x.due ? `${esc(plural(x.due, 'card', 'cards'))} due` : 'Nothing due'}</span>${x.accuracy != null ? `<span>${esc(pct(x.accuracy))} accuracy</span>` : ''}${x.lastStudied ? `<span>Studied ${esc(F.ts(x.lastStudied))}</span>` : '<span>Not studied yet</span>'}${x.due ? btn('Review', 'k-review', { small: true, kind: 'ghost', cls: 'ov-inline', data: { id: x.id } }) : ''}</div>
+        ${(x.weakAreas || []).length ? `<p class="ov-hint ov-weak">Needs another pass: ${esc(x.weakAreas.map((w) => (w.length > 90 ? `${w.slice(0, 90)}…` : w)).join(' · '))}</p>` : ''}</li>`;
+  }).join('')}</ul>` : '<p class="ov-hint">Add a class and Chalk will track how it’s going.</p>'}
+    </section>
+    <section class="ov-sec"><h4 class="ov-h">Cards coming due</h4>
+      ${st.cards ? `<div class="ov-forecast" role="img" aria-label="Flashcards due over the next 7 days: ${esc(perDay.map((x) => `${F.relativeDay(x.date)} ${x.n}`).join(', '))}">${perDay.map((x, i) => `<div class="ov-fc"><span class="ov-fc-n">${x.n}</span><div class="ov-fc-bar"><i style="height:${x.n ? Math.max(8, Math.round((x.n / maxN) * 100)) : 3}%"></i></div><span class="ov-fc-d${i === 0 ? ' is-today' : ''}">${i === 0 ? 'Today' : esc(F.parseISO(x.date).toLocaleDateString(undefined, { weekday: 'short' }))}</span></div>`).join('')}</div>
+        <p class="ov-hint">${totalSoon ? `${esc(plural(totalSoon, 'card', 'cards'))} to review this week.` : 'Nothing is due this week.'} ${st.dueReviews ? btn('Review now', 'k-review-all', { small: true, kind: 'soft', cls: 'ov-inline-btn' }) : ''}</p>`
+    : '<p class="ov-hint">No flashcards yet, so nothing is scheduled. Ask Chalk to make some from your materials.</p>'}
+    </section>
+    ${d.quizStats && d.quizStats.attempts ? `<p class="ov-hint ov-quizline">${ico('quiz', 15)}${esc(plural(d.quizStats.attempts, 'quiz', 'quizzes'))} taken${d.quizStats.average == null ? '' : ` · ${esc(pct(d.quizStats.average))} average`}</p>` : ''}
+    <details class="ov-more"><summary>About these numbers</summary><p class="ov-hint">${esc(d.retentionNote || 'These are estimates from your own work, not predictions or grades.')} Strength mixes how well you remember cards with how you did when you logged answers.</p></details>`;
+  s.acts['k-review'] = (b) => C.overlay.open('study', { kind: 'review', subjectId: b.dataset.id });
+  s.acts['k-review-all'] = () => C.overlay.open('study', { kind: 'review' });
+}
+
+// ---- How Chalk helps you learn --------------------------------------------------------
+
+async function kScience(s) {
+  const d = await kLoad(s, 'science', '/api/study-science');
+  if (d) sciRender(s, true);
+}
+
+function sciRender(s, full) {
+  const d = s.k.cache.science;
+  const order = { strong: 0, moderate: 1, emerging: 2, 'not-supported': 3 };
+  const techs = (d.techniques || []).slice().sort((a, b) => (order[a.evidence] ?? 9) - (order[b.evidence] ?? 9));
+  if (full) {
+    kPane(s).innerHTML = `<p class="ov-sci-intro">Chalk picks study methods from research and from how you’re actually doing, and changes course when your results say so. “Evidence” means how well a method has held up in studies. It isn’t a promise.</p>
+      ${techs.length > 8 ? `<div class="ov-searchbox ov-sci-search">${ico('search', 16)}<input type="search" placeholder="Find a method" aria-label="Find a method" data-in="sciq" autocomplete="off"></div>` : ''}
+      <div data-region="scilist"></div>
+      <details class="ov-more ov-review" data-review><summary>Read the full research review</summary><div class="ov-md" data-md></div></details>`;
+    s.inputs.sciq = (el) => { s.k.sci.q = el.value; sciRender(s, false); };
+    s.acts['sci-use'] = (b) => {
+      const t = techs.find((x) => x.id === b.dataset.id);
+      if (!t) return;
+      const short = String(t.name).replace(/\s*\(.*\)\s*$/, '');
+      afterAsk(s, `Help me study using ${short.toLowerCase()}. Start with whatever I should be working on right now.`);
+    };
+    const det = s.q('[data-review]');
+    s.on(det, 'toggle', () => {
+      const md = s.q('[data-md]');
+      if (det.open && md && !md.dataset.done) { md.innerHTML = C.renderMarkdown(d.review || ''); md.dataset.done = '1'; }
+    });
+  }
+  const host = s.q('[data-region=scilist]');
+  const q = lc(s.k.sci.q).trim();
+  const list = techs.filter((t) => !q || lc(`${t.name} ${t.summary} ${(t.bestFor || []).join(' ')}`).includes(q));
+  host.innerHTML = list.length ? `<ul class="ov-techs">${list.map((t) => {
+    const [label, tone] = EVIDENCE[t.evidence] || [cap(t.evidence), ''];
+    return `<li class="ov-tech">
+      <div class="ov-tech-head"><h4>${esc(t.name)}</h4>${chip(label, tone)}</div>
+      <p class="ov-tech-sum">${esc(t.summary)}</p>
+      ${(t.bestFor || []).length ? `<p class="ov-hint">Good for ${esc(t.bestFor.slice(0, 3).join(', '))}</p>` : ''}
+      <div class="ov-tech-actions">${t.evidence === 'not-supported' ? '' : btn('Use this', 'sci-use', { small: true, kind: 'soft', data: { id: t.id } })}</div>
+      <details class="ov-more"><summary>How it works</summary>
+        ${t.evidenceNote ? `<p class="ov-hint">${esc(t.evidenceNote)}</p>` : ''}
+        ${(t.howToUse || []).length ? `<h5>How to use it</h5><ul>${t.howToUse.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
+        ${(t.avoidWhen || []).length ? `<h5>When to skip it</h5><ul>${t.avoidWhen.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
+        ${(t.citations || []).filter((c) => safeUrl(c.url)).length ? `<h5>Sources</h5><ul>${t.citations.filter((c) => safeUrl(c.url)).map((c) => `<li><a href="${esc(safeUrl(c.url))}" target="_blank" rel="noopener noreferrer">${esc(c.label)}</a></li>`).join('')}</ul>` : ''}
+      </details></li>`;
+  }).join('')}</ul>` : empty({ icon: 'search', title: 'No methods match', text: 'Try a different word.' });
+}
+
 /*@@KNOWS@@*/
 
 // ---------------------------------------------------------------------------------------

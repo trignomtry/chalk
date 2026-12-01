@@ -53,10 +53,10 @@ state with `label` and `detail`, `artifact`, `ask`), so one renderer serves both
   `{subjects:[{id,name,emoji,color,counts:{files,decks,quizzes,dueCards}}],
     files:[{id,subjectId,title,fileName,kind,source,docType,status,chars,pages,size,addedAt,url?}],
     decks:[{id,subjectId,title,cards,due,updatedAt}], quizzes:[{id,subjectId,title,questions,attempts,lastScore,updatedAt}]}`
-* `GET  /api/models`                → `{active,default,provider,thinking,canInstall,models:[{id,label,sizeGb,note,installed,recommended,installing:{percent,status}|null}]}`
-* `POST /api/models/select {model}` → per-account active model (`settings.model`); starts the install if missing;
-  returns the same listing as `GET /api/models` plus `ready:boolean`.
-* `POST /api/models/install {model}`→ server-side `ollama pull`, progress in `GET /api/models`.
+* `GET  /api/models`                → `{active,default,provider,providerId,providers:[…],thinking,canInstall,starting,phase,models:[{id,label,sizeGb,note,installed,recommended,installing:{percent,status}|null,loading:{status}|null}]}`
+* `POST /api/models/select {model}` → per-account active Ollama model, or the server-wide mistral.rs model; starts the install/download if missing; returns the same listing as `GET /api/models` plus `ready:boolean`.
+* `POST /api/models/provider {provider}` → switches between `ollama` and the in-process `mistralrs` engine. The choice is saved and survives restarts.
+* `POST /api/models/install {model}`→ server-side `ollama pull` or mistral.rs model load/download, progress in `GET /api/models`.
 * `GET  /api/canvas/courses`        → `[{id,name,code,term,imported:bool,items?}]`
 * `POST /api/canvas/import {courseId?}` → imports class materials (syllabus, modules, pages, files) into the library
   as subject-linked documents (background job; `GET /api/canvas/import` reports progress).
@@ -68,7 +68,8 @@ state with `label` and `detail`, `artifact`, `ask`), so one renderer serves both
 | file | job |
 |---|---|
 | `agent.rs` | action-first agent loop: intent → tool subset → tool-call enforcement → outcome events |
-| `model.rs`, `models.rs` | provider adapters (Ollama / OpenAI-compatible), max thinking, model registry + installer |
+| `model.rs`, `models.rs` | provider adapters (Ollama / in-process mistral.rs / OpenAI-compatible), max thinking, model registry + installer |
+| `runtime.rs` | embedded mistral.rs engine, `./models` cache, automatic Ollama model import |
 | `tools.rs` | study/calendar/memory/session tools |
 | `resources.rs` | chunked retrieval over the student's files, decks and quizzes + resource tools |
 | `canvas.rs`, `canvas_tools.rs` | **read-only** Canvas client + course-material tools |

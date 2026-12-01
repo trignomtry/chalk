@@ -34,6 +34,14 @@ log() { printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
 short() { printf '%s' "${1:0:7}"; }
 slurp() { cat "$1" 2>/dev/null || true; }   # contents of a small state file, or nothing
 
+# The engine picked in the app is saved in the data file. Use it unless .env explicitly sets
+# MODEL_PROVIDER, so switching between Ollama and mistral.rs survives restarts.
+saved_provider() {
+  local file="${CHALK_DATA:-data/chalk.json}"
+  [ -f "$file" ] || return 1
+  sed -n 's/.*"model_provider"[[:space:]]*:[[:space:]]*"\([a-zA-Z.]*\)".*/\1/p' "$file" | head -n 1
+}
+
 # launchd starts agents with a bare PATH, so fall back to where cargo, Homebrew and Ollama usually live
 # (after the existing PATH, so whatever you installed from wins).
 setup_path() {
@@ -49,17 +57,24 @@ load_env() {
     set +a
   fi
   PORT="${PORT:-8087}"
+  MODEL_PROVIDER="${MODEL_PROVIDER:-$(saved_provider || true)}"
   MODEL_PROVIDER="${MODEL_PROVIDER:-ollama}"
   if [ "$MODEL_PROVIDER" = "ollama" ]; then
-    MODEL="${MODEL:-gemma4:e2b}"
+    MODEL="${MODEL:-qwen3.5:2b}"
     OLLAMA_URL="${OLLAMA_URL:-http://127.0.0.1:11434}"
+  elif [ "$MODEL_PROVIDER" = "mistralrs" ] || [ "$MODEL_PROVIDER" = "mistral.rs" ]; then
+    MODEL="${MODEL:-qwen3.5:2b}"
+    MISTRALRS_MODELS="${MISTRALRS_MODELS:-$ROOT/models}"
+    export MISTRALRS_MODELS
   else
     MODEL="${MODEL:-local-model}"
     MODEL_URL="${MODEL_URL:-http://127.0.0.1:1234/v1}"
     export MODEL_URL
   fi
   CHECK_INTERVAL="${CHECK_INTERVAL:-60}"
-  export PORT MODEL MODEL_PROVIDER OLLAMA_URL
+  # The embedded mistral.rs engine is large; keep release builds within 8 GB of RAM.
+  CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+  export PORT MODEL MODEL_PROVIDER OLLAMA_URL CARGO_BUILD_JOBS
 }
 
 # ---- install / uninstall / status ----------------------------------------------------------
@@ -143,7 +158,7 @@ in System Settings → Users & Groups so it also comes back after a reboot), the
   say "Installed and started ($LABEL)"
   cat <<EOF
 Chalk will now keep itself running and up to date from $(git rev-parse --abbrev-ref '@{u}').
-The first build takes a few minutes; Chalk comes up at http://127.0.0.1:$PORT when it's done.
+The first build compiles the embedded inference engine and takes several minutes; Chalk comes up at http://127.0.0.1:$PORT when it's done.
 
   ./chalk-service.sh status      check on it
   ./chalk-service.sh logs        watch it build and run
@@ -392,7 +407,8 @@ cmd_run() {
 
   log "Chalk service starting (pid $$) in $ROOT"
   local missing=""
-  for tool in git cargo ollama; do command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"; done
+  for tool in git cargo; do command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"; done
+  if provider_is_ollama; then command -v ollama >/dev/null 2>&1 || missing="$missing ollama"; fi
   if [ -n "$missing" ]; then
     log "Missing:$missing. Install them and the service will pick up next start."
     sleep 60   # launchd restarts us; don't hammer

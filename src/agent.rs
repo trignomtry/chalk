@@ -33,6 +33,38 @@ const MAX_ROUNDS: usize = 8;
 /// How many times a model that answered an action request in words is told to call a tool.
 const MAX_NUDGES: u8 = 1;
 const MAX_THINKING_STORED: usize = 8000;
+/// Safety valve for runaway reasoning. Models run at maximum thinking, but a small local model
+/// can ramble for many minutes on an easy request. If a round has produced this much reasoning and
+/// still no answer or tool call, it is cut off and retried once with reasoning off.
+const THINK_BUDGET_ACTION: usize = 5000;
+
+/// Tools whose own result line *is* the answer ("Made 12 flashcards and 9 quiz questions"). When a
+/// round only ran these, successfully, Chalk stops there instead of paying for another model turn
+/// to restate it — faster, and the result is exactly what the tool did rather than a paraphrase.
+const TERMINAL_TOOLS: &[&str] = &[
+    "prepare_exam_or_workflow",
+    "generate_study_materials",
+    "create_study_session",
+    "plan_study_week",
+    "create_calendar_event",
+    "update_calendar_event",
+    "delete_calendar_event",
+    "propose_calendar_change",
+    "remember",
+    "update_memory",
+    "forget_memory",
+    "create_review_item",
+    "create_flashcards",
+    "create_quiz",
+    "canvas_import_course",
+    "share_tutor_context",
+    "complete_goal",
+    "cancel_background_job",
+    "queue_background_work",
+];
+/// A tool result containing this phrase means the model is expected to do something next.
+const FOLLOW_UP_MARK: &str = "NEXT STEP:";
+const THINK_BUDGET_TEACH: usize = 9000;
 
 pub struct AgentCtx {
     pub st: Arc<AppState>,
@@ -436,6 +468,18 @@ fn compact_tool(def: &Value) -> Value {
         .map(str::to_string)
         .unwrap_or_else(|| first_sentence(def["function"]["description"].as_str().unwrap_or(""), 150));
     d["function"]["description"] = json!(desc);
+    // Small models invent arguments they're offered. Keep the exam workflow to the two that
+    // matter: the class, and (optionally) a specific exam event.
+    if name == "prepare_exam_or_workflow" {
+        d["function"]["parameters"] = json!({
+            "type": "object",
+            "properties": {
+                "subject": { "type": "string", "description": "Class name, e.g. Government" },
+                "event_id": { "type": "string", "description": "Only if you know the exam's event id" }
+            },
+            "required": ["subject"]
+        });
+    }
     if let Some(props) = d["function"]["parameters"]["properties"].as_object_mut() {
         for (_, p) in props.iter_mut() {
             if let Some(t) = p["description"].as_str() {
@@ -626,6 +670,16 @@ async fn run(ctx: AgentCtx, message: String, tx: Tx) {
     };
     let all_tools = tools::definitions(&tool_ctx);
     let tools = select_tools(all_tools, &intent, in_class, data.settings.ai_calendar_write);
+    if std::env::var("CHALK_DEBUG_PROMPT").is_ok() {
+        eprintln!(
+            "--- chat ({} chars system, {} tools: {}) intent={:?}\n{}\n---",
+            system.len(),
+            tools.len(),
+            tools.iter().map(|t| tool_name(t)).collect::<Vec<_>>().join(", "),
+            intent,
+            system
+        );
+    }
 
     let _ = emit(
         &tx,
@@ -685,16 +739,24 @@ async fn drive(
     // (so narration like "Let me prepare that…" never reaches the student); explanations stream.
     let stream_live = !intent.actionable;
     let mut live_text_sent = false;
+    let mut fast_retry = false;
 
     'rounds: for round in 0..MAX_ROUNDS {
         let last = round + 1 == MAX_ROUNDS;
         let offered = if last || tools.is_empty() || repeats >= 2 { Vec::new() } else { tools.clone() };
         let require = intent.actionable && !used_tools && nudges == 0 && !offered.is_empty();
-        let mut rx = ctx.model.stream(messages.clone(), offered.clone(), require);
+        let think_override = if fast_retry { Some(crate::model::Think::Off) } else { None };
+        fast_retry = false;
+        let mut rx = ctx
+            .model
+            .stream(messages.clone(), offered.clone(), require, think_override);
 
         let mut reply = None;
         let mut buffered = String::new();
         let mut round_error: Option<String> = None;
+        let mut round_thinking = 0usize;
+        let budget = if intent.actionable { THINK_BUDGET_ACTION } else { THINK_BUDGET_TEACH };
+        let mut runaway = false;
         while let Some(event) = rx.recv().await {
             match event {
                 ModelEvent::Content(text) => {
@@ -709,11 +771,16 @@ async fn drive(
                     }
                 }
                 ModelEvent::Thinking(text) => {
+                    round_thinking += text.chars().count();
                     push_cap(&mut out.thinking, &text, MAX_THINKING_STORED);
                     if !emit(tx, json!({ "type": "thinking", "text": text })).await {
                         out.stopped = true;
                         out.visible = buffered;
                         return out;
+                    }
+                    if think_override.is_none() && round_thinking > budget && buffered.trim().is_empty() {
+                        runaway = true;
+                        break;
                     }
                 }
                 ModelEvent::Done(r) => {
@@ -725,6 +792,13 @@ async fn drive(
                     break;
                 }
             }
+        }
+        if runaway {
+            // Dropping the receiver ends the request, which stops generation. Try again fast.
+            drop(rx);
+            fast_retry = true;
+            let _ = emit(tx, json!({ "type": "notice", "text": "That took a lot of thinking — answering directly instead." })).await;
+            continue;
         }
         let Some(reply) = reply else {
             let e = round_error.unwrap_or_else(|| "The model stream ended without an answer.".into());
@@ -772,10 +846,13 @@ async fn drive(
                         "function": { "name": name, "arguments": args.to_string() }
                     });
                     messages.push(json!({ "role": "assistant", "content": "", "tool_calls": [call.clone()] }));
-                    if !run_calls(ctx, tool_ctx, data, &mut messages, &mut out, &[call], &mut seen_calls, &mut repeats, tx).await {
+                    let Some(terminal) = run_calls(ctx, tool_ctx, data, &mut messages, &mut out, &[call], &mut seen_calls, &mut repeats, tx).await else {
                         return out;
-                    }
+                    };
                     used_tools = true;
+                    if terminal {
+                        break 'rounds;
+                    }
                     continue;
                 }
                 // Nothing safe to do without more information.
@@ -816,17 +893,21 @@ async fn drive(
         messages.push(assistant);
         used_tools = true;
         let before_asks = out.actions.iter().filter(|a| a["type"] == "ask").count();
-        if !run_calls(ctx, tool_ctx, data, &mut messages, &mut out, &reply.tool_calls, &mut seen_calls, &mut repeats, tx).await {
+        let Some(terminal) = run_calls(ctx, tool_ctx, data, &mut messages, &mut out, &reply.tool_calls, &mut seen_calls, &mut repeats, tx).await else {
             return out;
-        }
+        };
         if out.actions.iter().filter(|a| a["type"] == "ask").count() > before_asks {
+            break 'rounds;
+        }
+        if terminal && round + 1 < MAX_ROUNDS {
             break 'rounds;
         }
     }
     out
 }
 
-/// Executes tool calls in order, streaming each step. Returns false when the client went away.
+/// Executes tool calls in order, streaming each step. `None` means the client went away;
+/// `Some(true)` means every call was a successful terminal tool (see `TERMINAL_TOOLS`).
 #[allow(clippy::too_many_arguments)]
 async fn run_calls(
     ctx: &AgentCtx,
@@ -838,7 +919,8 @@ async fn run_calls(
     seen: &mut HashSet<String>,
     repeats: &mut usize,
     tx: &Tx,
-) -> bool {
+) -> Option<bool> {
+    let mut all_terminal = true;
     for call in calls {
         let name = call["function"]["name"].as_str().unwrap_or("").to_string();
         let call_id = call["id"].as_str().unwrap_or("").to_string();
@@ -846,6 +928,7 @@ async fn run_calls(
 
         if !seen.insert(format!("{name}|{args}")) {
             *repeats += 1;
+            all_terminal = false;
             messages.push(json!({
                 "role": "tool", "tool_name": name, "tool_call_id": call_id,
                 "content": "You already did this with the same arguments. Use that result and answer the student."
@@ -865,7 +948,7 @@ async fn run_calls(
         running["args"] = args.clone();
         if !emit(tx, running).await {
             out.stopped = true;
-            return false;
+            return None;
         }
         out.steps += 1;
         let mut ctx_ui_events: Vec<Value> = Vec::new();
@@ -894,24 +977,27 @@ async fn run_calls(
         if !ok {
             out.failed += 1;
         }
+        if !ok || !TERMINAL_TOOLS.contains(&name.as_str()) || model_text.contains(FOLLOW_UP_MARK) {
+            all_terminal = false;
+        }
         let done = step(if ok { "done" } else { "error" }, Some(&summary));
         if name != "ask_student" {
             out.actions.push(done.clone());
         }
         if !emit(tx, done).await {
             out.stopped = true;
-            return false;
+            return None;
         }
         for event in &ctx_ui_events {
             if event["type"] == "artifact" {
                 out.actions.push(event.clone());
                 if !emit(tx, event.clone()).await {
                     out.stopped = true;
-                    return false;
+                    return None;
                 }
             } else if !emit(tx, json!({ "type": "ui", "event": event })).await {
                 out.stopped = true;
-                return false;
+                return None;
             }
         }
         messages.push(json!({
@@ -919,7 +1005,7 @@ async fn run_calls(
         }));
     }
     let _ = ctx;
-    true
+    Some(all_terminal)
 }
 
 /// Persists the turn (words + what was done) and sends the closing events.
@@ -953,7 +1039,7 @@ async fn finish(ctx: &AgentCtx, thread_key: &str, mut out: Outcome, tx: &Tx) {
 }
 
 async fn friendly_model_error(ctx: &AgentCtx, error: &str) -> String {
-    let provider = ctx.st.model.provider.label();
+    let provider = ctx.st.current_model().provider.label();
     let lower = error.to_lowercase();
     if lower.contains("does not support tools") {
         return format!(

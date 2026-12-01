@@ -9,13 +9,20 @@ mod materials;
 mod model;
 mod models;
 mod resources;
+mod runtime;
 mod store;
 mod study;
 mod tools;
 mod worker;
 mod workspace;
 
-use std::{env, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    env,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
@@ -59,8 +66,11 @@ fn static_asset(name: &str, embedded: &'static str) -> String {
 
 pub struct AppState {
     pub http: reqwest::Client,
-    /// The server's default model client. Students can pick another model; use `model_for`.
-    pub model: ModelClient,
+    /// The server's default model client. Students can pick another Ollama model; use
+    /// `model_for`. The engine can change at runtime (`set_provider`), so it sits behind a lock.
+    pub model: RwLock<ModelClient>,
+    /// The in-process mistral.rs engine. It is shared by every model client.
+    pub inference: Arc<runtime::Inference>,
     pub installer: models::Installer,
     /// Commit this build was made from (set by `run-local.sh` / `chalk-service.sh`), shown in the UI.
     pub version: Option<String>,
@@ -71,18 +81,89 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// The model a student chats with: their saved choice, else the server default.
+    /// The current server-level model client (provider + default model).
+    pub fn current_model(&self) -> ModelClient {
+        self.model
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The model a student chats with: their saved Ollama choice, else the server default.
+    /// The in-process mistral.rs engine is server-wide, so its loaded model is used as-is.
     pub fn model_for(&self, selected: &str) -> ModelClient {
-        if self.model.provider == model::Provider::Ollama && !selected.trim().is_empty() {
-            self.model.with_model(selected)
+        let model = self.current_model();
+        if model.provider == model::Provider::Ollama && !selected.trim().is_empty() {
+            model.with_model(selected)
         } else {
-            self.model.clone()
+            model
         }
+    }
+
+    /// Switch engines at runtime. The model is loaded (or downloaded) in the background.
+    pub fn set_provider(&self, provider: model::Provider, mistral_model: Option<&str>) {
+        {
+            let mut guard = self.model.write().unwrap_or_else(|e| e.into_inner());
+            let mut next = guard.for_provider(provider);
+            if provider == model::Provider::MistralRs {
+                if let Some(id) = mistral_model.filter(|m| !m.trim().is_empty()) {
+                    next.model = id.trim().to_string();
+                }
+                next = next.with_engine(self.inference.clone());
+            }
+            *guard = next;
+        }
+        if provider == model::Provider::MistralRs {
+            let id = self.current_model().model;
+            self.inference.ensure_loaded(&id);
+        } else {
+            self.inference.unload();
+        }
+    }
+
+    /// Change the model used by the in-process engine without switching away from it.
+    pub fn select_mistral_model(&self, id: &str) {
+        {
+            let mut guard = self.model.write().unwrap_or_else(|e| e.into_inner());
+            let mut next = guard.for_provider(model::Provider::MistralRs);
+            next.model = id.trim().to_string();
+            next = next.with_engine(self.inference.clone());
+            *guard = next;
+        }
+        self.inference.ensure_loaded(id);
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Point every Hugging Face download at ./models before any runtime thread exists. GGUFs
+    // imported from Ollama live in ./models/ollama; downloads go to ./models/hub.
+    let configured = env::var("MISTRALRS_MODELS")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("models"));
+    let models_dir = if configured.is_absolute() {
+        configured
+    } else {
+        env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(configured)
+    };
+    // Safe here: this runs before the Tokio runtime starts, so nothing else reads the
+    // environment concurrently.
+    unsafe {
+        env::set_var("HF_HOME", &models_dir);
+        env::set_var("HF_HUB_CACHE", models_dir.join("hub"));
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to start the Tokio runtime");
+    runtime.block_on(run(models_dir));
+}
+
+async fn run(models_dir: PathBuf) {
     let port = env::var("PORT").unwrap_or_else(|_| "8087".into());
     let bind = env::var("BIND").unwrap_or_else(|_| "127.0.0.1".into());
     let data_path = env::var("CHALK_DATA").unwrap_or_else(|_| "data/chalk.json".into());
@@ -111,14 +192,51 @@ async fn main() {
         .connect_timeout(Duration::from_secs(5))
         .build()
         .expect("failed to build HTTP client");
-    let model = ModelClient::from_env(http.clone());
+    let inference = Arc::new(runtime::Inference::new(models_dir));
+
+    // A provider chosen in the UI is used when MODEL_PROVIDER isn't explicitly set; an
+    // explicit environment value wins. The run scripts export the saved choice so restarts
+    // stay on the engine you picked.
+    let (saved_provider, saved_mistral_model) = store.model_prefs();
+    let env_provider = env::var("MODEL_PROVIDER")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .and_then(|v| model::Provider::from_id(&v));
+    let mut model = ModelClient::from_env(http.clone());
+    if let Some(p) = env_provider
+        .or_else(|| saved_provider.as_deref().and_then(model::Provider::from_id))
+        .filter(|p| p.switchable())
+    {
+        model = model.for_provider(p);
+    }
+    if model.provider == model::Provider::MistralRs {
+        if let Some(id) = saved_mistral_model.filter(|m| !m.trim().is_empty()) {
+            model.model = id;
+        }
+        model = model.with_engine(inference.clone());
+    }
+
     let installer = models::Installer::default();
+    // Reuse models already on the machine, then load/download the selected one. This runs in
+    // the background because a first run may download several gigabytes.
+    let startup_inference = inference.clone();
+    let startup_model = (model.provider == model::Provider::MistralRs).then(|| model.model.clone());
+    tokio::spawn(async move {
+        if let Some(id) = startup_model {
+            if let Err(e) = startup_inference.import_ollama().await {
+                eprintln!("chalk: {e}");
+            }
+            startup_inference.ensure_loaded(&id);
+            startup_inference.prefetch_missing();
+        }
+    });
     // Install the default model in the background if Ollama doesn't have it yet.
     models::spawn_default_install(model.clone(), installer.clone());
 
     let state = Arc::new(AppState {
         http,
-        model: model.clone(),
+        model: RwLock::new(model.clone()),
+        inference,
         installer,
         version: env::var("CHALK_VERSION").ok().filter(|v| !v.is_empty()),
         store,
@@ -147,6 +265,7 @@ async fn main() {
         .route("/api/status", get(status))
         .route("/api/models", get(models_get))
         .route("/api/models/select", post(models_select))
+        .route("/api/models/provider", post(models_provider))
         .route("/api/models/install", post(models_install))
         .route("/api/me", get(me))
         .route("/api/bootstrap", get(bootstrap))
@@ -371,7 +490,9 @@ async fn asset_response(name: &'static str, embedded: &'static str, content_type
 // ---- status / session ----------------------------------------------------------------
 
 async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let m = st.model.status().await;
+    let client = st.current_model();
+    let m = client.status().await;
+    let engine = st.inference.status();
     Json(json!({
         "version": st.version,
         "provider": m.provider,
@@ -381,6 +502,7 @@ async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
         "reachable": m.reachable,
         "modelInstalled": m.model_installed,
         "error": m.error,
+        "engine": engine,
     }))
 }
 
@@ -538,11 +660,13 @@ async fn bootstrap(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     obj.insert(
         "model".into(),
         json!({
-            "provider": st.model.provider.label(),
+            "provider": st.current_model().provider.label(),
+            "providerId": st.current_model().provider.id(),
             "model": st.model_for(&data.settings.model).model,
-            "default": st.model.model,
-            "endpoint": st.model.base_url,
-            "thinking": st.model.think.label(),
+            "default": st.current_model().model,
+            "endpoint": st.current_model().base_url,
+            "thinking": st.current_model().think.label(),
+            "engine": st.inference.status(),
         }),
     );
     Json(out).into_response()
@@ -1897,6 +2021,21 @@ async fn runnable_model(
     selected: &str,
 ) -> Result<(ModelClient, Option<String>), String> {
     let wanted = st.model_for(selected);
+    if wanted.provider == model::Provider::MistralRs {
+        let engine = st.inference.status();
+        if engine.ready && engine.model.as_deref().is_some_and(|m| models::same_model(m, &wanted.model)) {
+            return Ok((wanted, None));
+        }
+        if let Some(e) = engine.error {
+            return Err(format!("mistral.rs couldn't load {}: {e}", models::catalog_label(&wanted.model)));
+        }
+        st.inference.ensure_loaded(&wanted.model);
+        return Err(format!(
+            "mistral.rs is {} {}. This only happens on the first run; the model menu shows when it's ready.",
+            if engine.phase == "downloading" { "downloading" } else { "loading" },
+            models::catalog_label(&wanted.model)
+        ));
+    }
     if wanted.provider != model::Provider::Ollama {
         return Ok((wanted, None));
     }
@@ -1919,7 +2058,7 @@ async fn runnable_model(
         .map(|c| c.label.to_string())
         .unwrap_or_else(|| wanted.model.clone());
     // Any installed model that can run tools will do for now; prefer the server default.
-    let fallback = std::iter::once(st.model.model.clone())
+    let fallback = std::iter::once(st.current_model().model)
         .chain(models::CATALOG.iter().map(|c| c.id.to_string()))
         .find(|id| is_there(id) && !models::same_model(id, &wanted.model));
     match fallback {
@@ -1933,6 +2072,13 @@ async fn runnable_model(
     }
 }
 
+/// The listing payload for the current engine and student.
+async fn current_listing(st: &Arc<AppState>, selected: &str) -> Value {
+    let client = st.current_model();
+    let active = st.model_for(selected).model;
+    models::listing(&client, &st.installer, &st.inference, &active, &client.model).await
+}
+
 async fn models_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let Some((_, user)) = auth::current_user(&st, &headers) else {
         return unauthorized();
@@ -1941,13 +2087,71 @@ async fn models_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         Ok(d) => d,
         Err(r) => return r,
     };
-    let active = st.model_for(&data.settings.model).model;
-    Json(models::listing(&st.model, &st.installer, &active, &st.model.model).await).into_response()
+    Json(current_listing(&st, &data.settings.model).await).into_response()
 }
 
 #[derive(Deserialize)]
 struct ModelInput {
     model: String,
+}
+
+#[derive(Deserialize)]
+struct ProviderInput {
+    provider: String,
+}
+
+async fn models_provider(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<ProviderInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let Some(provider) = model::Provider::from_id(&body.provider) else {
+        return json_error(StatusCode::BAD_REQUEST, "Unknown model engine.");
+    };
+    if !provider.switchable() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "That model engine is configured on the server, not in the app.",
+        );
+    }
+    let current = st.current_model();
+    if provider == current.provider {
+        if provider == model::Provider::MistralRs {
+            st.inference.ensure_loaded(&current.model);
+            st.inference.prefetch_missing();
+        }
+        return Json(current_listing(&st, &data.settings.model).await).into_response();
+    }
+    if provider == model::Provider::MistralRs {
+        // Reuse Ollama's downloaded weights before the engine decides to download anything.
+        if let Err(e) = st.inference.import_ollama().await {
+            eprintln!("chalk: {e}");
+        }
+        let (_, saved) = st.store.model_prefs();
+        let id = saved
+            .filter(|id| {
+                models::catalog_entry(id).is_some() || st.inference.local_model(id).is_some()
+            })
+            .unwrap_or_else(|| models::DEFAULT_MODEL.to_string());
+        st.set_provider(provider, Some(&id));
+        st.inference.prefetch_missing();
+        if let Err(e) = st.store.set_model_prefs(provider.id(), Some(&id)) {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Couldn't save the engine choice: {e}"));
+        }
+    } else {
+        st.set_provider(provider, None);
+        if let Err(e) = st.store.set_model_prefs(provider.id(), None) {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Couldn't save the engine choice: {e}"));
+        }
+    }
+    Json(current_listing(&st, &data.settings.model).await).into_response()
 }
 
 async fn models_select(
@@ -1958,32 +2162,56 @@ async fn models_select(
     let Some((_, user)) = auth::current_user(&st, &headers) else {
         return unauthorized();
     };
-    if st.model.provider != model::Provider::Ollama {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "This server uses one configured model; it can't be switched here.",
-        );
-    }
+    let client = st.current_model();
     let id = body.model.trim().to_string();
     if !models::valid_model_name(&id) {
         return json_error(StatusCode::BAD_REQUEST, "That isn't a valid model name.");
     }
-    // Starts the download when the model isn't installed yet.
-    let ready = match models::ensure_installed(&st.model, &st.installer, &id).await {
-        Ok(r) => r,
-        Err(e) => return json_error(StatusCode::BAD_GATEWAY, e),
-    };
-    let saved = id.clone();
-    if let Err(e) = st.learners.update(&user.username, move |d| {
-        d.settings.model = saved;
-        Ok(())
-    }) {
-        return learner_error(e);
+    match client.provider {
+        model::Provider::MistralRs => {
+            if models::catalog_entry(&id).is_none() && st.inference.local_model(&id).is_none() {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "That model isn't available. Pick one from the list.",
+                );
+            }
+            st.select_mistral_model(&id);
+            if let Err(e) = st.store.set_model_prefs("mistralrs", Some(&id)) {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Couldn't save the model choice: {e}"),
+                );
+            }
+            let data = match load_data(&st, &user.username) {
+                Ok(d) => d,
+                Err(r) => return r,
+            };
+            let mut listing = current_listing(&st, &data.settings.model).await;
+            listing["ready"] = json!(false);
+            Json(listing).into_response()
+        }
+        model::Provider::Ollama => {
+            // Starts the download when the model isn't installed yet.
+            let ready = match models::ensure_installed(&client, &st.installer, &id).await {
+                Ok(r) => r,
+                Err(e) => return json_error(StatusCode::BAD_GATEWAY, e),
+            };
+            let saved = id.clone();
+            if let Err(e) = st.learners.update(&user.username, move |d| {
+                d.settings.model = saved;
+                Ok(())
+            }) {
+                return learner_error(e);
+            }
+            let mut listing = current_listing(&st, &id).await;
+            listing["ready"] = json!(ready);
+            Json(listing).into_response()
+        }
+        model::Provider::OpenAi => json_error(
+            StatusCode::BAD_REQUEST,
+            "This server uses one configured model; it can't be switched here.",
+        ),
     }
-    let active = st.model_for(&id).model;
-    let mut listing = models::listing(&st.model, &st.installer, &active, &st.model.model).await;
-    listing["ready"] = json!(ready);
-    Json(listing).into_response()
 }
 
 async fn models_install(
@@ -1994,22 +2222,41 @@ async fn models_install(
     let Some((_, user)) = auth::current_user(&st, &headers) else {
         return unauthorized();
     };
+    let client = st.current_model();
     let id = body.model.trim().to_string();
     if !models::valid_model_name(&id) {
         return json_error(StatusCode::BAD_REQUEST, "That isn't a valid model name.");
     }
-    if st.model.provider != model::Provider::Ollama {
-        return json_error(StatusCode::BAD_REQUEST, "Models can only be installed through Ollama.");
-    }
-    if let Err(e) = models::ensure_installed(&st.model, &st.installer, &id).await {
-        return json_error(StatusCode::BAD_GATEWAY, e);
+    match client.provider {
+        model::Provider::MistralRs => {
+            if models::catalog_entry(&id).is_none() && st.inference.local_model(&id).is_none() {
+                return json_error(StatusCode::BAD_REQUEST, "That model isn't available.");
+            }
+            st.select_mistral_model(&id);
+            if let Err(e) = st.store.set_model_prefs("mistralrs", Some(&id)) {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Couldn't save the model choice: {e}"),
+                );
+            }
+        }
+        model::Provider::Ollama => {
+            if let Err(e) = models::ensure_installed(&client, &st.installer, &id).await {
+                return json_error(StatusCode::BAD_GATEWAY, e);
+            }
+        }
+        model::Provider::OpenAi => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "Models can only be installed through Ollama or mistral.rs.",
+            );
+        }
     }
     let data = match load_data(&st, &user.username) {
         Ok(d) => d,
         Err(r) => return r,
     };
-    let active = st.model_for(&data.settings.model).model;
-    Json(models::listing(&st.model, &st.installer, &active, &st.model.model).await).into_response()
+    Json(current_listing(&st, &data.settings.model).await).into_response()
 }
 
 // ---- calendar ------------------------------------------------------------------------
@@ -3990,7 +4237,10 @@ async fn week(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
         );
         obj.insert(
             "model".into(),
-            json!({ "provider": st.model.provider.label(), "model": st.model_for(&data.settings.model).model }),
+            json!({
+                "provider": st.current_model().provider.label(),
+                "model": st.model_for(&data.settings.model).model
+            }),
         );
     }
     Json(out).into_response()
