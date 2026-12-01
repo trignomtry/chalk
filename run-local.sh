@@ -5,9 +5,20 @@
 #   BIND=0.0.0.0 ./run-local.sh         # reachable from other machines on your network
 #   SKIP_PULL=1 ./run-local.sh          # don't `git pull`
 #   MODEL=gemma4:e4b PORT=9000 ./run-local.sh
+#
+# Login with Vortice needs VORTICE_PUBLIC_KEY (see README). Put it in a file named
+# .env next to this script (it is git-ignored) or export it before running.
 set -eu
 
 cd "$(dirname "$0")"
+
+# Optional local settings (VORTICE_PUBLIC_KEY=…, VORTICE_URL=…, PUBLIC_URL=…).
+if [ -f .env ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . ./.env
+  set +a
+fi
 
 export PORT="${PORT:-8087}"
 export MODEL="${MODEL:-gemma4:e2b}"

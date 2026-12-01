@@ -1,2 +1,4 @@
 /target
 .ollama-serve.log
+/data
+.env
