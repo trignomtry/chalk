@@ -360,6 +360,8 @@ async fn run(models_dir: PathBuf) {
         .route("/api/export", get(export))
         .route("/api/canvas", post(canvas_save).delete(canvas_disconnect))
         .route("/api/canvas/assignments", get(canvas_assignments))
+        .route("/api/canvas/courses", get(canvas_courses))
+        .route("/api/canvas/import", get(canvas_import_status).post(canvas_import_start))
         .route("/api/signup", post(auth::signup))
         .route("/api/login", post(auth::login))
         .route("/api/logout", post(auth::logout))
@@ -2883,6 +2885,30 @@ async fn proposal_decline(
     }
 }
 
+/// Active Canvas courses and whether each is imported into the library.
+async fn canvas_courses(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    canvas_tools::api_courses(&st, &user).await
+}
+
+/// Starts importing class materials (all active courses, or `{courseId}`) in the background.
+async fn canvas_import_start(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    canvas_tools::api_import_start(st, user, &body).await
+}
+
+/// Progress of the student's Canvas import.
+async fn canvas_import_status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    canvas_tools::api_import_status(&user.username)
+}
+
 #[derive(Deserialize)]
 struct MonthQuery {
     month: Option<String>,
@@ -4896,17 +4922,7 @@ async fn file_upload(State(st): State<Arc<AppState>>, headers: HeaderMap, body: 
             ..Default::default()
         };
         data.documents.push(doc.clone());
-        let mut job = BackgroundJob::new(
-            workspace::JOB_DOCUMENT_PROCESS,
-            &format!("Process “{}”", doc.title),
-            "A new file was uploaded and needs extraction, classification and links to your subjects and tasks.",
-            1200,
-        );
-        job.subject_id = subject_id.clone();
-        job.document_id = Some(doc.id.clone());
-        job.dedupe_key = format!("document_process:{}", doc.id);
-        job.source = "upload".into();
-        let (job_id, _) = workspace::ensure_job(data, job);
+        let (job_id, _) = worker::enqueue_document_job(data, &doc, "upload");
         Ok((doc, job_id))
     });
     match out {

@@ -317,6 +317,13 @@ pub struct Document {
     pub related_assignment_id: Option<String>,
     #[serde(default)]
     pub processed_at: Option<i64>,
+    /// Stable reference for material imported from Canvas, e.g. `course:12:file:34`
+    /// (empty for everything else). Re-importing updates the document it names.
+    #[serde(default)]
+    pub canvas_ref: String,
+    /// Canvas' "last updated" marker for that item, so an unchanged item isn't fetched again.
+    #[serde(default)]
+    pub canvas_version: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

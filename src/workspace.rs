@@ -516,7 +516,7 @@ pub struct CanvasSnapshot {
 
 // ---- queue helpers --------------------------------------------------------------------
 
-fn max_active_jobs() -> usize {
+pub(crate) fn max_active_jobs() -> usize {
     12
 }
 
