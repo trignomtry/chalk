@@ -1466,6 +1466,24 @@ function toolActivityDetail(name, state, detail) {
   return TOOL_DETAIL_NAMES.has(name) ? detail : '';
 }
 
+function toolOutcomeActivity(name, args, detail) {
+  const text = String(detail || '');
+  if (name === 'prepare_exam_or_workflow' && /(?:preparation )?needs? material|no usable source/i.test(text)) {
+    return { state: 'warning', label: 'Needs your course material to prepare', detail: '' };
+  }
+  if (name === 'generate_study_materials' && /material needed|no usable source|needs? (?:course )?material/i.test(text)) {
+    return { state: 'warning', label: 'Needs your course material to generate questions', detail: '' };
+  }
+  if (name === 'read_document' && /no extracted text/i.test(text)) {
+    return { state: 'warning', label: "Couldn't read that document", detail: text };
+  }
+  const neutral = text.replace(/\.$/, '');
+  if (/^(?:No matching|No reviews due|No materials prepared|Calendar is clear|Nothing to plan)\b/i.test(neutral)) {
+    return { state: 'done', label: neutral, detail: '' };
+  }
+  return { state: 'done', label: toolActivityLabel(name, 'done', args), detail: toolActivityDetail(name, 'done', text) };
+}
+
 function createActivityFeed(bubble) {
   const panel = bubble.querySelector('.activity-feed');
   const rows = bubble.querySelector('.activity-feed-rows');
@@ -1476,9 +1494,11 @@ function createActivityFeed(bubble) {
   const paint = (el, state, label, detail, name = '') => {
     el.className = 'activity-feed-row ' + state;
     if (name) el.dataset.tool = name;
-    el.innerHTML = `<span class="activity-feed-icon">${state === 'running' ? '<span class="activity-feed-spinner"></span>' : icon(state === 'error' ? 'alert' : 'check', 12)}</span><span class="activity-feed-text"><span class="activity-feed-label">${esc(label)}</span>${detail ? `<span class="activity-feed-detail">${esc(detail)}</span>` : ''}</span>`;
+    const glyph = state === 'running' ? '<span class="activity-feed-spinner"></span>' : icon((state === 'error' || state === 'warning') ? 'alert' : 'check', 12);
+    const note = state === 'running' ? 'in progress' : state === 'error' ? 'failed' : state === 'warning' ? 'needs input' : 'done';
+    el.innerHTML = `<span class="activity-feed-icon">${glyph}</span><span class="activity-feed-text"><span class="activity-feed-label">${esc(label)}</span>${detail ? `<span class="activity-feed-detail">${esc(detail)}</span>` : ''}</span>`;
     el.title = detail || '';
-    el.setAttribute('aria-label', `${label}${state === 'running' ? ' — in progress' : state === 'error' ? ' — failed' : ' — done'}`);
+    el.setAttribute('aria-label', `${label} — ${note}`);
   };
 
   const start = (label, name, kind, args) => {
@@ -1506,8 +1526,10 @@ function createActivityFeed(bubble) {
       return;
     }
     if (active.kind === 'tool' && active.name === name) {
-      const label = state === 'error' ? active.label : toolActivityLabel(name, 'done', active.args);
-      paint(active.el, state, label, toolActivityDetail(name, state, detail), name);
+      const outcome = state === 'error'
+        ? { state: 'error', label: active.label, detail }
+        : toolOutcomeActivity(name, active.args, detail);
+      paint(active.el, outcome.state, outcome.label, outcome.detail, name);
       active = null;
       if (!contentStarted) think();
       return;

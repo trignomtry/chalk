@@ -355,15 +355,18 @@
   .activity-feed-row { display: flex; align-items: flex-start; gap: 7px; font-size: 12px; line-height: 1.4; color: var(--muted); animation: activityFeedIn .18s ease-out; }
   .activity-feed-row.running { color: var(--ink); }
   .activity-feed-row.done { color: var(--muted); }
+  .activity-feed-row.warning { color: var(--gold); }
   .activity-feed-row.error { color: var(--danger); }
   .activity-feed-icon { width: 14px; height: 14px; flex: none; display: grid; place-items: center; margin-top: 1px; color: inherit; }
   .activity-feed-row.done .activity-feed-icon { color: var(--ok); }
+  .activity-feed-row.warning .activity-feed-icon { color: var(--gold); }
   .activity-feed-row.error .activity-feed-icon { color: var(--danger); }
   .activity-feed-row.running .activity-feed-icon { color: var(--gold); }
   .activity-feed-text { min-width: 0; overflow-wrap: anywhere; }
   .activity-feed-label { display: block; }
   .activity-feed-row.running .activity-feed-label { font-weight: 600; }
   .activity-feed-detail { display: block; margin-top: 1px; font-size: 11px; color: var(--faint); }
+  .activity-feed-row.warning .activity-feed-detail { color: var(--gold); }
   .activity-feed-row.error .activity-feed-detail { color: var(--danger); }
   .activity-feed-spinner { width: 11px; height: 11px; border-radius: 50%; border: 1.5px solid color-mix(in srgb, var(--gold) 28%, transparent); border-top-color: var(--gold); animation: spin .8s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
