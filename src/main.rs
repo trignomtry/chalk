@@ -203,6 +203,7 @@ async fn main() {
         .route("/api/materials/generate", post(materials_generate))
         .route("/api/quizzes/{id}/submit", post(quiz_submit))
         .route("/api/files", get(files_get))
+        .route("/api/library", get(library_get))
         .route(
             "/api/files/upload",
             post(file_upload).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
@@ -4323,6 +4324,26 @@ async fn quiz_submit(
         Err(e) if !e.starts_with("storage:") => json_error(StatusCode::BAD_REQUEST, e),
         Err(e) => learner_error(e),
     }
+}
+
+#[derive(Deserialize, Default)]
+struct LibraryQuery {
+    subject: Option<String>,
+}
+
+async fn library_get(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<LibraryQuery>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    Json(resources::library_json(&data, q.subject.as_deref())).into_response()
 }
 
 async fn files_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
