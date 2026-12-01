@@ -6,6 +6,9 @@
 #   SKIP_PULL=1 ./run-local.sh          # don't `git pull`
 #   MODEL=gemma4:e4b PORT=9000 ./run-local.sh
 #
+# For a machine that should run Chalk all the time and update itself from git, use
+# ./chalk-service.sh install instead (see the README).
+#
 # Optional settings (COOKIE_SECURE=1, CHALK_DATA=…, …) can go in a file named .env next
 # to this script; it is git-ignored. See the README for the full list.
 set -eu
@@ -84,5 +87,8 @@ else
 fi
 
 # 5. Run -----------------------------------------------------------------------
+# Shown in the page header so you can tell which commit is running.
+CHALK_VERSION="$(git rev-parse --short=7 HEAD 2>/dev/null || true)"
+export CHALK_VERSION
 say "Building and starting Chalk (first build takes a minute or two)"
 cargo run --release

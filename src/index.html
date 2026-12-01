@@ -34,6 +34,7 @@
   #dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; }
   #dot.ok { background: var(--ok); } #dot.bad { background: var(--bad); } #dot.warn { background: var(--warn); }
   #status-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #version { color: var(--muted); font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; flex: none; }
   #who { color: var(--muted); font-size: 13px; white-space: nowrap; }
   button, .btn {
     font: inherit; cursor: pointer; border-radius: 8px; border: 1px solid var(--border);
@@ -119,6 +120,7 @@
 <header>
   <h1>Chalk</h1>
   <div id="status"><span id="dot"></span><span id="status-text">checking…</span></div>
+  <span id="version" title="Commit this server is running"></span>
   <span id="who" hidden></span>
   <button id="canvas-btn" type="button" hidden>Canvas</button>
   <button id="clear" type="button" hidden>New chat</button>
@@ -301,6 +303,7 @@ async function refreshStatus() {
   try {
     const s = await (await fetch("/api/status")).json();
     document.title = "Chalk · " + s.model;
+    $("version").textContent = s.version || "";
     const name = document.getElementById("model-name");
     if (name) name.textContent = s.model;
     if (!s.ollama_up) {

@@ -23,6 +23,8 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub ollama_url: String,
     pub model: String,
+    /// Commit this build was made from (set by `run-local.sh` / `chalk-service.sh`), shown in the UI.
+    pub version: Option<String>,
     pub store: store::Store,
     pub auth: auth::AuthConfig,
     pub limiter: auth::Limiter,
@@ -64,6 +66,7 @@ async fn main() {
             .expect("failed to build HTTP client"),
         ollama_url: ollama_url.clone(),
         model: model.clone(),
+        version: env::var("CHALK_VERSION").ok().filter(|v| !v.is_empty()),
         store,
         auth: auth::AuthConfig::from_env(),
         limiter: auth::Limiter::default(),
@@ -147,6 +150,7 @@ async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
             });
             Json(json!({
                 "model": st.model,
+                "version": st.version,
                 "ollama_url": st.ollama_url,
                 "ollama_up": true,
                 "model_installed": installed,
@@ -154,6 +158,7 @@ async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
         }
         Err(e) => Json(json!({
             "model": st.model,
+            "version": st.version,
             "ollama_url": st.ollama_url,
             "ollama_up": false,
             "model_installed": false,
