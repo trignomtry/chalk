@@ -549,6 +549,15 @@ fn unique(tokens: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn unique_ids(ids: &[Option<u32>]) -> Vec<u32> {
+    let mut seen = HashSet::new();
+    ids.iter()
+        .flatten()
+        .copied()
+        .filter(|i| seen.insert(*i))
+        .collect()
+}
+
 fn clip(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
@@ -1045,37 +1054,56 @@ struct IndexedChunk {
     start: usize,
     end: usize,
     heading: Option<String>,
-    tokens: Vec<String>,
-    tf: HashMap<String, u32>,
-    /// Title, doc-type and heading terms (boosted).
-    fields: HashSet<String>,
+    /// Interned content tokens in order.
+    tokens: Vec<u32>,
+    tf: HashMap<u32, u32>,
+    /// Terms of the headings in/above this chunk (boosted).
+    fields: HashSet<u32>,
 }
 
 struct Index<'a> {
     items: &'a [Item<'a>],
     chunks: Vec<IndexedChunk>,
     parts: Vec<Vec<(usize, usize)>>,
+    /// Token -> id; every token that can match anything is in here.
+    vocab: HashMap<String, u32>,
+    /// Per item: title and doc-type terms (boosted, shared by all its chunks).
+    title_terms: Vec<HashSet<u32>>,
 }
 
 impl<'a> Index<'a> {
     fn build(items: &'a [Item<'a>]) -> Self {
+        let mut vocab: HashMap<String, u32> = HashMap::new();
+        let mut intern = |t: String| -> u32 {
+            let next = vocab.len() as u32;
+            *vocab.entry(t).or_insert(next)
+        };
         let mut chunks = Vec::new();
         let mut parts = Vec::new();
+        let mut title_terms = Vec::new();
         for (ii, it) in items.iter().enumerate() {
             parts.push(doc_parts(&it.text));
-            let title_terms = tokenize(&format!("{} {}", it.title, it.doc_type));
+            title_terms.push(
+                tokenize(&format!("{} {}", it.title, it.doc_type))
+                    .into_iter()
+                    .map(&mut intern)
+                    .collect::<HashSet<u32>>(),
+            );
             for span in chunk_text(&it.text) {
-                let tokens = tokenize(&it.text[span.start..span.end]);
-                let mut tf: HashMap<String, u32> = HashMap::new();
+                let tokens: Vec<u32> = tokenize(&it.text[span.start..span.end])
+                    .into_iter()
+                    .map(&mut intern)
+                    .collect();
+                let mut tf: HashMap<u32, u32> = HashMap::new();
                 for t in &tokens {
-                    *tf.entry(t.clone()).or_default() += 1;
+                    *tf.entry(*t).or_default() += 1;
                 }
-                let mut fields: HashSet<String> = title_terms.iter().cloned().collect();
+                let mut fields: HashSet<u32> = HashSet::new();
                 if let Some(h) = &span.heading {
-                    fields.extend(tokenize(h));
+                    fields.extend(tokenize(h).into_iter().map(&mut intern));
                 }
                 for h in &span.inner {
-                    fields.extend(tokenize(h));
+                    fields.extend(tokenize(h).into_iter().map(&mut intern));
                 }
                 chunks.push(IndexedChunk {
                     item: ii,
@@ -1092,6 +1120,8 @@ impl<'a> Index<'a> {
             items,
             chunks,
             parts,
+            vocab,
+            title_terms,
         }
     }
 
@@ -1127,20 +1157,22 @@ impl<'a> Index<'a> {
     /// BM25-style ranking with title/heading, phrase, doc-type and recency adjustments.
     fn search(&self, query: &str, k: usize, per_item_cap: usize) -> Vec<Passage> {
         let q_seq = tokenize(query);
-        let q_terms = unique(&q_seq);
-        if k == 0 || q_terms.is_empty() || self.chunks.is_empty() {
+        if k == 0 || q_seq.is_empty() || self.chunks.is_empty() {
+            return Vec::new();
+        }
+        // Query tokens that never occur anywhere in the corpus cannot match.
+        let q_ids: Vec<Option<u32>> = q_seq.iter().map(|t| self.vocab.get(t).copied()).collect();
+        let term_ids: Vec<u32> = unique_ids(&q_ids);
+        if term_ids.is_empty() {
             return Vec::new();
         }
         let n = self.chunks.len() as f32;
         let avgdl = (self.chunks.iter().map(|c| c.tokens.len()).sum::<usize>() as f32 / n).max(1.0);
-        let idf: HashMap<&str, f32> = q_terms
+        let idf: HashMap<u32, f32> = term_ids
             .iter()
             .map(|t| {
                 let df = self.chunks.iter().filter(|c| c.tf.contains_key(t)).count() as f32;
-                (
-                    t.as_str(),
-                    (1.0 + (n - df + 0.5) / (df + 0.5)).ln().max(0.05),
-                )
+                (*t, (1.0 + (n - df + 0.5) / (df + 0.5)).ln().max(0.05))
             })
             .collect();
         let (min_u, max_u) = self
@@ -1150,41 +1182,47 @@ impl<'a> Index<'a> {
                 (lo.min(it.updated), hi.max(it.updated))
             });
         let (k1, b) = (1.2f32, 0.75f32);
+        let phrase: Option<Vec<u32>> = if q_ids.len() >= 2 {
+            q_ids.iter().copied().collect()
+        } else {
+            None
+        };
         let mut scored: Vec<(usize, f32)> = Vec::new();
         for (ci, c) in self.chunks.iter().enumerate() {
             let dl = c.tokens.len().max(1) as f32;
             let mut base = 0.0f32;
-            for t in &q_terms {
+            for t in &term_ids {
                 if let Some(&tf) = c.tf.get(t) {
                     let tf = tf as f32;
-                    base += idf[t.as_str()] * (tf * (k1 + 1.0))
-                        / (tf + k1 * (1.0 - b + b * dl / avgdl));
+                    base += idf[t] * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avgdl));
                 }
             }
-            let field: f32 = q_terms
+            let title = &self.title_terms[c.item];
+            let field: f32 = term_ids
                 .iter()
-                .filter(|t| c.fields.contains(*t))
-                .map(|t| idf[t.as_str()] * 1.2)
+                .filter(|t| c.fields.contains(*t) || title.contains(*t))
+                .map(|t| idf[t] * 1.2)
                 .sum();
             if base + field <= 0.0 {
                 continue;
             }
             let mut score = base + field;
-            if base > 0.0 && q_seq.len() >= 2 {
+            if base > 0.0 && q_ids.len() >= 2 {
                 let mut pairs = 0;
-                for w in q_seq.windows(2) {
-                    if w[0] != w[1] && c.tokens.windows(2).any(|cw| cw[0] == w[0] && cw[1] == w[1])
-                    {
-                        score += 0.6 * (idf[w[0].as_str()] + idf[w[1].as_str()]) / 2.0;
+                for w in q_ids.windows(2) {
+                    let (Some(x), Some(y)) = (w[0], w[1]) else {
+                        continue;
+                    };
+                    if x != y && c.tokens.windows(2).any(|cw| cw[0] == x && cw[1] == y) {
+                        score += 0.6 * (idf[&x] + idf[&y]) / 2.0;
                         pairs += 1;
                         if pairs >= 3 {
                             break;
                         }
                     }
                 }
-                if c.tokens
-                    .windows(q_seq.len())
-                    .any(|cw| cw == q_seq.as_slice())
+                if let Some(seq) = &phrase
+                    && c.tokens.windows(seq.len()).any(|cw| cw == seq.as_slice())
                 {
                     score *= 1.4;
                 }
@@ -1214,13 +1252,31 @@ impl<'a> Index<'a> {
             return Vec::new();
         };
         scored.retain(|(_, s)| *s >= top * 0.3);
-        // Diversity: at most `per_item_cap` chunks from one item.
+        // Diversity: at most `per_item_cap` chunks from one item, and (when real sources exist)
+        // decks/quizzes, which mostly restate those sources, take at most a third of the slots.
+        let derived = |ci: usize| matches!(self.items[self.chunks[ci].item].kind, "deck" | "quiz");
+        let has_sources = self
+            .items
+            .iter()
+            .any(|it| !matches!(it.kind, "deck" | "quiz"));
+        let derived_cap = if has_sources {
+            (k / 3).max(1)
+        } else {
+            usize::MAX
+        };
         let mut picked: Vec<(usize, f32)> = Vec::new();
         let mut per: HashMap<usize, usize> = HashMap::new();
+        let mut derived_n = 0usize;
         for &(ci, s) in &scored {
+            if derived(ci) && derived_n >= derived_cap {
+                continue;
+            }
             let e = per.entry(self.chunks[ci].item).or_default();
             if *e < per_item_cap {
                 *e += 1;
+                if derived(ci) {
+                    derived_n += 1;
+                }
                 picked.push((ci, s));
                 if picked.len() >= k {
                     break;
@@ -1234,17 +1290,73 @@ impl<'a> Index<'a> {
     }
 }
 
+/// Words that describe "what to study" rather than any specific content ("government exam
+/// topics", "what does the review cover"). A query made only of these, plus the class name, is
+/// answered with the openings of the class's syllabus / review guide / notes.
+fn meta_terms(data: &LearnerData, scope: Option<&str>) -> HashSet<String> {
+    let mut set: HashSet<String> = tokenize(
+        "exam exams test tests quiz quizzes topic topics cover covers covered review study studying \
+         guide material materials unit units chapter chapters class course syllabus note notes final \
+         midterm content contents subject prepare preparing prep learn know important main key \
+         overview summary lesson lessons assignment homework",
+    )
+    .into_iter()
+    .collect();
+    for s in data.active_subjects() {
+        if scope.is_none_or(|id| id == s.id) {
+            set.extend(tokenize(&s.name));
+        }
+    }
+    set
+}
+
 /// Top `k` passages across the student's files, notes, Canvas imports, decks and quizzes.
-#[allow(dead_code)]
 /// `subject_id = Some(class)` sees that class plus unassigned notes; `None` sees everything.
+#[allow(dead_code)]
 pub fn retrieve_passages(
     data: &LearnerData,
     subject_id: Option<&str>,
     query: &str,
     k: usize,
 ) -> Vec<Passage> {
-    let items = build_items(data, subject_id);
-    Index::build(&items).search(query, k, 3)
+    let scope = subject_id.filter(|s| !s.is_empty());
+    let items = build_items(data, scope);
+    let index = Index::build(&items);
+    let hits = index.search(query, k, 3);
+    // "government exam topics" says nothing about content: lead with what the class's key
+    // documents (review guide, syllabus, notes) open with, then any real matches.
+    let q_terms = unique(&tokenize(query));
+    if k == 0 || q_terms.is_empty() || items.is_empty() {
+        return hits;
+    }
+    let meta = meta_terms(data, scope);
+    if !q_terms.iter().all(|t| meta.contains(t)) {
+        return hits;
+    }
+    let mut out: Vec<Passage> = Vec::new();
+    for d in scoped_docs(data, scope) {
+        if out.len() >= k.min(3) {
+            break;
+        }
+        let Some(ii) = index.items.iter().position(|it| it.id == d.id) else {
+            continue;
+        };
+        if let Some(ci) = index.chunks.iter().position(|c| c.item == ii) {
+            out.push(index.passage(ci, 0.5));
+        }
+    }
+    for h in hits {
+        if out.len() >= k {
+            break;
+        }
+        if !out
+            .iter()
+            .any(|o| o.doc_id == h.doc_id && o.part == h.part && o.text == h.text)
+        {
+            out.push(h);
+        }
+    }
+    out
 }
 
 /// Compact "[doc_id · Title · part 2/7] text" blocks for prompt injection (≤ ~3.5k chars).
@@ -1851,7 +1963,10 @@ fn resolve_resource<'a>(
         cands.retain(|c| c.1);
     }
     cands.sort_by(|a, b| {
+        // Best title match; on ties prefer the source document over decks/quizzes made from it.
+        let derived = |r: &Res| u8::from(!matches!(r, Res::Doc(_)));
         b.0.cmp(&a.0)
+            .then(derived(&a.3).cmp(&derived(&b.3)))
             .then(b.2.cmp(&a.2))
             .then(a.3.id().cmp(b.3.id()))
     });
@@ -4164,6 +4279,114 @@ mod tests {
         assert!(s.starts_with("[doc_0 · "));
         assert!(s.contains("· part 2/7]"));
         assert_eq!(format_passages(&[]), "");
+    }
+
+    #[test]
+    fn content_free_queries_get_an_overview_of_the_key_documents() {
+        // A review guide that never says "government", "exam" or "topics".
+        let mut d = LearnerData::fresh("t");
+        d.subjects.push(subject("gov", "Government"));
+        let mut guide = doc("guide", Some("gov"), "UNIT 4 REVIEW", 100);
+        guide.doc_type = "review_guide".into();
+        guide.content = "UNIT 4 REVIEW\nFederalist 51: argues that separation of powers protects liberty.\nMarbury v. Madison established judicial review.".into();
+        let mut other = doc("other", Some("gov"), "Lecture scribbles", 200);
+        other.doc_type = "notes".into();
+        other.content = "Scribbles about the weather and lunch menus.".into();
+        d.documents.extend([guide, other]);
+        for q in [
+            "government exam topics",
+            "what will be on the exam",
+            "what does the review cover?",
+        ] {
+            let hits = retrieve_passages(&d, Some("gov"), q, 5);
+            assert!(!hits.is_empty(), "{q}");
+            assert_eq!(hits[0].doc_id, "guide", "{q}");
+            assert!(hits[0].text.contains("Federalist 51"));
+        }
+        // A real content word still means a real search (no overview).
+        let hits = retrieve_passages(&d, Some("gov"), "weather", 5);
+        assert_eq!(hits[0].doc_id, "other");
+        assert!(hits.iter().all(|h| h.doc_id != "guide"));
+        // And the tool is honest when nothing at all matches.
+        assert!(
+            search_outcome(&d, Some("gov"), "zebra", 5)
+                .model
+                .contains("Nothing in Government matched")
+        );
+    }
+
+    #[test]
+    fn a_few_megabytes_of_notes_search_quickly() {
+        let mut d = LearnerData::fresh("t");
+        d.subjects.push(subject("gov", "Government"));
+        for i in 0..30 {
+            let mut x = doc(
+                &format!("big{i}"),
+                Some("gov"),
+                &format!("Big document {i}"),
+                i,
+            );
+            x.content = long_text(300);
+            d.documents.push(x);
+        }
+        let total: usize = d.documents.iter().map(|x| x.content.len()).sum();
+        assert!(total > 2_000_000, "{total}");
+        let t = std::time::Instant::now();
+        let hits = retrieve_passages(&d, Some("gov"), "executive branch enforces laws", 5);
+        let took = t.elapsed();
+        assert_eq!(hits.len(), 5);
+        // Debug builds are ~10x slower than release; this is a generous regression guard.
+        assert!(took.as_secs_f32() < 8.0, "{took:?} for {total} bytes");
+        eprintln!("retrieval over {total} bytes took {took:?}");
+    }
+
+    #[test]
+    fn decks_and_quizzes_cannot_crowd_out_the_source() {
+        let mut d = gov_data();
+        for i in 0..6 {
+            d.review_items.push(ReviewItem {
+                id: format!("c{i}"),
+                subject_id: "gov".into(),
+                question: format!("Federalist 51 separation of powers card {i}?"),
+                answer: "checks and balances protect liberty".into(),
+                due: "2000-01-01".into(),
+                ..Default::default()
+            });
+            d.decks.push(crate::workspace::FlashcardDeck {
+                id: format!("deck{i}"),
+                subject_id: "gov".into(),
+                title: format!("Federalist deck {i}"),
+                card_ids: vec![format!("c{i}")],
+                ..Default::default()
+            });
+        }
+        let hits = retrieve_passages(&d, Some("gov"), "federalist 51 separation of powers", 5);
+        assert!(hits.iter().any(|h| h.doc_id == "d_review"));
+        assert!(
+            hits.iter().filter(|h| h.kind == "deck").count() <= 1,
+            "{hits:?}"
+        );
+    }
+
+    #[test]
+    fn resolving_a_title_prefers_the_source_over_things_made_from_it() {
+        let mut d = LearnerData::fresh("t");
+        d.subjects.push(subject("gov", "Government"));
+        d.documents
+            .push(doc("src", Some("gov"), "UNIT 4 REVIEW", 100));
+        d.review_items.push(card("c1", "gov", "2000-01-01"));
+        d.decks.push(crate::workspace::FlashcardDeck {
+            id: "deck1".into(),
+            subject_id: "gov".into(),
+            title: "UNIT 4 REVIEW flashcards".into(),
+            card_ids: vec!["c1".into()],
+            updated_at: 999,
+            ..Default::default()
+        });
+        assert_eq!(
+            resolve_resource(&d, Some("gov"), "review").unwrap().0.id(),
+            "src"
+        );
     }
 
     // ---- inventory + digest -----------------------------------------------------------
