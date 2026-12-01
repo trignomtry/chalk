@@ -38,7 +38,7 @@ pub struct ToolOutcome {
 }
 
 impl ToolOutcome {
-    fn ok(summary: impl Into<String>, model: impl Into<String>) -> Self {
+    pub(crate) fn ok(summary: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             ok: true,
             summary: summary.into(),
@@ -46,7 +46,7 @@ impl ToolOutcome {
             ui: Vec::new(),
         }
     }
-    fn err(model: impl Into<String>) -> Self {
+    pub(crate) fn err(model: impl Into<String>) -> Self {
         let model = model.into();
         let first = model.lines().next().unwrap_or("Couldn't complete").trim();
         let summary = if first.chars().count() > 140 {
@@ -63,12 +63,28 @@ impl ToolOutcome {
             ui: Vec::new(),
         }
     }
-    fn with_ui(mut self, ui: Value) -> Self {
+    pub(crate) fn with_ui(mut self, ui: Value) -> Self {
         self.ui.push(ui);
         self
     }
-    fn refresh(mut self, target: &str) -> Self {
+    pub(crate) fn refresh(mut self, target: &str) -> Self {
         self.ui.push(json!({ "type": "refresh", "target": target }));
+        self
+    }
+    /// Attach an outcome card the UI shows under the step that produced it.
+    /// `kind`: deck | quiz | session | event | proposal | file | course | note.
+    pub(crate) fn with_artifact(
+        mut self,
+        kind: &str,
+        id: &str,
+        title: &str,
+        subtitle: &str,
+        subject_id: Option<&str>,
+    ) -> Self {
+        self.ui.push(json!({
+            "type": "artifact", "kind": kind, "id": id, "title": title,
+            "subtitle": subtitle, "subjectId": subject_id
+        }));
         self
     }
 }
@@ -531,10 +547,12 @@ pub fn definitions(ctx: &ToolContext) -> Vec<Value> {
             }),
         ));
     }
+    tools.extend(crate::resources::definitions(ctx));
+    tools.extend(crate::canvas_tools::definitions(ctx));
     tools
 }
 
-fn tool(name: &str, description: &str, parameters: Value) -> Value {
+pub(crate) fn tool(name: &str, description: &str, parameters: Value) -> Value {
     json!({
         "type": "function",
         "function": { "name": name, "description": description, "parameters": parameters }
@@ -545,15 +563,15 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> &'a str {
     args.get(key).and_then(Value::as_str).unwrap_or("").trim()
 }
 
-fn bool_arg(args: &Value, key: &str) -> Option<bool> {
+pub(crate) fn bool_arg(args: &Value, key: &str) -> Option<bool> {
     args.get(key).and_then(Value::as_bool)
 }
 
-fn f32_arg(args: &Value, key: &str) -> Option<f32> {
+pub(crate) fn f32_arg(args: &Value, key: &str) -> Option<f32> {
     args.get(key).and_then(Value::as_f64).map(|v| v as f32)
 }
 
-fn day_arg(args: &Value, key: &str) -> Option<String> {
+pub(crate) fn day_arg(args: &Value, key: &str) -> Option<String> {
     let s = str_arg(args, key);
     if learner::parse_date(s).is_some() {
         Some(s.to_string())
@@ -562,7 +580,7 @@ fn day_arg(args: &Value, key: &str) -> Option<String> {
     }
 }
 
-fn valid_time(s: &str) -> bool {
+pub(crate) fn valid_time(s: &str) -> bool {
     let Some((h, m)) = s.split_once(':') else {
         return false;
     };
@@ -586,7 +604,7 @@ fn conflict_text(conflicts: &[learner::Conflict]) -> String {
         .join("; ")
 }
 
-fn subject_for(ctx: &ToolContext, args: &Value) -> Option<String> {
+pub(crate) fn subject_for(ctx: &ToolContext, args: &Value) -> Option<String> {
     let explicit = str_arg(args, "subject_id");
     if !explicit.is_empty() {
         return Some(explicit.to_string());
@@ -632,7 +650,15 @@ pub async fn execute(ctx: &ToolContext, name: &str, args: &Value) -> ToolOutcome
         "cancel_background_job" => cancel_background(ctx, args),
         "request_material" => request_material(ctx, args),
         "get_canvas_assignments" => canvas_assignments(ctx, args).await,
-        other => ToolOutcome::err(format!("Unknown tool “{other}”.")),
+        other => {
+            if let Some(out) = crate::resources::execute(ctx, other, args).await {
+                return out;
+            }
+            if let Some(out) = crate::canvas_tools::execute(ctx, other, args).await {
+                return out;
+            }
+            ToolOutcome::err(format!("Unknown tool “{other}”."))
+        }
     }
 }
 
@@ -2051,7 +2077,7 @@ fn celebrate(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     }
 }
 
-fn resolve_subject_id(data: &LearnerData, args: &Value) -> Option<String> {
+pub(crate) fn resolve_subject_id(data: &LearnerData, args: &Value) -> Option<String> {
     let explicit = str_arg(args, "subject_id");
     if !explicit.is_empty() {
         return data.subject(explicit).map(|s| s.id.clone());

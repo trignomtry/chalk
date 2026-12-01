@@ -1,10 +1,13 @@
 mod agent;
 mod auth;
 mod canvas;
+mod canvas_tools;
 mod docs;
 mod learner;
 mod materials;
 mod model;
+mod models;
+mod resources;
 mod store;
 mod study;
 mod tools;
@@ -38,6 +41,20 @@ use crate::{
 
 const INDEX_HTML: &str = include_str!("index.html");
 const APP_JS: &str = include_str!("app.js");
+const STYLE_CSS: &str = include_str!("style.css");
+const OVERLAYS_JS: &str = include_str!("overlays.js");
+const OVERLAYS_CSS: &str = include_str!("overlays.css");
+
+/// Static UI assets. With `CHALK_DEV_STATIC=<dir>` they are read from disk on every request
+/// (edit-and-refresh without a rebuild); otherwise the copies compiled into the binary are served.
+fn static_asset(name: &str, embedded: &'static str) -> String {
+    if let Ok(dir) = env::var("CHALK_DEV_STATIC") {
+        if let Ok(text) = std::fs::read_to_string(Path::new(&dir).join(name)) {
+            return text;
+        }
+    }
+    embedded.to_string()
+}
 
 pub struct AppState {
     pub http: reqwest::Client,
@@ -96,8 +113,19 @@ async fn main() {
     worker::spawn(state.clone());
 
     let app = Router::new()
-        .route("/", get(|| async { Html(INDEX_HTML) }))
-        .route("/app.js", get(app_js))
+        .route(
+            "/",
+            get(|| async {
+                (
+                    [(header::CACHE_CONTROL, "no-cache")],
+                    Html(static_asset("index.html", INDEX_HTML)),
+                )
+            }),
+        )
+        .route("/app.js", get(|| asset_response("app.js", APP_JS, "text/javascript; charset=utf-8")))
+        .route("/overlays.js", get(|| asset_response("overlays.js", OVERLAYS_JS, "text/javascript; charset=utf-8")))
+        .route("/style.css", get(|| asset_response("style.css", STYLE_CSS, "text/css; charset=utf-8")))
+        .route("/overlays.css", get(|| asset_response("overlays.css", OVERLAYS_CSS, "text/css; charset=utf-8")))
         .route("/api/status", get(status))
         .route("/api/me", get(me))
         .route("/api/bootstrap", get(bootstrap))
@@ -308,13 +336,13 @@ fn ts_date(ts: i64) -> String {
         .unwrap_or_default()
 }
 
-async fn app_js() -> impl IntoResponse {
+async fn asset_response(name: &'static str, embedded: &'static str, content_type: &'static str) -> impl IntoResponse {
     (
         [
-            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CONTENT_TYPE, content_type),
             (header::CACHE_CONTROL, "no-cache"),
         ],
-        APP_JS,
+        static_asset(name, embedded),
     )
 }
 
