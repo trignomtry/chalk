@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chalk</title>
+<style>
+  :root {
+    --bg: #fafaf8; --panel: #ffffff; --text: #1d1d1b; --muted: #77756f;
+    --border: #e2e0da; --user: #1d1d1b; --user-text: #fafaf8; --bot: #efede7;
+    --accent: #2f6fed; --ok: #2e9e5b; --bad: #d64545; --warn: #d89a1c;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161615; --panel: #1f1f1d; --text: #ecebe6; --muted: #9a978f;
+      --border: #333330; --user: #ecebe6; --user-text: #161615; --bot: #2a2a27;
+      --accent: #6b9bff;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    display: flex; flex-direction: column;
+  }
+  header {
+    display: flex; align-items: center; gap: 12px; padding: 12px 16px;
+    border-bottom: 1px solid var(--border); background: var(--panel);
+  }
+  header h1 { font-size: 16px; margin: 0; font-weight: 650; }
+  #status { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; flex: 1; min-width: 0; }
+  #dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; }
+  #dot.ok { background: var(--ok); } #dot.bad { background: var(--bad); } #dot.warn { background: var(--warn); }
+  #status-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  button {
+    font: inherit; cursor: pointer; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--panel); color: var(--text); padding: 6px 12px;
+  }
+  button:hover { border-color: var(--muted); }
+  #messages { flex: 1; overflow-y: auto; padding: 20px 16px; }
+  .wrap { max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+  .msg { max-width: 85%; padding: 9px 13px; border-radius: 14px; white-space: pre-wrap; word-wrap: break-word; }
+  .msg.user { align-self: flex-end; background: var(--user); color: var(--user-text); border-bottom-right-radius: 4px; }
+  .msg.assistant { align-self: flex-start; background: var(--bot); border-bottom-left-radius: 4px; }
+  .msg.error { align-self: flex-start; background: transparent; border: 1px solid var(--bad); color: var(--bad); }
+  .msg.assistant.streaming::after { content: "▍"; color: var(--accent); animation: blink 1s steps(2) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  .thinking { color: var(--muted); font-size: 13px; font-style: italic; margin-bottom: 6px; }
+  .thinking summary { cursor: pointer; font-style: normal; }
+  .empty { color: var(--muted); text-align: center; margin-top: 18vh; }
+  form { border-top: 1px solid var(--border); background: var(--panel); padding: 12px 16px; }
+  form .wrap { flex-direction: row; align-items: flex-end; gap: 8px; }
+  textarea {
+    flex: 1; resize: none; font: inherit; color: var(--text); background: var(--bg);
+    border: 1px solid var(--border); border-radius: 10px; padding: 9px 12px; max-height: 180px;
+  }
+  textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
+  #send { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; padding: 9px 16px; }
+  #send.stop { background: var(--bad); border-color: var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Chalk</h1>
+  <div id="status"><span id="dot"></span><span id="status-text">checking…</span></div>
+  <button id="clear" type="button">New chat</button>
+</header>
+
+<div id="messages"><div class="wrap" id="log"></div></div>
+
+<form id="form">
+  <div class="wrap">
+    <textarea id="input" rows="1" placeholder="Message… (Enter to send, Shift+Enter for a new line)" autofocus></textarea>
+    <button id="send" type="submit">Send</button>
+  </div>
+</form>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const log = $("log"), scroller = $("messages"), input = $("input"), sendBtn = $("send");
+
+let history = [];       // [{role, content}] sent to the server on every turn
+let controller = null;  // AbortController for the in-flight request
+
+function showEmpty() {
+  log.innerHTML = '<div class="empty">Say something to <span id="model-name">the model</span>.</div>';
+}
+showEmpty();
+
+function scrollDown() { scroller.scrollTop = scroller.scrollHeight; }
+
+function addMessage(role, text) {
+  const empty = log.querySelector(".empty");
+  if (empty) empty.remove();
+  const el = document.createElement("div");
+  el.className = "msg " + role;
+  el.textContent = text;
+  log.appendChild(el);
+  scrollDown();
+  return el;
+}
+
+async function refreshStatus() {
+  const dot = $("dot"), text = $("status-text");
+  try {
+    const s = await (await fetch("/api/status")).json();
+    document.title = "Chalk · " + s.model;
+    const name = document.getElementById("model-name");
+    if (name) name.textContent = s.model;
+    if (!s.ollama_up) {
+      dot.className = "bad";
+      text.textContent = "Ollama not reachable at " + s.ollama_url;
+    } else if (!s.model_installed) {
+      dot.className = "warn";
+      text.textContent = s.model + " not pulled — run: ollama pull " + s.model;
+    } else {
+      dot.className = "ok";
+      text.textContent = s.model + " · " + s.ollama_url;
+    }
+  } catch (e) {
+    dot.className = "bad";
+    text.textContent = "Chalk server not reachable";
+  }
+}
+
+function setBusy(busy) {
+  sendBtn.textContent = busy ? "Stop" : "Send";
+  sendBtn.classList.toggle("stop", busy);
+}
+
+async function send(text) {
+  const turnHistory = history;   // "New chat" swaps this out; then this turn must not touch the new one
+  history.push({ role: "user", content: text });
+  addMessage("user", text);
+
+  const bubble = addMessage("assistant", "");
+  bubble.classList.add("streaming");
+  let thinkingEl = null, contentEl = null;
+  let thinking = "", content = "";
+
+  function render() {
+    if (thinking) {
+      if (!thinkingEl) {
+        thinkingEl = document.createElement("details");
+        thinkingEl.className = "thinking";
+        thinkingEl.open = true;
+        thinkingEl.innerHTML = "<summary>thinking</summary><div></div>";
+        bubble.prepend(thinkingEl);
+      }
+      thinkingEl.lastChild.textContent = thinking;
+    }
+    if (content) {
+      if (!contentEl) { contentEl = document.createElement("span"); bubble.appendChild(contentEl); }
+      contentEl.textContent = content;
+      if (thinkingEl) thinkingEl.open = false;
+    }
+    scrollDown();
+  }
+
+  controller = new AbortController();
+  setBusy(true);
+  let failed = null;
+
+  try {
+    const res = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ messages: history }),
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      let msg = await res.text();
+      try { msg = JSON.parse(msg).error || msg; } catch {}
+      throw new Error(msg || ("HTTP " + res.status));
+    }
+
+    // Ollama streams one JSON object per line.
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    const handle = (line) => {
+      line = line.trim();
+      if (!line) return;
+      const obj = JSON.parse(line);
+      if (obj.error) throw new Error(obj.error);
+      if (obj.message) {
+        if (obj.message.thinking) thinking += obj.message.thinking;
+        if (obj.message.content) content += obj.message.content;
+        render();
+      }
+    };
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        handle(buf.slice(0, nl));
+        buf = buf.slice(nl + 1);
+      }
+    }
+    handle(buf);
+  } catch (e) {
+    if (e.name !== "AbortError") failed = e.message || String(e);
+  } finally {
+    controller = null;
+    setBusy(false);
+    bubble.classList.remove("streaming");
+  }
+
+  if (history !== turnHistory) return;   // chat was cleared mid-stream
+  if (content) turnHistory.push({ role: "assistant", content });
+  else turnHistory.pop();                // no reply: forget the user turn so roles keep alternating
+  if (!content && !thinking) bubble.remove();
+  if (failed) addMessage("error", failed);
+  refreshStatus();
+  input.focus();
+}
+
+$("form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (controller) { controller.abort(); return; }
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  input.style.height = "auto";
+  send(text);
+});
+
+input.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    $("form").requestSubmit();
+  }
+});
+input.addEventListener("input", () => {
+  input.style.height = "auto";
+  input.style.height = Math.min(input.scrollHeight, 180) + "px";
+});
+
+$("clear").addEventListener("click", () => {
+  if (controller) controller.abort();
+  history = [];
+  showEmpty();
+  refreshStatus();
+  input.focus();
+});
+
+refreshStatus();
+</script>
+</body>
+</html>
