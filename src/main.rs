@@ -1,28 +1,37 @@
+mod agent;
+mod auth;
+mod canvas;
+mod store;
+
 use std::{env, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    body::Body,
-    extract::State,
-    http::{StatusCode, header},
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::{agent::AgentCtx, canvas::Canvas};
+
 const INDEX_HTML: &str = include_str!("index.html");
 
-struct AppState {
-    http: reqwest::Client,
-    ollama_url: String,
-    model: String,
+pub struct AppState {
+    pub http: reqwest::Client,
+    pub ollama_url: String,
+    pub model: String,
+    pub store: store::Store,
+    /// `None` when `VORTICE_PUBLIC_KEY` isn't set (login disabled).
+    pub vortice: Option<auth::Vortice>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct ChatMessage {
-    role: String,
-    content: String,
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
 }
 
 #[derive(Deserialize)]
@@ -39,6 +48,13 @@ async fn main() {
         .trim_end_matches('/')
         .to_string();
     let model = env::var("MODEL").unwrap_or_else(|_| "gemma4:e2b".into());
+    let data_path = env::var("CHALK_DATA").unwrap_or_else(|_| "data/chalk.json".into());
+
+    let store = store::Store::open(&data_path).unwrap_or_else(|e| {
+        eprintln!("Could not open data file {data_path}: {e}");
+        std::process::exit(1);
+    });
+    let vortice = auth::Vortice::from_env(&port);
 
     let state = Arc::new(AppState {
         // No overall timeout: chat responses are long-lived streams.
@@ -48,13 +64,21 @@ async fn main() {
             .expect("failed to build HTTP client"),
         ollama_url: ollama_url.clone(),
         model: model.clone(),
+        store,
+        vortice,
     });
 
     let app = Router::new()
         .route("/", get(|| async { Html(INDEX_HTML) }))
         .route("/api/status", get(status))
+        .route("/api/me", get(me))
         .route("/api/chat", post(chat))
-        .with_state(state);
+        .route("/api/canvas", post(canvas_save).delete(canvas_disconnect))
+        .route("/api/canvas/assignments", get(canvas_assignments))
+        .route("/auth/login", get(auth::login))
+        .route("/auth/vortice/callback", get(auth::callback))
+        .route("/auth/logout", post(auth::logout))
+        .with_state(state.clone());
 
     let addr: SocketAddr = format!("{bind}:{port}")
         .parse()
@@ -70,8 +94,33 @@ async fn main() {
     println!("Chalk is running at http://{addr}");
     println!("  model:  {model}");
     println!("  ollama: {ollama_url}");
+    println!("  data:   {}", state.store.path().display());
+    match &state.vortice {
+        Some(v) => {
+            println!("  login:  Vortice at {} (app {})", v.url, v.public_key);
+            println!("          callback host to register with Vortice: {}", v.callback_host());
+        }
+        None => println!("  login:  DISABLED — set VORTICE_PUBLIC_KEY (see README)"),
+    }
     axum::serve(listener, app).await.expect("server error");
 }
+
+// ---- helpers -------------------------------------------------------------------------
+
+fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+fn unauthorized() -> Response {
+    json_error(StatusCode::UNAUTHORIZED, "Please log in.")
+}
+
+fn token_hint(token: &str) -> String {
+    let tail: String = token.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("…{tail}")
+}
+
+// ---- status / session ----------------------------------------------------------------
 
 /// Reports whether Ollama is reachable and whether the model has been pulled.
 async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
@@ -104,43 +153,137 @@ async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
             "ollama_url": st.ollama_url,
             "ollama_up": false,
             "model_installed": false,
-            "error": e.to_string(),
+            "error": e.without_url().to_string(),
         })),
     }
 }
 
-/// Forwards the conversation to Ollama and streams its NDJSON reply straight
-/// back to the browser. Dropping the response (e.g. the Stop button) drops the
-/// upstream connection too, which makes Ollama stop generating.
-async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<ChatRequest>) -> Response {
-    let body = json!({
-        "model": st.model,
-        "messages": req.messages,
-        "stream": true,
-    });
-
-    let upstream = match st
-        .http
-        .post(format!("{}/api/chat", st.ollama_url))
-        .json(&body)
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            let msg = format!(
-                "Can't reach Ollama at {} ({e}). Is `ollama serve` running?",
-                st.ollama_url
-            );
-            return (StatusCode::BAD_GATEWAY, Json(json!({ "error": msg }))).into_response();
+/// Who am I, and is Canvas connected? Never includes the Canvas token itself.
+async fn me(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let login_enabled = st.vortice.is_some();
+    let mut resp = match auth::current_user(&st, &headers) {
+        None => Json(json!({ "logged_in": false, "login_enabled": login_enabled })).into_response(),
+        Some((_, user)) => {
+            let canvas = match &user.canvas {
+                Some(c) => json!({ "connected": true, "base_url": c.base_url, "token_hint": token_hint(&c.token) }),
+                None => json!({ "connected": false }),
+            };
+            Json(json!({
+                "logged_in": true,
+                "login_enabled": login_enabled,
+                "user": { "username": user.username, "display_name": user.display_name },
+                "canvas": canvas,
+            }))
+            .into_response()
         }
     };
+    resp.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    resp
+}
 
-    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "application/x-ndjson")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .body(Body::from_stream(upstream.bytes_stream()))
-        .expect("valid response")
+// ---- Canvas (read-only) --------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct CanvasSave {
+    base_url: String,
+    /// Leave blank to keep the token that's already saved (e.g. when only changing the address).
+    #[serde(default)]
+    token: String,
+}
+
+/// Saves the user's Canvas address + access token after proving they work with a
+/// read-only request (GET /api/v1/users/self).
+async fn canvas_save(State(st): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<CanvasSave>) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else { return unauthorized() };
+
+    let base_url = match canvas::normalize_base_url(&body.base_url) {
+        Ok(u) => u,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
+    let mut token = body.token.trim().to_string();
+    if token.is_empty() {
+        // Only reuse the saved token for the same Canvas address; never hand an old
+        // token to a different host.
+        match &user.canvas {
+            Some(c) if c.base_url == base_url => token = c.token.clone(),
+            Some(_) => {
+                return json_error(StatusCode::BAD_REQUEST, "You changed the Canvas address, so paste a token for it.");
+            }
+            None => return json_error(StatusCode::BAD_REQUEST, "Paste your Canvas access token."),
+        }
+    }
+    if token.len() > 512 || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return json_error(StatusCode::BAD_REQUEST, "That doesn't look like a Canvas access token.");
+    }
+
+    let client = match Canvas::new(&base_url, &token) {
+        Ok(c) => c,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let canvas_name = match client.whoami().await {
+        Ok(n) => n,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+
+    if let Err(e) = st.store.set_canvas(&user.username, &base_url, &token) {
+        eprintln!("could not save canvas config: {e}");
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Couldn't save that. Check the Chalk server log.");
+    }
+    Json(json!({ "ok": true, "canvas_user": canvas_name, "base_url": base_url, "token_hint": token_hint(&token) }))
+        .into_response()
+}
+
+/// Forgets the saved Canvas address + token.
+async fn canvas_disconnect(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else { return unauthorized() };
+    match st.store.clear_canvas(&user.username) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => {
+            eprintln!("could not clear canvas config: {e}");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "Couldn't save that. Check the Chalk server log.")
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct MonthQuery {
+    /// `YYYY-MM`; defaults to the current month.
+    month: Option<String>,
+}
+
+/// The logged-in user's Canvas items due in a month (same data the chat tool reads).
+async fn canvas_assignments(State(st): State<Arc<AppState>>, headers: HeaderMap, Query(q): Query<MonthQuery>) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else { return unauthorized() };
+    let Some(cfg) = &user.canvas else {
+        return json_error(StatusCode::CONFLICT, "Canvas isn't connected yet.");
+    };
+    let (year, month) = match canvas::parse_month(q.month.as_deref()) {
+        Ok(ym) => ym,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
+    let client = match Canvas::new(&cfg.base_url, &cfg.token) {
+        Ok(c) => c,
+        Err(e) => return json_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    };
+    match client.assignments_in_month(year, month).await {
+        Ok(items) => Json(json!({ "month": format!("{year}-{month:02}"), "items": items })).into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+// ---- chat ----------------------------------------------------------------------------
+
+/// Runs the conversation through the agent loop (Ollama + read-only tools) and
+/// streams the reply back as NDJSON.
+async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, Json(req): Json<ChatRequest>) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else { return unauthorized() };
+
+    // The browser may only supply the visible conversation; system/tool turns are ours.
+    if req.messages.is_empty() || req.messages.iter().any(|m| m.role != "user" && m.role != "assistant") {
+        return json_error(StatusCode::BAD_REQUEST, "Bad conversation.");
+    }
+
+    let canvas = user.canvas.as_ref().and_then(|c| Canvas::new(&c.base_url, &c.token).ok());
+    let ctx = AgentCtx { user_name: user.display_name, canvas };
+    agent::stream_chat(st, ctx, req.messages)
 }
