@@ -25,6 +25,9 @@ use crate::{
 pub struct ToolCtx {
     pub st: Arc<AppState>,
     pub username: String,
+    /// The person's latest message, used to catch obvious relative-date mistakes without
+    /// asking a small model to do weekday math. Empty during background runs.
+    pub user_text: String,
 }
 
 pub struct Outcome {
@@ -73,7 +76,8 @@ impl Outcome {
             "type": "artifact", "kind": "event", "id": event.id, "title": event.title,
             "subtitle": subtitle, "date": event.date
         }));
-        self.ui.push(json!({ "type": "refresh", "target": "calendar" }));
+        self.ui
+            .push(json!({ "type": "refresh", "target": "calendar" }));
         self
     }
 
@@ -83,7 +87,8 @@ impl Outcome {
             "type": "artifact", "kind": "memory", "id": "memory",
             "title": "Updated memory.md", "subtitle": short
         }));
-        self.ui.push(json!({ "type": "refresh", "target": "memory" }));
+        self.ui
+            .push(json!({ "type": "refresh", "target": "memory" }));
         self
     }
 }
@@ -116,8 +121,8 @@ pub fn definitions(_ctx: &ToolCtx) -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "title": { "type": "string" },
-                    "date": { "type": "string", "description": "YYYY-MM-DD. Also accepts today, tomorrow, or a weekday name." },
-                    "start_time": { "type": "string", "description": "HH:MM. Omit for all-day." },
+                    "date": { "type": "string", "description": "YYYY-MM-DD. Use the Upcoming dates table in the prompt; 'tomorrow' must become tomorrow's date, not today's." },
+                    "start_time": { "type": "string", "description": "HH:MM (24-hour) or a time like 3:30pm. Omit for all-day." },
                     "end_time": { "type": "string", "description": "HH:MM. Optional." },
                     "kind": { "type": "string", "enum": ["event", "appointment", "task", "reminder", "deadline", "travel", "focus", "personal", "other"] },
                     "notes": { "type": "string" },
@@ -131,13 +136,13 @@ pub fn definitions(_ctx: &ToolCtx) -> Vec<Value> {
         ),
         tool(
             "update_calendar_event",
-            "Move, rename, reschedule or complete an existing calendar item.",
+            "Move, rename, reschedule or complete an existing calendar item. Call list_calendar first to get the exact id; never invent one.",
             json!({
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string" },
+                    "id": { "type": "string", "description": "Exact [id] from list_calendar." },
                     "title": { "type": "string", "description": "New title, or a title fragment if id is unknown." },
-                    "date": { "type": "string" },
+                    "date": { "type": "string", "description": "New date as YYYY-MM-DD. Resolve 'tomorrow' yourself using the Upcoming dates table." },
                     "start_time": { "type": "string" },
                     "end_time": { "type": "string" },
                     "kind": { "type": "string" },
@@ -151,7 +156,7 @@ pub fn definitions(_ctx: &ToolCtx) -> Vec<Value> {
         ),
         tool(
             "delete_calendar_event",
-            "Remove a calendar item the person no longer wants. Match by id or a distinctive title fragment.",
+            "Remove a calendar item the person no longer wants. Call list_calendar first for the exact id, or match a distinctive title fragment.",
             json!({
                 "type": "object",
                 "properties": {
@@ -228,13 +233,40 @@ pub fn definitions(_ctx: &ToolCtx) -> Vec<Value> {
         ),
         tool(
             "set_heartbeat",
-            "Turn the periodic self-check on or off, or change how often Chalk wakes up.",
+            "Change the internal background heartbeat interval, or turn it off. This is Chalk's own quiet check, not a calendar reminder.",
             json!({
                 "type": "object",
                 "properties": {
                     "enabled": { "type": "boolean" },
                     "minutes": { "type": "integer", "minimum": 5, "maximum": 120 }
                 }
+            }),
+        ),
+        tool(
+            "schedule_followup",
+            "Schedule something for Chalk to do later: remind the person, check on a commitment, or repeat a routine. This is internal work, separate from calendar items. Use create_calendar_event for appointments the person should see on their calendar.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string", "description": "The note to yourself when it fires, e.g. 'Ask how the dentist appointment went'." },
+                    "when": { "type": "string", "description": "First run. Accepts 'in 2 hours', 'tomorrow at 9am', or 'YYYY-MM-DD HH:MM'." },
+                    "recurrence": { "type": "string", "enum": ["none", "daily", "weekly", "monthly", "weekdays"] },
+                    "notify": { "type": "boolean", "description": "True if a useful message should reach the person. False for a silent internal check." }
+                },
+                "required": ["prompt", "when"]
+            }),
+        ),
+        tool(
+            "list_followups",
+            "List the follow-ups Chalk has scheduled for itself.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        tool(
+            "cancel_followup",
+            "Cancel a scheduled follow-up by id or a distinctive phrase from its prompt.",
+            json!({
+                "type": "object",
+                "properties": { "id": { "type": "string" }, "prompt": { "type": "string" } }
             }),
         ),
         tool(
@@ -247,7 +279,7 @@ pub fn definitions(_ctx: &ToolCtx) -> Vec<Value> {
         ),
         tool(
             "resume_assistant",
-            "Undo a pause and let Chalk check in again.",
+            "Undo a pause and let background heartbeats and follow-ups resume.",
             json!({ "type": "object", "properties": {} }),
         ),
     ]
@@ -267,6 +299,9 @@ pub async fn execute(ctx: &ToolCtx, name: &str, args: &Value) -> Outcome {
         "web_search" => web_search(ctx, args).await,
         "open_website" => open_website(ctx, args).await,
         "set_heartbeat" => set_heartbeat(ctx, args),
+        "schedule_followup" => schedule_followup(ctx, args),
+        "list_followups" => list_followups(ctx),
+        "cancel_followup" => cancel_followup(ctx, args),
         "pause_assistant" => pause(ctx, args),
         "resume_assistant" => resume(ctx),
         other => Outcome::err(format!("Unknown tool: {other}")),
@@ -315,70 +350,419 @@ fn normalize_kind(kind: &str) -> String {
     }
 }
 
-fn normalize_date(raw: &str) -> Option<String> {
-    let raw = raw.trim();
-    if parse_date(raw).is_some() {
-        return Some(raw.to_string());
+fn clean_date_input(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '[' | ']' | '“' | '”' | '‘' | '’' | ',' | '(' | ')'
+            )
+        })
+        .replace(',', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn looks_like_time(raw: &str) -> bool {
+    let t = raw.trim().to_lowercase();
+    if t.is_empty() {
+        return false;
     }
-    let lower = raw.to_lowercase();
+    t.contains(':')
+        || t.ends_with("am")
+        || t.ends_with("pm")
+        || matches!(
+            t.as_str(),
+            "noon" | "midnight" | "morning" | "afternoon" | "evening" | "night"
+        )
+        || (t.chars().all(|c| c.is_ascii_digit()) && t.len() <= 2)
+}
+
+fn parse_absolute_date(raw: &str) -> Option<NaiveDate> {
+    let raw = raw.trim();
+    if !raw.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
     let today = Local::now().date_naive();
-    let offset = match lower.as_str() {
-        "today" | "now" => 0,
-        "tomorrow" | "tmrw" => 1,
-        "yesterday" => -1,
-        _ => {
-            let weekday = match lower.trim_end_matches('s') {
-                "monday" | "mon" => Some(chrono::Weekday::Mon),
-                "tuesday" | "tue" | "tues" => Some(chrono::Weekday::Tue),
-                "wednesday" | "wed" => Some(chrono::Weekday::Wed),
-                "thursday" | "thu" | "thur" | "thurs" => Some(chrono::Weekday::Thu),
-                "friday" | "fri" => Some(chrono::Weekday::Fri),
-                "saturday" | "sat" => Some(chrono::Weekday::Sat),
-                "sunday" | "sun" => Some(chrono::Weekday::Sun),
-                _ => None,
-            };
-            weekday.map(|w| {
-                let mut delta = (w.num_days_from_monday() as i64
-                    - today.weekday().num_days_from_monday() as i64)
-                    % 7;
-                if delta <= 0 {
-                    delta += 7;
+    let explicit_formats = [
+        "%Y-%m-%d",
+        "%Y/%m/%d",
+        "%m/%d/%Y",
+        "%m/%d/%y",
+        "%m-%d-%Y",
+        "%m-%d-%y",
+        "%b %d %Y",
+        "%B %d %Y",
+        "%d %b %Y",
+        "%d %B %Y",
+        "%a %b %d %Y",
+        "%A %B %d %Y",
+    ];
+    for fmt in explicit_formats {
+        if let Ok(d) = NaiveDate::parse_from_str(raw, fmt) {
+            return Some(d);
+        }
+    }
+    let no_year_formats = [
+        "%b %d", "%B %d", "%m/%d", "%m-%d", "%a %b %d", "%A %B %d", "%A %d %B", "%a %d %b",
+    ];
+    for fmt in no_year_formats {
+        let with_year = format!("{raw} {}", today.year());
+        if let Ok(d) = NaiveDate::parse_from_str(&with_year, &format!("{fmt} %Y")) {
+            // A bare month/day in the past almost always means the next one.
+            if d < today {
+                if let Some(next) = d.with_year(today.year() + 1) {
+                    return Some(next);
                 }
-                delta
-            })?
+            }
+            return Some(d);
+        }
+    }
+    None
+}
+
+fn weekday_from(raw: &str) -> Option<chrono::Weekday> {
+    let key = raw
+        .trim()
+        .trim_end_matches('.')
+        .trim_end_matches('s')
+        .trim();
+    match key {
+        "monday" | "mon" => Some(chrono::Weekday::Mon),
+        "tuesday" | "tue" | "tues" => Some(chrono::Weekday::Tue),
+        "wednesday" | "wed" => Some(chrono::Weekday::Wed),
+        "thursday" | "thu" | "thur" | "thurs" => Some(chrono::Weekday::Thu),
+        "friday" | "fri" => Some(chrono::Weekday::Fri),
+        "saturday" | "sat" => Some(chrono::Weekday::Sat),
+        "sunday" | "sun" => Some(chrono::Weekday::Sun),
+        _ => None,
+    }
+}
+
+fn small_number(raw: &str) -> Option<i64> {
+    let raw = raw.trim().to_lowercase();
+    if let Ok(n) = raw.parse::<i64>() {
+        return Some(n);
+    }
+    match raw.as_str() {
+        "a" | "an" | "one" => Some(1),
+        "two" => Some(2),
+        "three" => Some(3),
+        "four" => Some(4),
+        "five" => Some(5),
+        "six" => Some(6),
+        "seven" => Some(7),
+        "eight" => Some(8),
+        "nine" => Some(9),
+        "ten" => Some(10),
+        _ => None,
+    }
+}
+
+fn add_months(mut date: NaiveDate, months: i64) -> NaiveDate {
+    let mut year = date.year();
+    let mut month = date.month() as i64 + months;
+    while month > 12 {
+        month -= 12;
+        year += 1;
+    }
+    while month < 1 {
+        month += 12;
+        year -= 1;
+    }
+    let month = month as u32;
+    let day = date.day().min(days_in_month(year, month));
+    date = NaiveDate::from_ymd_opt(year, month, day).unwrap_or(date);
+    date
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 30,
+    }
+}
+
+fn looks_like_date_head(raw: &str) -> bool {
+    let t = raw.trim().to_lowercase();
+    parse_absolute_date(&t).is_some()
+        || weekday_from(&t).is_some()
+        || matches!(
+            t.as_str(),
+            "today"
+                | "tonight"
+                | "now"
+                | "tomorrow"
+                | "tmrw"
+                | "tomorow"
+                | "day after tomorrow"
+                | "next week"
+                | "next month"
+                | "this morning"
+                | "this afternoon"
+                | "this evening"
+        )
+        || t.starts_with("in ")
+        || t.starts_with("next ")
+        || t.starts_with("this ")
+}
+
+/// Turn the many date shapes a model produces into `YYYY-MM-DD`. Relative words are
+/// resolved on the server so "tomorrow" cannot silently become today.
+fn normalize_date(raw: &str) -> Option<String> {
+    let original = clean_date_input(raw);
+    if original.is_empty() {
+        return None;
+    }
+    let today = Local::now().date_naive();
+
+    // ISO timestamps and "2026-12-06 09:00" both start with a real date.
+    let mut candidate = original.clone();
+    if let Some(idx) = candidate.find('T') {
+        candidate = candidate[..idx].to_string();
+    }
+    if let Some((first, _)) = candidate.split_once(' ') {
+        if parse_absolute_date(first).is_some() {
+            candidate = first.to_string();
+        }
+    }
+    if let Some(d) = parse_absolute_date(&candidate) {
+        return Some(d.format("%Y-%m-%d").to_string());
+    }
+
+    let lower = candidate.trim().to_lowercase();
+    let base = lower
+        .trim_start_matches("on ")
+        .trim_start_matches("by ")
+        .trim_start_matches("due ")
+        .trim_start_matches("on the ")
+        .trim();
+    let mut base = base.split(" at ").next().unwrap_or(base).trim().to_string();
+    if let Some((head, tail)) = base.rsplit_once(' ') {
+        if looks_like_time(tail) && looks_like_date_head(head) {
+            base = head.trim().to_string();
+        }
+    }
+    if let Some(d) = parse_absolute_date(&base) {
+        return Some(d.format("%Y-%m-%d").to_string());
+    }
+
+    let offset = match base.as_str() {
+        "today" | "tonight" | "now" | "this morning" | "this afternoon" | "this evening" => 0,
+        "tomorrow" | "tmrw" | "tomorow" => 1,
+        "day after tomorrow" => 2,
+        "yesterday" => -1,
+        "next week" => 7,
+        "next month" => {
+            return Some(add_months(today, 1).format("%Y-%m-%d").to_string());
+        }
+        _ => {
+            if let Some(rest) = base.strip_prefix("in ") {
+                let mut parts = rest.split_whitespace();
+                let n = parts.next().and_then(small_number)?;
+                let unit = parts.next().unwrap_or("days").trim_end_matches('s');
+                let days = match unit {
+                    "day" => n,
+                    "week" => n * 7,
+                    "month" => {
+                        return Some(add_months(today, n).format("%Y-%m-%d").to_string());
+                    }
+                    _ => return None,
+                };
+                return Some(
+                    (today + Duration::days(days))
+                        .format("%Y-%m-%d")
+                        .to_string(),
+                );
+            }
+            let (key, explicit_next) = if let Some(rest) = base.strip_prefix("next ") {
+                (rest.trim(), true)
+            } else if let Some(rest) = base.strip_prefix("this ") {
+                (rest.trim(), false)
+            } else {
+                (base.as_str(), false)
+            };
+            let Some(weekday) = weekday_from(key) else {
+                return None;
+            };
+            let today_idx = today.weekday().num_days_from_monday() as i64;
+            let target = weekday.num_days_from_monday() as i64;
+            let mut delta = (target - today_idx).rem_euclid(7);
+            if explicit_next && delta == 0 {
+                delta = 7;
+            }
+            delta
         }
     };
-    Some((today + Duration::days(offset)).format("%Y-%m-%d").to_string())
+    Some(
+        (today + Duration::days(offset))
+            .format("%Y-%m-%d")
+            .to_string(),
+    )
 }
 
 fn normalize_time(raw: &str) -> Option<String> {
-    let raw = raw.trim().to_lowercase().replace(' ', "");
-    if raw.is_empty() {
+    let cleaned = raw.trim().to_lowercase().replace(' ', "").replace('.', "");
+    if cleaned.is_empty() {
         return None;
     }
-    if let Ok(t) = NaiveTime::parse_from_str(&raw, "%H:%M") {
+    let cleaned = cleaned.trim_start_matches("at");
+    match cleaned {
+        "noon" => return Some("12:00".into()),
+        "midnight" => return Some("00:00".into()),
+        "morning" => return Some("09:00".into()),
+        "afternoon" => return Some("14:00".into()),
+        "evening" => return Some("18:00".into()),
+        "night" => return Some("21:00".into()),
+        _ => {}
+    }
+    if let Ok(t) = NaiveTime::parse_from_str(cleaned, "%H:%M") {
         return Some(t.format("%H:%M").to_string());
     }
-    let (time, pm) = if let Some(t) = raw.strip_suffix("pm") {
-        (t, true)
-    } else if let Some(t) = raw.strip_suffix("am") {
-        (t, false)
-    } else {
-        (raw.as_str(), false)
-    };
-    let (h, m) = time.split_once(':').unwrap_or((time, "0"));
-    let mut hour: u32 = h.parse().ok()?;
-    let minute: u32 = m.parse().ok()?;
-    if minute > 59 || hour > 23 {
+    if let Ok(t) = NaiveTime::parse_from_str(cleaned, "%H:%M:%S") {
+        return Some(t.format("%H:%M").to_string());
+    }
+    if let Ok(t) = NaiveTime::parse_from_str(cleaned, "%I:%M%p") {
+        return Some(t.format("%H:%M").to_string());
+    }
+    if let Ok(t) = NaiveTime::parse_from_str(cleaned, "%I%p") {
+        return Some(t.format("%H:%M").to_string());
+    }
+    if cleaned.chars().all(|c| c.is_ascii_digit()) && cleaned.len() <= 2 {
+        let hour: u32 = cleaned.parse().ok()?;
+        if hour <= 23 {
+            return Some(format!("{hour:02}:00"));
+        }
+    }
+    if cleaned.len() == 4 && cleaned.chars().all(|c| c.is_ascii_digit()) {
+        let hour: u32 = cleaned[..2].parse().ok()?;
+        let minute: u32 = cleaned[2..].parse().ok()?;
+        if hour <= 23 && minute <= 59 {
+            return Some(format!("{hour:02}:{minute:02}"));
+        }
+    }
+    if let Some(raw) = cleaned
+        .strip_suffix("pm")
+        .or_else(|| cleaned.strip_suffix("am"))
+    {
+        let pm = cleaned.ends_with("pm");
+        let (h, m) = raw.split_once(':').unwrap_or((raw, "0"));
+        let mut hour: u32 = h.parse().ok()?;
+        let minute: u32 = m.parse().ok()?;
+        if minute > 59 || hour > 12 {
+            return None;
+        }
+        if pm && hour < 12 {
+            hour += 12;
+        }
+        if !pm && hour == 12 {
+            hour = 0;
+        }
+        return Some(format!("{hour:02}:{minute:02}"));
+    }
+    None
+}
+
+fn split_date_time(raw: &str) -> (String, Option<String>) {
+    if let Some((date, time)) = raw.split_once(" at ") {
+        return (date.trim().to_string(), Some(time.trim().to_string()));
+    }
+    if let Some((date, time)) = raw.split_once('@') {
+        return (date.trim().to_string(), Some(time.trim().to_string()));
+    }
+    if let Some((head, tail)) = raw.rsplit_once(' ') {
+        if looks_like_time(tail) && normalize_date(head).is_some() {
+            return (head.trim().to_string(), Some(tail.trim().to_string()));
+        }
+    }
+    (raw.trim().to_string(), None)
+}
+
+/// Parse a future wall-clock time from a phrase. Kept deliberately generous because small
+/// models write "tomorrow 9", "2026-12-06 09:00" and "in two hours" interchangeably.
+fn parse_at(raw: &str) -> Option<i64> {
+    let cleaned = clean_date_input(raw);
+    if cleaned.is_empty() {
         return None;
     }
-    if pm && hour < 12 {
-        hour += 12;
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&cleaned) {
+        return Some(dt.timestamp());
     }
-    if !pm && hour == 12 && raw.ends_with("am") {
-        hour = 0;
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%m/%d/%Y %H:%M",
+        "%m/%d/%Y %I:%M %p",
+        "%b %d %Y %H:%M",
+        "%B %d %Y %H:%M",
+    ] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(&cleaned, fmt) {
+            let date = dt.date().format("%Y-%m-%d").to_string();
+            let time = dt.time().format("%H:%M").to_string();
+            return local_timestamp(&date, Some(&time));
+        }
     }
-    Some(format!("{hour:02}:{minute:02}"))
+
+    let lower = cleaned.to_lowercase();
+    if let Some(rest) = lower.strip_prefix("in ") {
+        let mut parts = rest.split_whitespace();
+        let n = parts.next().and_then(small_number)?;
+        let unit = parts.next().unwrap_or("minutes").trim_end_matches('s');
+        let secs = match unit {
+            "minute" | "min" => n * 60,
+            "hour" | "hr" => n * 3600,
+            "day" => n * 86_400,
+            "week" => n * 7 * 86_400,
+            _ => return None,
+        };
+        return Some(now() + secs);
+    }
+
+    if normalize_date(&cleaned).is_none() {
+        if let Some(t) = normalize_time(&cleaned) {
+            let today = today_local();
+            let mut ts = local_timestamp(&today, Some(&t))?;
+            if ts <= now() {
+                ts += 86_400;
+            }
+            return Some(ts);
+        }
+    }
+
+    let (date_raw, time_raw) = split_date_time(&cleaned);
+    let date = normalize_date(&date_raw)?;
+    let default_time = if lower.contains("tonight") || lower.contains("evening") {
+        Some("20:00".to_string())
+    } else {
+        Some("09:00".to_string())
+    };
+    let time = time_raw
+        .as_deref()
+        .and_then(normalize_time)
+        .or(default_time);
+    let mut ts = local_timestamp(&date, time.as_deref())?;
+    if ts <= now() && !lower.contains("today") && !lower.contains("tonight") {
+        ts += 86_400;
+    }
+    Some(ts)
+}
+
+fn local_timestamp(date: &str, time: Option<&str>) -> Option<i64> {
+    use chrono::TimeZone;
+    let d = parse_date(date)?;
+    let t = time
+        .and_then(|t| NaiveTime::parse_from_str(t, "%H:%M").ok())
+        .unwrap_or_else(|| NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+    Local
+        .from_local_datetime(&NaiveDateTime::new(d, t))
+        .single()
+        .map(|dt| dt.timestamp())
 }
 
 fn event_when(e: &CalendarEvent) -> String {
@@ -407,24 +791,68 @@ fn event_line(e: &CalendarEvent) -> String {
         if e.completed { " · done" } else { "" }
     );
     if !e.notes.trim().is_empty() {
-        s.push_str(&format!(" — {}", e.notes.trim().chars().take(160).collect::<String>()));
+        s.push_str(&format!(
+            " — {}",
+            e.notes.trim().chars().take(160).collect::<String>()
+        ));
     }
     s
 }
 
-fn find_event<'a>(data: &'a LearnerData, args: &Value) -> Result<&'a CalendarEvent, String> {
-    if let Some(id) = args.get("id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-        return data
-            .events
-            .iter()
-            .find(|e| e.id == id.trim())
-            .ok_or_else(|| "No calendar item has that id. Use list_calendar to find it.".to_string());
+fn clean_id(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(|c: char| matches!(c, '[' | ']' | '"' | '\'' | '“' | '”'))
+        .trim()
+        .to_string()
+}
+
+fn quoted_phrase(text: &str) -> Option<String> {
+    for (open, close) in [('“', '”'), ('"', '"'), ('\'', '\'')] {
+        if let Some(start) = text.find(open) {
+            let rest = &text[start + open.len_utf8()..];
+            if let Some(end) = rest.find(close) {
+                let phrase = rest[..end].trim();
+                if phrase.chars().count() >= 3 {
+                    return Some(phrase.to_string());
+                }
+            }
+        }
     }
-    let needle = str_arg(args, "title").to_lowercase();
+    None
+}
+
+fn find_event<'a>(
+    data: &'a LearnerData,
+    args: &Value,
+    user_text: &str,
+) -> Result<&'a CalendarEvent, String> {
+    let raw_id = args.get("id").and_then(Value::as_str).unwrap_or("");
+    let id = clean_id(raw_id);
+    if !id.is_empty() {
+        if let Some(event) = data.events.iter().find(|e| e.id == id) {
+            return Ok(event);
+        }
+        // A small model sometimes passes a stale/hallucinated id but the right title.
+        // Falling back to the title is safer than making the person repeat themselves.
+    }
+    let mut needle = str_arg(args, "title").to_lowercase();
     if needle.is_empty() {
-        return Err("Give the id or enough of the title to find the item.".into());
+        if let Some(q) = quoted_phrase(user_text) {
+            needle = q.to_lowercase();
+        }
+    }
+    if needle.is_empty() {
+        return Err(
+            "No calendar item has that id. Use list_calendar first, then pass the exact [id] from its result."
+                .into(),
+        );
     }
     let date = str_arg(args, "date");
+    let date = if date.is_empty() {
+        String::new()
+    } else {
+        normalize_date(date).unwrap_or_else(|| date.to_string())
+    };
     let mut matches: Vec<&CalendarEvent> = data
         .events
         .iter()
@@ -434,8 +862,80 @@ fn find_event<'a>(data: &'a LearnerData, args: &Value) -> Result<&'a CalendarEve
     matches.sort_by(|a, b| b.date.cmp(&a.date));
     match matches.first() {
         Some(e) => Ok(e),
-        None => Err(format!("I couldn't find a calendar item matching “{needle}”.")),
+        None => {
+            let candidates: Vec<String> = data
+                .events
+                .iter()
+                .filter(|e| !e.completed)
+                .rev()
+                .filter(|e| e.date >= add_days(&today_local(), -1))
+                .take(6)
+                .map(|e| format!("[{}] {} — {}", e.id, e.title, event_when(e)))
+                .collect();
+            if candidates.is_empty() {
+                Err(format!(
+                    "I couldn't find a calendar item matching “{needle}”. Use list_calendar to see what exists."
+                ))
+            } else {
+                Err(format!(
+                    "I couldn't find “{needle}”. These are the nearby items; use one of these exact ids:\n{}",
+                    candidates.join("\n")
+                ))
+            }
+        }
     }
+}
+
+/// If the model passed today's date while the person plainly said "tomorrow" (or another
+/// relative day), correct the obvious mistake. This is intentionally narrow: it only overrides
+/// a bare today/now, and only when the person's message contains an unambiguous relative date.
+fn date_from_user_text(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    let has = |needle: &str| lower.contains(needle);
+    if has("day after tomorrow") {
+        return normalize_date("day after tomorrow");
+    }
+    if has("tomorrow") || has("tmrw") {
+        return normalize_date("tomorrow");
+    }
+    if has("next week") {
+        return normalize_date("next week");
+    }
+    for word in [
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    ] {
+        if has(word) {
+            let prefix = if lower.contains(&format!("next {word}")) {
+                "next "
+            } else {
+                ""
+            };
+            return normalize_date(&format!("{prefix}{word}"));
+        }
+    }
+    None
+}
+
+fn corrected_date(raw: &str, user_text: &str, today: &str) -> Option<String> {
+    let normalized = normalize_date(raw);
+    let raw_low = raw.trim().to_lowercase();
+    let looks_like_today = normalized.as_deref() == Some(today);
+    let explicit_today =
+        raw_low.contains("today") || raw_low.contains("tonight") || raw_low.contains("now");
+    if looks_like_today && !explicit_today && !user_text.to_lowercase().contains("today") {
+        if let Some(hint) = date_from_user_text(user_text) {
+            if hint != today {
+                return Some(hint);
+            }
+        }
+    }
+    normalized
 }
 
 fn list_calendar(ctx: &ToolCtx, args: &Value) -> Outcome {
@@ -473,7 +973,7 @@ fn list_calendar(ctx: &ToolCtx, args: &Value) -> Outcome {
             from,
             to
         ),
-        format!("Calendar {from} → {to}:\n{text}"),
+        format!("Calendar {from} → {to} (use the exact id in brackets to update an item):\n{text}"),
     )
 }
 
@@ -482,7 +982,8 @@ async fn create_event(ctx: &ToolCtx, args: &Value) -> Outcome {
     if title.is_empty() {
         return Outcome::err("An event needs a title.");
     }
-    let Some(date) = normalize_date(str_arg(args, "date")) else {
+    let today = today_local();
+    let Some(date) = corrected_date(str_arg(args, "date"), &ctx.user_text, &today) else {
         return Outcome::err("I need a real date (YYYY-MM-DD, today, tomorrow, or a weekday).");
     };
     let start_time = normalize_time(str_arg(args, "start_time"));
@@ -529,7 +1030,11 @@ async fn create_event(ctx: &ToolCtx, args: &Value) -> Outcome {
         updated_at: t,
     };
 
-    let data = ctx.st.learners.read(&ctx.username, |d| d.clone()).unwrap_or_default();
+    let data = ctx
+        .st
+        .learners
+        .read(&ctx.username, |d| d.clone())
+        .unwrap_or_default();
     if !data.settings.ai_calendar_write {
         let mut draft = event.clone();
         draft.id = new_id("ev");
@@ -614,22 +1119,35 @@ fn update_event(ctx: &ToolCtx, args: &Value) -> Outcome {
             "Calendar editing is off in Settings, so I can't change the event directly. Ask the person to turn it on, or approve the change from the calendar panel.",
         );
     }
-    let found = match find_event(&data, args) {
+    let found = match find_event(&data, args, &ctx.user_text) {
         Ok(e) => e.clone(),
         Err(e) => return Outcome::err(e),
     };
     let mut event = found.clone();
-    if let Some(title) = args.get("title").and_then(Value::as_str).filter(|t| !t.trim().is_empty()) {
+    if let Some(title) = args
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|t| !t.trim().is_empty())
+    {
         // If the title was only used to find the item, don't rename it accidentally.
         let searching_by_title = args.get("id").and_then(Value::as_str).is_none();
         if !searching_by_title || !event.title.to_lowercase().contains(&title.to_lowercase()) {
             event.title = title.trim().chars().take(180).collect();
         }
     }
-    if let Some(date) = args.get("date").and_then(Value::as_str).filter(|d| !d.trim().is_empty()) {
-        match normalize_date(date) {
+    if let Some(date) = args
+        .get("date")
+        .and_then(Value::as_str)
+        .filter(|d| !d.trim().is_empty())
+    {
+        let today = today_local();
+        match corrected_date(date, &ctx.user_text, &today) {
             Some(d) => event.date = d,
-            None => return Outcome::err("That date isn't valid."),
+            None => {
+                return Outcome::err(format!(
+                    "That date isn't valid. Use YYYY-MM-DD (today is {today})."
+                ));
+            }
         }
     }
     if args.get("start_time").is_some() {
@@ -672,6 +1190,11 @@ fn update_event(ctx: &ToolCtx, args: &Value) -> Outcome {
     }
     if let Some(done) = bool_arg(args, "completed") {
         event.completed = done;
+    }
+    if let (Some(start), Some(end)) = (&event.start_time, &event.end_time) {
+        if end <= start {
+            return Outcome::err("End time must be after start time.");
+        }
     }
     event.confirmed = true;
     event.updated_by = Some("ai".into());
@@ -729,7 +1252,7 @@ fn delete_event(ctx: &ToolCtx, args: &Value) -> Outcome {
             "Calendar editing is off in Settings, so I can't remove the event directly.",
         );
     }
-    let event = match find_event(&data, args) {
+    let event = match find_event(&data, args, &ctx.user_text) {
         Ok(e) => e.clone(),
         Err(e) => return Outcome::err(e),
     };
@@ -861,7 +1384,11 @@ fn forget(ctx: &ToolCtx, args: &Value) -> Outcome {
 
 fn search_memory(ctx: &ToolCtx, args: &Value) -> Outcome {
     let query = str_arg(args, "query");
-    let text = ctx.st.learners.read_memory(&ctx.username).unwrap_or_default();
+    let text = ctx
+        .st
+        .learners
+        .read_memory(&ctx.username)
+        .unwrap_or_default();
     let hits = memory::search(&text, query, 12);
     if hits.is_empty() {
         return Outcome::ok(
@@ -870,7 +1397,11 @@ fn search_memory(ctx: &ToolCtx, args: &Value) -> Outcome {
         );
     }
     Outcome::ok(
-        format!("{} memory match{}", hits.len(), if hits.len() == 1 { "" } else { "es" }),
+        format!(
+            "{} memory match{}",
+            hits.len(),
+            if hits.len() == 1 { "" } else { "es" }
+        ),
         format!("Memory matches for “{query}”:\n{}", hits.join("\n")),
     )
 }
@@ -880,7 +1411,10 @@ fn search_conversation(ctx: &ToolCtx, args: &Value) -> Outcome {
     if query.is_empty() {
         return Outcome::err("What should I look for?");
     }
-    let words: Vec<&str> = query.split_whitespace().filter(|w| w.chars().count() > 2).collect();
+    let words: Vec<&str> = query
+        .split_whitespace()
+        .filter(|w| w.chars().count() > 2)
+        .collect();
     let Ok(data) = ctx.st.learners.read(&ctx.username, |d| d.clone()) else {
         return Outcome::err("Could not search the conversation.");
     };
@@ -893,7 +1427,11 @@ fn search_conversation(ctx: &ToolCtx, args: &Value) -> Outcome {
                 continue;
             }
             let snippet: String = message.content.chars().take(480).collect();
-            let who = if message.role == "user" { "You" } else { "Chalk" };
+            let who = if message.role == "user" {
+                "You"
+            } else {
+                "Chalk"
+            };
             hits.push((score, message.at, format!("[{who}] {snippet}")));
         }
     }
@@ -907,7 +1445,10 @@ fn search_conversation(ctx: &ToolCtx, args: &Value) -> Outcome {
     let lines: Vec<String> = hits.into_iter().take(6).map(|(_, _, line)| line).collect();
     Outcome::ok(
         format!("Found {} conversation match(es)", lines.len()),
-        format!("Conversation matches for “{query}”:\n{}", lines.join("\n---\n")),
+        format!(
+            "Conversation matches for “{query}”:\n{}",
+            lines.join("\n---\n")
+        ),
     )
 }
 
@@ -934,7 +1475,11 @@ async fn web_search(ctx: &ToolCtx, args: &Value) -> Outcome {
                 .map(|h| json!({ "title": h.title, "url": h.url }))
                 .collect::<Vec<_>>();
             Outcome::ok(
-                format!("Searched the web for “{query}” · {} result{}", hits.len(), if hits.len() == 1 { "" } else { "s" }),
+                format!(
+                    "Searched the web for “{query}” · {} result{}",
+                    hits.len(),
+                    if hits.len() == 1 { "" } else { "s" }
+                ),
                 text,
             )
             .ui(json!({ "type": "sources", "items": sources }))
@@ -957,11 +1502,9 @@ async fn open_website(ctx: &ToolCtx, args: &Value) -> Outcome {
             }
             text.push_str("\n");
             text.push_str(&page.text);
-            Outcome::ok(
-                format!("Read “{}”", page.title),
-                text,
+            Outcome::ok(format!("Read “{}”", page.title), text).ui(
+                json!({ "type": "sources", "items": [{ "title": page.title, "url": page.url }] }),
             )
-            .ui(json!({ "type": "sources", "items": [{ "title": page.title, "url": page.url }] }))
         }
         Err(e) => Outcome::err(e),
     }
@@ -971,7 +1514,9 @@ fn set_heartbeat(ctx: &ToolCtx, args: &Value) -> Outcome {
     let enabled = bool_arg(args, "enabled");
     let minutes = int_arg(args, "minutes").map(|m| m.clamp(5, 120));
     if enabled.is_none() && minutes.is_none() {
-        return Outcome::err("Say whether to enable the check-in or how often it should run.");
+        return Outcome::err(
+            "Say whether to enable the background heartbeat or how often it should run.",
+        );
     }
     let result = ctx.st.learners.update(&ctx.username, move |d| {
         if let Some(enabled) = enabled {
@@ -990,22 +1535,23 @@ fn set_heartbeat(ctx: &ToolCtx, args: &Value) -> Outcome {
     match result {
         Ok(()) => {
             let state = ctx.st.learners.read(&ctx.username, |d| {
-                (
-                    d.settings.heartbeat_enabled,
-                    d.settings.heartbeat_minutes,
-                )
+                (d.settings.heartbeat_enabled, d.settings.heartbeat_minutes)
             });
             let (on, mins) = state.unwrap_or((true, 15));
             Outcome::ok(
                 if on {
-                    format!("Self-check every {mins} min")
+                    format!("Heartbeat every {mins} min")
                 } else {
-                    "Self-check off".to_string()
+                    "Heartbeat off".to_string()
                 },
                 format!(
-                    "Heartbeat is now {} ({}).",
+                    "The internal heartbeat is now {} ({}).",
                     if on { "on" } else { "off" },
-                    if on { format!("every {mins} minutes") } else { "no automatic wake-ups".into() }
+                    if on {
+                        format!("every {mins} minutes")
+                    } else {
+                        "no automatic wake-ups".into()
+                    }
                 ),
             )
             .ui(json!({ "type": "refresh", "target": "heartbeat" }))
@@ -1025,7 +1571,9 @@ fn pause(ctx: &ToolCtx, args: &Value) -> Outcome {
     match result {
         Ok(()) => Outcome::ok(
             format!("Quiet for {hours}h"),
-            format!("Paused proactive messages and automatic checks for {hours} hours. Chat still works."),
+            format!(
+                "Paused proactive messages and automatic checks for {hours} hours. Chat still works."
+            ),
         ),
         Err(e) => Outcome::err(format!("Couldn't pause: {e}")),
     }
@@ -1039,9 +1587,175 @@ fn resume(ctx: &ToolCtx) -> Outcome {
         Ok(())
     });
     match result {
-        Ok(()) => Outcome::ok("Check-ins resumed", "Proactive check-ins are back on."),
+        Ok(()) => Outcome::ok("Background work resumed", "Proactive work is back on."),
         Err(e) => Outcome::err(format!("Couldn't resume: {e}")),
     }
+}
+
+fn fmt_at(ts: i64) -> String {
+    use chrono::TimeZone;
+    Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .map(|d| d.format("%a %b %-d, %-I:%M %p").to_string())
+        .unwrap_or_else(|| ts.to_string())
+}
+
+fn schedule_followup(ctx: &ToolCtx, args: &Value) -> Outcome {
+    let prompt = str_arg(args, "prompt");
+    if prompt.is_empty() {
+        return Outcome::err("Tell me what to do when the follow-up fires.");
+    }
+    let when = str_arg(args, "when");
+    if when.is_empty() {
+        return Outcome::err("Say when the follow-up should first run.");
+    }
+    let Some(at) = parse_at(when) else {
+        return Outcome::err(
+            "I couldn't read that time. Use something like “in 2 hours”, “tomorrow at 9am”, or “2026-12-06 09:00”.",
+        );
+    };
+    let recurrence = match str_arg(args, "recurrence") {
+        "daily" => "daily",
+        "weekly" => "weekly",
+        "monthly" => "monthly",
+        "weekdays" => "weekdays",
+        _ => "none",
+    };
+    let notify = bool_arg(args, "notify").unwrap_or(true);
+    let task = learner::ScheduledTask {
+        id: new_id("task"),
+        prompt: prompt.chars().take(600).collect(),
+        at,
+        recurrence: recurrence.into(),
+        notify,
+        created_at: now(),
+        source: "user".into(),
+        ..Default::default()
+    };
+    let when_label = fmt_at(at);
+    let repeat = if recurrence == "none" {
+        String::new()
+    } else {
+        format!(" · repeats {recurrence}")
+    };
+    let result = ctx.st.learners.update(&ctx.username, move |d| {
+        d.scheduled_tasks.push(task);
+        Ok(())
+    });
+    match result {
+        Ok(()) => Outcome::ok(
+            format!("Scheduled for {when_label}"),
+            format!(
+                "Scheduled follow-up for {when_label}{repeat}: {prompt}. {}",
+                if notify {
+                    "It may send a short message when it fires."
+                } else {
+                    "It will stay silent unless something genuinely needs attention."
+                }
+            ),
+        ),
+        Err(e) => Outcome::err(format!("Couldn't schedule that: {e}")),
+    }
+}
+
+fn list_followups(ctx: &ToolCtx) -> Outcome {
+    let Ok(data) = ctx.st.learners.read(&ctx.username, |d| d.clone()) else {
+        return Outcome::err("Could not read scheduled follow-ups.");
+    };
+    let mut tasks: Vec<&learner::ScheduledTask> =
+        data.scheduled_tasks.iter().filter(|t| t.at > 0).collect();
+    tasks.sort_by_key(|t| t.at);
+    if tasks.is_empty() {
+        return Outcome::ok(
+            "No scheduled follow-ups",
+            "No follow-ups are scheduled.".to_string(),
+        );
+    }
+    let lines = tasks
+        .iter()
+        .take(20)
+        .map(|t| {
+            format!(
+                "- [{}] {} · {}{}",
+                t.id,
+                fmt_at(t.at),
+                t.prompt,
+                if t.recurrence == "none" {
+                    String::new()
+                } else {
+                    format!(" · repeats {}", t.recurrence)
+                }
+            )
+        })
+        .collect::<Vec<_>>();
+    Outcome::ok(
+        format!(
+            "{} scheduled follow-up{}",
+            tasks.len(),
+            if tasks.len() == 1 { "" } else { "s" }
+        ),
+        format!("Scheduled follow-ups:\n{}", lines.join("\n")),
+    )
+}
+
+fn cancel_followup(ctx: &ToolCtx, args: &Value) -> Outcome {
+    let id = clean_id(str_arg(args, "id"));
+    let needle = str_arg(args, "prompt").to_lowercase();
+    if id.is_empty() && needle.is_empty() {
+        return Outcome::err("Give the follow-up id or a phrase from its prompt.");
+    }
+    let mut removed = String::new();
+    let result = ctx.st.learners.update(&ctx.username, |d| {
+        let index = d.scheduled_tasks.iter().position(|t| {
+            (!id.is_empty() && t.id == id)
+                || (!needle.is_empty() && t.prompt.to_lowercase().contains(&needle))
+        });
+        if let Some(index) = index {
+            let task = d.scheduled_tasks.remove(index);
+            removed = task.prompt;
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) if !removed.is_empty() => Outcome::ok(
+            "Follow-up cancelled",
+            format!("Cancelled the follow-up: {removed}"),
+        ),
+        Ok(()) => Outcome::err("I couldn't find that follow-up. Use list_followups to see them."),
+        Err(e) => Outcome::err(format!("Couldn't cancel it: {e}")),
+    }
+}
+
+/// Upcoming internal work, included in the prompt so the model does not schedule the same
+/// follow-up twice.
+pub fn scheduled_context(data: &LearnerData, limit: usize) -> String {
+    let mut tasks: Vec<&learner::ScheduledTask> = data
+        .scheduled_tasks
+        .iter()
+        .filter(|t| t.at > now())
+        .collect();
+    tasks.sort_by_key(|t| t.at);
+    if tasks.is_empty() {
+        return String::new();
+    }
+    let lines = tasks
+        .iter()
+        .take(limit)
+        .map(|t| {
+            format!(
+                "- {} · {}{}",
+                fmt_at(t.at),
+                t.prompt,
+                if t.recurrence == "none" {
+                    String::new()
+                } else {
+                    format!(" (repeats {})", t.recurrence)
+                }
+            )
+        })
+        .collect::<Vec<_>>();
+    format!("Follow-ups already scheduled:\n{}", lines.join("\n"))
 }
 
 /// Relative day label used by prompts: Today, Tomorrow, or the date.
@@ -1059,7 +1773,7 @@ pub fn day_label(date: &str) -> String {
 }
 
 /// The short "what is due right now" list used by the heartbeat. It does the clock math the
-/// model is bad at, so a check-in can be precise instead of merely noticing that something exists.
+/// model is bad at, so a heartbeat can be precise instead of merely noticing that something exists.
 pub fn heartbeat_context(data: &LearnerData) -> String {
     let now = Local::now();
     let today = today_local();
@@ -1184,7 +1898,79 @@ pub fn calendar_context(data: &LearnerData, days: i64) -> String {
     if lines.is_empty() {
         out.push_str("Calendar: nothing scheduled in this range.");
     } else {
-        out.push_str(&format!("Calendar (next {days} days, {total} items):\n{}", lines.join("\n")));
+        out.push_str(&format!(
+            "Calendar (next {days} days, {total} items):\n{}",
+            lines.join("\n")
+        ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_dates_resolve_on_the_server() {
+        let today = today_local();
+        assert_eq!(normalize_date("tomorrow"), Some(add_days(&today, 1)));
+        assert_eq!(
+            normalize_date("day after tomorrow"),
+            Some(add_days(&today, 2))
+        );
+        assert_eq!(normalize_date("in 3 days"), Some(add_days(&today, 3)));
+        assert_eq!(
+            normalize_date("2026-12-06T00:00:00"),
+            Some("2026-12-06".to_string())
+        );
+        assert_eq!(
+            normalize_date("2026-12-06 09:30"),
+            Some("2026-12-06".to_string())
+        );
+        assert_eq!(
+            normalize_date("Dec 6, 2030"),
+            Some("2030-12-06".to_string())
+        );
+        assert!(normalize_date("December 6").is_some_and(|d| d.ends_with("-12-06")));
+        assert_eq!(normalize_date("tomorrow 9"), Some(add_days(&today, 1)));
+        assert!(normalize_date("Dec 6 at 3pm").is_some_and(|d| d.ends_with("-12-06")));
+    }
+
+    #[test]
+    fn times_accept_natural_input() {
+        assert_eq!(normalize_time("3:30pm"), Some("15:30".to_string()));
+        assert_eq!(normalize_time("15:30"), Some("15:30".to_string()));
+        assert_eq!(normalize_time("noon"), Some("12:00".to_string()));
+        assert_eq!(normalize_time("9 pm"), Some("21:00".to_string()));
+    }
+
+    #[test]
+    fn schedule_times_are_in_the_future() {
+        let now = now();
+        let at = parse_at("in 2 hours").expect("relative time");
+        assert!(at >= now + 7_000);
+        let at = parse_at("tomorrow at 9am").expect("tomorrow time");
+        assert!(at > now);
+    }
+
+    #[test]
+    fn an_obvious_tomorrow_mistake_is_corrected() {
+        let today = today_local();
+        let corrected = corrected_date(&today, "move family dinner to tomorrow", &today);
+        assert_eq!(corrected, Some(add_days(&today, 1)));
+    }
+
+    #[test]
+    fn a_stale_id_falls_back_to_the_title() {
+        let mut data = LearnerData::default();
+        data.events.push(CalendarEvent {
+            id: "ev_real".into(),
+            title: "Family Dinner @ home".into(),
+            date: "2026-12-06".into(),
+            ..Default::default()
+        });
+        let args = json!({ "id": "ev_made_up", "title": "Family Dinner @ home" });
+        let event = find_event(&data, &args, "move family dinner to tomorrow").expect("fallback");
+        assert_eq!(event.id, "ev_real");
+    }
 }

@@ -20,7 +20,7 @@ use axum::{
     http::{StatusCode, header},
     response::Response,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -29,12 +29,23 @@ use crate::learner::{new_id, now};
 /// How long a finished turn stays available for a late re-attach.
 const KEEP_FINISHED: Duration = Duration::from_secs(120);
 
+/// The part of a turn that is worth showing in the header while it runs. It lives on the
+/// server, so reloading or opening a second tab shows the same "Thinking"/"Searching" state
+/// without the browser having to reconstruct anything.
+#[derive(Clone, Debug)]
+pub struct Activity {
+    pub phase: String,
+    pub label: String,
+    pub updated_at: i64,
+}
+
 pub struct Turn {
     pub id: String,
     pub username: String,
     pub thread_key: String,
     pub started: i64,
     state: Mutex<State>,
+    activity: Mutex<Activity>,
     changed: watch::Sender<usize>,
     cancelled: AtomicBool,
     cancel: Notify,
@@ -57,9 +68,31 @@ impl Turn {
                 events: Vec::new(),
                 finished_at: None,
             }),
+            activity: Mutex::new(Activity {
+                phase: "thinking".into(),
+                label: "Thinking".into(),
+                updated_at: now(),
+            }),
             changed,
             cancelled: AtomicBool::new(false),
             cancel: Notify::new(),
+        })
+    }
+
+    /// Update the server-owned activity label shown in the app header and activity row.
+    pub fn set_activity(&self, phase: &str, label: impl Into<String>) {
+        let mut activity = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+        activity.phase = phase.to_string();
+        activity.label = label.into();
+        activity.updated_at = now();
+    }
+
+    pub fn activity_json(&self) -> Value {
+        let activity = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+        json!({
+            "phase": activity.phase,
+            "label": activity.label,
+            "updatedAt": activity.updated_at,
         })
     }
 
@@ -78,6 +111,7 @@ impl Turn {
     }
 
     pub fn finish(&self) {
+        self.set_activity("idle", "");
         let len = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.finished_at.is_none() {
@@ -188,9 +222,10 @@ impl Turns {
     ) -> Result<Arc<Turn>, String> {
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
         purge_finished(&mut map);
-        if let Some(running) = map.values().find(|t| {
-            t.username == username && t.thread_key == thread_key && !t.is_done()
-        }) {
+        if let Some(running) = map
+            .values()
+            .find(|t| t.username == username && t.thread_key == thread_key && !t.is_done())
+        {
             return Err(running.id.clone());
         }
         let id = match requested {
@@ -215,9 +250,7 @@ impl Turns {
     pub fn get(&self, username: &str, id: &str) -> Option<Arc<Turn>> {
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
         purge_finished(&mut map);
-        map.get(id)
-            .filter(|t| t.username == username)
-            .cloned()
+        map.get(id).filter(|t| t.username == username).cloned()
     }
 }
 

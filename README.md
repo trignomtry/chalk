@@ -23,26 +23,34 @@ One-time requirements: [Rust](https://rustup.rs) 1.94 or newer (the repo pins th
 - Optional read-only **iCal integration**: paste the private iCal address from Google Calendar, Apple Calendar or Outlook in Settings and Chalk syncs it in the background. Its own events export as a standards-compliant `.ics` file.
 - Calendar writes detect time conflicts, respect the calendar-permission switch, and can fall back to approval proposals.
 
-**A 15-minute heartbeat.**
-- Every 15 minutes (configurable, 5–120) the model wakes in the background, looks at memory, today's calendar and open loops, decides whether anything genuinely needs doing, acts through its tools if so, leaves at most one short note, and goes back to sleep.
-- Check-ins start after the person's first message, so old dormant accounts on the same machine do not wake the model. A manual “Wake now” always works.
-- Quiet hours, a pause switch and a “Wake now” button are built in. A check-in that finds nothing does not send a message.
-- Heartbeats keep running when the browser is closed; the status is visible in the side panel.
+**A heartbeat that stays out of the way.**
+- Every 15 minutes (configurable, 5–120) the model wakes in the background, looks at memory, today's calendar, open loops and its own scheduled follow-ups, decides whether anything genuinely needs doing, acts through tools if so, and goes back to sleep.
+- A heartbeat is internal. If nothing needs doing, it replies `NOOP`, stores no message, and the person never knows it ran. There is no check-in card or status in the UI.
+- Heartbeats keep running when the browser is closed. They start after the person's first message, respect quiet hours and can be paused in conversation.
+
+**Follow-ups, reminders and repeating tasks.**
+- `schedule_followup` lets Chalk leave itself a future note: remind the person, check on a commitment, or repeat a routine daily, weekly, monthly or on weekdays.
+- Follow-ups are separate from calendar items. A calendar item is something the person sees; a follow-up is something Chalk does later. It can be silent or allowed to send one short message.
+- Due follow-ups are picked up by the server loop and run through the same model/tool loop. `list_followups` and `cancel_followup` make them inspectable and reversible.
 
 **Web search and page reading.**
 - `web_search` uses DuckDuckGo's HTML endpoint (no API key), with an optional self-hosted SearXNG via `SEARXNG_URL`.
 - `open_website` fetches a public page and returns readable text. Requests use a normal browser user agent and headers, capped in size, with private/loopback hosts rejected — built for a residential connection rather than a data-center crawler.
 
-**A calm, expressive interface.**
-- Chat is made of real text bubbles, not a wall of same-looking text.
-- “Chalky”, a hand-drawn chalk-stick avatar, wanders around its perch when idle, blinks, follows your cursor, scribbles while working, pulls out a magnifier while searching, and sleeps between check-ins.
-- The current activity sits in an iMessage-style bubble at the top, with a typing indicator below the conversation.
+**A calm, dark interface.**
+- A compact icon rail, one quiet abstract Chalk mark in the header, and a focused chat column. No avatar crowd, no per-message labels or timestamps. The mark is deliberately abstract (a chalk stroke, not a face): simple silhouettes and limited colors read at small sizes, while humanoid faces tend to feel uncanny or overpromise.
+- Messages are compact cards; select across several messages and the “You”/“Chalk” authors appear so a copied block still makes sense.
+- The chat starts at the bottom with no scroll animation. While a reply is running, the header and activity row show the server-owned phase (“Thinking”, “Searching the web”, “Writing”).
 - Inline activity cards show what Chalk is doing (“Searching the web for…”, “Adding to your calendar…”), and result cards open the calendar, memory file or source page.
-- The side panel holds today's agenda, a mini calendar, the next seven days, check-in status and a memory preview.
+- The side panel keeps the mini calendar, the next seven days and a memory preview.
+
+## Server-owned chat
+
+The model turn runs in the server process, not the browser tab. `POST /api/chat` starts it and returns a turn id; the page attaches to `/api/chat/turn/{id}` only to watch. Reloading, opening a second tab, or dropping the connection leaves the reply running. The header/status text comes from `/api/activity`, so a reload restores the typing state without a blank placeholder message.
 
 ## Settings
 
-- **Companion:** automatic check-ins on/off and interval, reply style.
+- **Chat:** reply style.
 - **Proactive messages:** master switch, quiet hours.
 - **Calendar:** direct-write permission, private iCal feed, `.ics` export.
 - **Memory & data:** open/edit `memory.md`, full JSON export.
@@ -75,9 +83,9 @@ Those modules (`study.rs`, `resources.rs`, `canvas*.rs`, `scheduler.rs`, `tools.
 | Area | Files |
 |---|---|
 | Chat, model/tool loop, context reset | `src/agent.rs` |
-| Life tools (calendar, memory, web, heartbeat control) | `src/life_tools.rs` |
+| Life tools (calendar, memory, web, scheduling, heartbeat control) | `src/life_tools.rs` |
 | `memory.md` storage and capture | `src/memory.rs` |
-| Background self-check | `src/heartbeat.rs` |
+| Background heartbeat and due follow-ups | `src/heartbeat.rs` |
 | Web search / readable pages | `src/web.rs` |
 | iCal import/export | `src/calendar_ics.rs` |
 | Data model and per-person store | `src/learner.rs` |

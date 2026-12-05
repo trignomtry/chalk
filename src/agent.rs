@@ -17,7 +17,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::response::Response;
 use chrono::Local;
 use serde_json::{Value, json};
 
@@ -56,14 +55,17 @@ pub struct AgentCtx {
 
 type Tx = Arc<Turn>;
 
-pub fn stream_chat(ctx: AgentCtx, message: String, turn: Arc<Turn>) -> Response {
-    let response = turn.response(0);
+pub fn spawn_chat(ctx: AgentCtx, message: String, turn: Arc<Turn>) {
+    if let Some(note) = &ctx.model_note {
+        turn.set_activity("thinking", note.clone());
+    } else {
+        turn.set_activity("thinking", "Thinking");
+    }
     let run_turn = turn.clone();
     tokio::spawn(async move {
         let _done = TurnDone(run_turn.clone());
         run(ctx, message, run_turn).await;
     });
-    response
 }
 
 struct TurnDone(Arc<Turn>);
@@ -74,7 +76,44 @@ impl Drop for TurnDone {
     }
 }
 
+fn note_activity(tx: &Tx, v: &Value) {
+    match v["type"].as_str() {
+        Some("start") => tx.set_activity("thinking", "Thinking"),
+        Some("notice") => {
+            if let Some(text) = v["text"].as_str().filter(|t| !t.trim().is_empty()) {
+                tx.set_activity("thinking", text);
+            }
+        }
+        Some("thinking") => tx.set_activity("thinking", "Thinking"),
+        Some("content") => tx.set_activity("writing", "Writing"),
+        Some("tool") => {
+            let state = v["state"].as_str().unwrap_or("done");
+            let name = v["name"].as_str().unwrap_or("");
+            let label = v["label"].as_str().unwrap_or("Working");
+            if state == "running" {
+                let phase = match name {
+                    "web_search" | "open_website" | "search_memory" | "search_conversation" => {
+                        "searching"
+                    }
+                    "list_calendar" | "get_today" => "looking",
+                    _ => "working",
+                };
+                tx.set_activity(phase, label);
+            } else if state == "error" {
+                tx.set_activity("thinking", "Trying another way");
+            } else {
+                tx.set_activity("thinking", "Thinking");
+            }
+        }
+        Some("ask") => tx.set_activity("thinking", "Waiting for your answer"),
+        Some("error") => tx.set_activity("thinking", "Something went wrong"),
+        Some("done") => tx.set_activity("idle", ""),
+        _ => {}
+    }
+}
+
 async fn emit(tx: &Tx, v: Value) -> bool {
+    note_activity(tx, &v);
     tx.emit(v)
 }
 
@@ -137,13 +176,20 @@ fn system_prompt(
     memory_md: &str,
     include_summary: bool,
     heartbeat: bool,
+    followup: Option<&str>,
 ) -> String {
     let name = display_name(data, &ctx.display_name);
     let mut s = String::new();
     if heartbeat {
-        s.push_str(&format!(
-            "You are Chalk, {name}'s personal life assistant, doing a quiet private check-in. You are not talking to {name} yet. Your job is to look at their calendar, tasks, promises and memory, decide whether anything genuinely needs action right now, and act with tools if so. If nothing needs doing, reply exactly NOOP and call no tools. Never invent a reason to interrupt. Never mention this check-in to anyone.\n\n"
-        ));
+        if let Some(task) = followup {
+            s.push_str(&format!(
+                "You are Chalk, {name}'s personal life assistant, running one of your own scheduled follow-ups. You are not in a live chat with {name}. Your note to yourself was: “{task}”. Do that now. Use tools if it needs real data or an action. If it involves telling {name} something, write ONE short, warm message (under 45 words). If there is genuinely nothing worth telling them, reply exactly NOOP. Never mention that this was scheduled, internal, or a heartbeat.\n\n"
+            ));
+        } else {
+            s.push_str(&format!(
+                "You are Chalk, {name}'s personal life assistant, doing a quiet internal heartbeat. You are not talking to {name} yet. Look at their calendar, tasks, promises and memory, decide whether anything genuinely needs action right now, and act with tools if so. If nothing needs doing, reply exactly NOOP and call no tools. Never invent a reason to interrupt. Never send a message just to report that the heartbeat ran. Never mention the heartbeat to anyone.\n\n"
+            ));
+        }
     } else {
         s.push_str(&format!(
             "You are Chalk, {name}'s personal life assistant. You live on their machine and help them run their days: calendar, commitments, errands, plans, decisions, research and follow-through. You are warm, observant, concise and a little playful. You act instead of narrating.\n\n\
@@ -158,7 +204,12 @@ fn system_prompt(
              8. Never show internal ids (ev_…, prop_…) to {name}.\n\
              9. You are a life assistant, not a school tutor. Do not bring up classes, homework, exams, study plans or tutoring.\n\
              10. Respect quiet hours and a pause. If {name} says they are done for now, let them go.\n\
-             {}\n\n",
+             {}\n\n\
+             DATES AND CALENDAR\n\
+             - The Upcoming dates list below is authoritative. “tomorrow” means the date labelled tomorrow, not today.\n\
+             - When creating or moving something, resolve the date to YYYY-MM-DD before calling the tool. After the tool runs, say the resulting day in plain words (for example “tomorrow, Dec 6”) so a mistake is visible.\n\
+             - To change an existing item: call `list_calendar` first, then call `update_calendar_event` with the exact `[id]` from the result and only the fields that change. Never invent an id. If the id is rejected, read the calendar again and retry once with the real id.\n\
+             - Use `create_calendar_event` for things {name} should see on their calendar. Use `schedule_followup` for your own future work: check on something, remind them later, or repeat a routine. A follow-up can be silent.\n\n",
             style_line(&data.settings.tutor_style),
         ));
     }
@@ -197,11 +248,16 @@ fn system_prompt(
         format!("on, every {} minutes", data.settings.heartbeat_minutes)
     };
     s.push_str(&format!(
-        "Proactive check-ins: {heartbeat_state}. Quiet hours: {}–{}. Calendar editing by Chalk: {}.\n",
+        "Background heartbeat: {heartbeat_state}. Quiet hours: {}–{}. Calendar editing by Chalk: {}.\n",
         data.settings.quiet_start,
         data.settings.quiet_end,
         if data.settings.ai_calendar_write { "on" } else { "off (propose instead)" }
     ));
+    let scheduled = life_tools::scheduled_context(data, 5);
+    if !scheduled.trim().is_empty() {
+        s.push_str(&scheduled);
+        s.push('\n');
+    }
     if !data.profile.goals.is_empty() {
         let goals: Vec<&str> = data
             .profile
@@ -228,13 +284,24 @@ fn system_prompt(
     if heartbeat {
         s.push_str("\nDUE WINDOW (clock math already done):\n");
         s.push_str(&life_tools::heartbeat_context(data));
-        s.push_str(&format!(
-            "\n\nCHECK-IN INSTRUCTIONS\n\
-             - Look for: reminders that are due or due within 20 minutes, overdue tasks, appointments starting within 60 minutes, a promise {name} made that is now actionable, or a calendar gap that really needs a decision.\n\
-             - If something needs doing, use tools and then write ONE short, warm message to {name} (under 45 words). The message should say what changed and why it matters, not just “done”.\n\
-             - If it can wait, do nothing and reply exactly NOOP.\n\
-             - Do not repeat a message already in the conversation. Do not wake someone during quiet hours unless something is genuinely urgent.\n"
-        ));
+        if let Some(task) = followup {
+            s.push_str(&format!(
+                "\n\nFOLLOW-UP INSTRUCTIONS\n\
+                 - Your scheduled note: “{task}”.\n\
+                 - Act on it now. If it asks you to remind {name}, check on something, or send a useful update, write ONE short message under 45 words.\n\
+                 - If it is an internal check and nothing needs saying, reply exactly NOOP.\n\
+                 - Never mention scheduled notes, heartbeats or internal checks.\n"
+            ));
+        } else {
+            s.push_str(&format!(
+                "\n\nHEARTBEAT INSTRUCTIONS\n\
+                 - Look for: reminders that are due or due within 20 minutes, overdue tasks, appointments starting within 60 minutes, a promise {name} made that is now actionable, or a calendar gap that really needs a decision.\n\
+                 - If something needs doing, use tools and then write ONE short, warm message to {name} (under 45 words). The message should say what changed and why it matters, not just “done”.\n\
+                 - If nothing needs doing, do NOT message. Reply exactly NOOP.\n\
+                 - Do not send “nothing to report”, “all clear” or a summary of the check. The person should not know a quiet heartbeat happened.\n\
+                 - Do not repeat a message already in the conversation. Do not wake someone during quiet hours unless something is genuinely urgent.\n"
+            ));
+        }
     } else {
         s.push_str("\nConversation memory: older messages may be available through `search_conversation`. Memory.md is already above; do not ask {name} to repeat it.\n");
     }
@@ -249,7 +316,9 @@ fn first_sentence(text: &str, max: usize) -> String {
     let t = text.trim();
     let cut = t
         .char_indices()
-        .find(|(i, c)| matches!(c, '.' | '!' | '?') && t[*i + 1..].starts_with(|n: char| n.is_whitespace()))
+        .find(|(i, c)| {
+            matches!(c, '.' | '!' | '?') && t[*i + 1..].starts_with(|n: char| n.is_whitespace())
+        })
         .map(|(i, _)| i + 1)
         .unwrap_or(t.len());
     let sentence = &t[..cut];
@@ -266,7 +335,9 @@ fn compact_tool(def: &Value) -> Value {
     let mut d = def.clone();
     let name = tool_name(def).to_string();
     let desc = match name.as_str() {
-        "create_calendar_event" => "Add a real event, appointment, task or reminder to the calendar.",
+        "create_calendar_event" => {
+            "Add a real event, appointment, task or reminder to the calendar."
+        }
         "update_calendar_event" => "Move, rename, reschedule or complete a calendar item.",
         "delete_calendar_event" => "Remove a calendar item.",
         "list_calendar" => "Read calendar events and tasks in a date range.",
@@ -277,10 +348,17 @@ fn compact_tool(def: &Value) -> Value {
         "search_conversation" => "Search older messages in the long conversation.",
         "web_search" => "Search the public web for current information. Cite sources.",
         "open_website" => "Open a public web page and read its text.",
-        "set_heartbeat" => "Turn automatic check-ins on or off, or change how often Chalk wakes.",
+        "set_heartbeat" => "Change the internal background heartbeat interval or turn it off.",
+        "schedule_followup" => {
+            "Schedule your own future reminder, check-in on something, or repeating task."
+        }
+        "list_followups" => "List the follow-ups you have scheduled for yourself.",
+        "cancel_followup" => "Cancel one of your scheduled follow-ups.",
         "pause_assistant" => "Pause proactive messages and automatic wake-ups for a while.",
-        "resume_assistant" => "Resume paused proactive check-ins.",
-        "ask_user" => "Ask the person ONE short question when you cannot continue without the answer.",
+        "resume_assistant" => "Resume paused proactive work.",
+        "ask_user" => {
+            "Ask the person ONE short question when you cannot continue without the answer."
+        }
         _ => return d,
     };
     d["function"]["description"] = json!(desc);
@@ -361,9 +439,12 @@ fn tool_label(name: &str, args: &Value) -> String {
                 "Opening a page".into()
             }
         }
-        "set_heartbeat" => "Changing automatic check-ins".into(),
+        "set_heartbeat" => "Changing the background heartbeat".into(),
+        "schedule_followup" => "Scheduling a follow-up".into(),
+        "list_followups" => "Checking scheduled follow-ups".into(),
+        "cancel_followup" => "Cancelling a follow-up".into(),
         "pause_assistant" => "Going quiet for a while".into(),
-        "resume_assistant" => "Turning check-ins back on".into(),
+        "resume_assistant" => "Resuming background work".into(),
         "ask_user" => "Asking you a question".into(),
         other => {
             let mut t = other.replace('_', " ");
@@ -389,10 +470,29 @@ fn push_cap(buf: &mut String, text: &str, cap: usize) {
     }
 }
 
+fn synth_action_is_useful(action: &Value) -> bool {
+    if action["type"] != "tool" || action["state"] != "done" {
+        return false;
+    }
+    matches!(
+        action["name"].as_str().unwrap_or(""),
+        "create_calendar_event"
+            | "update_calendar_event"
+            | "delete_calendar_event"
+            | "remember"
+            | "forget_memory"
+            | "schedule_followup"
+            | "cancel_followup"
+            | "set_heartbeat"
+            | "pause_assistant"
+            | "resume_assistant"
+    )
+}
+
 fn synthesize_summary(actions: &[Value]) -> String {
     let done: Vec<String> = actions
         .iter()
-        .filter(|a| a["type"] == "tool" && a["state"] == "done")
+        .filter(|a| synth_action_is_useful(a))
         .filter_map(|a| a["detail"].as_str())
         .map(|d| d.trim().trim_end_matches('.').to_string())
         .filter(|d| !d.is_empty())
@@ -439,10 +539,11 @@ async fn run(ctx: AgentCtx, message: String, tx: Tx) {
         .read(&ctx.username, |d| d.clone())
         .unwrap_or_else(|_| LearnerData::fresh(&ctx.username));
     let memory_md = memory::ensure(&ctx.st.learners, &ctx.username, &data);
-    let system = system_prompt(&ctx, &data, &memory_md, prep.include_summary, false);
+    let system = system_prompt(&ctx, &data, &memory_md, prep.include_summary, false, None);
     let tool_ctx = ToolCtx {
         st: ctx.st.clone(),
         username: ctx.username.clone(),
+        user_text: message.clone(),
     };
     let tools = select_tools(life_tools::definitions(&tool_ctx));
     if std::env::var("CHALK_DEBUG_PROMPT").is_ok() {
@@ -481,11 +582,47 @@ async fn run(ctx: AgentCtx, message: String, tx: Tx) {
     }
 }
 
-/// Result of a background self-check. Persisted by `heartbeat.rs`.
+/// Result of a background heartbeat or follow-up. Persisted by `heartbeat.rs`.
 pub struct WakeOutcome {
     pub message: String,
     pub actions: Vec<Value>,
     pub acted: bool,
+}
+
+fn is_noop_text(text: &str) -> bool {
+    let low = text.trim().to_ascii_lowercase();
+    let low = low
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != ' ')
+        .trim();
+    if low.is_empty() {
+        return true;
+    }
+    matches!(
+        low,
+        "noop"
+            | "nothing"
+            | "none"
+            | "no"
+            | "n/a"
+            | "all good"
+            | "all clear"
+            | "nothing needed"
+            | "nothing to report"
+            | "nothing needs doing"
+    ) || low.starts_with("nothing needs")
+        || low.starts_with("nothing to do")
+        || low.starts_with("nothing to report")
+        || low.starts_with("nothing urgent")
+        || low.starts_with("nothing requires")
+        || low.starts_with("no action")
+        || low.starts_with("no need")
+        || low.starts_with("all clear")
+        || low.starts_with("all good")
+        || low.starts_with("everything looks")
+        || (low.starts_with("nothing")
+            && low.chars().count() < 80
+            && !low.contains('?')
+            && !low.contains("want me"))
 }
 
 /// The model wakes, sees the current calendar/memory, and decides whether anything needs doing.
@@ -496,22 +633,52 @@ pub async fn run_heartbeat(ctx: &AgentCtx) -> Result<Option<WakeOutcome>, String
         .read(&ctx.username, |d| d.clone())
         .map_err(|e| e.to_string())?;
     let memory_md = memory::ensure(&ctx.st.learners, &ctx.username, &data);
-    let system = system_prompt(ctx, &data, &memory_md, true, true);
+    let system = system_prompt(ctx, &data, &memory_md, true, true, None);
     let tool_ctx = ToolCtx {
         st: ctx.st.clone(),
         username: ctx.username.clone(),
+        user_text: String::new(),
     };
+    let prompt = format!(
+        "HEARTBEAT at {}. Review the calendar and memory above. If something genuinely needs action now, use tools and write the short message to {}. If nothing needs doing, reply exactly NOOP.",
+        Local::now().format("%Y-%m-%d %H:%M"),
+        data.profile.preferred_name
+    );
+    run_internal(ctx, system, tool_ctx, prompt).await
+}
+
+/// Run one follow-up that the assistant scheduled for itself.
+pub async fn run_followup(ctx: &AgentCtx, task: &str) -> Result<Option<WakeOutcome>, String> {
+    let data = ctx
+        .st
+        .learners
+        .read(&ctx.username, |d| d.clone())
+        .map_err(|e| e.to_string())?;
+    let memory_md = memory::ensure(&ctx.st.learners, &ctx.username, &data);
+    let system = system_prompt(ctx, &data, &memory_md, true, true, Some(task));
+    let tool_ctx = ToolCtx {
+        st: ctx.st.clone(),
+        username: ctx.username.clone(),
+        user_text: task.to_string(),
+    };
+    let prompt = format!(
+        "FOLLOWUP_DUE at {}. Your note: “{task}”. Do it now. If there is something worth telling {}, write the short message. If not, reply exactly NOOP.",
+        Local::now().format("%Y-%m-%d %H:%M"),
+        data.profile.preferred_name
+    );
+    run_internal(ctx, system, tool_ctx, prompt).await
+}
+
+async fn run_internal(
+    ctx: &AgentCtx,
+    system: String,
+    tool_ctx: ToolCtx,
+    user_prompt: String,
+) -> Result<Option<WakeOutcome>, String> {
     let tools = select_tools(life_tools::definitions(&tool_ctx));
     let mut messages = vec![
         json!({ "role": "system", "content": system }),
-        json!({
-            "role": "user",
-            "content": format!(
-                "HEARTBEAT_CHECK at {}. Review the calendar and memory above. If something genuinely needs action now, use tools and write the short message to {}. If nothing needs doing, reply exactly NOOP.",
-                Local::now().format("%Y-%m-%d %H:%M"),
-                data.profile.preferred_name
-            )
-        }),
+        json!({ "role": "user", "content": user_prompt }),
     ];
     let mut model = ctx.model.clone();
     model.max_tokens = model.max_tokens.min(900);
@@ -583,7 +750,11 @@ pub async fn run_heartbeat(ctx: &AgentCtx) -> Result<Option<WakeOutcome>, String
             }
             let label = tool_label(&name, &args);
             let outcome = if name == "ask_user" {
-                let q = args.get("question").and_then(Value::as_str).unwrap_or("").to_string();
+                let q = args
+                    .get("question")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 if q.is_empty() {
                     life_tools::Outcome::err("ask_user needs a question.")
                 } else {
@@ -609,29 +780,19 @@ pub async fn run_heartbeat(ctx: &AgentCtx) -> Result<Option<WakeOutcome>, String
         messages.extend(call_msgs);
     }
     let text = content.trim().to_string();
-    let noop = actions.is_empty()
-        && (text.is_empty()
-            || matches!(
-                text.to_ascii_uppercase().as_str(),
-                "NOOP" | "NOOP." | "NOTHING" | "NOTHING." | "NONE" | "NONE."
-            ));
-    if noop {
+    let noop = is_noop_text(&text);
+    if actions.is_empty() && noop {
         return Ok(None);
     }
-    let mut message = if text.is_empty() {
+    let useful_action = actions.iter().any(synth_action_is_useful);
+    if (text.is_empty() || noop) && !useful_action {
+        return Ok(None);
+    }
+    let message = if text.is_empty() || noop {
         synthesize_summary(&actions)
     } else {
         text
     };
-    if message.trim().is_empty() {
-        return Ok(None);
-    }
-    if matches!(
-        message.trim().to_ascii_uppercase().as_str(),
-        "NOOP" | "NOOP." | "NOTHING" | "NOTHING." | "NONE" | "NONE."
-    ) {
-        message = synthesize_summary(&actions);
-    }
     if message.trim().is_empty() {
         return Ok(None);
     }
@@ -672,9 +833,9 @@ fn drive<'a>(
             let require = actionable && !used_tools && !offered.is_empty();
             let think_override = if fast_retry { Some(Think::Off) } else { None };
             fast_retry = false;
-            let mut rx = ctx
-                .model
-                .stream(messages.clone(), offered.clone(), require, think_override);
+            let mut rx =
+                ctx.model
+                    .stream(messages.clone(), offered.clone(), require, think_override);
             let mut reply = None;
             let mut buffered = String::new();
             let mut round_error: Option<String> = None;
@@ -691,7 +852,11 @@ fn drive<'a>(
                     );
                     break;
                 }
-                let wait = if got_any { EVENT_IDLE_TIMEOUT } else { FIRST_EVENT_TIMEOUT };
+                let wait = if got_any {
+                    EVENT_IDLE_TIMEOUT
+                } else {
+                    FIRST_EVENT_TIMEOUT
+                };
                 let next = tokio::select! {
                     _ = tx.cancelled() => {
                         out.stopped = true;
@@ -852,7 +1017,9 @@ fn drive<'a>(
             }));
             used_tools = true;
             if !buffered.trim().is_empty() {
-                if !out.visible.trim().is_empty() && !out.visible.chars().last().is_some_and(char::is_whitespace) {
+                if !out.visible.trim().is_empty()
+                    && !out.visible.chars().last().is_some_and(char::is_whitespace)
+                {
                     out.visible.push(' ');
                 }
                 out.visible.push_str(buffered.trim());
@@ -921,7 +1088,12 @@ async fn run_calls(
         out.steps += 1;
 
         let (ok, summary, model_text, ui, ask) = if name == "ask_user" {
-            let question = args.get("question").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let question = args
+                .get("question")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
             let options: Vec<String> = args["options"]
                 .as_array()
                 .map(|a| {
@@ -932,7 +1104,13 @@ async fn run_calls(
                 })
                 .unwrap_or_default();
             if question.is_empty() {
-                (false, "No question given.".to_string(), "Error: ask_user needs a question.".to_string(), Vec::new(), None)
+                (
+                    false,
+                    "No question given.".to_string(),
+                    "Error: ask_user needs a question.".to_string(),
+                    Vec::new(),
+                    None,
+                )
             } else {
                 let ev = json!({ "type": "ask", "question": question.clone(), "options": options });
                 out.actions.push(ev.clone());
@@ -941,7 +1119,8 @@ async fn run_calls(
                 (
                     true,
                     "Waiting for your answer".to_string(),
-                    "The question is now shown to the person. Stop and wait for their reply.".to_string(),
+                    "The question is now shown to the person. Stop and wait for their reply."
+                        .to_string(),
                     Vec::new(),
                     Some(()),
                 )
@@ -953,7 +1132,13 @@ async fn run_calls(
             } else {
                 format!("Error: {}", outcome.model)
             };
-            (outcome.ok, outcome.summary, text, outcome.ui, outcome.ask.map(|_| ()))
+            (
+                outcome.ok,
+                outcome.summary,
+                text,
+                outcome.ui,
+                outcome.ask.map(|_| ()),
+            )
         };
         if !ok {
             out.failed += 1;
@@ -1010,7 +1195,11 @@ async fn finish(ctx: &AgentCtx, thread_key: &str, mut out: Outcome, tx: &Tx) {
             .unwrap_or_else(|| "The model didn't produce an answer.".into());
         let msg = friendly_model_error(ctx, &e).await;
         emit_error(tx, msg).await;
-        let _ = emit(tx, json!({ "type": "done", "steps": out.steps, "failed": out.failed })).await;
+        let _ = emit(
+            tx,
+            json!({ "type": "done", "steps": out.steps, "failed": out.failed }),
+        )
+        .await;
         return;
     }
     if let Some(e) = out.error.take() {
@@ -1019,7 +1208,11 @@ async fn finish(ctx: &AgentCtx, thread_key: &str, mut out: Outcome, tx: &Tx) {
     }
     persist(ctx, thread_key, &text, &out).await;
     if !out.stopped {
-        let _ = emit(tx, json!({ "type": "done", "steps": out.steps, "failed": out.failed })).await;
+        let _ = emit(
+            tx,
+            json!({ "type": "done", "steps": out.steps, "failed": out.failed }),
+        )
+        .await;
     }
 }
 
@@ -1119,8 +1312,8 @@ fn prepare(ctx: &AgentCtx, message: &str) -> Result<Prep, String> {
             if data.profile.preferred_name.trim().is_empty() {
                 data.profile.preferred_name = display;
             }
-            let reset = data.life.last_user_at > 0
-                && t - data.life.last_user_at > CONTEXT_RESET_SECS;
+            let reset =
+                data.life.last_user_at > 0 && t - data.life.last_user_at > CONTEXT_RESET_SECS;
             if data.life.context_started_at == 0 {
                 data.life.context_started_at = t;
             }
@@ -1197,9 +1390,7 @@ fn select_recent(data: &LearnerData, message: &str, start_at: i64) -> Vec<Stored
         .iter()
         .enumerate()
         .filter_map(|(i, m)| {
-            let score = tokens(&m.content)
-                .intersection(&query)
-                .count();
+            let score = tokens(&m.content).intersection(&query).count();
             (score > 0).then_some((score, i))
         })
         .collect();
@@ -1366,7 +1557,11 @@ mod tests {
         for i in 0..25 {
             d.thread_mut(None).messages.push(StoredMessage {
                 id: format!("m{i}"),
-                role: if i % 2 == 0 { "user".into() } else { "assistant".into() },
+                role: if i % 2 == 0 {
+                    "user".into()
+                } else {
+                    "assistant".into()
+                },
                 content: if i == 3 {
                     "dentist appointment".into()
                 } else {
@@ -1387,5 +1582,19 @@ mod tests {
         assert!(parse_args(&c).is_object());
         let c = json!({"function":{"arguments":"{\"a\":1}"}});
         assert_eq!(parse_args(&c)["a"], 1);
+    }
+
+    #[test]
+    fn quiet_heartbeats_stay_quiet_but_real_questions_do_not() {
+        assert!(is_noop_text("NOOP"));
+        assert!(is_noop_text("Nothing needs doing right now."));
+        assert!(is_noop_text("All clear."));
+        assert!(!is_noop_text(
+            "Nothing is on your calendar today. Want me to put something on for tomorrow?"
+        ));
+        assert!(!is_noop_text(
+            "Nothing on your calendar today. Want me to add something?"
+        ));
+        assert!(!is_noop_text("Your dentist appointment is in 20 minutes."));
     }
 }

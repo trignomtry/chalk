@@ -653,6 +653,77 @@ fn default_pending() -> String {
     "pending".into()
 }
 
+/// A follow-up Chalk has scheduled for itself. This is deliberately separate from
+/// calendar items: it is internal work (check on something, remind the person, repeat a
+/// routine), not an appointment the person needs to see on their calendar.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledTask {
+    pub id: String,
+    /// The note Chalk leaves for itself, e.g. "Ask how the dentist appointment went".
+    pub prompt: String,
+    /// Unix timestamp of the next run.
+    pub at: i64,
+    /// none, daily, weekly, monthly, weekdays
+    #[serde(default = "default_none")]
+    pub recurrence: String,
+    /// When true, a useful result may be delivered as a message. Internal checks stay quiet.
+    #[serde(default = "crate::workspace::default_true")]
+    pub notify: bool,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub last_run_at: i64,
+    #[serde(default)]
+    pub runs: u64,
+    /// user or heartbeat
+    #[serde(default)]
+    pub source: String,
+}
+
+/// Next fire time for a repeating internal follow-up. Returns `None` for one-shot tasks.
+pub fn next_occurrence(ts: i64, recurrence: &str) -> Option<i64> {
+    use chrono::{DateTime, Datelike, Duration, Local, TimeZone};
+
+    let dt: DateTime<Local> = Local.timestamp_opt(ts, 0).single()?;
+    match recurrence {
+        "daily" => Some((dt + Duration::days(1)).timestamp()),
+        "weekly" => Some((dt + Duration::days(7)).timestamp()),
+        "weekdays" => {
+            let mut next = dt + Duration::days(1);
+            while matches!(next.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
+                next += Duration::days(1);
+            }
+            Some(next.timestamp())
+        }
+        "monthly" => {
+            let date = dt.date_naive();
+            let (year, month) = if date.month() == 12 {
+                (date.year() + 1, 1)
+            } else {
+                (date.year(), date.month() + 1)
+            };
+            let day = date.day().min(days_in_month(year, month));
+            let next_date = NaiveDate::from_ymd_opt(year, month, day)?;
+            Local
+                .from_local_datetime(&next_date.and_time(dt.time()))
+                .single()
+                .map(|d| d.timestamp())
+        }
+        _ => None,
+    }
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 30,
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Milestone {
@@ -823,6 +894,9 @@ pub struct LearnerData {
     pub events: Vec<CalendarEvent>,
     #[serde(default)]
     pub proposals: Vec<CalendarProposal>,
+    /// Internal follow-ups the assistant scheduled for itself.
+    #[serde(default)]
+    pub scheduled_tasks: Vec<ScheduledTask>,
     #[serde(default)]
     pub milestones: Vec<Milestone>,
     // ---- proactive workspace ----
@@ -1885,6 +1959,14 @@ mod tests {
             confidence: 0.6,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn repeating_followups_advance_their_next_run() {
+        let t = 1_000_000;
+        assert_eq!(next_occurrence(t, "daily"), Some(t + 86_400));
+        assert_eq!(next_occurrence(t, "weekly"), Some(t + 7 * 86_400));
+        assert_eq!(next_occurrence(t, "none"), None);
     }
 
     #[test]

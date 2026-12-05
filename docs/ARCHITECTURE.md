@@ -1,43 +1,37 @@
 # Chalk architecture
 
 Chalk is a **life assistant**: one visible conversation, a durable Markdown memory, a real calendar,
-a periodic self-check, and web access. The model is replaceable; the person's data is not.
+an internal heartbeat, scheduled follow-ups, and web access. The model is replaceable; the person's
+data is not.
 
 ## The one screen
 
 ```
-┌ top bar: Chalk · status bubble · calendar · memory · settings · model · account ┐
-├──────────────────────────────────────────────┬─────────────────────────────────┤
-│ CHAT                                          │ TODAY                           │
-│  companion strip: animated Chalky + check-in  │  greeting / date                │
-│  text bubbles (assistant left, you right)     │  check-in card + Wake now       │
-│  inline activity rows + result cards          │  mini calendar                  │
-│  iMessage-style status bubble at the top      │  next 7 days                    │
-│  typing indicator below                       │  memory.md preview              │
-│  composer with suggestions                    │                                 │
-└──────────────────────────────────────────────┴─────────────────────────────────┘
+┌ rail ┬ header: one abstract Chalk mark · server-owned status · actions ──────────┐
+│      ├──────────────────────────────────────────────┬──────────────────────────┤
+│ chat │ CHAT                                          │ TODAY                    │
+│ cal  │  compact text cards (no per-message avatars)  │  greeting / date         │
+│ mem  │  inline activity rows + result cards          │  mini calendar           │
+│ +    │  server activity line while working           │  next 7 days             │
+│      │  composer pill                                │  memory.md preview       │
+└──────┴──────────────────────────────────────────────┴──────────────────────────┘
 ```
 
-The avatar ("Chalky") is inline SVG driven by `data-mood`:
+There is exactly one Chalk avatar: a small abstract chalk-stroke mark in the header. It is not
+anthropomorphic — no face, eyes or wandering character — and it is not repeated in messages,
+typing indicators or the side panel.
 
-| mood | motion |
-|---|---|
-| `idle` | wanders inside its perch, blinks, eyes follow the cursor |
-| `working` | scribbles, leans, throws chalk dust |
-| `searching` | pulls out a magnifier and scans |
-| `typing` | nibbles and talks while text streams |
-| `sleeping` | closes its eyes between check-ins |
-| `happy` | bounces after a finished turn |
-
-The top status bubble (`#status-bubble`) is the activity surface: it shows the current tool label
-with animated dots and fades back to “Here with you” when idle. The typing indicator
-(`#typing`) sits below the feed.
+The server owns the model's activity. `GET /api/activity` returns the running turn and its
+`{phase, label, updatedAt}`. The header and the activity line render that snapshot; the browser
+does not decide whether Chalk is thinking, writing or searching.
 
 ## Chat flow
 
-`POST /api/chat {message, turnId?}` returns NDJSON. A turn is owned by the server (`turn::Turns`)
-and keeps running if the browser reloads; the UI reattaches with
-`GET /api/chat/turn/{id}?offset=…`.
+`POST /api/chat {message, turnId?}` starts a server-side turn and returns
+`{turnId, startedAt}`. The run is owned by `turn::Turns` and continues if the browser reloads or
+the network drops. The UI observes it through `GET /api/chat/turn/{id}?offset=…`, which replays
+the buffered events and then follows live. A blank assistant bubble is never created before
+there is content or a tool step to show.
 
 Event types used by the life UI:
 
@@ -45,6 +39,7 @@ Event types used by the life UI:
 {"type":"resume"}
 {"type":"start","model":"…","note":null}
 {"type":"notice","text":"…"}
+{"type":"thinking","text":"…"}                 // hidden reasoning, not rendered
 {"type":"tool","id":"call_1","name":"web_search","label":"Searching the web for “…”",
  "state":"running","args":{…}}
 {"type":"tool","id":"call_1","name":"web_search","state":"done","detail":"…"}
@@ -58,8 +53,10 @@ Event types used by the life UI:
 ```
 
 Persisted assistant messages (`GET /api/thread?limit=…&before=…`) carry the same `actions`
-objects plus a `proactive` flag for heartbeat messages. The UI uses one renderer for live and
-reloaded messages.
+objects plus a `proactive` flag for messages that were worth delivering. The UI uses one renderer
+for live and reloaded messages. Per-message authors are hidden by default and revealed only while
+text is selected; timestamps are not shown.
+
 
 ## Context windows
 
@@ -94,19 +91,28 @@ earlier messages” button keep the illusion of one long chat.
 - context resets preserve an “Earlier session” recap under Notes;
 - the full file is editable in the UI via `GET/POST /api/memory-file`.
 
-## Heartbeat
+## Heartbeat and follow-ups
 
 `src/heartbeat.rs` spawns a server-side clock. Every 30 seconds it checks which users are due.
 When due, `agent::run_heartbeat` builds a compact prompt with memory, calendar, and a precomputed
 “due window” (`life_tools::heartbeat_context`), then runs a short tool loop:
 
-- nothing to do → `NOOP`, no message;
+- nothing to do → `NOOP` (or a natural “nothing needs doing”), no message and no notification;
 - something to do → tools run, one short proactive message is persisted with `proactive: true`,
   and a notification is added to the inbox.
 
-`nextAt` is recomputed from completion, so a slow local model never overlaps itself. Manual
-“Wake now” bypasses pause/quiet. Quiet hours suppress delivery but let the model act silently.
-The static `WAKING` flag prevents two check-ins at once.
+The heartbeat is internal. The UI has no check-in card, wake button or last-result text. There is
+one server-owned activity surface for live chat turns only. A quiet heartbeat is invisible.
+
+The same loop also processes due **follow-ups** stored in `LearnerData.scheduledTasks`. A
+follow-up is created by the `schedule_followup` tool with a prompt, first run time, optional
+`recurrence` (`daily`, `weekly`, `monthly`, `weekdays`) and a `notify` flag. One-shot tasks are
+removed after they run; recurring tasks advance with `learner::next_occurrence`. A silent
+follow-up can act without messaging; `notify: true` allows one short message.
+
+`nextAt` is recomputed from completion, so a slow local model never overlaps itself. Quiet hours
+suppress delivery but let the model act silently. The module-level `WAKING` guard prevents a
+heartbeat and a follow-up from running at the same time.
 
 ## Life tools
 
@@ -114,12 +120,14 @@ The static `WAKING` flag prevents two check-ins at once.
 
 `list_calendar`, `create_calendar_event`, `update_calendar_event`, `delete_calendar_event`,
 `get_today`, `remember`, `forget_memory`, `search_memory`, `search_conversation`, `web_search`,
-`open_website`, `set_heartbeat`, `pause_assistant`, `resume_assistant`, plus `ask_user` injected
-by the agent.
+`open_website`, `set_heartbeat`, `schedule_followup`, `list_followups`, `cancel_followup`,
+`pause_assistant`, `resume_assistant`, plus `ask_user` injected by the agent.
 
 Calendar writes enforce `aiCalendarWrite`, detect overlaps with `learner::conflicts_for`, stamp
 provenance, produce a UI artifact and add a memory line. When the permission is off, creation
-becomes an approval proposal.
+becomes an approval proposal. Relative dates are resolved on the server (`tomorrow`, weekdays,
+ISO timestamps and natural times), and an update whose id no longer exists falls back to the
+supplied title so a stale id does not dead-end the person.
 
 ## Web
 

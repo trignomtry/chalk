@@ -11,9 +11,6 @@
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   const readText = (v) => String(v ?? '').trim();
   const titleCase = (s) => String(s || '').replace(/[-_]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
-  const plural = (n, one, many) => `${n} ${n === 1 ? one : (many || one + 's')}`;
-  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-  const reducedMotion = () => !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 
   const el = (html) => {
     const t = document.createElement('template');
@@ -73,13 +70,6 @@
     const d = new Date(); d.setHours(h, m || 0, 0, 0);
     return d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
   }
-  function fmtTimestamp(ts) {
-    if (!ts) return '';
-    const d = new Date(Number(ts) * 1000);
-    const time = d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
-    if (isoDate(d) === todayISO()) return time;
-    return `${d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}, ${time}`;
-  }
   function ago(ts) {
     if (!ts) return 'never';
     const sec = Math.max(0, Math.floor(Date.now() / 1000 - Number(ts)));
@@ -88,21 +78,9 @@
     if (sec < 86400) return `${Math.floor(sec / 3600)}h ago`;
     return `${Math.floor(sec / 86400)}d ago`;
   }
-  function countdown(ts) {
-    if (!ts) return 'not scheduled';
-    const sec = Number(ts) - (Date.now() / 1000 + S.serverOffset);
-    if (sec <= 0) return 'any moment';
-    if (sec < 60) return `${Math.ceil(sec)}s`;
-    if (sec < 3600) return `${Math.ceil(sec / 60)}m`;
-    return `${Math.floor(sec / 3600)}h ${Math.round((sec % 3600) / 60)}m`;
-  }
   function monthStart(date) {
     const d = new Date(date);
     return new Date(d.getFullYear(), d.getMonth(), 1);
-  }
-  function monthEnd(date) {
-    const d = new Date(date);
-    return new Date(d.getFullYear(), d.getMonth() + 1, 0);
   }
 
   async function api(path, { method = 'GET', body, headers = {}, ...rest } = {}) {
@@ -143,77 +121,6 @@
     return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON[name] || ICON.spark}</svg>`;
   }
 
-  // ───────────────────────── avatar ─────────────────────────
-  const AVATAR_SVG = `
-<svg viewBox="0 0 140 170" class="chalk-svg" aria-hidden="true">
-  <ellipse class="shadow" cx="70" cy="158" rx="39" ry="7"/>
-  <g class="dust d1"><path d="M112 53 l2.4 6.6 6.6 2.4 -6.6 2.4 -2.4 6.6 -2.4 -6.6 -6.6 -2.4 6.6 -2.4z" fill="#df6849"/></g>
-  <g class="dust d2"><circle cx="25" cy="84" r="3.6" fill="#8171c2"/></g>
-  <g class="dust d3"><path d="M111 116 l1.8 4.8 4.8 1.8 -4.8 1.8 -1.8 4.8 -1.8 -4.8 -4.8 -1.8 4.8 -1.8z" fill="#e5b64b"/></g>
-  <path class="chalk-body" d="M47 56 C45 34 54 22 70 22 C86 22 95 34 93 56 L98 126 C99 143 88 152 70 152 C52 152 41 143 42 126 Z"/>
-  <path class="chalk-face" d="M55 41 q4 -5 9 -1" opacity=".18"/>
-  <path class="chalk-face" d="M77 34 q6 1 7 7" opacity=".14"/>
-  <g class="pupils">
-    <ellipse class="eye" cx="57.5" cy="71" rx="4.6" ry="6.4"/>
-    <ellipse class="eye" cx="82.5" cy="71" rx="4.6" ry="6.4"/>
-    <circle class="glint" cx="59" cy="68.4" r="1.5"/>
-    <circle class="glint" cx="84" cy="68.4" r="1.5"/>
-  </g>
-  <ellipse class="cheek" cx="50.5" cy="83" rx="5" ry="3"/>
-  <ellipse class="cheek" cx="89.5" cy="83" rx="5" ry="3"/>
-  <path class="mouth" d="M62 88 Q70 95 78 88"/>
-  <path class="scarf" d="M45 102 C56 111 84 111 95 102 L93 117 C82 124 58 124 47 117 Z"/>
-  <path class="scarf-tail" d="M87 116 l9 2 -3 22 -9 -2 z"/>
-  <path class="arm arm-left" d="M44 108 C35 110 31 117 32 124"/>
-  <path class="arm arm-right" d="M96 108 C105 110 109 117 108 124"/>
-  <ellipse class="foot" cx="57" cy="153" rx="9.5" ry="4"/>
-  <ellipse class="foot" cx="83" cy="153" rx="9.5" ry="4"/>
-  <g class="magnifier">
-    <circle cx="112" cy="86" r="9" fill="none" stroke="#2b2c25" stroke-width="2.6"/>
-    <circle cx="112" cy="86" r="9" fill="rgba(47,125,104,.14)"/>
-    <path d="M118 93 l7 7" stroke="#2b2c25" stroke-width="2.6" stroke-linecap="round"/>
-  </g>
-  <g class="zzz" fill="#8171c2" font-family="ui-rounded, system-ui, sans-serif" font-weight="800">
-    <text x="105" y="51" font-size="14">z</text>
-    <text x="117" y="38" font-size="10">z</text>
-    <text x="126" y="26" font-size="7">z</text>
-  </g>
-</svg>`;
-
-  function paintAvatars(root = document) {
-    $$('[data-avatar]', root).forEach((host) => {
-      if (host.dataset.painted) return;
-      host.innerHTML = `<div class="avatar-mover"><div class="avatar-bob">${AVATAR_SVG}</div></div>`;
-      host.dataset.painted = '1';
-      if (host.dataset.avatar !== 'stage') host.classList.add('mini-avatar');
-    });
-  }
-
-  function setMood(mood) {
-    S.mood = mood;
-    $$('[data-avatar="stage"], [data-avatar="mini"], [data-avatar="status"]').forEach((a) => { a.dataset.mood = mood; });
-    if (mood !== 'idle') resetWander();
-  }
-
-  function resetWander() {
-    const mover = document.querySelector('#chalk-avatar .avatar-mover');
-    if (mover) mover.style.transform = 'translate(0px, 0px) rotate(0deg)';
-  }
-
-  function startWander() {
-    if (S.wander) clearInterval(S.wander);
-    S.wander = setInterval(() => {
-      if (S.mood !== 'idle' || S.busy || reducedMotion()) return;
-      const mover = document.querySelector('#chalk-avatar .avatar-mover');
-      const stage = $('avatar-stage');
-      if (!mover || !stage?.offsetParent) return;
-      const x = (Math.random() * 52 - 26).toFixed(1);
-      const y = (Math.random() * 14 - 7).toFixed(1);
-      const r = (Math.random() * 5 - 2.5).toFixed(1);
-      mover.style.transform = `translate(${x}px, ${y}px) rotate(${r}deg)`;
-    }, 3400);
-  }
-
   // ───────────────────────── state ─────────────────────────
   const S = {
     user: null, profile: {}, settings: {}, life: {}, memory: {}, model: {},
@@ -223,9 +130,8 @@
     calCursor: monthStart(new Date()), calSelected: todayISO(), calEdit: null,
     miniCursor: monthStart(new Date()),
     notifications: [], unread: 0,
-    busy: false, mood: 'idle', activeTurnId: null, stream: null,
-    wander: null, typingTimer: null, lastInteraction: Date.now(),
-    modelListing: null, modelTimer: null, waking: false,
+    busy: false, activity: null, serverTurnId: null, streamTurnId: null,
+    lastInteraction: Date.now(), modelListing: null, modelTimer: null,
     threadStart: 0, threadHasMore: false,
   };
   // Small debug hatch for local troubleshooting; harmless in a single-user local app.
@@ -277,62 +183,53 @@
     return html;
   }
 
-  // ───────────────────────── status / typing / mood ─────────────────────────
+  // ───────────────────────── status / activity / composer ─────────────────────────
   function setStatus(text, mode = 'idle') {
-    const bubble = $('status-bubble');
-    if (!bubble) return;
-    $('status-text').textContent = text;
-    bubble.classList.toggle('busy', mode === 'busy');
-    bubble.classList.toggle('alert', mode === 'alert');
-    if (mode === 'idle') {
-      const next = S.life?.nextAt;
-      const line = S.life?.enabled && next
-        ? `Next check-in in ${countdown(next)}`
-        : 'Here when you need me.';
-      if ($('companion-line') && !S.busy) $('companion-line').textContent = line;
-    } else if ($('companion-line') && S.busy) {
-      $('companion-line').textContent = text;
+    const node = $('status-text');
+    if (node) node.textContent = text || 'Ready';
+    const identity = $('top-status');
+    if (identity) identity.classList.toggle('busy', mode === 'busy');
+  }
+
+  function setActivity(label, phase = 'thinking') {
+    S.activity = { label: label || 'Thinking', phase };
+    renderActivity();
+  }
+
+  function renderActivity() {
+    const row = $('activity');
+    if (!row) return;
+    const busy = !!S.busy || !!S.serverTurnId;
+    row.hidden = !busy;
+    if (!busy) {
+      setStatus('Ready', 'idle');
+      return;
     }
+    $('activity-text').textContent = S.activity?.label || 'Thinking';
+    setStatus(S.activity?.label || 'Thinking', 'busy');
   }
 
   function setBusy(busy) {
     S.busy = busy;
-    $('send-btn').hidden = busy;
-    $('stop-btn').hidden = !busy;
-    const wake = $('hb-wake');
-    if (wake) wake.disabled = busy;
+    const send = $('send-btn');
+    const stop = $('stop-btn');
+    if (send) send.hidden = busy;
+    if (stop) stop.hidden = !busy;
     $('composer-input').disabled = false;
-    if (!busy) setTyping(false);
     updateComposer();
+    renderActivity();
   }
 
-  function setTyping(show) {
-    const node = $('typing');
-    if (!node) return;
-    node.hidden = !show;
-    if (show) requestAnimationFrame(() => scrollFeed());
-  }
-
-  function busyMoodForTool(name) {
-    if (name === 'web_search' || name === 'open_website' || name === 'search_conversation' || name === 'search_memory') return 'searching';
-    return 'working';
-  }
-
-  function settleMood() {
-    if (S.busy) return;
-    setMood('happy');
-    setTimeout(() => { if (!S.busy) setMood('idle'); }, 1700);
-  }
-
-  // ───────────────────────── composer ─────────────────────────
   function autosize(node) {
     if (!node) return;
     node.style.height = 'auto';
-    node.style.height = `${Math.min(150, node.scrollHeight)}px`;
+    node.style.height = `${Math.min(160, node.scrollHeight)}px`;
   }
+
   function updateComposer() {
     const text = readText($('composer-input')?.value);
-    $('send-btn').disabled = S.busy || !text;
+    const send = $('send-btn');
+    if (send) send.disabled = S.busy || !text;
   }
 
   function renderSuggestions() {
@@ -352,80 +249,71 @@
   async function sendMessage(text, { viaComposer = true } = {}) {
     text = readText(text);
     if (!text) return;
-    if (S.busy) { toast('Chalk is still finishing the last message.', 'error'); return; }
+    if (S.busy) { toast('Chalk is still working on the last message.', 'error'); return; }
     S.lastInteraction = Date.now();
-    setMood('working');
-    setBusy(true);
-    setTyping(true);
-    setStatus('Thinking', 'busy');
+    S.busy = true;
+    S.serverTurnId = null;
+    S.activity = { label: 'Thinking', phase: 'thinking' };
+    renderActivity();
+    const input = $('composer-input');
     if (viaComposer) {
-      $('composer-input').value = '';
-      autosize($('composer-input'));
+      input.value = '';
+      autosize(input);
       updateComposer();
     }
     renderSuggestions();
 
     const userRow = appendUserMessage(text);
-    const ctx = appendAssistantStream();
-    S.messages.push({ id: `local_user_${Date.now()}`, role: 'user', content: text, at: Math.floor(Date.now() / 1000) });
-    S.activeTurnId = `turn_${(crypto.randomUUID?.() || `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`).replace(/[^a-zA-Z0-9]/g, '')}`.slice(0, 60);
+    const localUser = { id: `local_user_${Date.now()}`, role: 'user', content: text, at: Math.floor(Date.now() / 1000) };
+    S.messages.push(localUser);
+    const turnId = `turn_${(crypto.randomUUID?.() || `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`).replace(/[^a-zA-Z0-9]/g, '')}`.slice(0, 60);
     try {
-      const res = await fetch('/api/chat', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: text, turnId: S.activeTurnId }),
-      });
-      if (!res.ok) {
-        const raw = await res.text();
-        let data = null; try { data = JSON.parse(raw); } catch { /* ignore */ }
-        throw new Error(data?.error || raw || `Request failed (${res.status}).`);
-      }
-      await readNdjson(res, (line) => {
-        if (!line.trim()) return;
-        let ev; try { ev = JSON.parse(line); } catch { return; }
-        handleEvent(ev, ctx);
-      });
+      const started = await api('/api/chat', { method: 'POST', body: { message: text, turnId } });
+      const id = started?.turnId || turnId;
+      S.serverTurnId = id;
+      await attachTurn(id);
     } catch (e) {
-      if (e.name === 'AbortError') {
-        finalizeStream(ctx, { stopped: true });
-      } else {
-        addBubbleError(ctx, e.message || 'Something went wrong.');
-        finalizeStream(ctx, { failed: true });
+      S.busy = false;
+      S.serverTurnId = null;
+      S.activity = null;
+      setBusy(false);
+      userRow.remove();
+      S.messages = S.messages.filter((m) => m.id !== localUser.id);
+      if (viaComposer) {
+        input.value = text;
+        autosize(input);
+        updateComposer();
       }
-    } finally {
-      S.activeTurnId = null;
-      S.stream = null;
+      if (e.status === 409) {
+        toast('Chalk is still finishing the last message.', 'info');
+        await refreshActivity().catch(() => {});
+      } else {
+        toast(e.message || 'Something went wrong.', 'error');
+      }
+      loadThread({ preserve: true }).catch(() => {});
     }
   }
 
   function appendUserMessage(text) {
     hideEmpty();
     const feed = $('feed');
-    if (S.messages.length === 0) feed.appendChild(el(`<div class="day-sep">Today</div>`));
-    const row = el(`<div class="msg-row user"><div class="bubble"><div class="bubble-text"></div><div class="msg-meta"><span>You</span><span>${esc(fmtTimestamp(Math.floor(Date.now() / 1000)))}</span></div></div></div>`);
+    const row = el(`<div class="msg-row user"><span class="msg-author">You</span><div class="bubble"><div class="bubble-text"></div></div></div>`);
     row.querySelector('.bubble-text').innerHTML = renderMarkdown(text);
     feed.appendChild(row);
     scrollFeed(true);
     return row;
   }
 
-  function appendAssistantStream() {
-    hideEmpty();
-    const feed = $('feed');
-    const row = el(`<div class="msg-row assistant"><span class="msg-avatar" data-avatar="mini"></span><div class="bubble"><div class="activity"></div><div class="bubble-text"></div><div class="artifacts"></div><div class="sources"></div><div class="ask-slot"></div><div class="msg-error" hidden></div><div class="msg-meta"><span>Chalk</span><span>now</span></div></div></div>`);
-    paintAvatars(row);
-    feed.appendChild(row);
-    scrollFeed(true);
+  function makeStreamCtx() {
     return {
-      row,
-      bubble: row.querySelector('.bubble'),
-      activity: row.querySelector('.activity'),
-      textEl: row.querySelector('.bubble-text'),
-      artifacts: row.querySelector('.artifacts'),
-      sources: row.querySelector('.sources'),
-      askEl: row.querySelector('.ask-slot'),
-      errorEl: row.querySelector('.msg-error'),
+      row: null,
+      bubble: null,
+      activity: null,
+      textEl: null,
+      artifacts: null,
+      sources: null,
+      askEl: null,
+      errorEl: null,
       raw: '',
       steps: new Map(),
       ask: null,
@@ -433,16 +321,36 @@
     };
   }
 
+  function ensureStreamCtx(ctx) {
+    if (!ctx) return null;
+    if (ctx.row) return ctx;
+    hideEmpty();
+    const feed = $('feed');
+    const row = el(`<div class="msg-row assistant"><span class="msg-author">Chalk</span><div class="bubble"><div class="activity"></div><div class="bubble-text"></div><div class="artifacts"></div><div class="sources"></div><div class="ask-slot"></div><div class="msg-error" hidden></div></div></div>`);
+    feed.appendChild(row);
+    ctx.row = row;
+    ctx.bubble = row.querySelector('.bubble');
+    ctx.activity = row.querySelector('.activity');
+    ctx.textEl = row.querySelector('.bubble-text');
+    ctx.artifacts = row.querySelector('.artifacts');
+    ctx.sources = row.querySelector('.sources');
+    ctx.askEl = row.querySelector('.ask-slot');
+    ctx.errorEl = row.querySelector('.msg-error');
+    scrollFeed(true);
+    return ctx;
+  }
+
   function handleEvent(ev, ctx) {
-    if (!ctx) return;
+    if (!ev) return;
     switch (ev.type) {
       case 'start':
-        if (ev.note) addNote(ctx, ev.note);
+        if (ev.note) setActivity(ev.note, 'thinking');
         break;
       case 'notice':
-        addNote(ctx, ev.text);
+        if (ev.text) setActivity(ev.text, 'thinking');
         break;
       case 'thinking':
+        setActivity('Thinking', 'thinking');
         break;
       case 'tool':
         handleTool(ctx, ev);
@@ -451,21 +359,23 @@
         handleTool(ctx, { ...ev, type: 'tool', id: `phase:${ev.label}` });
         break;
       case 'content':
-        ctx.raw += ev.text || '';
         if (ev.text) {
-          setTyping(false);
-          setMood('typing');
-          setStatus('Writing', 'busy');
+          ensureStreamCtx(ctx);
+          ctx.raw += ev.text;
+          setActivity('Writing', 'writing');
+          paintStreamText(ctx);
         }
-        paintStreamText(ctx);
         break;
       case 'artifact':
+        ensureStreamCtx(ctx);
         addArtifact(ctx.artifacts, ev);
         break;
       case 'sources':
+        ensureStreamCtx(ctx);
         addSources(ctx.sources, ev.items || []);
         break;
       case 'ask':
+        ensureStreamCtx(ctx);
         renderAsk(ctx, ev, true);
         break;
       case 'reset':
@@ -476,7 +386,10 @@
         if (ev.event) handleUiEvent(ev.event);
         break;
       case 'error':
-        addBubbleError(ctx, ev.error || 'Something went wrong.');
+        if (ev.error) {
+          ensureStreamCtx(ctx);
+          addBubbleError(ctx, ev.error);
+        }
         break;
       case 'done':
         finalizeStream(ctx, { steps: ev.steps, failed: ev.failed });
@@ -487,6 +400,7 @@
   }
 
   function handleTool(ctx, ev) {
+    ensureStreamCtx(ctx);
     const state = ev.state === 'running' ? 'running' : ev.state === 'error' ? 'error' : 'done';
     let row = ctx.steps.get(ev.id || ev.name);
     if (!row) {
@@ -502,44 +416,37 @@
     detail.textContent = state === 'running' ? '' : (ev.detail || '');
     detail.hidden = !detail.textContent;
     if (state === 'running') {
-      setTyping(true);
-      setMood(busyMoodForTool(ev.name));
-      setStatus(ev.label || 'Working', 'busy');
+      setActivity(ev.label || 'Working', 'working');
     } else if (state === 'error') {
-      setStatus(ev.label ? `${ev.label} — couldn't finish` : 'Something went wrong', 'alert');
+      setActivity('Trying another way', 'thinking');
+    } else {
+      setActivity('Thinking', 'thinking');
     }
     scrollFeed();
   }
 
   function actIcon(name, state) {
-    if (state === 'error') return icon('alert', 14);
-    if (['web_search', 'open_website'].includes(name)) return icon('globe', 14);
-    if (['create_calendar_event', 'update_calendar_event', 'delete_calendar_event', 'list_calendar', 'get_today'].includes(name)) return icon('calendar', 14);
-    if (['remember', 'forget_memory', 'search_memory'].includes(name)) return icon('memory', 14);
-    if (['search_conversation'].includes(name)) return icon('search', 14);
-    if (['set_heartbeat', 'pause_assistant', 'resume_assistant'].includes(name)) return icon('spark', 14);
-    return icon('check', 14);
+    if (state === 'error') return icon('alert', 13);
+    if (['web_search', 'open_website'].includes(name)) return icon('globe', 13);
+    if (['create_calendar_event', 'update_calendar_event', 'delete_calendar_event', 'list_calendar', 'get_today'].includes(name)) return icon('calendar', 13);
+    if (['remember', 'forget_memory', 'search_memory'].includes(name)) return icon('memory', 13);
+    if (['search_conversation'].includes(name)) return icon('search', 13);
+    if (['set_heartbeat', 'schedule_followup', 'list_followups', 'cancel_followup', 'pause_assistant', 'resume_assistant'].includes(name)) return icon('spark', 13);
+    return icon('check', 13);
   }
 
   function paintStreamText(ctx) {
+    if (!ctx?.textEl) return;
     if (!ctx.raw) { ctx.textEl.innerHTML = ''; return; }
     ctx.textEl.innerHTML = renderMarkdown(ctx.raw);
     scrollFeed();
   }
 
-  function addNote(ctx, text) {
-    if (!text) return;
-    const note = el(`<div class="msg-note"></div>`);
-    note.textContent = text;
-    ctx.row.appendChild(note);
-    scrollFeed();
-  }
-
   function addBubbleError(ctx, message) {
+    if (!ctx?.errorEl) { toast(message, 'error'); return; }
     ctx.errorEl.hidden = false;
     ctx.errorEl.textContent = message;
-    setStatus("Couldn't finish that", 'alert');
-    setMood('idle');
+    setActivity('Something went wrong', 'error');
     scrollFeed();
   }
 
@@ -547,7 +454,7 @@
     if (!a || !a.kind) return;
     const kind = a.kind;
     const iconName = kind === 'event' ? 'calendar' : kind === 'memory' ? 'memory' : 'spark';
-    const btn = el(`<button type="button" class="artifact kind-${esc(kind)}"><span class="artifact-ic">${icon(iconName, 15)}</span><span class="artifact-main"><span class="artifact-title"></span><span class="artifact-sub"></span></span><span>${icon('arrow', 14)}</span></button>`);
+    const btn = el(`<button type="button" class="artifact kind-${esc(kind)}"><span class="artifact-ic">${icon(iconName, 14)}</span><span class="artifact-main"><span class="artifact-title"></span><span class="artifact-sub"></span></span><span>${icon('arrow', 13)}</span></button>`);
     btn.querySelector('.artifact-title').textContent = a.title || titleCase(kind);
     btn.querySelector('.artifact-sub').textContent = a.subtitle || '';
     btn.onclick = () => {
@@ -582,6 +489,7 @@
   }
 
   function renderAsk(ctx, ev, active) {
+    if (!ctx?.askEl) return;
     ctx.askEl.innerHTML = '';
     const wrap = el(`<div class="ask"><div class="ask-q"></div><div class="ask-opts"></div></div>`);
     wrap.querySelector('.ask-q').textContent = ev.question || '';
@@ -607,21 +515,27 @@
   function finalizeStream(ctx, { stopped = false, failed = false, steps = 0 } = {}) {
     if (!ctx || !ctx.active) return;
     ctx.active = false;
-    if (stopped && !ctx.raw) {
-      ctx.textEl.innerHTML = '<p><em>Stopped.</em></p>';
+    if (ctx.row) {
+      const hasContent = !!ctx.raw.trim()
+        || ctx.artifacts?.children.length
+        || ctx.activity?.children.length
+        || ctx.askEl?.children.length
+        || !ctx.errorEl?.hidden;
+      if (!hasContent) ctx.row.remove();
     }
-    if (!ctx.raw && !ctx.artifacts.children.length && !ctx.activity.children.length && !ctx.askEl.children.length && !failed) {
-      ctx.textEl.innerHTML = '<p class="muted">Done.</p>';
-    }
+    S.streamTurnId = null;
+    S.serverTurnId = null;
+    S.busy = false;
+    S.activity = null;
     setBusy(false);
-    setTyping(false);
-    setStatus("Here with you", 'idle');
-    if (failed) setMood('idle'); else settleMood();
     scrollFeed();
-    // Refresh the visible thread and the rest of the life data quietly.
     loadCalendar().catch(() => {});
-    loadHeartbeat().catch(() => {});
     loadNotifications().catch(() => {});
+    // Record the stored assistant message id without re-rendering the live reply.
+    api('/api/activity').then((data) => {
+      const last = data?.lastMessage?.id || '';
+      if (last) S.lastMessageId = last;
+    }).catch(() => {});
     if (!S.messages.length) renderSuggestions();
   }
 
@@ -644,9 +558,11 @@
   }
 
   function stopStreaming() {
-    if (!S.busy) return;
-    const id = S.activeTurnId;
-    S.activeTurnId = null;
+    if (!S.streamTurnId && !S.serverTurnId) return;
+    const id = S.streamTurnId || S.serverTurnId;
+    S.streamTurnId = null;
+    S.activity = { label: 'Stopping', phase: 'stopping' };
+    renderActivity();
     if (id) {
       fetch('/api/chat/stop', {
         method: 'POST', credentials: 'same-origin',
@@ -654,11 +570,7 @@
         body: JSON.stringify({ turn: id }),
       }).catch(() => {});
     }
-    setStatus('Stopped', 'idle');
-    setMood('idle');
-    setBusy(false);
-    setTyping(false);
-    loadThread().catch(() => {});
+    setTimeout(() => { refreshActivity({ syncThread: true }).catch(() => {}); }, 900);
   }
 
   // ───────────────────────── feed rendering ─────────────────────────
@@ -671,37 +583,34 @@
   function scrollFeed(force = false) {
     const sc = $('feed-wrap');
     if (!sc) return;
-    if (force || (sc.scrollHeight - sc.scrollTop - sc.clientHeight < 180)) {
+    if (force || (sc.scrollHeight - sc.scrollTop - sc.clientHeight < 160)) {
       sc.scrollTop = sc.scrollHeight;
     }
   }
 
-  function renderFeed(messages, { activeTurn = null } = {}) {
+  function renderFeed(messages, { activeTurn = null, preserve = false } = {}) {
     const feed = $('feed');
+    const sc = $('feed-wrap');
+    const beforeTop = sc.scrollTop;
+    const wasBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 180;
     feed.innerHTML = '';
     S.messages = Array.isArray(messages) ? messages : [];
     if (S.threadHasMore) feed.appendChild(loadEarlierButton());
-    let lastDate = '';
-    const lastAssistantIndex = (() => {
-      for (let i = S.messages.length - 1; i >= 0; i--) if (S.messages[i].role === 'assistant') return i;
-      return -1;
-    })();
-    S.messages.forEach((m, index) => {
-      const when = new Date(Number(m.at || 0) * 1000);
-      const dateKey = isoDate(when);
-      if (dateKey !== lastDate) {
-        const label = dateKey === todayISO() ? 'Today' : (dateKey === addDaysISO(todayISO(), -1) ? 'Yesterday' : when.toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: when.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' }));
-        feed.appendChild(el(`<div class="day-sep">${esc(label)}</div>`));
-        lastDate = dateKey;
-      }
-      feed.appendChild(renderMessage(m, index, index === lastAssistantIndex));
-    });
+    for (const m of S.messages) {
+      const row = renderMessage(m);
+      if (row) feed.appendChild(row);
+    }
     if (!S.messages.length) feed.appendChild(emptyWelcome());
-    paintAvatars(feed);
     renderSuggestions();
     if (S.messages.length) hideEmpty(); else $('chat-pane').classList.add('is-empty');
-    scrollFeed(true);
-    if (activeTurn) attachTurn(activeTurn);
+    if (preserve) {
+      sc.scrollTop = wasBottom ? sc.scrollHeight : beforeTop;
+    } else if (wasBottom || !messages?.length) {
+      sc.scrollTop = sc.scrollHeight;
+      requestAnimationFrame(() => { sc.scrollTop = sc.scrollHeight; });
+    }
+    S.lastMessageId = S.messages.at(-1)?.id || S.lastMessageId;
+    if (activeTurn) applyServerActivity(activeTurn);
   }
 
   function loadEarlierButton() {
@@ -717,7 +626,7 @@
         S.threadStart = data.start || 0;
         S.threadHasMore = !!data.hasMore;
         const all = older.concat(S.messages);
-        renderFeed(all);
+        renderFeed(all, { preserve: true });
         sc.scrollTop = sc.scrollHeight - beforeHeight + beforeTop;
       } catch (e) {
         toast(e.message, 'error');
@@ -727,17 +636,18 @@
     return b;
   }
 
-  function emptyWelcome() {    const row = el(`<div class="empty-welcome"><span class="msg-avatar" data-avatar="mini"></span><div class="bubble"><div class="empty-kicker">Chalk</div><p>I'm here. Tell me what's on your mind, ask me to plan around a date, or give me something to remember.</p><p class="empty-small">I keep the long story in memory.md, so you never have to start over.</p></div></div>`);
-    return row;
+  function emptyWelcome() {
+    return el(`<div class="empty-welcome"><h2>What’s on your mind?</h2><p>Tell me what’s going on, ask me to plan around a date, or give me something to remember. I keep the long story in memory.md, so you never have to start over.</p><p class="empty-small">One long chat. No starting over.</p></div>`);
   }
 
-  function renderMessage(m, index, isLastAssistant) {    if (m.role === 'user') {
-      const row = el(`<div class="msg-row user"><div class="bubble"><div class="bubble-text"></div><div class="msg-meta"><span>You</span><span></span></div></div></div>`);
+  function renderMessage(m) {
+    if (!m || !m.role) return null;
+    if (m.role === 'user') {
+      const row = el(`<div class="msg-row user"><span class="msg-author">You</span><div class="bubble"><div class="bubble-text"></div></div></div>`);
       row.querySelector('.bubble-text').innerHTML = renderMarkdown(m.content || '');
-      row.querySelector('.msg-meta span:last-child').textContent = fmtTimestamp(m.at);
       return row;
     }
-    const row = el(`<div class="msg-row assistant"><span class="msg-avatar" data-avatar="mini"></span><div class="bubble"><div class="activity"></div><div class="bubble-text"></div><div class="artifacts"></div><div class="sources"></div><div class="ask-slot"></div><div class="msg-meta"><span>Chalk</span><span></span></div></div></div>`);
+    const row = el(`<div class="msg-row assistant"><span class="msg-author">Chalk</span><div class="bubble"><div class="activity"></div><div class="bubble-text"></div><div class="artifacts"></div><div class="sources"></div><div class="ask-slot"></div></div></div>`);
     const bubble = row.querySelector('.bubble');
     if (m.proactive) bubble.classList.add('proactive');
     const activity = row.querySelector('.activity');
@@ -764,51 +674,108 @@
     let text = m.content || '';
     if (lastAsk && readText(text) === readText(lastAsk.question)) text = '';
     row.querySelector('.bubble-text').innerHTML = renderMarkdown(text);
-    if (lastAsk) {
-      const active = isLastAssistant;
-      renderAsk({ askEl: askSlot }, lastAsk, active);
-    }
-    row.querySelector('.msg-meta').innerHTML = `<span>${m.proactive ? '<span class="proactive-tag">Check-in</span>' : 'Chalk'}</span><span>${esc(fmtTimestamp(m.at))}</span>`;
+    if (lastAsk) renderAsk({ askEl: askSlot }, lastAsk, false);
+    const hasContent = text.trim()
+      || activity.children.length
+      || artifacts.children.length
+      || sources.children.length
+      || askSlot.children.length;
+    if (!hasContent) return null;
     return row;
   }
 
-  async function loadThread({ scroll = true } = {}) {
+  async function loadThread({ scroll = false, preserve = false } = {}) {
     const data = await api('/api/thread?limit=300');
-    if (data?.heartbeat) {
-      S.life = data.heartbeat;
-      renderHeartbeat();
-    }
-    const activeTurn = data?.activeTurn?.id || null;
     S.threadStart = data?.start || 0;
     S.threadHasMore = !!data?.hasMore;
-    const changed = (data.messages || []).length !== S.messages.length || (data.messages || []).at(-1)?.id !== S.messages.at(-1)?.id;
-    if (changed || activeTurn || scroll) {
-      renderFeed(data.messages || [], { activeTurn });
-      S.lastMessageId = (data.messages || []).at(-1)?.id || '';
+    const activeTurn = data?.activeTurn || null;
+    renderFeed(data?.messages || [], { activeTurn: null, preserve });
+    if (activeTurn) applyServerActivity(activeTurn);
+    else if (!S.streamTurnId) {
+      S.serverTurnId = null;
+      S.busy = false;
+      S.activity = null;
+      setBusy(false);
     }
+    S.lastMessageId = (data?.messages || []).at(-1)?.id || '';
+    if (scroll) scrollFeed(true);
     return data;
   }
 
+  function applyServerActivity(activeTurn) {
+    const id = activeTurn?.id || null;
+    S.serverTurnId = id;
+    if (id) {
+      const status = activeTurn.status || {};
+      S.activity = { label: status.label || 'Thinking', phase: status.phase || 'thinking' };
+      S.busy = true;
+      renderActivity();
+      if (S.streamTurnId !== id) attachTurn(id).catch(() => {});
+    } else if (!S.streamTurnId) {
+      S.busy = false;
+      S.activity = null;
+      renderActivity();
+    }
+  }
+
   async function attachTurn(turnId) {
-    const ctx = appendAssistantStream();
+    if (!turnId || S.streamTurnId === turnId) return;
+    S.streamTurnId = turnId;
+    S.serverTurnId = turnId;
+    if (!S.activity) S.activity = { label: 'Thinking', phase: 'thinking' };
     setBusy(true);
-    setTyping(true);
-    setStatus('Picking up where I left off', 'busy');
+    const ctx = makeStreamCtx();
     try {
       const res = await fetch(`/api/chat/turn/${encodeURIComponent(turnId)}?offset=0`, { credentials: 'same-origin' });
-      if (!res.ok) { ctx.row.remove(); setBusy(false); await loadThread(); return; }
-      S.activeTurnId = turnId;
+      if (!res.ok) {
+        S.streamTurnId = null;
+        S.serverTurnId = null;
+        S.busy = false;
+        S.activity = null;
+        setBusy(false);
+        await loadThread({ preserve: true });
+        return;
+      }
       await readNdjson(res, (line) => {
         if (!line.trim()) return;
         let ev; try { ev = JSON.parse(line); } catch { return; }
         handleEvent(ev, ctx);
       });
     } catch (e) {
-      if (e.name !== 'AbortError') addBubbleError(ctx, 'Lost the connection to that reply.');
+      if (e.name !== 'AbortError') {
+        if (ctx.row) addBubbleError(ctx, 'Lost the connection to that reply.');
+        else toast('Lost the connection to that reply.', 'error');
+      }
       finalizeStream(ctx, { failed: true });
     } finally {
-      S.activeTurnId = null;
+      if (S.streamTurnId === turnId) S.streamTurnId = null;
     }
+  }
+
+  async function refreshActivity({ syncThread = false } = {}) {
+    const data = await api('/api/activity');
+    const active = data?.activeTurn || null;
+    const last = data?.lastMessage?.id || '';
+    if (active) {
+      if (S.serverTurnId !== active.id && !S.streamTurnId) {
+        await loadThread({ preserve: true }).catch(() => {});
+      }
+      applyServerActivity(active);
+    } else if (!S.streamTurnId) {
+      S.serverTurnId = null;
+      S.busy = false;
+      S.activity = null;
+      setBusy(false);
+    }
+    if (!active && !S.streamTurnId && last && last !== S.lastMessageId) {
+      if (syncThread) {
+        await loadThread({ preserve: true });
+        if (data?.lastMessage?.proactive) toast('A note from Chalk', 'info');
+      } else {
+        S.lastMessageId = last;
+      }
+    }
+    return data;
   }
 
   // ───────────────────────── calendar ─────────────────────────
@@ -1095,90 +1062,6 @@
     return api('/api/calendar', { method: 'POST', body: payload });
   }
 
-  // ───────────────────────── heartbeat ─────────────────────────
-  function shortResult(result) {
-    const r = String(result || '').toLowerCase();
-    if (!r) return 'checked in';
-    if (r.startsWith('nothing')) return 'nothing needed';
-    if (r.startsWith('acted')) return 'took action';
-    if (r.startsWith('checked')) return 'checked in';
-    if (r.startsWith('paused')) return 'paused';
-    if (r.startsWith('error')) return 'check-in issue';
-    if (r.startsWith('waiting')) return 'waiting for chat';
-    return r.length > 45 ? `${r.slice(0, 44)}…` : String(result);
-  }
-
-  function renderHeartbeat() {
-    const hb = S.life || {};
-    const card = $('heartbeat-card');
-    if (!card) return;
-    const on = !!hb.enabled;
-    const isPaused = Number(hb.pausedUntil || 0) * 1000 > Date.now();
-    $('hb-orb').classList.toggle('off', !on || isPaused);
-    $('hb-title').textContent = isPaused ? 'Quiet for now' : on ? 'Check-ins on' : 'Check-ins off';
-    let sub = on ? `Every ${hb.minutes || 15} minutes` : 'Chalk won’t wake on its own';
-    if (on && !isPaused && hb.nextAt) sub += ` · next in ${countdown(hb.nextAt)}`;
-    else if (on && !isPaused && !hb.lastAt) sub = `Every ${hb.minutes || 15} minutes · starts after your first message`;
-    if (isPaused) sub = `Back ${fmtTimestamp(hb.pausedUntil)}`;
-    $('hb-sub').textContent = sub;
-    $('hb-last').textContent = hb.lastAt ? `Last: ${shortResult(hb.lastResult)} · ${ago(hb.lastAt)}` : 'Not woken yet';
-    $('hb-toggle').setAttribute('aria-checked', on ? 'true' : 'false');
-    if (S.life?.enabled && S.life?.nextAt && !S.busy) {
-      $('companion-line').textContent = `Next check-in in ${countdown(S.life.nextAt)}`;
-    }
-    if (!S.busy && S.mood === 'idle') setStatus('Here with you', 'idle');
-  }
-
-  async function loadHeartbeat() {
-    const data = await api('/api/heartbeat');
-    if (data) {
-      S.life = data.heartbeat || S.life;
-      S.serverOffset = Number(data.serverNow || 0) - Date.now() / 1000;
-      renderHeartbeat();
-    }
-  }
-
-  async function toggleHeartbeat() {
-    const next = !S.life?.enabled;
-    try {
-      await api('/api/settings', { method: 'PATCH', body: { heartbeatEnabled: next } });
-      S.life = { ...S.life, enabled: next, nextAt: next ? Date.now() / 1000 + (Number(S.life?.minutes) || 15) * 60 : 0 };
-      renderHeartbeat();
-      toast(next ? 'Check-ins are back on' : 'Check-ins are off', 'success');
-    } catch (e) { toast(e.message, 'error'); }
-  }
-
-  async function wakeNow() {
-    if (S.waking || S.busy) { if (S.busy) toast('Finish this message first, then I can check in.', 'info'); return; }
-    S.waking = true;
-    $('hb-wake').disabled = true;
-    setMood('working');
-    setStatus('Checking in…', 'busy');
-    setTyping(true);
-    try {
-      const data = await api('/api/heartbeat/wake', { method: 'POST' });
-      S.life = data.heartbeat || S.life;
-      const result = data.result || {};
-      await loadThread({ scroll: true });
-      await loadCalendar();
-      await loadNotifications();
-      if (result.message && result.delivered) toast('Chalk left you a note', 'success');
-      else if (result.acted) toast('Chalk did something quietly', 'success');
-      else toast('Nothing needed right now');
-      setStatus('Here with you', 'idle');
-      setMood('idle');
-    } catch (e) {
-      toast(e.message, 'error');
-      setStatus('Check-in failed', 'alert');
-      setMood('idle');
-    } finally {
-      S.waking = false;
-      $('hb-wake').disabled = false;
-      setTyping(false);
-      renderHeartbeat();
-    }
-  }
-
   // ───────────────────────── notifications ─────────────────────────
   async function loadNotifications() {
     try {
@@ -1195,7 +1078,7 @@
     await loadNotifications();
     const body = $('notifications-body');
     const items = S.notifications || [];
-    body.innerHTML = `<div class="dlg-head"><div><h2>Notes from Chalk</h2><p>Check-ins, reminders and things worth knowing.</p></div><button class="dlg-close" type="button" data-close aria-label="Close">✕</button></div>
+    body.innerHTML = `<div class="dlg-head"><div><h2>Notes from Chalk</h2><p>Reminders and things worth knowing.</p></div><button class="dlg-close" type="button" data-close aria-label="Close">✕</button></div>
       ${items.length ? items.map((n) => `<div class="note-item ${n.read ? '' : 'unread'}"><span class="note-ic">${icon('spark', 14)}</span><span class="note-main"><span class="note-title"></span><span class="note-body"></span><span class="note-time">${esc(ago(n.createdAt))}</span></span></div>`).join('') : '<div class="agenda-empty">No notes yet. Chalk will leave one when something matters.</div>'}
       <div class="dlg-actions">${items.some((n) => !n.read) ? '<button type="button" class="btn small" id="notes-read-all">Mark all read</button>' : ''}<button type="button" class="btn small primary" data-close>Done</button></div>`;
     // Fill text safely.
@@ -1266,8 +1149,12 @@
     const m = S.model || {};
     const st = S.modelStatus || {};
     const label = m.model || st.model || 'Model';
-    $('model-name').textContent = label;
+    const name = $('model-name');
+    if (name) name.textContent = label;
+    const pill = $('model-pill');
+    if (pill) pill.title = `${label}${m.provider ? ` · ${m.provider}` : ''}`;
     const dot = $('model-dot');
+    if (!dot) return;
     dot.className = 'model-dot';
     if (m.engine?.error || st.reachable === false || st.error) dot.classList.add('bad');
     else if (m.engine?.busy || m.starting || st.engine?.busy) dot.classList.add('warn');
@@ -1287,13 +1174,9 @@
     body.innerHTML = `<div class="dlg-head"><div><h2>Settings</h2><p>How Chalk looks after you, and how it looks after your data.</p></div><button class="dlg-close" type="button" data-close aria-label="Close">✕</button></div>
       <form id="settings-form">
         <div class="dlg-section" style="border-top:0;margin-top:0;padding-top:0">
-          <h3>Companion</h3>
-          <label class="check-row"><input type="checkbox" name="heartbeatEnabled" ${settings.heartbeatEnabled !== false ? 'checked' : ''}> Let Chalk check in automatically</label>
-          <div class="row-2" style="margin-top:8px">
-            <label class="field" style="margin:0"><span>Every</span><select name="heartbeatMinutes">${[5,10,15,20,30,45,60,120].map((m) => `<option value="${m}" ${(settings.heartbeatMinutes || 15) === m ? 'selected' : ''}>${m} minutes</option>`).join('')}</select></label>
-            <label class="field" style="margin:0"><span>Reply style</span><select name="tutorStyle">${[['concise','Short and direct'],['balanced','Balanced'],['detailed','More detail']].map(([v,l]) => `<option value="${v}" ${(settings.tutorStyle || 'concise') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
-          </div>
-          <p class="settings-note">The assistant wakes in the background, checks your calendar, tasks and memory, acts if something needs doing, then goes back to sleep. A manual “Wake now” always works.</p>
+          <h3>Chat</h3>
+          <label class="field" style="margin:0"><span>Reply style</span><select name="tutorStyle">${[['concise','Short and direct'],['balanced','Balanced'],['detailed','More detail']].map(([v,l]) => `<option value="${v}" ${(settings.tutorStyle || 'concise') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+          <p class="settings-note">Heartbeats and follow-ups run in the background. They only reach you when there is something worth saying.</p>
         </div>
         <div class="dlg-section">
           <h3>Proactive messages</h3>
@@ -1333,7 +1216,7 @@
       btn.disabled = true;
       try {
         const data = await api('/api/calendar/feed', { method: 'POST', body: { url, sync: true } });
-        if (data.feed) { S.life = data.feed; renderHeartbeat(); }
+        if (data.feed) S.life = data.feed;
         await loadCalendar();
         toast(url ? `Calendar synced (${data.synced || 0} events)` : 'Calendar feed removed', 'success');
       } catch (e) { toast(e.message, 'error'); }
@@ -1343,8 +1226,6 @@
       e.preventDefault();
       const fd = new FormData(e.target);
       const payload = {
-        heartbeatEnabled: fd.get('heartbeatEnabled') === 'on',
-        heartbeatMinutes: Number(fd.get('heartbeatMinutes') || 15),
         proactiveEnabled: fd.get('proactiveEnabled') === 'on',
         quietStart: fd.get('quietStart'),
         quietEnd: fd.get('quietEnd'),
@@ -1356,7 +1237,6 @@
       try {
         await api('/api/settings', { method: 'PATCH', body: payload });
         S.settings = { ...S.settings, ...payload };
-        await loadHeartbeat();
         toast('Settings saved', 'success');
         $('settings-dialog').close();
       } catch (err) { toast(err.message, 'error'); btn.disabled = false; }
@@ -1494,13 +1374,11 @@
       S.model = bs.model || {};
       S.serverOffset = Number(bs.serverNow || 0) - Date.now() / 1000;
       showApp();
-      paintAvatars();
       $('avatar-initials').textContent = (S.user.name || 'C').slice(0, 1).toUpperCase();
       $('side-date').textContent = new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
       $('side-greeting').textContent = greeting();
       renderModelPill();
       renderMemoryPeek();
-      renderHeartbeat();
       renderMiniCalendar();
       renderAgenda();
       loadModelStatus().catch(() => {});
@@ -1508,24 +1386,18 @@
         api('/api/thread?limit=300'),
         loadCalendar(),
         loadNotifications(),
-        loadHeartbeat(),
       ]);
       if (thread.status === 'fulfilled') {
         const data = thread.value;
-        S.life = data?.heartbeat || S.life;
         S.threadStart = data?.start || 0;
         S.threadHasMore = !!data?.hasMore;
-        renderHeartbeat();
-        renderFeed(data?.messages || [], { activeTurn: data?.activeTurn?.id || null });
+        renderFeed(data?.messages || [], { activeTurn: data?.activeTurn || null });
         S.lastMessageId = (data?.messages || []).at(-1)?.id || '';
       } else {
         renderFeed([]);
       }
-      renderHeartbeat();
-      startWander();
       startPolling();
-      setMood('idle');
-      setStatus('Here with you', 'idle');
+      setStatus('Ready', 'idle');
       updateComposer();
     } catch (e) {
       if (e.status === 401) showAuth();
@@ -1545,49 +1417,36 @@
 
   let pollTimer = null;
   let notifyTimer = null;
-  let hbTimer = null;
+  let calendarTimer = null;
   function stopPolling() {
     if (pollTimer) clearInterval(pollTimer);
     if (notifyTimer) clearInterval(notifyTimer);
-    if (hbTimer) clearInterval(hbTimer);
+    if (calendarTimer) clearInterval(calendarTimer);
     if (S.modelTimer) { clearInterval(S.modelTimer); S.modelTimer = null; }
-    if (S.wander) { clearInterval(S.wander); S.wander = null; }
-    pollTimer = notifyTimer = hbTimer = null;
+    pollTimer = notifyTimer = calendarTimer = null;
   }
+
   function startPolling() {
-    if (pollTimer) clearInterval(pollTimer);
-    if (notifyTimer) clearInterval(notifyTimer);
-    if (hbTimer) clearInterval(hbTimer);
+    stopPolling();
     pollTimer = setInterval(async () => {
-      if (S.busy || document.hidden) return;
-      try {
-        const data = await api('/api/thread?limit=300');
-        const messages = data?.messages || [];
-        const last = messages.at(-1)?.id || '';
-        if (last && last !== S.lastMessageId) {
-          S.lastMessageId = last;
-          S.threadStart = data?.start || 0;
-          S.threadHasMore = !!data?.hasMore;
-          renderFeed(messages, { activeTurn: data?.activeTurn?.id || null });
-          if (messages.at(-1)?.proactive && !S.busy) {
-            setMood('happy');
-            setTimeout(() => { if (!S.busy) setMood('idle'); }, 1800);
-            toast('Chalk left you a note', 'info');
-          }
-        }
-        if (data?.heartbeat) { S.life = data.heartbeat; renderHeartbeat(); }
-      } catch { /* ignore */ }
-    }, 45000);
+      if (document.hidden) return;
+      try { await refreshActivity({ syncThread: true }); } catch { /* offline */ }
+    }, 3500);
     notifyTimer = setInterval(() => { if (!document.hidden) loadNotifications().catch(() => {}); }, 60000);
-    hbTimer = setInterval(() => { if (!document.hidden) renderHeartbeat(); }, 30000);
-    setInterval(() => {
-      if (S.busy || Date.now() - S.lastInteraction < 5 * 60 * 1000) return;
-      if (S.mood === 'idle') {
-        setMood('sleeping');
-        setStatus('Napping until the next check-in', 'idle');
-        if ($('companion-line')) $('companion-line').textContent = S.life?.nextAt ? `Next check-in in ${countdown(S.life.nextAt)}` : 'Wake me whenever you need.';
-      }
-    }, 30000);
+    calendarTimer = setInterval(() => { if (!document.hidden) loadCalendar().catch(() => {}); }, 30000);
+  }
+
+  function syncAuthorSelection() {
+    const feed = $('feed');
+    if (!feed) return;
+    const sel = document.getSelection();
+    if (!sel || sel.isCollapsed || !String(sel).trim()) {
+      feed.classList.remove('show-authors');
+      return;
+    }
+    const node = sel.anchorNode;
+    const focus = sel.focusNode;
+    feed.classList.toggle('show-authors', feed.contains(node) && feed.contains(focus));
   }
 
   // ───────────────────────── static bindings ─────────────────────────
@@ -1625,6 +1484,7 @@
     });
     $('composer').addEventListener('submit', (e) => { e.preventDefault(); if (!S.busy) sendMessage(input.value); });
     $('stop-btn').addEventListener('click', stopStreaming);
+    $('composer-plus').addEventListener('click', () => openCalendar(S.calSelected || todayISO()));
     $('suggestions').addEventListener('click', (e) => {
       const b = e.target.closest('[data-suggest]');
       if (!b) return;
@@ -1637,11 +1497,22 @@
     $('memory-btn').addEventListener('click', openMemory);
     $('memory-peek-btn').addEventListener('click', openMemory);
     $('settings-btn').addEventListener('click', openSettings);
+    $('settings-btn-mobile').addEventListener('click', openSettings);
     $('bell-btn').addEventListener('click', openNotifications);
     $('model-pill').addEventListener('click', openModels);
-    $('hb-toggle').addEventListener('click', toggleHeartbeat);
-    $('hb-wake').addEventListener('click', wakeNow);
-    $('wake-btn').addEventListener('click', wakeNow);
+
+    document.querySelectorAll('[data-rail]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const rail = btn.dataset.rail;
+        document.querySelectorAll('[data-rail]').forEach((b) => b.classList.toggle('active', b === btn));
+        if (rail === 'chat' || rail === 'new') {
+          if (rail === 'new') { input.value = ''; autosize(input); updateComposer(); }
+          input.focus();
+        }
+        if (rail === 'calendar') openCalendar(S.calSelected || todayISO());
+        if (rail === 'memory') openMemory();
+      });
+    });
 
     $('account-btn').addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1667,23 +1538,11 @@
       dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
     });
 
-    document.addEventListener('pointermove', (e) => {
-      const avatar = $('chalk-avatar');
-      const stage = $('avatar-stage');
-      if (!avatar || !stage) return;
-      if (S.mood === 'sleeping' && !S.busy) {
-        S.lastInteraction = Date.now();
-        setMood('idle');
-        setStatus('Here with you', 'idle');
-      }
-      const r = stage.getBoundingClientRect();
-      const cx = r.left + r.width / 2;
-      const cy = r.top + r.height / 2;
-      const dx = clamp((e.clientX - cx) / 55, -2.4, 2.4);
-      const dy = clamp((e.clientY - cy) / 70, -1.8, 1.8);
-      avatar.style.setProperty('--gaze-x', `${dx.toFixed(1)}px`);
-      avatar.style.setProperty('--gaze-y', `${dy.toFixed(1)}px`);
-    }, { passive: true });
+    document.addEventListener('selectionchange', syncAuthorSelection);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) refreshActivity({ syncThread: true }).catch(() => {});
+    });
+    window.addEventListener('focus', () => { refreshActivity({ syncThread: true }).catch(() => {}); });
 
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
@@ -1697,14 +1556,13 @@
     if (!ev || !ev.type) return;
     if (ev.type === 'refresh') {
       if (ev.target === 'calendar') loadCalendar().catch(() => {});
-      if (ev.target === 'heartbeat') loadHeartbeat().catch(() => {});
+      if (ev.target === 'heartbeat') refreshActivity().catch(() => {});
       if (ev.target === 'memory') api('/api/memory-file').then((d) => { S.memory = { facts: d.facts, chars: d.chars, preview: memoryPreviewFromContent(d.content) }; renderMemoryPeek(); }).catch(() => {});
     }
   }
 
   // ───────────────────────── init ─────────────────────────
   async function init() {
-    paintAvatars();
     bindStatic();
     autosize($('composer-input'));
     $('side-date').textContent = new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });

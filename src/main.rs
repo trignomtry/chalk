@@ -17,15 +17,15 @@ mod life_tools;
 #[allow(dead_code)]
 mod materials;
 mod memory;
-#[allow(dead_code)]
-mod organize;
-#[allow(dead_code)]
-mod scheduler;
 mod model;
 mod models;
 #[allow(dead_code)]
+mod organize;
+#[allow(dead_code)]
 mod resources;
 mod runtime;
+#[allow(dead_code)]
+mod scheduler;
 mod store;
 #[allow(dead_code)]
 mod study;
@@ -107,10 +107,7 @@ pub struct AppState {
 impl AppState {
     /// The current server-level model client (provider + default model).
     pub fn current_model(&self) -> ModelClient {
-        self.model
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.model.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// The model a student chats with: their saved Ollama choice, else the server default.
@@ -286,10 +283,22 @@ async fn run(models_dir: PathBuf) {
                 )
             }),
         )
-        .route("/app.js", get(|| asset_response("app.js", APP_JS, "text/javascript; charset=utf-8")))
-        .route("/overlays.js", get(|| asset_response("overlays.js", OVERLAYS_JS, "text/javascript; charset=utf-8")))
-        .route("/style.css", get(|| asset_response("style.css", STYLE_CSS, "text/css; charset=utf-8")))
-        .route("/overlays.css", get(|| asset_response("overlays.css", OVERLAYS_CSS, "text/css; charset=utf-8")))
+        .route(
+            "/app.js",
+            get(|| asset_response("app.js", APP_JS, "text/javascript; charset=utf-8")),
+        )
+        .route(
+            "/overlays.js",
+            get(|| asset_response("overlays.js", OVERLAYS_JS, "text/javascript; charset=utf-8")),
+        )
+        .route(
+            "/style.css",
+            get(|| asset_response("style.css", STYLE_CSS, "text/css; charset=utf-8")),
+        )
+        .route(
+            "/overlays.css",
+            get(|| asset_response("overlays.css", OVERLAYS_CSS, "text/css; charset=utf-8")),
+        )
         .route("/api/status", get(status))
         .route("/api/models", get(models_get))
         .route("/api/models/select", post(models_select))
@@ -323,6 +332,7 @@ async fn run(models_dir: PathBuf) {
         .route("/api/chat", post(chat))
         .route("/api/chat/turn/{id}", get(chat_turn))
         .route("/api/chat/stop", post(chat_stop))
+        .route("/api/activity", get(activity_get))
         .route("/api/calendar", get(calendar_get).post(calendar_create))
         .route("/api/calendar/sync-canvas", post(calendar_sync_canvas))
         .route("/api/calendar/feed", post(calendar_feed_save))
@@ -330,7 +340,10 @@ async fn run(models_dir: PathBuf) {
         .route("/api/calendar/export.ics", get(calendar_export))
         .route("/api/heartbeat", get(heartbeat_get))
         .route("/api/heartbeat/wake", post(heartbeat_wake))
-        .route("/api/memory-file", get(memory_file_get).post(memory_file_save))
+        .route(
+            "/api/memory-file",
+            get(memory_file_get).post(memory_file_save),
+        )
         .route(
             "/api/calendar/proposals/{id}/approve",
             post(proposal_approve),
@@ -396,7 +409,10 @@ async fn run(models_dir: PathBuf) {
         .route("/api/canvas", post(canvas_save).delete(canvas_disconnect))
         .route("/api/canvas/assignments", get(canvas_assignments))
         .route("/api/canvas/courses", get(canvas_courses))
-        .route("/api/canvas/import", get(canvas_import_status).post(canvas_import_start))
+        .route(
+            "/api/canvas/import",
+            get(canvas_import_status).post(canvas_import_start),
+        )
         .route("/api/signup", post(auth::signup))
         .route("/api/login", post(auth::login))
         .route("/api/logout", post(auth::logout))
@@ -516,7 +532,11 @@ fn ts_date(ts: i64) -> String {
         .unwrap_or_default()
 }
 
-async fn asset_response(name: &'static str, embedded: &'static str, content_type: &'static str) -> impl IntoResponse {
+async fn asset_response(
+    name: &'static str,
+    embedded: &'static str,
+    content_type: &'static str,
+) -> impl IntoResponse {
     (
         [
             (header::CONTENT_TYPE, content_type),
@@ -673,7 +693,8 @@ async fn bootstrap(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         if d.life.context_started_at == 0 {
             d.life.context_started_at = now();
         }
-        if d.settings.heartbeat_enabled && d.life.heartbeat_next_at == 0 && d.life.last_user_at > 0 {
+        if d.settings.heartbeat_enabled && d.life.heartbeat_next_at == 0 && d.life.last_user_at > 0
+        {
             d.life.heartbeat_next_at = now() + d.settings.heartbeat_minutes.max(5) * 60;
         }
         Ok(())
@@ -696,7 +717,11 @@ async fn bootstrap(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             !l.contains("preferred name") && !l.contains("reply style:")
         })
         .collect();
-    let preview_source: &[&str] = if personal.is_empty() { &memory_bullets } else { &personal };
+    let preview_source: &[&str] = if personal.is_empty() {
+        &memory_bullets
+    } else {
+        &personal
+    };
     let memory_preview = if preview_source.is_empty() {
         String::new()
     } else {
@@ -1466,8 +1491,16 @@ async fn subject_create(
         }
         let mut s = data.add_subject(&name, body.description.as_deref().unwrap_or(""));
         // add_subject returns a copy; apply the optional look to the stored subject as well.
-        let emoji = body.emoji.as_deref().map(|e| truncate(e.trim(), 4)).filter(|e| !e.is_empty());
-        let color = body.color.as_deref().filter(|c| valid_hex_color(c)).map(str::to_string);
+        let emoji = body
+            .emoji
+            .as_deref()
+            .map(|e| truncate(e.trim(), 4))
+            .filter(|e| !e.is_empty());
+        let color = body
+            .color
+            .as_deref()
+            .filter(|c| valid_hex_color(c))
+            .map(str::to_string);
         if emoji.is_some() || color.is_some() {
             if let Some(stored) = data.subjects.iter_mut().find(|x| x.id == s.id) {
                 if let Some(e) = &emoji {
@@ -2041,10 +2074,13 @@ async fn thread_get(
         .map(|t| t.messages[start..end].to_vec())
         .unwrap_or_default();
     let thread_key = LearnerData::thread_key(subject_id.as_deref());
-    let active_turn = st
-        .turns
-        .active(&user.username, &thread_key)
-        .map(|t| json!({ "id": t.id, "startedAt": t.started }));
+    let active_turn = st.turns.active(&user.username, &thread_key).map(|t| {
+        json!({
+            "id": t.id,
+            "startedAt": t.started,
+            "status": t.activity_json(),
+        })
+    });
     Json(json!({
         "tutor": "general",
         "subject": null,
@@ -2115,21 +2151,35 @@ async fn chat(
         Ok(d) => d,
         Err(r) => return r,
     };
+    let thread_key = learner::GENERAL_THREAD.to_string();
+    if let Some(active) = st.turns.active(&user.username, &thread_key) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "Chalk is still working on the last message. Wait for it to finish or press Stop.",
+                "activeTurnId": active.id,
+            })),
+        )
+            .into_response();
+    }
     let (model, model_note) = match runnable_model(&st, &data.settings.model).await {
         Ok(m) => m,
         Err(e) => return json_error(StatusCode::SERVICE_UNAVAILABLE, e),
     };
-    let thread_key = learner::GENERAL_THREAD.to_string();
     let turn = match st
         .turns
         .start(&user.username, &thread_key, req.turn_id.as_deref())
     {
         Ok(t) => t,
-        Err(_) => {
-            return json_error(
+        Err(active_id) => {
+            return (
                 StatusCode::CONFLICT,
-                "Chalk is still working on the last message. Wait for it to finish or press Stop.",
-            );
+                Json(json!({
+                    "error": "Chalk is still working on the last message. Wait for it to finish or press Stop.",
+                    "activeTurnId": active_id,
+                })),
+            )
+                .into_response();
         }
     };
     let ctx = AgentCtx {
@@ -2139,7 +2189,12 @@ async fn chat(
         model,
         model_note,
     };
-    agent::stream_chat(ctx, message.to_string(), turn)
+    let turn_id = turn.id.clone();
+    let started_at = turn.started;
+    // The run belongs to the server. The browser only attaches to the event stream, so a
+    // reload, a network drop or a second tab never stops or owns the model work.
+    agent::spawn_chat(ctx, message.to_string(), turn);
+    Json(json!({ "turnId": turn_id, "startedAt": started_at })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -2189,6 +2244,36 @@ async fn chat_stop(
     }
 }
 
+/// Lightweight server-owned status for the chat header and activity row. The browser only
+/// reads this; it never decides whether a turn is running.
+async fn activity_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let thread_key = learner::GENERAL_THREAD.to_string();
+    let active = st.turns.active(&user.username, &thread_key).map(|t| {
+        json!({
+            "id": t.id,
+            "startedAt": t.started,
+            "status": t.activity_json(),
+        })
+    });
+    let last = data
+        .thread(None)
+        .and_then(|t| t.messages.last())
+        .map(|m| json!({ "id": m.id, "role": m.role, "at": m.at, "proactive": m.proactive }));
+    Json(json!({
+        "activeTurn": active,
+        "lastMessage": last,
+        "serverNow": now(),
+    }))
+    .into_response()
+}
+
 // ---- models ----------------------------------------------------------------------------
 
 /// The model this student chats with right now: their choice if it's installed; otherwise
@@ -2200,7 +2285,12 @@ async fn runnable_model(
     let wanted = st.model_for(selected);
     if wanted.provider == model::Provider::MistralRs {
         let engine = st.inference.status();
-        if engine.ready && engine.model.as_deref().is_some_and(|m| models::same_model(m, &wanted.model)) {
+        if engine.ready
+            && engine
+                .model
+                .as_deref()
+                .is_some_and(|m| models::same_model(m, &wanted.model))
+        {
             return Ok((wanted, None));
         }
         // Not loaded yet (first message after a restart, or the model was just switched). Start
@@ -2255,7 +2345,14 @@ async fn runnable_model(
 async fn current_listing(st: &Arc<AppState>, selected: &str) -> Value {
     let client = st.current_model();
     let active = st.model_for(selected).model;
-    models::listing(&client, &st.installer, &st.inference, &active, &client.model).await
+    models::listing(
+        &client,
+        &st.installer,
+        &st.inference,
+        &active,
+        &client.model,
+    )
+    .await
 }
 
 async fn models_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -2322,12 +2419,18 @@ async fn models_provider(
         st.set_provider(provider, Some(&id));
         st.inference.prefetch_missing();
         if let Err(e) = st.store.set_model_prefs(provider.id(), Some(&id)) {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Couldn't save the engine choice: {e}"));
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Couldn't save the engine choice: {e}"),
+            );
         }
     } else {
         st.set_provider(provider, None);
         if let Err(e) = st.store.set_model_prefs(provider.id(), None) {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Couldn't save the engine choice: {e}"));
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Couldn't save the engine choice: {e}"),
+            );
         }
     }
     Json(current_listing(&st, &data.settings.model).await).into_response()
@@ -3071,7 +3174,11 @@ async fn canvas_courses(State(st): State<Arc<AppState>>, headers: HeaderMap) -> 
 }
 
 /// Starts importing class materials (all active courses, or `{courseId}`) in the background.
-async fn canvas_import_start(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn canvas_import_start(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let Some((_, user)) = auth::current_user(&st, &headers) else {
         return unauthorized();
     };
@@ -3249,7 +3356,9 @@ async fn heartbeat_wake(State(st): State<Arc<AppState>>, headers: HeaderMap) -> 
         Err(r) => return r,
     };
     match result {
-        Ok(v) => Json(json!({ "result": v, "heartbeat": heartbeat::status_json(&data) })).into_response(),
+        Ok(v) => {
+            Json(json!({ "result": v, "heartbeat": heartbeat::status_json(&data) })).into_response()
+        }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -3412,7 +3521,8 @@ async fn calendar_export(State(st): State<Arc<AppState>>, headers: HeaderMap) ->
                 header::CONTENT_DISPOSITION,
                 format!(
                     "attachment; filename=\"chalk-{}.ics\"",
-                    user.username.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+                    user.username
+                        .replace(|c: char| !c.is_ascii_alphanumeric(), "_")
                 ),
             ),
             (header::CACHE_CONTROL, "no-store".to_string()),
@@ -4870,13 +4980,8 @@ async fn materials_generate(
         if data.subject(&subject_id).is_none() {
             return Err("Unknown subject.".to_string());
         }
-        let generated = materials::generate_for(
-            data,
-            &subject_id,
-            event_id.as_deref(),
-            &topic,
-            &doc_ids,
-        );
+        let generated =
+            materials::generate_for(data, &subject_id, event_id.as_deref(), &topic, &doc_ids);
         let guide = if generated.needs_input {
             None
         } else {
