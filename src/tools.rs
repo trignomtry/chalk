@@ -15,7 +15,7 @@ use crate::{
         self, CalendarEvent, CalendarProposal, LearnerData, MemoryItem, Provenance, add_days,
         days_between, new_id, now, today_local,
     },
-    materials, study, worker,
+    guides, materials, scheduler, study, worker,
     workspace::{self, BackgroundJob, Recommendation},
 };
 
@@ -34,6 +34,10 @@ pub struct ToolOutcome {
     pub summary: String,
     pub model: String,
     pub ui: Vec<Value>,
+    /// Some tools know the exact one question to ask next (for example "prepare this exam"
+    /// when there is no material, or "start quiz"). They return it here so the agent can show
+    /// a real question card without another model round — which is also how the loop knows to stop.
+    pub ask: Option<Value>,
 }
 
 impl ToolOutcome {
@@ -43,6 +47,7 @@ impl ToolOutcome {
             summary: summary.into(),
             model: model.into(),
             ui: Vec::new(),
+            ask: None,
         }
     }
     pub(crate) fn err(model: impl Into<String>) -> Self {
@@ -60,7 +65,18 @@ impl ToolOutcome {
             summary,
             model,
             ui: Vec::new(),
+            ask: None,
         }
+    }
+    /// Ask exactly one question and stop. `options` are short one-tap answers; the student can
+    /// always type their own. `action` is passed through to the UI (e.g. `quiz_answer`).
+    pub(crate) fn with_ask(mut self, question: impl Into<String>, options: Vec<String>) -> Self {
+        self.ask = Some(json!({
+            "type": "ask",
+            "question": question.into(),
+            "options": options,
+        }));
+        self
     }
     pub(crate) fn with_ui(mut self, ui: Value) -> Self {
         self.ui.push(ui);
@@ -437,6 +453,117 @@ pub fn definitions(ctx: &ToolContext) -> Vec<Value> {
             }),
         ),
         tool(
+            "start_quiz",
+            "Start a one-question-at-a-time quiz in chat. Use for 'quiz me', 'test me', 'drill me' — NOT for making a quiz file. It picks an existing grounded quiz or builds one from the student's own material, then shows the first question. The server grades each answer; never grade it yourself.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "subject_id": { "type": "string" },
+                    "quiz_id": { "type": "string", "description": "Use an existing quiz when you know its id." },
+                    "topic": { "type": "string" },
+                    "event_id": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["auto", "mixed", "mcq", "short"], "description": "auto gauges the material: recall-heavy → short answer, conceptual/AP → multiple choice, otherwise mixed." },
+                    "count": { "type": "integer", "minimum": 3, "maximum": 15 }
+                }
+            }),
+        ),
+        tool(
+            "read_guide",
+            "Read a generated study guide: sections, key ideas, key terms and the embedded checks. Use it to teach from the guide or answer “what's in my study guide?”.",
+            json!({
+                "type": "object",
+                "properties": { "id": { "type": "string", "description": "Guide id or a title fragment." } },
+                "required": ["id"]
+            }),
+        ),
+        tool(
+            "create_study_guide",
+            "Build an interactive study guide from the student's own material: sections, key ideas, embedded quick checks, plus a linked practice quiz and flashcards. Use for 'make a study guide' or before a big exam.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "subject_id": { "type": "string" },
+                    "subject": { "type": "string" },
+                    "event_id": { "type": "string" },
+                    "topic": { "type": "string" },
+                    "document_ids": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+        ),
+        tool(
+            "notify_scheduler",
+            "Tell Chalk Scheduler about a test or exam. Use whenever the student mentions a test date, even in passing. The scheduler opens a plan, asks about study hall and senior early out, and pre-schedules check-ins.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "subject_id": { "type": "string" },
+                    "subject": { "type": "string" },
+                    "event_id": { "type": "string" },
+                    "title": { "type": "string" },
+                    "date": { "type": "string", "description": "YYYY-MM-DD if known." },
+                    "topics": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+        ),
+        tool(
+            "handoff_to_tutor",
+            "Hand the conversation to a class tutor with real context. Use when the student wants to work with a specific class tutor, or after preparing material for one: the tutor gets a shared context note and sends the student an opening message in its own thread.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "subject_id": { "type": "string" },
+                    "subject": { "type": "string" },
+                    "title": { "type": "string" },
+                    "context": { "type": "string", "description": "What the tutor should know: topics, sources, weak areas, what to do next." },
+                    "message": { "type": "string", "description": "The opening message the tutor should send the student. One short paragraph, ending in one question." }
+                },
+                "required": ["context", "message"]
+            }),
+        ),
+        tool(
+            "get_schedule_context",
+            "Read the saved school week, exam plans, study windows and next scheduled check-in. Use before giving calendar advice.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        tool(
+            "save_school_schedule",
+            "Save the student's real school week for Chalk Scheduler: school days, study hall periods, senior early out, and notes. Use only what the student said; never guess a time.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "school_days": { "type": "array", "items": { "type": "string" } },
+                    "school_start": { "type": "string" },
+                    "school_end": { "type": "string" },
+                    "study_hall_label": { "type": "string" },
+                    "study_hall_days": { "type": "array", "items": { "type": "string" } },
+                    "study_hall_start": { "type": "string" },
+                    "study_hall_end": { "type": "string" },
+                    "early_out": { "type": "boolean" },
+                    "early_out_time": { "type": "string" },
+                    "notes": { "type": "string" }
+                }
+            }),
+        ),
+        tool(
+            "plan_scheduler_checkins",
+            "Rebuild Chalk Scheduler's pre-scheduled check-ins for an exam and return the current study windows and senior-early-out advice. Use after new schedule information.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "event_id": { "type": "string" },
+                    "subject_id": { "type": "string" }
+                }
+            }),
+        ),
+        tool(
+            "pause_chalk",
+            "Pause proactive messages from Chalk and Chalk Scheduler for a while. Use when the student says stop, not now, or asks for quiet.",
+            json!({
+                "type": "object",
+                "properties": { "hours": { "type": "integer", "minimum": 1, "maximum": 168 } }
+            }),
+        ),
+        tool(
             "read_document",
             "Read an uploaded document's extracted text by id. Use this to explain a file, pull requirements, or check source material before generating questions.",
             json!({
@@ -702,6 +829,15 @@ pub async fn execute(ctx: &ToolContext, name: &str, args: &Value) -> ToolOutcome
         "get_week_overview" => week_overview(ctx),
         "get_study_materials" => study_materials(ctx),
         "generate_study_materials" => generate_materials(ctx, args),
+        "read_guide" => read_guide(ctx, args),
+        "create_study_guide" => create_study_guide(ctx, args),
+        "start_quiz" => start_quiz(ctx, args),
+        "notify_scheduler" => notify_scheduler(ctx, args),
+        "handoff_to_tutor" => handoff_to_tutor(ctx, args),
+        "get_schedule_context" => get_schedule_context(ctx),
+        "save_school_schedule" => save_school_schedule(ctx, args),
+        "plan_scheduler_checkins" => plan_scheduler_checkins(ctx, args),
+        "pause_chalk" => pause_chalk(ctx, args),
         "read_document" => read_document(ctx, args),
         "share_tutor_context" => share_tutor_context(ctx, args),
         "prepare_exam_or_workflow" => prepare_exam(ctx, args),
@@ -2291,10 +2427,29 @@ fn generate_materials(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         );
         let deck_id = generated.deck.as_ref().map(|d| d.id.clone());
         let quiz_id = generated.quiz.as_ref().map(|q| q.id.clone());
-        Ok((generated, subject_id, deck_id, quiz_id))
+        let mut guide_id = None;
+        let mut guide_sections = 0;
+        let mut guide_checks = 0;
+        if !generated.needs_input {
+            let guide = guides::generate_for(
+                data,
+                &subject_id,
+                if event_id.is_empty() { None } else { Some(event_id) },
+                if topic.is_empty() { subject_name.as_str() } else { topic },
+                &doc_ids,
+                quiz_id.as_deref(),
+                deck_id.as_deref(),
+            );
+            if let Some(g) = &guide.guide {
+                guide_id = Some(g.id.clone());
+                guide_sections = g.sections.len();
+                guide_checks = g.sections.iter().map(|s| s.checks.len()).sum();
+            }
+        }
+        Ok((generated, subject_id, deck_id, quiz_id, guide_id, guide_sections, guide_checks))
     });
     match out {
-        Ok((generated, subject_id, deck_id, quiz_id)) => {
+        Ok((generated, subject_id, deck_id, quiz_id, guide_id, guide_sections, guide_checks)) => {
             if generated.needs_input {
                 return ToolOutcome::ok(
                     "I need your class material first.",
@@ -2308,6 +2463,11 @@ fn generate_materials(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             }
             if let Some(id) = &quiz_id {
                 details.push_str(&format!(" Quiz id: {id}."));
+            }
+            if let Some(id) = &guide_id {
+                details.push_str(&format!(
+                    " Study guide: {id} ({guide_sections} sections, {guide_checks} checks)."
+                ));
             }
             details.push_str(&format!(
                 " Sources: {}.",
@@ -2331,15 +2491,31 @@ fn generate_materials(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                 );
                 Ok(())
             });
+            let mut out = ToolOutcome::ok(
+                format!(
+                    "Made {} flashcards and {} quiz questions{}.",
+                    generated.new_cards,
+                    generated.new_questions,
+                    if guide_sections > 0 {
+                        format!(" plus a {guide_sections}-section study guide")
+                    } else {
+                        String::new()
+                    }
+                ),
+                details,
+            );
+            if let Some(gid) = &guide_id {
+                out = out.with_artifact(
+                    "guide",
+                    gid,
+                    "Study guide",
+                    &format!("{guide_sections} sections · {guide_checks} quick checks"),
+                    Some(&subject_id),
+                );
+            }
             attach_artifacts(
                 ctx,
-                ToolOutcome::ok(
-                    format!(
-                        "Made {} flashcards and {} quiz questions.",
-                        generated.new_cards, generated.new_questions
-                    ),
-                    details,
-                ),
+                out,
                 deck_id.as_deref(),
                 quiz_id.as_deref(),
                 None,
@@ -2349,6 +2525,856 @@ fn generate_materials(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         }
         Err(e) if !e.starts_with("storage:") => ToolOutcome::err(e),
         Err(e) => ToolOutcome::err(format!("Could not generate materials: {e}")),
+    }
+}
+
+fn read_guide(ctx: &ToolContext, args: &Value) -> ToolOutcome {
+    let key = str_arg(args, "id").to_lowercase();
+    if key.is_empty() {
+        return ToolOutcome::err("Which study guide? Pass its id or title.");
+    }
+    let out = ctx.st.learners.read(&ctx.username, |data| {
+        let guide = data
+            .guides
+            .iter()
+            .filter(|g| !g.archived && !g.sections.is_empty())
+            .find(|g| {
+                g.id.eq_ignore_ascii_case(&key)
+                    || g.title.to_lowercase().contains(&key)
+                    || key.contains(&g.title.to_lowercase())
+            })
+            .cloned();
+        let choices: Vec<String> = data
+            .guides
+            .iter()
+            .filter(|g| !g.archived)
+            .take(6)
+            .map(|g| format!("[{}] {}", g.id, g.title))
+            .collect();
+        (guide, choices)
+    });
+    match out {
+        Ok((Some(g), _)) => {
+            let mut text = format!(
+                "“{}” ({} sections){}.\n{}\n",
+                g.title,
+                g.sections.len(),
+                if g.subject_id.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " · {}",
+                        g.subject_id
+                            .as_str()
+                    )
+                },
+                g.description
+            );
+            for (i, section) in g.sections.iter().enumerate() {
+                text.push_str(&format!("\n## {}. {}\n", i + 1, section.title));
+                if !section.intro.is_empty() {
+                    text.push_str(&format!("{}\n", section.intro));
+                }
+                for point in &section.points {
+                    text.push_str(&format!("- {}\n", point.text));
+                }
+                if !section.terms.is_empty() {
+                    text.push_str("Key terms: ");
+                    text.push_str(
+                        &section
+                            .terms
+                            .iter()
+                            .map(|t| format!("{} — {}", t.term, t.definition))
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    );
+                    text.push('\n');
+                }
+                for check in &section.checks {
+                    text.push_str(&format!("Check: {}\nAnswer: {}\n", check.prompt, check.answer));
+                }
+            }
+            text.push_str(&format!(
+                "\nLinks: quiz={}, deck={}.",
+                g.quiz_id.as_deref().unwrap_or("none"),
+                g.deck_id.as_deref().unwrap_or("none")
+            ));
+            ToolOutcome::ok(
+                format!("Read “{}”", g.title),
+                clip_text(&text, 14_000),
+            )
+        }
+        Ok((None, choices)) => ToolOutcome::err(format!(
+            "No study guide matches “{}”. Options: {}",
+            key,
+            if choices.is_empty() {
+                "none yet".to_string()
+            } else {
+                choices.join("; ")
+            }
+        )),
+        Err(e) => ToolOutcome::err(format!("Could not read the guide: {e}")),
+    }
+}
+
+/// Character-safe clip for tool output.
+fn clip_text(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn create_study_guide(ctx: &ToolContext, args: &Value) -> ToolOutcome {
+    let doc_ids = string_list(args, "document_ids");
+    let event_id = str_arg(args, "event_id").to_string();
+    let out = ctx.st.learners.update(&ctx.username, |data| {
+        let subject_id = resolve_subject_id(data, args)
+            .or_else(|| ctx.subject_id.clone())
+            .ok_or_else(|| "Which class is this guide for? Pass subject_id or open that class first.".to_string())?;
+        let subject_name = data
+            .subject(&subject_id)
+            .map(|s| s.name.clone())
+            .ok_or_else(|| "Unknown subject.".to_string())?;
+        let event = (!event_id.is_empty())
+            .then(|| data.events.iter().find(|e| e.id == event_id).cloned())
+            .flatten();
+        let docs = if doc_ids.is_empty() {
+            worker::material_docs_for_exam(
+                data,
+                &subject_id,
+                event.as_ref().map(|e| e.id.as_str()),
+            )
+        } else {
+            doc_ids.clone()
+        };
+        let topic = {
+            let t = str_arg(args, "topic");
+            if !t.is_empty() {
+                t.to_string()
+            } else if let Some(e) = &event {
+                e.title.clone()
+            } else {
+                subject_name.clone()
+            }
+        };
+        let generated = materials::generate_for(
+            data,
+            &subject_id,
+            event.as_ref().map(|e| e.id.as_str()),
+            &topic,
+            &docs,
+        );
+        if generated.needs_input {
+            return Ok((subject_name, generated.needs_input, generated.note, None, None, None, None));
+        }
+        let guide = guides::generate_for(
+            data,
+            &subject_id,
+            event.as_ref().map(|e| e.id.as_str()),
+            &topic,
+            &docs,
+            generated.quiz.as_ref().map(|q| q.id.as_str()),
+            generated.deck.as_ref().map(|d| d.id.as_str()),
+        );
+        let guide_id = guide.guide.as_ref().map(|g| g.id.clone());
+        let sections = guide.guide.as_ref().map(|g| g.sections.len()).unwrap_or(0);
+        let checks = guide
+            .guide
+            .as_ref()
+            .map(|g| g.sections.iter().map(|s| s.checks.len()).sum())
+            .unwrap_or(0);
+        let mut note = guide.note;
+        note.push_str(&format!(
+            " Link: deck {}, quiz {}.",
+            generated.deck.as_ref().map(|d| d.id.clone()).unwrap_or_else(|| "none".into()),
+            generated.quiz.as_ref().map(|q| q.id.clone()).unwrap_or_else(|| "none".into())
+        ));
+        worker::add_tutor_context(
+            data,
+            &subject_id,
+            "material",
+            &format!("Study guide · {topic}"),
+            &note,
+            "tutor",
+            guide_id.as_deref().unwrap_or(""),
+            0.85,
+        );
+        Ok((
+            subject_name,
+            false,
+            note,
+            guide_id,
+            Some((sections, checks, topic)),
+            generated.deck.as_ref().map(|d| d.id.clone()),
+            generated.quiz.as_ref().map(|q| q.id.clone()),
+        ))
+    });
+    match out {
+        Ok((subject_name, needs, note, guide_id, stats, deck, quiz)) => {
+            if needs {
+                return ToolOutcome::ok(
+                    "I need your material first.",
+                    format!("NEXT STEP: {note}\nAsk for the review sheet or notes. Do not invent a guide."),
+                )
+                .with_ask(
+                    format!("I don't have usable {subject_name} material yet. Want to upload your review sheet or add notes?"),
+                    vec!["Upload files".into(), "Import from Canvas".into(), "Add a note".into()],
+                );
+            }
+            let (sections, checks, topic) = stats.unwrap_or((0, 0, subject_name.clone()));
+            let mut out = ToolOutcome::ok(
+                format!("Built a {sections}-section study guide with {checks} quick checks."),
+                format!(
+                    "{note}\nThe guide is interactive: each section has retrieval checks, then the student can take the linked quiz or review the deck. One short sentence now."
+                ),
+            );
+            if let Some(id) = &guide_id {
+                out = out.with_artifact(
+                    "guide",
+                    id,
+                    &format!("{topic} study guide"),
+                    &format!("{sections} sections · {checks} quick checks"),
+                    None,
+                );
+            }
+            attach_artifacts(
+                ctx,
+                out,
+                deck.as_deref(),
+                quiz.as_deref(),
+                None,
+            )
+            .refresh("library")
+            .refresh("week")
+        }
+        Err(e) if !e.starts_with("storage:") => ToolOutcome::err(e),
+        Err(e) => ToolOutcome::err(format!("Could not build the guide: {e}")),
+    }
+}
+
+fn notify_scheduler(ctx: &ToolContext, args: &Value) -> ToolOutcome {
+    let event_id = str_arg(args, "event_id").to_string();
+    let date_arg = str_arg(args, "date").to_string();
+    let title_arg = str_arg(args, "title").to_string();
+    let topics = string_list(args, "topics");
+    let out = ctx.st.learners.update(&ctx.username, |data| {
+        let subject_id = resolve_subject_id(data, args).or_else(|| ctx.subject_id.clone());
+        let event = if !event_id.is_empty() {
+            data.events.iter().find(|e| e.id == event_id).cloned()
+        } else {
+            let today = today_local();
+            data.events
+                .iter()
+                .filter(|e| e.kind == "exam" && !e.completed && e.date >= today)
+                .filter(|e| subject_id.as_deref().is_none_or(|s| e.subject_id.as_deref() == Some(s)))
+                .min_by_key(|e| e.date.clone())
+                .cloned()
+        };
+        let title = event
+            .as_ref()
+            .map(|e| e.title.clone())
+            .filter(|t| !t.is_empty())
+            .or_else(|| (!title_arg.is_empty()).then_some(title_arg.clone()))
+            .unwrap_or_else(|| "Upcoming exam".into());
+        let date = event
+            .as_ref()
+            .map(|e| e.date.clone())
+            .or_else(|| (!date_arg.is_empty()).then_some(date_arg.clone()))
+            .unwrap_or_default();
+        let subject = event
+            .as_ref()
+            .and_then(|e| e.subject_id.clone())
+            .or(subject_id);
+        crate::scheduler::ensure_intake(
+            data,
+            subject.as_deref(),
+            event.as_ref().map(|e| e.id.as_str()),
+            &title,
+            &date,
+            &topics,
+        );
+        let revised = crate::scheduler::replan(data);
+        let summary = crate::scheduler::summary(data);
+        let subject_name = subject
+            .as_deref()
+            .and_then(|id| data.subject(id))
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "school".into());
+        workspace::notify_action(
+            data,
+            &format!("scheduler_intake:{}", event.as_ref().map(|e| e.id.clone()).unwrap_or_else(|| title.clone())),
+            "schedule",
+            "Chalk Scheduler is on it",
+            format!(
+                "{} on {}. I need your study hall days and whether you take senior early out, then I'll queue the check-ins.",
+                title,
+                if date.is_empty() { "a date still open".to_string() } else { date.clone() }
+            ),
+            75,
+            "Open Scheduler",
+            "open_scheduler",
+            "scheduler",
+        );
+        Ok((subject_name, title, date, revised, summary))
+    });
+    match out {
+        Ok((subject_name, title, date, revised, summary)) => {
+            let pending = summary["pendingCount"].as_i64().unwrap_or(0);
+            ToolOutcome::ok(
+                format!("Scheduler is planning {title}."),
+                format!(
+                    "Chalk Scheduler opened a plan for {title} ({date}) for {subject_name}, revised {revised} check-in(s), and has {pending} queued. It will message the student in the Scheduler chat to ask about study hall and senior early out. One short sentence now; do not claim the schedule is confirmed.",
+                ),
+            )
+            .with_artifact(
+                "scheduler",
+                "scheduler",
+                "Chalk Scheduler",
+                &format!("{pending} check-in{} queued", if pending == 1 { "" } else { "s" }),
+                None,
+            )
+            .refresh("week")
+        }
+        Err(e) if !e.starts_with("storage:") => ToolOutcome::err(e),
+        Err(e) => ToolOutcome::err(format!("Could not notify the scheduler: {e}")),
+    }
+}
+
+struct StartedQuiz {
+    run: workspace::QuizRun,
+    quiz: workspace::Quiz,
+    question: workspace::QuizQuestion,
+    subject_name: String,
+    needs_input: bool,
+    needs_subject: bool,
+    subject_options: Vec<String>,
+    note: String,
+}
+
+fn quiz_mode(mode: &str, topic: &str, quiz: &workspace::Quiz) -> &'static str {
+    let m = mode.trim().to_lowercase();
+    if matches!(m.as_str(), "mcq" | "multiple_choice" | "multiple-choice") {
+        return "mcq";
+    }
+    if matches!(m.as_str(), "short" | "short_answer" | "short-answer") {
+        return "short";
+    }
+    if m == "mixed" {
+        return "mixed";
+    }
+    // auto: read the request and the material. AP/conceptual work benefits from application
+    // MCQs; vocabulary/date recall is better as short answer; otherwise mix both.
+    let t = topic.to_lowercase();
+    let conceptual = ["ap ", "concept", "why", "compare", "analy", "apply", "argument", "interpret", "explain", "essay"]
+        .iter()
+        .any(|w| t.contains(w));
+    let recall = ["vocab", "definition", "define", "date", "term", "who ", "timeline", "memorize"]
+        .iter()
+        .any(|w| t.contains(w));
+    let mcq = quiz.questions.iter().filter(|q| q.kind == "multiple_choice").count();
+    let short = quiz.questions.len().saturating_sub(mcq);
+    if conceptual && mcq > 0 {
+        "mcq"
+    } else if recall && short > 0 {
+        "short"
+    } else if short * 2 >= quiz.questions.len() && mcq > 0 {
+        "mixed"
+    } else if mcq > 0 {
+        "mcq"
+    } else {
+        "short"
+    }
+}
+
+pub(crate) fn question_for_run(
+    quiz: &workspace::Quiz,
+    run: &workspace::QuizRun,
+    q: &workspace::QuizQuestion,
+) -> Value {
+    let prompt = if q.topic.trim().is_empty() {
+        q.prompt.clone()
+    } else {
+        format!("{}\n{}", q.prompt, format!("Topic: {}", q.topic))
+    };
+    let question = format!(
+        "Question {} of {} · {}\n\n{}",
+        run.index + 1,
+        run.question_ids.len(),
+        run.mode.to_uppercase(),
+        prompt
+    );
+    let options = if q.kind == "multiple_choice" {
+        q.options.clone()
+    } else {
+        Vec::new()
+    };
+    json!({
+        "type": "ask",
+        "question": question,
+        "options": options,
+        "action": "quiz_answer",
+        "quizId": quiz.id,
+        "runId": run.id,
+        "questionId": q.id,
+        "index": run.index,
+        "total": run.question_ids.len(),
+        "questionKind": q.kind,
+    })
+}
+
+fn start_quiz(ctx: &ToolContext, args: &Value) -> ToolOutcome {
+    let quiz_id = str_arg(args, "quiz_id").to_string();
+    let topic = str_arg(args, "topic").to_string();
+    let event_id = str_arg(args, "event_id").to_string();
+    let mode_arg = str_arg(args, "mode").to_string();
+    let count = args
+        .get("count")
+        .and_then(Value::as_u64)
+        .unwrap_or(6)
+        .clamp(3, 15) as usize;
+    let out = ctx.st.learners.update(&ctx.username, |data| {
+        let Some(subject_id) = resolve_subject_id(data, args).or_else(|| ctx.subject_id.clone()) else {
+            return Ok(StartedQuiz {
+                run: workspace::QuizRun::default(),
+                quiz: workspace::Quiz::default(),
+                question: workspace::QuizQuestion::default(),
+                subject_name: String::new(),
+                needs_input: false,
+                needs_subject: true,
+                subject_options: data.active_subjects().iter().take(6).map(|s| s.name.clone()).collect(),
+                note: String::new(),
+            });
+        };
+        let subject_name = data
+            .subject(&subject_id)
+            .map(|s| s.name.clone())
+            .ok_or_else(|| "Unknown subject.".to_string())?;
+        let mut quiz = if !quiz_id.is_empty() {
+            data.quizzes
+                .iter()
+                .find(|q| q.id == quiz_id && !q.archived)
+                .cloned()
+        } else {
+            let mut candidates: Vec<&workspace::Quiz> = data
+                .quizzes
+                .iter()
+                .filter(|q| !q.archived && !q.questions.is_empty() && q.subject_id == subject_id)
+                .collect();
+            candidates.sort_by_key(|q| std::cmp::Reverse(q.updated_at));
+            if !event_id.is_empty() {
+                candidates.sort_by_key(|q| if q.event_id.as_deref() == Some(event_id.as_str()) { 0 } else { 1 });
+            }
+            candidates.first().map(|q| (*q).clone())
+        };
+        if quiz.as_ref().is_none_or(|q| q.questions.is_empty()) {
+            let event = (!event_id.is_empty())
+                .then(|| data.events.iter().find(|e| e.id == event_id).cloned())
+                .flatten();
+            let generated = materials::generate_for(
+                data,
+                &subject_id,
+                event.as_ref().map(|e| e.id.as_str()),
+                if topic.is_empty() { &subject_name } else { &topic },
+                &[],
+            );
+            if generated.needs_input {
+                return Ok(StartedQuiz {
+                    run: workspace::QuizRun::default(),
+                    quiz: workspace::Quiz::default(),
+                    question: workspace::QuizQuestion::default(),
+                    subject_name,
+                    needs_input: true,
+                    needs_subject: false,
+                    subject_options: Vec::new(),
+                    note: generated.note,
+                });
+            }
+            quiz = generated.quiz;
+        }
+        let quiz = quiz.ok_or_else(|| "That quiz has no questions yet.".to_string())?;
+        let mode = quiz_mode(&mode_arg, &topic, &quiz);
+        let terms: std::collections::HashSet<String> = quiz
+            .questions
+            .iter()
+            .map(|q| q.topic.trim().to_lowercase())
+            .filter(|t| t.len() >= 3)
+            .collect();
+        let mut ids: Vec<String> = quiz
+            .questions
+            .iter()
+            .filter(|q| {
+                if q.kind == "multiple_choice" {
+                    // Older generated questions sometimes used a topic/heading as a distractor.
+                    // Skip those rather than showing a category-mismatched option.
+                    if q.options.iter().any(|o| {
+                        let low = o.trim().to_lowercase();
+                        terms.contains(&low) && low != q.answer.trim().to_lowercase()
+                    }) {
+                        return false;
+                    }
+                }
+                match mode {
+                    "mcq" => q.kind == "multiple_choice",
+                    "short" => q.kind != "multiple_choice",
+                    _ => true,
+                }
+            })
+            .map(|q| q.id.clone())
+            .collect();
+        if ids.is_empty() {
+            ids = quiz.questions.iter().map(|q| q.id.clone()).collect();
+        }
+        ids.truncate(count);
+        let run = workspace::QuizRun {
+            id: new_id("run"),
+            quiz_id: quiz.id.clone(),
+            subject_id: subject_id.clone(),
+            thread_key: ctx
+                .subject_id
+                .as_deref()
+                .map(|id| learner::LearnerData::thread_key(Some(id)))
+                .unwrap_or_else(|| learner::GENERAL_THREAD.to_string()),
+            mode: mode.to_string(),
+            question_ids: ids.clone(),
+            index: 0,
+            answers: Vec::new(),
+            source: "chat".into(),
+            event_id: (!event_id.is_empty()).then_some(event_id.clone()),
+            started_at: now(),
+            completed_at: None,
+        };
+        let question = ids
+            .first()
+            .and_then(|id| quiz.questions.iter().find(|q| &q.id == id))
+            .cloned()
+            .ok_or_else(|| "That quiz has no usable questions.".to_string())?;
+        // Keep only the newest active run per thread; completed history stays for progress.
+        data.quiz_runs.retain(|r| r.completed_at.is_some() || r.thread_key != run.thread_key);
+        data.quiz_runs.push(run.clone());
+        if data.quiz_runs.len() > 60 {
+            let mut finished: Vec<usize> = data
+                .quiz_runs
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.completed_at.is_some())
+                .map(|(i, _)| i)
+                .collect();
+            finished.sort_by_key(|i| data.quiz_runs[*i].started_at);
+            while data.quiz_runs.len() > 60 {
+                if let Some(i) = finished.first().copied() {
+                    data.quiz_runs.remove(i);
+                    finished = finished.into_iter().filter(|x| *x != i).map(|x| if x > i { x - 1 } else { x }).collect();
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok(StartedQuiz {
+            run,
+            quiz,
+            question,
+            subject_name,
+            needs_input: false,
+            needs_subject: false,
+            subject_options: Vec::new(),
+            note: String::new(),
+        })
+    });
+    match out {
+        Ok(s) if s.needs_subject => ToolOutcome::ok(
+            "Which class?",
+            "The quiz needs a class. A question card with the class choices is shown; do not guess.",
+        )
+        .with_ask(
+            "Which class is this quiz for?",
+            if s.subject_options.is_empty() {
+                vec!["Open a class first".into()]
+            } else {
+                s.subject_options
+            },
+        ),
+        Ok(s) if s.needs_input => ToolOutcome::ok(
+            "I need material for that quiz.",
+            format!("NEXT STEP: {}\nAsk for the review sheet or notes. Do not invent questions.", s.note),
+        )
+        .with_ask(
+            format!("I don't have usable {} material yet. Want to upload a review sheet or add notes?", s.subject_name),
+            vec!["Upload files".into(), "Import from Canvas".into(), "Add a note".into()],
+        )
+        .refresh("week"),
+        Ok(s) => {
+            let ask = question_for_run(&s.quiz, &s.run, &s.question);
+            let summary = format!(
+                "Quiz started · {} · {} question{}",
+                s.subject_name,
+                s.run.question_ids.len(),
+                if s.run.question_ids.len() == 1 { "" } else { "s" }
+            );
+            let mut out = ToolOutcome::ok(
+                summary,
+                format!(
+                    "Started a {} quiz on “{}” with {} questions. The first question is on screen; the server will grade each answer. Stop and wait.",
+                    s.run.mode,
+                    s.quiz.title,
+                    s.run.question_ids.len()
+                ),
+            );
+            out.ask = Some(ask);
+            out.with_artifact(
+                "quiz",
+                &s.quiz.id,
+                &s.quiz.title,
+                &format!("{} questions · {} mode", s.run.question_ids.len(), s.run.mode),
+                Some(&s.quiz.subject_id),
+            )
+            .refresh("library")
+        }
+        Err(e) if !e.starts_with("storage:") => ToolOutcome::err(e),
+        Err(e) => ToolOutcome::err(format!("Could not start the quiz: {e}")),
+    }
+}
+
+fn handoff_to_tutor(ctx: &ToolContext, args: &Value) -> ToolOutcome {
+    let context = str_arg(args, "context").to_string();
+    let message = str_arg(args, "message").to_string();
+    if context.trim().len() < 3 || message.trim().len() < 3 {
+        return ToolOutcome::err("A handoff needs both context and a short opening message.");
+    }
+    let title = {
+        let t = str_arg(args, "title");
+        if t.is_empty() {
+            "Tutor handoff".to_string()
+        } else {
+            t.to_string()
+        }
+    };
+    let out = ctx.st.learners.update(&ctx.username, |data| {
+        let subject_id = resolve_subject_id(data, args)
+            .or_else(|| ctx.subject_id.clone())
+            .ok_or_else(|| "Which class tutor should take this?".to_string())?;
+        let subject_name = data
+            .subject(&subject_id)
+            .map(|s| s.name.clone())
+            .ok_or_else(|| "Unknown subject.".to_string())?;
+        worker::add_tutor_context(
+            data,
+            &subject_id,
+            "handoff",
+            &title,
+            &context,
+            "general_agent",
+            "",
+            0.9,
+        );
+        workspace::tutor_message(
+            data,
+            &subject_id,
+            &message,
+            &format!("handoff:{}:{}", subject_id, now()),
+        );
+        workspace::notify_action(
+            data,
+            &format!("tutor_handoff:{}:{}", subject_id, now()),
+            "tutor",
+            format!("{subject_name} tutor is ready"),
+            &message,
+            70,
+            "Open tutor",
+            "open_tutor",
+            &subject_id,
+        );
+        workspace::add_recommendation(
+            data,
+            Recommendation {
+                id: new_id("rec"),
+                kind: "tutor".into(),
+                title: format!("Continue with the {subject_name} tutor"),
+                reason: message.chars().take(180).collect(),
+                priority: 80,
+                subject_id: Some(subject_id.clone()),
+                action_kind: "open_tutor".into(),
+                action_ref: subject_id.clone(),
+                dedupe_key: format!("handoff:{}:{}", subject_id, title),
+                created_at: now(),
+                ..Default::default()
+            },
+        );
+        Ok((subject_id, subject_name))
+    });
+    match out {
+        Ok((subject_id, subject_name)) => ToolOutcome::ok(
+            format!("Handed off to the {subject_name} tutor."),
+            "The tutor has the shared context and has already messaged the student in its own thread. One short sentence now; do not repeat the tutor's message.",
+        )
+        .with_artifact(
+            "tutor",
+            &subject_id,
+            &format!("{subject_name} tutor"),
+            "Briefed and waiting",
+            Some(&subject_id),
+        )
+        .refresh("week"),
+        Err(e) if !e.starts_with("storage:") => ToolOutcome::err(e),
+        Err(e) => ToolOutcome::err(format!("Could not hand off: {e}")),
+    }
+}
+
+fn string_list(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn get_schedule_context(ctx: &ToolContext) -> ToolOutcome {
+    let out = ctx.st.learners.read(&ctx.username, |data| {
+        (crate::scheduler::context(data), crate::scheduler::summary(data))
+    });
+    match out {
+        Ok((text, summary)) => {
+            let next = summary["nextCheckin"]["at"].as_str().unwrap_or("nothing queued");
+            ToolOutcome::ok(
+                format!("Next check-in: {next}"),
+                format!("{text}\nNext delivery: {next}.\n"),
+            )
+        }
+        Err(e) => ToolOutcome::err(format!("Could not read the schedule: {e}")),
+    }
+}
+
+fn save_school_schedule(ctx: &ToolContext, args: &Value) -> ToolOutcome {
+    let school_days = string_list(args, "school_days");
+    let study_days = string_list(args, "study_hall_days");
+    let study_hall = (!study_days.is_empty() || !str_arg(args, "study_hall_label").is_empty()).then(|| scheduler::StudyHall {
+        label: {
+            let l = str_arg(args, "study_hall_label");
+            if l.is_empty() { "Study hall".to_string() } else { l.to_string() }
+        },
+        days: study_days,
+        start: str_arg(args, "study_hall_start").to_string(),
+        end: str_arg(args, "study_hall_end").to_string(),
+    });
+    let early = args.get("early_out").and_then(Value::as_bool).map(|available| scheduler::EarlyOut {
+        available,
+        time: str_arg(args, "early_out_time").to_string(),
+        days: Vec::new(),
+        note: String::new(),
+    });
+    let out = ctx.st.learners.update(&ctx.username, |data| {
+        let changed = scheduler::save_schedule(
+            data,
+            school_days,
+            str_arg(args, "school_start"),
+            str_arg(args, "school_end"),
+            study_hall,
+            early,
+            str_arg(args, "notes"),
+        );
+        let revised = scheduler::replan(data);
+        let summary = scheduler::summary(data);
+        Ok((changed, revised, summary))
+    });
+    match out {
+        Ok((changed, revised, summary)) => {
+            let next = summary["nextCheckin"]["at"].as_str().unwrap_or("none queued");
+            let advice = summary["plans"]
+                .as_array()
+                .and_then(|p| p.first())
+                .and_then(|p| p["earlyOutAdvice"].as_str())
+                .unwrap_or("");
+            ToolOutcome::ok(
+                if changed { "Schedule saved." } else { "Schedule was already up to date." },
+                format!(
+                    "{}\nScheduler revised {revised} check-in(s). Next: {next}. {}",
+                    if changed { "Saved the student's school week." } else { "No new schedule fields." },
+                    if advice.is_empty() { String::new() } else { format!("Early-out advice: {advice}") }
+                ),
+            )
+            .refresh("week")
+        }
+        Err(e) if !e.starts_with("storage:") => ToolOutcome::err(e),
+        Err(e) => ToolOutcome::err(format!("Could not save the schedule: {e}")),
+    }
+}
+
+fn plan_scheduler_checkins(ctx: &ToolContext, args: &Value) -> ToolOutcome {
+    let event_id = str_arg(args, "event_id").to_string();
+    let out = ctx.st.learners.update(&ctx.username, |data| {
+        let subject = resolve_subject_id(data, args).or_else(|| ctx.subject_id.clone());
+        if !event_id.is_empty() {
+            let event = data.events.iter().find(|e| e.id == event_id).cloned();
+            if let Some(e) = event {
+                scheduler::ensure_intake(
+                    data,
+                    e.subject_id.as_deref().or(subject.as_deref()),
+                    Some(&e.id),
+                    &e.title,
+                    &e.date,
+                    &[],
+                );
+            }
+        }
+        let revised = scheduler::replan(data);
+        let summary = scheduler::summary(data);
+        Ok((revised, summary))
+    });
+    match out {
+        Ok((revised, summary)) => {
+            let plans = summary["plans"].as_array().cloned().unwrap_or_default();
+            let mut lines = format!("Revised {revised} check-in(s).\n");
+            for p in plans.iter().take(4) {
+                lines.push_str(&format!(
+                    "- {}: {} ({}). {}\n",
+                    p["title"].as_str().unwrap_or("Exam"),
+                    p["examDate"].as_str().unwrap_or("date open"),
+                    p["daysUntil"].as_i64().map(|d| format!("{d} days")).unwrap_or_default(),
+                    p["earlyOutAdvice"].as_str().unwrap_or("")
+                ));
+                if let Some(w) = p["studyWindows"].as_array() {
+                    lines.push_str(&format!(
+                        "  Windows: {}\n",
+                        w.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ")
+                    ));
+                }
+            }
+            ToolOutcome::ok("Scheduler plan rebuilt.", lines).refresh("week")
+        }
+        Err(e) if !e.starts_with("storage:") => ToolOutcome::err(e),
+        Err(e) => ToolOutcome::err(format!("Could not plan check-ins: {e}")),
+    }
+}
+
+fn pause_chalk(ctx: &ToolContext, args: &Value) -> ToolOutcome {
+    let hours = args
+        .get("hours")
+        .and_then(Value::as_i64)
+        .unwrap_or(24)
+        .clamp(1, 168);
+    let out = ctx.st.learners.update(&ctx.username, |data| {
+        let until = now() + hours * 3600;
+        scheduler::set_pause(data, until);
+        data.agent.pause_until = until;
+        data.agent.notes = format!("Proactive messages paused until {until}.");
+        Ok(until)
+    });
+    match out {
+        Ok(until) => ToolOutcome::ok(
+            format!("Paused for {hours} hours."),
+            format!("Proactive messages are paused until {until}. Scheduled messages stay queued but will not deliver."),
+        )
+        .refresh("week"),
+        Err(e) => ToolOutcome::err(format!("Could not pause: {e}")),
     }
 }
 
@@ -2418,15 +3444,39 @@ fn share_tutor_context(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     }
 }
 
+struct ExamPrep {
+    subject_name: String,
+    subject_id: String,
+    title: String,
+    date: Option<String>,
+    cards: usize,
+    questions: usize,
+    needs_input: bool,
+    note: String,
+    sources: Vec<String>,
+    sessions: usize,
+    session_id: Option<String>,
+    weak: Vec<(String, f32)>,
+    deck_id: Option<String>,
+    quiz_id: Option<String>,
+    guide_id: Option<String>,
+    guide_title: Option<String>,
+    guide_sections: usize,
+    guide_checks: usize,
+    waiting_job: String,
+}
+
 fn prepare_exam(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     let event_id = str_arg(args, "event_id").to_string();
     let title_hint = str_arg(args, "title").to_lowercase();
-    let topics: Vec<String> = args
+    let mut topics: Vec<String> = args
         .get("topics")
         .and_then(Value::as_array)
         .map(|a| {
             a.iter()
                 .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .collect()
         })
@@ -2457,21 +3507,60 @@ fn prepare_exam(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         let Some(subject) = data.subject(&subject_id).cloned() else {
             return Err("Unknown subject.".to_string());
         };
+        // The scheduler may already have the exam date from the student's chat even when it is
+        // not a calendar event yet. Use it instead of silently dropping the date.
+        let scheduled_exam = data
+            .scheduler
+            .plans
+            .iter()
+            .filter(|p| {
+                p.subject_id.as_deref() == Some(subject_id.as_str())
+                    && !p.exam_date.is_empty()
+                    && p.status != "done"
+                    && p.status != "cancelled"
+                    && p.exam_date >= today_local()
+            })
+            .min_by_key(|p| p.exam_date.clone())
+            .cloned();
         let title = event
             .as_ref()
             .map(|e| e.title.clone())
+            .or_else(|| scheduled_exam.as_ref().map(|p| p.title.clone()))
             .or_else(|| {
                 let t = str_arg(args, "title");
                 (!t.is_empty()).then(|| t.to_string())
             })
             .unwrap_or_else(|| format!("{} exam", subject.name));
-        let date = event.as_ref().map(|e| e.date.clone());
+        let date = event
+            .as_ref()
+            .map(|e| e.date.clone())
+            .or_else(|| scheduled_exam.as_ref().map(|p| p.exam_date.clone()));
         let due_days = date.as_deref().map(|d| days_between(&today_local(), d));
         let docs = worker::material_docs_for_exam(
             data,
             &subject_id,
             event.as_ref().map(|e| e.id.as_str()),
         );
+        // The student often names the documents without naming them as topics. Fold in the
+        // titles of the material we are about to use, so the guide and tutor context reflect
+        // what they actually asked about.
+        if topics.is_empty() && let Some(e) = &event && !e.notes.trim().is_empty() {
+            for line in e.notes.lines().take(6) {
+                let t = line.trim().trim_start_matches(['-', '*', '•', ' ']);
+                if (3..=70).contains(&t.len()) {
+                    topics.push(t.to_string());
+                }
+            }
+        }
+        if topics.is_empty() {
+            for id in &docs {
+                if let Some(d) = data.documents.iter().find(|x| &x.id == id)
+                    && (3..=70).contains(&d.title.len())
+                {
+                    topics.push(d.title.clone());
+                }
+            }
+        }
         let topic = if topics.is_empty() { title.clone() } else { topics.join(", ") };
         let generated = materials::generate_for(
             data,
@@ -2480,21 +3569,94 @@ fn prepare_exam(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             &topic,
             &docs,
         );
-        let mut session_id = None;
-        let mut cards = generated.deck.as_ref().map(|d| d.card_ids.len()).unwrap_or(0);
-        let mut questions = generated.quiz.as_ref().map(|q| q.questions.len()).unwrap_or(0);
+        let deck_id = generated.deck.as_ref().map(|d| d.id.clone());
+        let quiz_id = generated.quiz.as_ref().map(|q| q.id.clone());
+        let mut guide_id = None;
+        let mut guide_title = None;
+        let mut guide_sections = 0;
+        let mut guide_checks = 0;
+        let mut waiting_job = String::new();
+        let mut session_id: Option<String> = None;
+
         if generated.needs_input {
-            cards = 0;
-            questions = 0;
-        }
-        if !generated.needs_input {
+            // Never fail with a dead end. Keep a waiting job so a later upload resumes the work,
+            // and return a real question card for this turn.
+            let mut job = BackgroundJob::new(
+                workspace::JOB_EXAM_PREP,
+                &format!("Prepare {}", title),
+                &generated.note,
+                90,
+            );
+            job.subject_id = Some(subject_id.clone());
+            job.event_id = event.as_ref().map(|e| e.id.clone());
+            job.source = "chat".into();
+            job.dedupe_key = format!("exam_material:{}:{}", subject_id, event.as_ref().map(|e| e.id.clone()).unwrap_or_default());
+            job.status = workspace::JOB_WAITING.into();
+            job.requires_input = true;
+            job.question = generated.note.clone();
+            let (id, _) = workspace::ensure_job(data, job);
+            waiting_job = id.clone();
+            workspace::add_recommendation(
+                data,
+                Recommendation {
+                    id: new_id("rec"),
+                    kind: "materials".into(),
+                    title: format!("Add material for {}", subject.name),
+                    reason: generated.note.clone(),
+                    priority: 90,
+                    subject_id: Some(subject_id.clone()),
+                    action_kind: "open_files".into(),
+                    action_ref: subject_id.clone(),
+                    dedupe_key: format!("materials:{}", event.as_ref().map(|e| e.id.clone()).unwrap_or_else(|| subject_id.clone())),
+                    created_at: now(),
+                    ..Default::default()
+                },
+            );
+            workspace::notify_action(
+                data,
+                &format!("exam_needs_material:{}", event.as_ref().map(|e| e.id.clone()).unwrap_or_else(|| subject_id.clone())),
+                "materials",
+                format!("Material needed for {}", subject.name),
+                &generated.note,
+                88,
+                "Add files",
+                "open_files",
+                &subject_id,
+            );
+            if event.is_some() {
+                workspace::tutor_message(
+                    data,
+                    &subject_id,
+                    &format!(
+                        "I'm ready to build the {} study guide the moment I have your material. Upload the review sheet or notes for this unit and I'll take it from there.",
+                        title
+                    ),
+                    &format!("tutor_material_request:{}", subject_id),
+                );
+            }
+        } else {
+            let guide = crate::guides::generate_for(
+                data,
+                &subject_id,
+                event.as_ref().map(|e| e.id.as_str()),
+                &topic,
+                &docs,
+                quiz_id.as_deref(),
+                deck_id.as_deref(),
+            );
+            if let Some(g) = &guide.guide {
+                guide_id = Some(g.id.clone());
+                guide_title = Some(g.title.clone());
+                guide_sections = g.sections.len();
+                guide_checks = g.sections.iter().map(|s| s.checks.len()).sum();
+            }
             worker::add_tutor_context(
                 data,
                 &subject_id,
                 "exam",
                 &format!("{} · {}", title, date.clone().unwrap_or_default()),
                 &format!(
-                    "Exam preparation requested. Topics: {}. Sources: {}. Weak areas: {}.",
+                    "Exam preparation requested. Topics: {}. Sources: {}. Weak areas: {}. Study guide: {}.",
                     topic,
                     if generated.source_titles.is_empty() {
                         "saved subject notes".to_string()
@@ -2505,7 +3667,8 @@ fn prepare_exam(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                         .into_iter()
                         .map(|(t, a)| format!("{t} ({:.0}%)", a * 100.0))
                         .collect::<Vec<_>>()
-                        .join(", ")
+                        .join(", "),
+                    guide_id.clone().unwrap_or_default()
                 ),
                 "tutor",
                 &event.as_ref().map(|e| e.id.clone()).unwrap_or_default(),
@@ -2513,11 +3676,18 @@ fn prepare_exam(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             );
             // A session is a suggested plan unless calendar writing is enabled.
             let target = date.clone().unwrap_or_else(|| add_days(&today_local(), 7));
-            let existing = data.sessions.iter().find(|s| {
-                s.subject_id.as_deref() == Some(&subject_id)
-                    && matches!(s.status.as_str(), "scheduled" | "suggested" | "active" | "paused")
-                    && date.as_deref().is_none_or(|d| s.scheduled_date.as_deref() == Some(d))
-            }).map(|s| s.id.clone());
+            // One prepared exam session per class. Re-running preparation should update that
+            // session, not add a second copy to Up next.
+            let existing = data
+                .sessions
+                .iter()
+                .find(|s| {
+                    s.subject_id.as_deref() == Some(&subject_id)
+                        && matches!(s.status.as_str(), "scheduled" | "suggested" | "active" | "paused")
+                        && (s.event_id == event.as_ref().map(|e| e.id.clone())
+                            || s.title == format!("Exam prep: {}", subject.name))
+                })
+                .map(|s| s.id.clone());
             session_id = existing;
             if session_id.is_none()
                 && let Some((slot_date, slot_time)) =
@@ -2588,26 +3758,28 @@ fn prepare_exam(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                     ..Default::default()
                 },
             );
-            if let Some(eid) = event.as_ref().map(|e| e.id.clone()) {
-                workspace::tutor_message(
-                    data,
-                    &subject_id,
-                    &format!(
-                        "The preparation for {} is ready. Your shared context has the sources, topics and weak areas, and the flashcards and quiz are in This Week. Ask me to quiz you or explain a weak topic.",
-                        title
-                    ),
-                    &format!("tutor_exam_ready:{eid}"),
-                );
-            }
-            workspace::notify(
+            // Hand off a real opening message to the class tutor, not just a silent context item.
+            workspace::tutor_message(
+                data,
+                &subject_id,
+                &format!(
+                    "I've got your {} material organized — a {}section study guide{} plus flashcards and a practice quiz. Want to start with the guide, or should I quiz you first?",
+                    title,
+                    if guide_sections > 0 { format!("{guide_sections}-") } else { String::new() },
+                    if guide_checks > 0 { format!(" with {guide_checks} quick checks") } else { String::new() },
+                ),
+                &format!("tutor_exam_ready:{}", event.as_ref().map(|e| e.id.clone()).unwrap_or_else(|| subject_id.clone())),
+            );
+            workspace::notify_action(
                 data,
                 &format!("exam_ready:{}", event.as_ref().map(|e| e.id.clone()).unwrap_or_else(|| subject_id.clone())),
                 "exam",
                 format!("{} prep is ready", subject.name),
                 &format!(
-                    "{} flashcards and {} practice questions from {}.{}",
-                    cards,
-                    questions,
+                    "{} flashcards, {} practice questions{} from {}.{}",
+                    generated.deck.as_ref().map(|d| d.card_ids.len()).unwrap_or(0),
+                    generated.quiz.as_ref().map(|q| q.questions.len()).unwrap_or(0),
+                    if guide_sections > 0 { format!(" and a {guide_sections}-section study guide") } else { String::new() },
                     if generated.source_titles.is_empty() {
                         "saved subject notes".to_string()
                     } else {
@@ -2620,104 +3792,168 @@ fn prepare_exam(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                     }
                 ),
                 92,
+                "Open tutor",
+                "open_tutor",
+                &subject_id,
+            );
+            // Scheduler now owns the calendar side: it asks about study hall / early out and
+            // queues check-ins, instead of pretending a generic 4pm slot is always right.
+            crate::scheduler::ensure_intake(
+                data,
+                Some(&subject_id),
+                event.as_ref().map(|e| e.id.as_str()),
+                &title,
+                date.as_deref().unwrap_or(""),
+                &topics,
             );
         }
+        let cards = if generated.needs_input {
+            0
+        } else {
+            generated.deck.as_ref().map(|d| d.card_ids.len()).unwrap_or(0)
+        };
+        let questions = if generated.needs_input {
+            0
+        } else {
+            generated.quiz.as_ref().map(|q| q.questions.len()).unwrap_or(0)
+        };
+        let sessions = sessions_count(data, &subject_id);
         let weak = workspace::weak_topics(data, &subject_id, 3);
-        Ok((
-            subject.name.clone(),
+        Ok(ExamPrep {
+            subject_name: subject.name.clone(),
+            subject_id,
             title,
             date,
             cards,
             questions,
-            generated.needs_input,
-            generated.note,
-            generated.source_titles,
-            sessions_count(data, &subject_id),
-            session_id,
-            weak,
-            generated.deck.map(|d| d.id),
-            generated.quiz.map(|q| q.id),
-        ))
-    });
-    match out {
-        Ok((
-            subject_name,
-            title,
-            date,
-            cards,
-            questions,
-            needs_input,
-            note,
-            sources,
+            needs_input: generated.needs_input,
+            note: generated.note,
+            sources: generated.source_titles,
             sessions,
             session_id,
             weak,
             deck_id,
             quiz_id,
-        )) => {
-            if needs_input {
+            guide_id,
+            guide_title,
+            guide_sections,
+            guide_checks,
+            waiting_job,
+        })
+    });
+    match out {
+        Ok(p) => {
+            if p.needs_input {
+                let options = vec![
+                    "Upload a review sheet".to_string(),
+                    "Import from Canvas".to_string(),
+                    "I'll add notes".to_string(),
+                    "Use what you already have".to_string(),
+                ];
+                let question = format!(
+                    "I don't have usable {} material yet, so I won't invent questions. Which is easiest?",
+                    p.subject_name
+                );
                 return ToolOutcome::ok(
-                    "Preparation needs material.",
-                    format!("NEXT STEP: {note}\nCall ask_student to ask for the review sheet or notes (offer options like \"I'll upload files\" / \"Import from Canvas\"). Do not invent questions."),
+                    "I need your material first.",
+                    format!(
+                        "NEXT STEP: {}\nA question card is already shown to the student. Do not invent questions. Waiting job: {}.",
+                        p.note, p.waiting_job
+                    ),
                 )
+                .with_ask(question, options)
                 .refresh("week");
             }
-            let weak_text = weak
+            let weak_text = p
+                .weak
                 .iter()
                 .map(|(t, a)| format!("{t} ({:.0}%)", a * 100.0))
-                .collect::<Vec<_>>();
+                .collect::<Vec<String>>();
             let mut s = format!(
-                "Prepared {cards} flashcards and {questions} practice questions for {subject_name}{}.\nSources: {}.\n",
-                date.as_deref()
+                "Prepared {} flashcards and {} practice questions for {}{}.\nSources: {}.\n",
+                p.cards,
+                p.questions,
+                p.subject_name,
+                p.date
+                    .as_deref()
                     .map(|d| format!(" (exam {d})"))
                     .unwrap_or_default(),
-                if sources.is_empty() {
+                if p.sources.is_empty() {
                     "saved subject notes".to_string()
                 } else {
-                    sources.join(", ")
+                    p.sources.join(", ")
                 }
             );
+            if p.guide_sections > 0 {
+                s.push_str(&format!(
+                    "Study guide: {} sections, {} quick checks{}.\n",
+                    p.guide_sections,
+                    p.guide_checks,
+                    p.guide_id.as_deref().map(|id| format!(" ({id})")).unwrap_or_default()
+                ));
+            }
             if !weak_text.is_empty() {
                 s.push_str(&format!(
                     "Weak areas from recorded work: {}.\n",
                     weak_text.join(", ")
                 ));
             }
-            if let Some(sid) = &session_id {
+            if let Some(sid) = &p.session_id {
                 s.push_str(&format!(
                     "Study session {sid} is {} with a generated plan. It has {} prepared session(s) for this subject.\n",
-                    if data_session_scheduled(ctx, sid) {
-                        "scheduled"
-                    } else {
-                        "suggested"
-                    },
-                    sessions
+                    if data_session_scheduled(ctx, sid) { "scheduled" } else { "suggested" },
+                    p.sessions
                 ));
             }
-            if let Some(id) = &deck_id {
+            if let Some(id) = &p.deck_id {
                 s.push_str(&format!("Flashcard deck: {id}.\n"));
             }
-            if let Some(id) = &quiz_id {
+            if let Some(id) = &p.quiz_id {
                 s.push_str(&format!("Practice quiz: {id}. Start it in This Week.\n"));
             }
-            if cards < 6 {
+            if p.cards < 6 {
                 s.push_str(&format!(
-                    "NEXT STEP: only {cards} flashcards were extracted automatically. Read the class files (search_resources / read_resource) and call create_flashcards to add more from them.\n"
+                    "NEXT STEP: only {} flashcards were extracted automatically. Read the class files (search_resources / read_resource) and call create_flashcards to add more from them.\n",
+                    p.cards
                 ));
             }
-            s.push_str("The subject tutor now has this context. Report exactly these results in one short sentence without ids; do not claim anything else was created.");
+            s.push_str("The subject tutor now has this context and has already messaged the student. The scheduler is collecting study-hall/early-out details. Report exactly these results in one short sentence without ids; do not claim anything else was created.");
+            let mut out = ToolOutcome::ok(
+                format!(
+                    "Ready for {}: {} flashcards, {} practice questions{}.",
+                    p.title,
+                    p.cards,
+                    p.questions,
+                    if p.guide_sections > 0 { format!(", a {}-section study guide", p.guide_sections) } else { String::new() }
+                ),
+                s,
+            );
+            if let Some(gid) = &p.guide_id {
+                let guide_title = p
+                    .guide_title
+                    .clone()
+                    .unwrap_or_else(|| format!("{} study guide", p.title));
+                out = out.with_artifact(
+                    "guide",
+                    gid,
+                    &guide_title,
+                    &format!("{} sections · {} quick checks", p.guide_sections, p.guide_checks),
+                    Some(&p.subject_id),
+                );
+            }
+            out = out.with_artifact(
+                "tutor",
+                &p.subject_id,
+                &format!("{} tutor", p.subject_name),
+                "Briefed and waiting in its own chat",
+                Some(&p.subject_id),
+            );
             attach_artifacts(
                 ctx,
-                ToolOutcome::ok(
-                    format!(
-                        "Ready for {title}: {cards} flashcards, {questions} practice questions{}.",
-                        if session_id.is_some() { " and a study session" } else { "" }
-                    ),
-                    s,
-                ),
-                deck_id.as_deref(),
-                quiz_id.as_deref(),
-                session_id.as_deref(),
+                out,
+                p.deck_id.as_deref(),
+                p.quiz_id.as_deref(),
+                p.session_id.as_deref(),
             )
             .refresh("library")
             .refresh("week")
@@ -2929,8 +4165,16 @@ fn request_material(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         Ok(id) => ToolOutcome::ok(
             "Waiting for material.",
             format!(
-                "Job {id} is waiting for the student to upload material. Ask clearly; do not invent content."
+                "Job {id} is waiting for the student to upload material. The question card is shown; do not invent content."
             ),
+        )
+        .with_ask(
+            "Can you upload the review sheet, class notes or assignment instructions? I'll build accurate material from those instead of guessing.",
+            vec![
+                "Upload files".into(),
+                "Import from Canvas".into(),
+                "I'll add a note".into(),
+            ],
         ),
         Err(e) if !e.starts_with("storage:") => ToolOutcome::err(e),
         Err(e) => ToolOutcome::err(format!("Could not create the request: {e}")),

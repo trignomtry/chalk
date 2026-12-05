@@ -12,10 +12,10 @@ use serde_json::{Value, json};
 
 use crate::{
     learner::{
-        self, CalendarEvent, LearnerData, ReviewItem, StudySession, add_days, days_between, new_id,
-        now, session_seconds, today_local,
+        self, CalendarEvent, LearnerData, MemoryItem, Provenance, ReviewItem, StudySession, add_days,
+        days_between, new_id, now, session_seconds, today_local,
     },
-    study,
+    materials, study,
 };
 
 pub const JOB_PENDING: &str = "pending";
@@ -333,6 +333,9 @@ pub struct AgentProfile {
     pub last_idle_at: i64,
     #[serde(default)]
     pub last_digest_date: String,
+    /// Temporary pause requested by the student ("not now"). Unix seconds; 0 = not paused.
+    #[serde(default)]
+    pub pause_until: i64,
     #[serde(default)]
     pub pending_question: Option<PendingQuestion>,
     #[serde(default)]
@@ -363,6 +366,7 @@ impl Default for AgentProfile {
             last_scan_at: 0,
             last_idle_at: 0,
             last_digest_date: String::new(),
+            pause_until: 0,
             pending_question: None,
             feedback: Vec::new(),
             topic_stats: Vec::new(),
@@ -498,6 +502,116 @@ pub struct QuizAttempt {
     pub started_at: i64,
     #[serde(default)]
     pub completed_at: i64,
+}
+
+/// A study guide is a readable, structured page generated from the student's own material.
+/// Each section carries its own retrieval checks; the guide also links to the full quiz and
+/// flashcard deck so a study flow can move from reading → checking → practice.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GuidePoint {
+    pub text: String,
+    #[serde(default)]
+    pub source_title: String,
+    #[serde(default)]
+    pub source_excerpt: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GuideTerm {
+    pub term: String,
+    pub definition: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GuideSection {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub intro: String,
+    #[serde(default)]
+    pub points: Vec<GuidePoint>,
+    #[serde(default)]
+    pub terms: Vec<GuideTerm>,
+    /// One or two checks embedded in the section. They can be answered without leaving the guide.
+    #[serde(default)]
+    pub checks: Vec<QuizQuestion>,
+    #[serde(default)]
+    pub source_titles: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StudyGuide {
+    pub id: String,
+    pub subject_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub topic: String,
+    #[serde(default)]
+    pub event_id: Option<String>,
+    #[serde(default)]
+    pub source_document_ids: Vec<String>,
+    #[serde(default)]
+    pub sections: Vec<GuideSection>,
+    #[serde(default)]
+    pub quiz_id: Option<String>,
+    #[serde(default)]
+    pub deck_id: Option<String>,
+    #[serde(default)]
+    pub generation_key: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub archived: bool,
+}
+
+/// A chat quiz in progress. The server owns the state so grading never depends on the model:
+/// the next student message is an answer, not a new prompt.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct QuizRunAnswer {
+    pub question_id: String,
+    #[serde(default)]
+    pub response: String,
+    #[serde(default)]
+    pub correct: bool,
+    #[serde(default)]
+    pub answered_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct QuizRun {
+    pub id: String,
+    pub quiz_id: String,
+    pub subject_id: String,
+    /// Thread that owns the run (`general`, `subject:<id>`, or `scheduler`).
+    #[serde(default)]
+    pub thread_key: String,
+    /// mixed, mcq, short
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub question_ids: Vec<String>,
+    #[serde(default)]
+    pub index: usize,
+    #[serde(default)]
+    pub answers: Vec<QuizRunAnswer>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub event_id: Option<String>,
+    #[serde(default)]
+    pub started_at: i64,
+    #[serde(default)]
+    pub completed_at: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -749,6 +863,9 @@ pub fn should_send_proactive(data: &LearnerData, priority: i32) -> bool {
     if !data.agent.proactive_enabled || !data.settings.proactive_enabled {
         return false;
     }
+    if data.agent.pause_until > now() {
+        return false;
+    }
     if in_quiet_hours(&data.agent) {
         return false;
     }
@@ -775,6 +892,9 @@ pub fn proactive_message_now(
     key: &str,
 ) -> bool {
     if !data.agent.proactive_enabled || !data.settings.proactive_enabled {
+        return false;
+    }
+    if data.agent.pause_until > now() {
         return false;
     }
     if in_quiet_hours(&data.agent) {
@@ -850,6 +970,64 @@ pub fn tutor_message(data: &mut LearnerData, subject_id: &str, text: &str, key: 
         ..Default::default()
     });
     thread.updated_at = t;
+    true
+}
+
+/// A prepared assistant note in any agent thread (general, a class tutor, or the scheduler).
+/// Unlike `push_proactive` this does not decide *whether* to deliver; the caller (worker or a
+/// tool) has already decided that the message is useful. It does dedupe by key/content.
+pub fn agent_message(
+    data: &mut LearnerData,
+    thread_key: &str,
+    text: &str,
+    key: &str,
+    subject_id: Option<&str>,
+) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return false;
+    }
+    let already = data.threads.get(thread_key).is_some_and(|t| {
+        t.messages
+            .iter()
+            .rev()
+            .take(30)
+            .any(|m| m.content == text || (!key.is_empty() && m.context_key.as_deref() == Some(key)))
+    });
+    if already {
+        return false;
+    }
+    let t = now();
+    let thread = data.threads.entry(thread_key.to_string()).or_insert_with(|| learner::Thread {
+        key: thread_key.to_string(),
+        updated_at: t,
+        ..Default::default()
+    });
+    thread.messages.push(learner::StoredMessage {
+        id: new_id("msg"),
+        role: "assistant".into(),
+        content: text.to_string(),
+        at: t,
+        stopped: false,
+        subject_id: subject_id.map(str::to_string),
+        proactive: true,
+        context_key: Some(key.to_string()),
+        ..Default::default()
+    });
+    thread.updated_at = t;
+    data.agent.last_proactive_at = t;
+    if data.agent.pending_question.is_none() && text.contains('?') {
+        data.agent.pending_question = Some(PendingQuestion {
+            id: new_id("q"),
+            text: text.to_string(),
+            key: key.to_string(),
+            job_id: String::new(),
+            asked_at: t,
+            answered_at: None,
+            follow_up_at: Some(t + 2 * 86_400),
+            follow_up_sent: false,
+        });
+    }
     true
 }
 
@@ -1828,6 +2006,26 @@ pub fn quiz_json(data: &LearnerData, q: &Quiz) -> Value {
     })
 }
 
+pub fn guide_json(data: &LearnerData, g: &StudyGuide) -> Value {
+    json!({
+        "id": g.id,
+        "subjectId": g.subject_id,
+        "subjectName": data.subject(&g.subject_id).map(|s| s.name.clone()),
+        "title": g.title,
+        "description": g.description,
+        "topic": g.topic,
+        "eventId": g.event_id,
+        "sectionCount": g.sections.len(),
+        "checkCount": g.sections.iter().map(|s| s.checks.len()).sum::<usize>(),
+        "quizId": g.quiz_id,
+        "deckId": g.deck_id,
+        "sourceDocumentIds": g.source_document_ids,
+        "createdAt": g.created_at,
+        "updatedAt": g.updated_at,
+        "sections": g.sections,
+    })
+}
+
 pub fn materials_json(data: &LearnerData) -> Value {
     let mut decks: Vec<&FlashcardDeck> = data
         .decks
@@ -1841,11 +2039,233 @@ pub fn materials_json(data: &LearnerData) -> Value {
         .filter(|q| !q.archived && !q.questions.is_empty())
         .collect();
     quizzes.sort_by_key(|q| std::cmp::Reverse(q.updated_at));
+    let mut guides: Vec<&StudyGuide> = data
+        .guides
+        .iter()
+        .filter(|g| !g.archived && !g.sections.is_empty())
+        .collect();
+    guides.sort_by_key(|g| std::cmp::Reverse(g.updated_at));
     json!({
         "decks": decks.iter().take(30).map(|d| deck_json(data, d)).collect::<Vec<_>>(),
         "quizzes": quizzes.iter().take(30).map(|q| quiz_json(data, q)).collect::<Vec<_>>(),
+        "guides": guides.iter().take(20).map(|g| guide_json(data, g)).collect::<Vec<_>>(),
         "attempts": data.quiz_attempts.iter().rev().take(20).collect::<Vec<_>>(),
     })
+}
+
+/// Grades a set of quiz answers and records every learning side effect. Both the Study
+/// overlay and the one-question-at-a-time chat quiz use this, so scores, missed-card creation,
+/// topic stats and recommendations can never drift apart.
+pub fn record_quiz_submission(
+    data: &mut LearnerData,
+    quiz_id: &str,
+    inputs: &[(String, String, f32)],
+) -> Result<Value, String> {
+    let quiz = data
+        .quizzes
+        .iter()
+        .find(|q| q.id == quiz_id)
+        .cloned()
+        .ok_or_else(|| "No quiz with that id.".to_string())?;
+    if quiz.questions.is_empty() {
+        return Err("That quiz has no questions.".to_string());
+    }
+    let mut graded: Vec<QuizAnswer> = Vec::new();
+    let mut weak: Vec<(String, String)> = Vec::new();
+    for (question_id, response, confidence) in inputs {
+        let Some(question) = quiz.questions.iter().find(|q| &q.id == question_id) else {
+            continue;
+        };
+        let correct = materials::grade_quiz_answer(question, response);
+        graded.push(QuizAnswer {
+            question_id: question.id.clone(),
+            response: response.chars().take(800).collect(),
+            correct,
+            confidence: confidence.clamp(0.0, 1.0),
+        });
+        record_topic_result(
+            data,
+            Some(&quiz.subject_id),
+            &question.topic,
+            correct,
+            "quiz",
+        );
+        if !correct {
+            weak.push((question.topic.clone(), question.answer.clone()));
+            let exists = data.review_items.iter().any(|r| {
+                !r.archived
+                    && r.subject_id == quiz.subject_id
+                    && learner::similarity(&r.question, &question.prompt) > 0.82
+            });
+            if !exists {
+                let t = now();
+                data.review_items.push(ReviewItem {
+                    id: new_id("rev"),
+                    subject_id: quiz.subject_id.clone(),
+                    topic: question.topic.clone(),
+                    question: question.prompt.clone(),
+                    answer: question.answer.clone(),
+                    due: add_days(&today_local(), 1),
+                    interval_days: 1,
+                    ease: 2.5,
+                    repetitions: 0,
+                    lapses: 0,
+                    last_reviewed: None,
+                    history: Vec::new(),
+                    source: "quiz".into(),
+                    archived: false,
+                    created_at: t,
+                    updated_at: t,
+                    explanation: question.explanation.clone(),
+                    source_document_id: question.source_document_id.clone(),
+                    source_title: question.source_title.clone(),
+                    source_excerpt: question.source_excerpt.clone(),
+                    ..Default::default()
+                });
+            }
+            let item = MemoryItem {
+                id: new_id("mem"),
+                category: "misconception".into(),
+                title: format!(
+                    "Quiz miss: {}",
+                    question.topic.chars().take(80).collect::<String>()
+                ),
+                text: format!(
+                    "Missed a practice question on {}. Correct idea: {}",
+                    if question.topic.trim().is_empty() {
+                        "this topic"
+                    } else {
+                        &question.topic
+                    },
+                    question.answer
+                ),
+                subject_id: Some(quiz.subject_id.clone()),
+                confidence: 0.76,
+                provenance: vec![Provenance {
+                    source: "quiz".into(),
+                    reference: Some(quiz.id.clone()),
+                    note: Some("generated knowledge check".into()),
+                    at: now(),
+                }],
+                tags: vec!["quiz".into(), "weak_area".into()],
+                ..Default::default()
+            };
+            data.add_memory("subject", item);
+        }
+    }
+    let total = graded.len() as u32;
+    let correct = graded.iter().filter(|a| a.correct).count() as u32;
+    let score = if total == 0 {
+        0.0
+    } else {
+        correct as f32 / total as f32
+    };
+    let attempt = QuizAttempt {
+        id: new_id("attempt"),
+        quiz_id: quiz.id.clone(),
+        subject_id: Some(quiz.subject_id.clone()),
+        answers: graded.clone(),
+        score,
+        total,
+        started_at: now(),
+        completed_at: now(),
+    };
+    data.quiz_attempts.push(attempt.clone());
+    if data.quiz_attempts.len() > 300 {
+        let drop = data.quiz_attempts.len() - 300;
+        data.quiz_attempts.drain(0..drop);
+    }
+    data.agent.last_idle_at = 0;
+    let mut weak_summary: Vec<String> = weak
+        .iter()
+        .map(|(t, _)| t.clone())
+        .filter(|t| !t.trim().is_empty())
+        .collect();
+    weak_summary.sort_by_key(|t| t.to_lowercase());
+    weak_summary.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    weak_summary.truncate(3);
+    if score < 0.75 && !weak_summary.is_empty() {
+        let subject_name = data
+            .subject(&quiz.subject_id)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "this subject".into());
+        add_recommendation(
+            data,
+            Recommendation {
+                id: new_id("rec"),
+                kind: "practice".into(),
+                title: format!("Review {} in {subject_name}", weak_summary.join(", ")),
+                reason: format!(
+                    "You scored {:.0}% on this quiz. Retrieval on the missed topics is the next useful step.",
+                    score * 100.0
+                ),
+                priority: 85,
+                subject_id: Some(quiz.subject_id.clone()),
+                action_kind: "open_tutor".into(),
+                action_ref: quiz.subject_id.clone(),
+                dedupe_key: format!("quiz_weak:{}:{}", quiz.id, weak_summary.join(",")),
+                created_at: now(),
+                ..Default::default()
+            },
+        );
+        let mut job = BackgroundJob::new(
+            JOB_PRACTICE_PREP,
+            &format!("Prepare targeted practice after “{}”", quiz.title),
+            &format!(
+                "The quiz score was {:.0}% and the student missed {}. A focused retrieval session is the next useful step.",
+                score * 100.0,
+                weak_summary.join(", ")
+            ),
+            620,
+        );
+        job.subject_id = Some(quiz.subject_id.clone());
+        job.source = "quiz".into();
+        job.dedupe_key = format!("practice_prep:{}", quiz.subject_id);
+        ensure_job(data, job);
+        notify_action(
+            data,
+            &format!("quiz_result:{}:{}", quiz.id, attempt.id),
+            "materials",
+            format!("Quiz complete · {:.0}%", score * 100.0),
+            format!(
+                "{} of {} correct. Focus next on {}.",
+                correct,
+                total,
+                weak_summary.join(", ")
+            ),
+            55,
+            "Review with tutor",
+            "open_tutor",
+            &quiz.subject_id,
+        );
+    }
+    record_feedback(data, "quiz", &quiz.id, "completed", &format!("{correct}/{total}"));
+    Ok(json!({
+        "attempt": attempt,
+        "score": score,
+        "correct": correct,
+        "total": total,
+        "weakTopics": weak_summary,
+        "review": graded.iter().map(|a| {
+            let q = quiz.questions.iter().find(|q| q.id == a.question_id);
+            json!({
+                "questionId": a.question_id,
+                "correct": a.correct,
+                "response": a.response,
+                "answer": q.map(|q| q.answer.clone()),
+                "explanation": q.map(|q| q.explanation.clone()),
+                "sourceTitle": q.map(|q| q.source_title.clone()),
+            })
+        }).collect::<Vec<_>>(),
+    }))
+}
+
+/// The newest unfinished chat quiz for a thread, if any.
+pub fn active_quiz_run<'a>(data: &'a LearnerData, thread_key: &str) -> Option<&'a QuizRun> {
+    data.quiz_runs
+        .iter()
+        .rev()
+        .find(|r| r.completed_at.is_none() && r.thread_key == thread_key)
 }
 
 fn tutor_suggestions(data: &LearnerData) -> Vec<Value> {
@@ -2139,7 +2559,9 @@ pub fn week_overview(data: &LearnerData, display_name: &str) -> Value {
         "resources": {
             "decks": data.decks.iter().filter(|d| !d.archived && !d.card_ids.is_empty()).rev().take(6).map(|d| deck_json(data, d)).collect::<Vec<_>>(),
             "quizzes": data.quizzes.iter().filter(|q| !q.archived && !q.questions.is_empty()).rev().take(6).map(|q| quiz_json(data, q)).collect::<Vec<_>>(),
+            "guides": data.guides.iter().filter(|g| !g.archived && !g.sections.is_empty()).rev().take(6).map(|g| guide_json(data, g)).collect::<Vec<_>>(),
         },
+        "scheduler": crate::scheduler::summary(data),
         "documents": recent_docs,
         "stats": {
             "streak": data.study_streak(),
@@ -2195,6 +2617,7 @@ pub fn document_json(data: &LearnerData, d: &learner::Document) -> Value {
         "pages": d.pages,
         "processingStatus": d.processing_status,
         "processingNote": d.processing_note,
+        "folder": d.folder,
         "relatedEventIds": d.related_event_ids,
         "relatedAssignmentId": d.related_assignment_id,
         "processedAt": d.processed_at,
@@ -2296,9 +2719,13 @@ mod tests {
 
     #[test]
     fn quiet_hours_are_detected() {
+        // Build a one-minute window around "now" so this test cannot fail at 23:59.
+        let now = Local::now();
+        let cur = now.hour() as i32 * 60 + now.minute() as i32;
+        let fmt = |m: i32| format!("{:02}:{:02}", (m / 60) % 24, m % 60);
         let p = AgentProfile {
-            quiet_start: "00:00".into(),
-            quiet_end: "23:59".into(),
+            quiet_start: fmt((cur + 1439) % 1440),
+            quiet_end: fmt((cur + 1) % 1440),
             ..Default::default()
         };
         assert!(in_quiet_hours(&p));

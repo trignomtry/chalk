@@ -29,6 +29,9 @@ use crate::workspace::{
 
 pub const DATA_VERSION: u32 = 1;
 pub const GENERAL_THREAD: &str = "general";
+/// Chat scope for the Chalk Scheduler agent. It is not a class, so it never appears in
+/// `subjects`; the thread key simply equals this id.
+pub const SCHEDULER_THREAD: &str = "scheduler";
 
 pub fn now() -> i64 {
     crate::store::now()
@@ -324,6 +327,13 @@ pub struct Document {
     /// Canvas' "last updated" marker for that item, so an unchanged item isn't fetched again.
     #[serde(default)]
     pub canvas_version: String,
+    /// Virtual folder the student sees, e.g. `Government/Review guides` or `Inbox`.
+    /// Chalk keeps this in sync with the class and document type after every upload.
+    #[serde(default)]
+    pub folder: String,
+    /// When the organizer last checked this document (Unix seconds).
+    #[serde(default)]
+    pub organized_at: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -604,6 +614,9 @@ pub struct CalendarEvent {
     pub subtasks: Vec<Subtask>,
     #[serde(default)]
     pub document_ids: Vec<String>,
+    /// Free-text place: address, meeting link, room, phone number.
+    #[serde(default)]
+    pub location: String,
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
@@ -652,6 +665,80 @@ pub struct Milestone {
     pub earned_at: i64,
 }
 
+/// Small, inspectable state for the life-assistant loop: when the model last woke,
+/// when the conversation context was last cleared, and how the optional calendar
+/// feed is doing. Nothing here is model-generated prose except the short result line.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct LifeState {
+    /// Start of the current model context window. Messages older than this are still in the
+    /// visible thread, but they are no longer sent to the model.
+    #[serde(default)]
+    pub context_started_at: i64,
+    /// Last user message, used for the two-hour inactivity reset.
+    #[serde(default)]
+    pub last_user_at: i64,
+    #[serde(default)]
+    pub context_epoch: u32,
+    #[serde(default)]
+    pub heartbeat_last_at: i64,
+    #[serde(default)]
+    pub heartbeat_next_at: i64,
+    #[serde(default)]
+    pub heartbeat_last_result: String,
+    #[serde(default)]
+    pub heartbeat_last_action: String,
+    #[serde(default)]
+    pub heartbeat_wakes: u64,
+    #[serde(default)]
+    pub heartbeat_actions: u64,
+    /// Pause proactive messages and heartbeat delivery until this timestamp.
+    #[serde(default)]
+    pub pause_until: i64,
+    /// Optional ICS subscription (Google/Apple/Outlook secret iCal address).
+    #[serde(default)]
+    pub calendar_feed_url: String,
+    #[serde(default)]
+    pub calendar_feed_last_sync: i64,
+    #[serde(default)]
+    pub calendar_feed_status: String,
+    /// One-time migration so the life assistant can write to the calendar by default.
+    #[serde(default)]
+    pub calendar_write_migrated: bool,
+}
+
+impl Default for LifeState {
+    fn default() -> Self {
+        Self {
+            context_started_at: now(),
+            last_user_at: 0,
+            context_epoch: 0,
+            heartbeat_last_at: 0,
+            heartbeat_next_at: 0,
+            heartbeat_last_result: String::new(),
+            heartbeat_last_action: String::new(),
+            heartbeat_wakes: 0,
+            heartbeat_actions: 0,
+            pause_until: 0,
+            calendar_feed_url: String::new(),
+            calendar_feed_last_sync: 0,
+            calendar_feed_status: String::new(),
+            calendar_write_migrated: false,
+        }
+    }
+}
+
+fn default_heartbeat_minutes() -> i64 {
+    15
+}
+
+fn default_concise() -> String {
+    "concise".into()
+}
+fn default_week_start() -> i32 {
+    0
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -677,19 +764,18 @@ pub struct Settings {
     /// The model this student chats with. Empty = the server default.
     #[serde(default)]
     pub model: String,
-}
-
-fn default_concise() -> String {
-    "concise".into()
-}
-fn default_week_start() -> i32 {
-    0
+    /// Let Chalk wake on its own every few minutes and check for things to do.
+    #[serde(default = "crate::workspace::default_true")]
+    pub heartbeat_enabled: bool,
+    /// Minutes between automatic checks (5–120).
+    #[serde(default = "default_heartbeat_minutes")]
+    pub heartbeat_minutes: i64,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            ai_calendar_write: false,
+            ai_calendar_write: true,
             celebrations: true,
             tutor_style: default_concise(),
             week_start: 0,
@@ -698,6 +784,8 @@ impl Default for Settings {
             quiet_start: crate::workspace::default_quiet_start(),
             quiet_end: crate::workspace::default_quiet_end(),
             model: String::new(),
+            heartbeat_enabled: true,
+            heartbeat_minutes: default_heartbeat_minutes(),
         }
     }
 }
@@ -752,10 +840,23 @@ pub struct LearnerData {
     pub quizzes: Vec<Quiz>,
     #[serde(default)]
     pub quiz_attempts: Vec<QuizAttempt>,
+    /// Guided study pages generated from the student's material. Each section carries
+    /// its own checks, so a guide stays interactive even if the final quiz is archived.
+    #[serde(default)]
+    pub guides: Vec<crate::workspace::StudyGuide>,
+    /// In-progress chat quizzes (one question at a time). Completed runs are kept as history.
+    #[serde(default)]
+    pub quiz_runs: Vec<crate::workspace::QuizRun>,
+    /// Chalk Scheduler's school-life state: availability, exam plans and pre-scheduled check-ins.
+    #[serde(default)]
+    pub scheduler: crate::scheduler::SchedulerState,
     #[serde(default)]
     pub agent: AgentProfile,
     #[serde(default)]
     pub canvas_snapshot: Vec<CanvasSnapshot>,
+    /// Life-assistant runtime state: context window, heartbeat, calendar feed.
+    #[serde(default)]
+    pub life: LifeState,
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
@@ -791,6 +892,7 @@ impl LearnerData {
 
     pub fn thread_key(subject_id: Option<&str>) -> String {
         match subject_id {
+            Some(SCHEDULER_THREAD) => SCHEDULER_THREAD.to_string(),
             Some(id) if !id.is_empty() && id != GENERAL_THREAD => format!("subject:{id}"),
             _ => GENERAL_THREAD.to_string(),
         }
@@ -799,7 +901,7 @@ impl LearnerData {
     pub fn thread_mut(&mut self, subject_id: Option<&str>) -> &mut Thread {
         let key = Self::thread_key(subject_id);
         let subject = subject_id
-            .filter(|id| !id.is_empty() && *id != GENERAL_THREAD)
+            .filter(|id| !id.is_empty() && *id != GENERAL_THREAD && *id != SCHEDULER_THREAD)
             .map(str::to_string);
         let t = now();
         self.threads.entry(key.clone()).or_insert_with(|| Thread {
@@ -1099,6 +1201,9 @@ impl LearnerData {
         let lower = message.to_lowercase();
         let triggers = [
             ("i prefer", "preference"),
+            ("i always want", "preference"),
+            ("i want you to", "preference"),
+            ("from now on", "preference"),
             ("i like", "preference"),
             ("i don't like", "preference"),
             ("i hate", "preference"),
@@ -1372,6 +1477,7 @@ pub fn similarity(a: &str, b: &str) -> f32 {
 /// Lexical retrieval over all four memory spaces. This is intentionally
 /// local and model-independent; it keeps the prompt small while still pulling
 /// older relevant facts back into context.
+#[allow(dead_code)]
 pub fn retrieve_memories<'a>(
     data: &'a LearnerData,
     query: &str,
@@ -1433,6 +1539,7 @@ pub fn retrieve_memories<'a>(
     (core, subject, episodic)
 }
 
+#[allow(dead_code)]
 pub fn memory_line(m: &MemoryItem) -> String {
     let conf = (m.confidence * 100.0).round() as i32;
     let source = m
@@ -1468,6 +1575,7 @@ pub fn expand_dates(event: &CalendarEvent, from: &str, to: &str) -> Vec<String> 
             let keep = match event.recurrence.as_str() {
                 "daily" => true,
                 "weekly" => d.weekday() == start.weekday(),
+                "monthly" => d.day() == start.day(),
                 "weekdays" => matches!(
                     d.weekday(),
                     chrono::Weekday::Mon
@@ -1640,6 +1748,47 @@ impl LearnerStore {
         self.dir.join("files").join(safe)
     }
 
+    /// The long-term memory file the model sees in every new context window.
+    pub fn memory_path(&self, username: &str) -> PathBuf {
+        let safe: String = username
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        self.dir.join("memory").join(format!("{safe}.md"))
+    }
+
+    pub fn read_memory(&self, username: &str) -> io::Result<String> {
+        match fs::read_to_string(self.memory_path(username)) {
+            Ok(text) => Ok(text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn write_memory(&self, username: &str, content: &str) -> io::Result<()> {
+        let path = self.memory_path(username);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+        }
+        let tmp = path.with_extension("md.tmp");
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&tmp, &path)
+    }
+
     fn path(&self, username: &str) -> PathBuf {
         // Usernames are already validated to ASCII alphanumerics + underscore.
         let safe: String = username
@@ -1736,6 +1885,19 @@ mod tests {
             confidence: 0.6,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn captures_how_the_student_wants_to_be_taught() {
+        let mut d = LearnerData::fresh("trig");
+        d.capture_explicit_memory(
+            "I always want you to explain first, then quiz me",
+            None,
+            "chat:test",
+        );
+        assert!(d.memories.core.iter().any(|m| {
+            m.category == "preference" && m.text.to_lowercase().contains("explain first")
+        }));
     }
 
     #[test]

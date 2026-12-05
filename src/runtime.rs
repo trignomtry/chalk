@@ -81,6 +81,9 @@ pub struct EngineStatus {
     pub busy: bool,
     pub ready: bool,
     pub error: Option<String>,
+    /// False when retrying cannot help (unsupported architecture, missing projector,
+    /// corrupt file). The UI says so instead of telling the student to close apps.
+    pub retryable: bool,
     pub imported: usize,
     pub models_dir: String,
     pub downloading: Option<String>,
@@ -94,6 +97,7 @@ struct LoadInfo {
     model: Option<String>,
     phase: String,
     error: Option<String>,
+    retryable: bool,
 }
 
 #[derive(Default)]
@@ -150,6 +154,7 @@ impl Inference {
                 loaded: RwLock::new(None),
                 load: Mutex::new(LoadInfo {
                     phase: "idle".into(),
+                    retryable: true,
                     ..LoadInfo::default()
                 }),
                 generation: AtomicU64::new(0),
@@ -211,6 +216,12 @@ impl Inference {
                         }
                     }
                     "error" => {
+                        // A bad architecture, a missing projector or a corrupt file will fail
+                        // exactly the same way every time. Only retry the causes that can clear
+                        // up on their own (memory pressure, a temporary download failure).
+                        if !status.retryable {
+                            continue;
+                        }
                         let tries = this.inner.retries.fetch_add(1, Ordering::SeqCst);
                         if tries < MAX_AUTO_RETRIES
                             && let Some(id) = status.model
@@ -262,6 +273,7 @@ impl Inference {
             busy,
             ready: load.phase == "ready",
             error: load.error.clone(),
+            retryable: load.retryable,
             imported: self.imported_models().len(),
             models_dir: self.inner.models_dir.display().to_string(),
             downloading: download.current.clone(),
@@ -300,6 +312,7 @@ impl Inference {
                 "loading".into()
             };
             load.error = None;
+            load.retryable = true;
         }
         let generation = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let this = self.clone();
@@ -326,6 +339,7 @@ impl Inference {
                     load.model = Some(id);
                     load.phase = "ready".into();
                     load.error = None;
+                    load.retryable = true;
                     drop(load);
                     this.prefetch_missing();
                 }
@@ -333,9 +347,11 @@ impl Inference {
                     if this.inner.generation.load(Ordering::SeqCst) != generation {
                         return;
                     }
+                    let retryable = load_error_is_retryable(&e);
                     let mut load = this.lock_load();
                     load.phase = "error".into();
                     load.error = Some(e);
+                    load.retryable = retryable;
                 }
             }
         });
@@ -349,6 +365,7 @@ impl Inference {
             load.model = None;
             load.phase = "idle".into();
             load.error = None;
+            load.retryable = true;
         }
         let inner = self.inner.clone();
         tokio::spawn(async move {
@@ -372,12 +389,22 @@ impl Inference {
             if status.busy && same {
                 // Still loading/downloading: keep waiting.
             } else if status.error.is_some() && same {
+                let error = status
+                    .error
+                    .unwrap_or_default()
+                    .trim_end_matches('.')
+                    .to_string();
+                if !status.retryable {
+                    return Err(format!(
+                        "Chalk couldn't load {}: {error}.",
+                        label_for(id)
+                    ));
+                }
                 let tries = self.inner.retries.load(Ordering::SeqCst);
                 if tries >= MAX_AUTO_RETRIES || Instant::now() >= deadline {
                     return Err(format!(
-                        "Chalk couldn't load {}: {} Close a few other apps to free up memory; Chalk keeps retrying in the background.",
-                        label_for(id),
-                        status.error.unwrap_or_default().trim_end_matches('.').to_string() + "."
+                        "Chalk couldn't load {}: {error}. Close a few other apps to free up memory; Chalk keeps retrying in the background.",
+                        label_for(id)
                     ));
                 }
                 // Let the upkeep loop (or this call) retry; don't hammer the loader.
@@ -550,13 +577,26 @@ impl Inference {
     }
 
     pub fn local_projector(&self, id: &str) -> Option<PathBuf> {
-        self.inner
+        let from_index = self
+            .inner
             .imported_models()
             .into_iter()
             .find(|m| same_id(&m.id, id))
             .and_then(|m| m.mmproj)
             .map(|file| self.inner.ollama_dir.join(file))
-            .filter(|p| p.is_file())
+            .filter(|p| p.is_file());
+        if from_index.is_some() {
+            return from_index;
+        }
+        // Older imports may not have recorded the projector even though the file is there.
+        let prefix = format!("{}-mmproj-", safe_name(id));
+        files_under(&self.inner.ollama_dir, 1)
+            .into_iter()
+            .find(|p| {
+                p.file_name()
+                    .and_then(|f| f.to_str())
+                    .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".gguf"))
+            })
     }
 
     pub fn imported_size(&self, id: &str) -> Option<f64> {
@@ -574,11 +614,15 @@ impl Inference {
         let (Some(repo), Some(file)) = (entry.download_repo, entry.download_file) else {
             return false;
         };
-        cached_file(self.hub_dir(), repo, file)
-            && (!vision_enabled()
-                || entry
-                    .download_mmproj
-                    .is_none_or(|mmproj| cached_file(self.hub_dir(), repo, mmproj)))
+        if !cached_file(self.hub_dir(), repo, file) {
+            return false;
+        }
+        if entry.mmproj_required || vision_enabled() {
+            if let Some(mmproj) = entry.download_mmproj {
+                return cached_file(self.hub_dir(), repo, mmproj);
+            }
+        }
+        true
     }
 
     /// Download every catalog model that isn't in Ollama or `./models` yet. Runs in the
@@ -620,7 +664,9 @@ impl Inference {
                             c.id,
                             c.download_repo?,
                             c.download_file?,
-                            vision_enabled().then_some(c.download_mmproj).flatten(),
+                            (c.mmproj_required || vision_enabled())
+                                .then_some(c.download_mmproj)
+                                .flatten(),
                         ))
                     })
                     .collect();
@@ -699,9 +745,17 @@ fn build_model(inference: &Inference, id: &str) -> impl std::future::Future<Outp
         .unwrap_or(16_384)
         .clamp(2_048, 131_072);
     let logging = std::env::var("MISTRALRS_LOG").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    // Chalk only sends text, so the vision/audio projector is skipped by default. That keeps
-    // the load within reach on an 8 GB machine. `MISTRALRS_VISION=1` loads it anyway.
+    // Chalk only sends text, so the projector is skipped by default. Some architectures
+    // (Gemma 4) are multimodal-only and refuse to load without it; for those Chalk always
+    // loads it, and `MISTRALRS_VISION=1` remains the opt-in for other multimodal models.
     let use_vision = vision_enabled();
+    let catalog = crate::models::catalog_entry(&id);
+    let local_architecture = local.as_deref().and_then(gguf_architecture);
+    let needs_projector = local_architecture
+        .as_deref()
+        .is_some_and(architecture_requires_projector)
+        || catalog.is_some_and(|entry| entry.mmproj_required);
+    let load_projector = use_vision || needs_projector;
     async move {
         let result = if let Some(path) = local {
             let dir = path.parent().ok_or_else(|| {
@@ -712,10 +766,17 @@ fn build_model(inference: &Inference, id: &str) -> impl std::future::Future<Outp
                 .and_then(|f| f.to_str())
                 .ok_or_else(|| format!("The model file for {id} has an invalid name."))?
                 .to_string();
-            let mmproj = use_vision
+            let mmproj = load_projector
                 .then(|| inference.local_projector(&id))
                 .flatten()
                 .and_then(|p| p.file_name().map(|f| f.to_string_lossy().to_string()));
+            if needs_projector && mmproj.is_none() {
+                return Err(format!(
+                    "{} needs its companion vision projector, but it isn't in {}. Re-import it from Ollama, or delete its GGUF files and let Chalk download it again.",
+                    label_for(&id),
+                    dir.display()
+                ));
+            }
             let builder = GgufModelBuilder::new(
                 dir.to_string_lossy().to_string(),
                 vec![file],
@@ -730,14 +791,20 @@ fn build_model(inference: &Inference, id: &str) -> impl std::future::Future<Outp
             };
             let builder = if logging { builder.with_logging() } else { builder };
             builder.build().await
-        } else if let Some(entry) = crate::models::catalog_entry(&id)
+        } else if let Some(entry) = catalog
             && let (Some(repo), Some(file)) = (entry.download_repo, entry.download_file)
         {
+            if needs_projector && entry.download_mmproj.is_none() {
+                return Err(format!(
+                    "{} needs a vision projector, but its download source doesn't publish one. Pick another model.",
+                    label_for(&id)
+                ));
+            }
             let builder = GgufModelBuilder::new(repo, vec![file])
                 .with_max_num_seqs(1)
                 .with_max_model_len(context)
                 .from_hf_cache_path(hub.clone());
-            let builder = if use_vision {
+            let builder = if load_projector {
                 if let Some(mmproj) = entry.download_mmproj {
                     builder.with_mmproj_files(vec![mmproj])
                 } else {
@@ -754,8 +821,166 @@ fn build_model(inference: &Inference, id: &str) -> impl std::future::Future<Outp
                 label_for(&id)
             ));
         };
-        result.map_err(|e| format!("{e:#}"))
+        result.map_err(|e| friendly_load_error(&id, &format!("{e:#}")))
     }
+}
+
+/// Architectures that mistral.rs can only load as multimodal models. Keep this in sync with
+/// `PROJECTOR_REQUIRED_ARCHITECTURES` in mistral.rs; Gemma 4 is the one Chalk ships today.
+const PROJECTOR_REQUIRED_ARCHITECTURES: &[&str] = &[
+    "gemma3n",
+    "gemma4",
+    "llama4",
+    "muse-glimmer",
+    "qwen2vl",
+    "qwen3vl",
+    "qwen3vlmoe",
+];
+
+fn architecture_requires_projector(architecture: &str) -> bool {
+    PROJECTOR_REQUIRED_ARCHITECTURES
+        .iter()
+        .any(|required| architecture.eq_ignore_ascii_case(required))
+}
+
+/// Read `general.architecture` from a GGUF header without loading the weights. The header is a
+/// few KB at the front; a corrupt or truncated file returns `None` and loading reports the real
+/// error instead.
+fn gguf_architecture(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).ok()?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).ok()?;
+    if &magic != b"GGUF" {
+        return None;
+    }
+    let mut u32_buf = [0u8; 4];
+    let mut u64_buf = [0u8; 8];
+    file.read_exact(&mut u32_buf).ok()?; // version
+    file.read_exact(&mut u64_buf).ok()?; // tensor count
+    file.read_exact(&mut u64_buf).ok()?; // metadata kv count
+    let count = u64::from_le_bytes(u64_buf).min(100_000);
+    for _ in 0..count {
+        let key = read_gguf_string(&mut file)?;
+        file.read_exact(&mut u32_buf).ok()?;
+        let kind = u32::from_le_bytes(u32_buf);
+        if key == "general.architecture" {
+            return (kind == 8).then(|| read_gguf_string(&mut file)).flatten();
+        }
+        skip_gguf_value(&mut file, kind, 0)?;
+    }
+    None
+}
+
+fn read_gguf_string<R: std::io::Read>(reader: &mut R) -> Option<String> {
+    let mut len_buf = [0u8; 8];
+    reader.read_exact(&mut len_buf).ok()?;
+    let len = u64::from_le_bytes(len_buf);
+    if len > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut bytes = vec![0u8; len as usize];
+    reader.read_exact(&mut bytes).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+fn skip_gguf_value<R: std::io::Read>(reader: &mut R, kind: u32, depth: u8) -> Option<()> {
+    if depth > 8 {
+        return None;
+    }
+    let fixed = match kind {
+        0 | 1 | 7 => 1,
+        2 | 3 => 2,
+        4 | 5 | 6 => 4,
+        10 | 11 | 12 => 8,
+        8 => {
+            let mut len_buf = [0u8; 8];
+            reader.read_exact(&mut len_buf).ok()?;
+            let len = u64::from_le_bytes(len_buf);
+            if len > 256 * 1024 * 1024 {
+                return None;
+            }
+            return discard_bytes(reader, len);
+        }
+        9 => {
+            let mut kind_buf = [0u8; 4];
+            reader.read_exact(&mut kind_buf).ok()?;
+            let item_kind = u32::from_le_bytes(kind_buf);
+            let mut len_buf = [0u8; 8];
+            reader.read_exact(&mut len_buf).ok()?;
+            let len = u64::from_le_bytes(len_buf).min(1_000_000);
+            for _ in 0..len {
+                skip_gguf_value(reader, item_kind, depth + 1)?;
+            }
+            return Some(());
+        }
+        _ => return None,
+    };
+    discard_bytes(reader, fixed)
+}
+
+fn discard_bytes<R: std::io::Read>(reader: &mut R, mut remaining: u64) -> Option<()> {
+    let mut buf = [0u8; 8192];
+    while remaining > 0 {
+        let take = remaining.min(buf.len() as u64) as usize;
+        reader.read_exact(&mut buf[..take]).ok()?;
+        remaining -= take as u64;
+    }
+    Some(())
+}
+
+fn friendly_load_error(id: &str, error: &str) -> String {
+    let label = label_for(id);
+    let lower = error.to_lowercase();
+    if lower.contains("supported only as a multimodal model") {
+        return format!(
+            "{label} needs its companion vision projector. Chalk loads it automatically when it is available; re-import {label} from Ollama or delete its model files so Chalk can download them again."
+        );
+    }
+    if lower.contains("requires its original `config.json`")
+        || lower.contains("pass `--tok-model-id")
+        || lower.contains("tokenizer")
+    {
+        return format!(
+            "{label} needs a small config/tokenizer download from Hugging Face before it can run. Check the connection and try again."
+        );
+    }
+    if lower.contains("usable under the memory goal") {
+        return format!(
+            "{label} doesn't fit in the memory that is free right now. Close memory-heavy apps (browsers, video calls, other model servers), then pick it again; Qwen 3.5 · 2B needs much less memory. You can also switch Runs with to Ollama in the model menu. Chalk retries on its own."
+        );
+    }
+    if lower.contains("out of memory")
+        || lower.contains("failed to allocate")
+        || lower.contains("memory allocation")
+    {
+        return format!(
+            "{label} needs more free memory. Close a few memory-heavy apps; Chalk retries on its own."
+        );
+    }
+    error.to_string()
+}
+
+fn load_error_is_retryable(error: &str) -> bool {
+    let lower = error.to_lowercase();
+    // Configuration errors never fix themselves. Retrying them only makes the UI look stuck.
+    ![
+        "supported only as a multimodal model",
+        "requires its original `config.json`",
+        "pass `--tok-model-id",
+        "companion vision projector",
+        "needs a vision projector",
+        "not supported",
+        "unsupported",
+        "invalid gguf",
+        "corrupt",
+        "no such file",
+        "does not contain",
+        "tokenizer",
+        "is not available",
+    ]
+    .iter()
+    .any(|permanent| lower.contains(permanent))
 }
 
 fn request_builder(
@@ -1180,6 +1405,55 @@ mod tests {
         assert_eq!(safe_name("qwen3.5:2b"), "qwen3.5-2b");
         assert_ne!(short_hash("a:b"), short_hash("a-b"));
         assert!(same_id("qwen3.5:2b", "qwen3.5:2b:latest"));
+    }
+
+    #[test]
+    fn reads_gguf_architecture_from_header() {
+        let dir = std::env::temp_dir().join(format!(
+            "chalk-gguf-{}-{}",
+            std::process::id(),
+            short_hash("gguf-header")
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.gguf");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // tensors
+        bytes.extend_from_slice(&1u64.to_le_bytes()); // one metadata entry
+        let key = b"general.architecture";
+        bytes.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(key);
+        bytes.extend_from_slice(&8u32.to_le_bytes()); // string
+        let value = b"gemma4";
+        bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(value);
+        fs::write(&path, bytes).unwrap();
+
+        assert_eq!(gguf_architecture(&path).as_deref(), Some("gemma4"));
+        assert!(architecture_requires_projector("gemma4"));
+        assert!(architecture_requires_projector("Qwen3VL"));
+        assert!(!architecture_requires_projector("qwen35"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn permanent_load_errors_are_not_retried() {
+        assert!(!load_error_is_retryable(
+            "GGUF architecture `gemma4` is supported only as a multimodal model"
+        ));
+        assert!(!load_error_is_retryable(
+            "Gemma 4 · E2B needs its companion vision projector"
+        ));
+        assert!(!load_error_is_retryable("invalid GGUF file"));
+        assert!(load_error_is_retryable("failed to allocate memory for model"));
+        assert!(load_error_is_retryable("connection reset while downloading"));
+        let memory = friendly_load_error(
+            "gemma4:e2b",
+            "Primary device cpu needs 4821 MiB, but only 2440 MiB is usable under the memory goal",
+        );
+        assert!(memory.contains("doesn't fit"));
+        assert!(memory.contains("Qwen 3.5"));
     }
 
     #[test]

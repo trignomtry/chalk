@@ -31,6 +31,9 @@ pub struct CatalogEntry {
     pub download_file: Option<&'static str>,
     /// Vision/audio projector file for models that need one even for text (Gemma 4).
     pub download_mmproj: Option<&'static str>,
+    /// Some GGUF architectures (Gemma 4) refuse to load without their projector, even for
+    /// text-only chat. Chalk loads and downloads it automatically for these models.
+    pub mmproj_required: bool,
 }
 
 /// Curated Ollama models that support tools and reasoning. Anything else already installed in
@@ -45,6 +48,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         download_repo: Some("unsloth/Qwen3.5-2B-GGUF"),
         download_file: Some("Qwen3.5-2B-Q4_K_M.gguf"),
         download_mmproj: None,
+        mmproj_required: false,
     },
     CatalogEntry {
         id: "qwen3.5:4b",
@@ -54,15 +58,17 @@ pub const CATALOG: &[CatalogEntry] = &[
         download_repo: Some("unsloth/Qwen3.5-4B-GGUF"),
         download_file: Some("Qwen3.5-4B-Q4_K_M.gguf"),
         download_mmproj: None,
+        mmproj_required: false,
     },
     CatalogEntry {
         id: "gemma4:e2b",
         label: "Gemma 4 · E2B",
         size_gb: 4.6,
-        note: "Google's small model. Good writing, slower to start.",
+        note: "Google's small model. Good writing; needs its vision projector and about 5 GB of free memory.",
         download_repo: Some("unsloth/gemma-4-E2B-it-GGUF"),
         download_file: Some("gemma-4-E2B-it-Q4_K_M.gguf"),
         download_mmproj: Some("mmproj-F16.gguf"),
+        mmproj_required: true,
     },
     CatalogEntry {
         id: "qwen3.5:0.8b",
@@ -72,6 +78,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         download_repo: Some("unsloth/Qwen3.5-0.8B-GGUF"),
         download_file: Some("Qwen3.5-0.8B-Q4_K_M.gguf"),
         download_mmproj: None,
+        mmproj_required: false,
     },
 ];
 
@@ -476,6 +483,7 @@ pub async fn listing(
         "downloadTotal": if provider_is_mistral { engine.download_total } else { 0 },
         "downloadError": if provider_is_mistral { engine.download_error.clone() } else { None },
         "phase": if provider_is_mistral { engine.phase.clone() } else { "idle".into() },
+        "retryable": if provider_is_mistral { engine.retryable } else { true },
         "imported": engine.imported,
         "modelsDir": if provider_is_mistral { engine.models_dir } else { String::new() },
         "models": models,

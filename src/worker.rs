@@ -93,7 +93,11 @@ async fn run_user_inner(st: Arc<AppState>, username: &str) -> Result<(), String>
     let planned = st
         .learners
         .update(username, |data| {
+            // Keep storage tidy even for files uploaded before this build. The pass is
+            // idempotent and does nothing once every original is in the right folder.
+            let _ = crate::organize::organize(data, st.learners.dir(), username);
             let mut created = workspace::plan_jobs(data);
+            crate::scheduler::replan(data);
             if let Some(user) = st.store.user(username)
                 && user.canvas.is_some()
             {
@@ -153,8 +157,10 @@ async fn run_user_inner(st: Arc<AppState>, username: &str) -> Result<(), String>
         }
     }
 
-    // A single follow-up for a real unanswered question, then never again.
+    // Deliver at most one due scheduled check-in, then allow one follow-up for a real
+    // unanswered question and never again.
     let _ = st.learners.update(username, |data| {
+        crate::scheduler::deliver_due(data);
         workspace::maybe_follow_up(data);
         Ok(())
     });
@@ -904,6 +910,9 @@ async fn apply_extracted(
                 artifacts,
             );
         }
+        // File it after classification: class/type folders are now known. This also refiles
+        // earlier uploads when this new document reveals which class they belong to.
+        let _ = crate::organize::organize(data, st.learners.dir(), username);
         Ok(())
     });
     Ok(())

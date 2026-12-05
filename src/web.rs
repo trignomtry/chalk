@@ -1,0 +1,586 @@
+//! Web search and page reading for the life assistant.
+//!
+//! Requests look like an ordinary browser on a residential connection: real user agent,
+//! language headers, redirects followed, and a hard size cap. Search uses DuckDuckGo's
+//! HTML endpoint (no API key), then falls back to the lite endpoint. Page reading strips
+//! scripts/navigation and returns readable text with the source URL attached.
+
+use std::net::IpAddr;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Chalk/0.1";
+const MAX_PAGE_BYTES: usize = 2_500_000;
+const MAX_TEXT_CHARS: usize = 14_000;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Page {
+    pub title: String,
+    pub url: String,
+    pub text: String,
+    pub description: String,
+}
+
+fn headers() -> reqwest::header::HeaderMap {
+    use reqwest::header::{
+        ACCEPT, ACCEPT_LANGUAGE, CACHE_CONTROL, HeaderMap, HeaderValue, USER_AGENT,
+    };
+    let mut h = HeaderMap::new();
+    h.insert(USER_AGENT, HeaderValue::from_static(UA));
+    h.insert(
+        ACCEPT,
+        HeaderValue::from_static(
+            "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5",
+        ),
+    );
+    h.insert(
+        ACCEPT_LANGUAGE,
+        HeaderValue::from_static("en-US,en;q=0.9"),
+    );
+    h.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h
+}
+
+pub async fn search(http: &reqwest::Client, query: &str, limit: usize) -> Result<Vec<SearchHit>, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("A search needs a query.".into());
+    }
+    let limit = limit.clamp(1, 10);
+
+    // Optional self-hosted SearXNG is the best result when the operator has one.
+    if let Ok(base) = std::env::var("SEARXNG_URL") {
+        if !base.trim().is_empty() {
+            if let Ok(hits) = searxng(http, base.trim(), query, limit).await {
+                if !hits.is_empty() {
+                    return Ok(hits);
+                }
+            }
+        }
+    }
+
+    if let Ok(hits) = duck(http, "https://html.duckduckgo.com/html/", query, limit).await {
+        if !hits.is_empty() {
+            return Ok(hits);
+        }
+    }
+    if let Ok(hits) = duck(http, "https://lite.duckduckgo.com/lite/", query, limit).await {
+        if !hits.is_empty() {
+            return Ok(hits);
+        }
+    }
+    Err("The web search came back empty. Try a more specific query, or open a site directly.".into())
+}
+
+async fn searxng(
+    http: &reqwest::Client,
+    base: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>, String> {
+    let url = reqwest::Url::parse(&format!("{}/search", base.trim_end_matches('/')))
+        .map_err(|e| e.to_string())?;
+    let response = http
+        .get(url)
+        .query(&[
+            ("q", query),
+            ("format", "json"),
+            ("safesearch", "1"),
+        ])
+        .headers(headers())
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("Search failed: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("Search returned HTTP {}", response.status()));
+    }
+    let value: serde_json::Value = response.json().await.map_err(|e| e.to_string())?;
+    let hits = value["results"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| {
+                    Some(SearchHit {
+                        title: r["title"].as_str()?.to_string(),
+                        url: r["url"].as_str()?.to_string(),
+                        snippet: r["content"].as_str().unwrap_or("").to_string(),
+                    })
+                })
+                .take(limit)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(hits)
+}
+
+async fn duck(
+    http: &reqwest::Client,
+    endpoint: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>, String> {
+    let response = http
+        .get(endpoint)
+        .query(&[("q", query), ("kl", "us-en")])
+        .headers(headers())
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("Search failed: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("Search returned HTTP {}", response.status()));
+    }
+    let body = response.text().await.map_err(|e| e.to_string())?;
+    let mut hits = parse_duck(&body);
+    let mut seen = std::collections::HashSet::new();
+    hits.retain(|hit| seen.insert(hit.url.clone()));
+    hits.truncate(limit);
+    Ok(hits)
+}
+
+fn parse_duck(html: &str) -> Vec<SearchHit> {
+    let lower = html.to_lowercase();
+    let mut hits: Vec<SearchHit> = Vec::new();
+
+    // Both DuckDuckGo HTML and Lite wrap result links in an anchor whose class contains
+    // "result__a" or "result-link".
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<a ") {
+        let start = pos + rel;
+        let Some(end_rel) = lower[start..].find("</a>") else {
+            break;
+        };
+        let end = start + end_rel + 4;
+        let tag_end = lower[start..].find('>').map(|i| start + i).unwrap_or(start);
+        let tag = &html[start..tag_end.saturating_add(1)];
+        let class = attr(tag, "class").unwrap_or_default().to_lowercase();
+        if class.contains("result__a")
+            || class.contains("result-link")
+            || class.contains("result__url")
+        {
+            if let Some(href) = attr(tag, "href") {
+                let url = clean_result_url(&href);
+                let title = clean_text(&html[tag_end.saturating_add(1)..end.saturating_sub(4)]);
+                if url.starts_with("http") && !title.is_empty() {
+                    let snippet = find_snippet(html, end);
+                    hits.push(SearchHit {
+                        title,
+                        url,
+                        snippet,
+                    });
+                }
+            }
+        }
+        pos = end;
+    }
+
+    // Some layouts expose snippets in a sibling element rather than after the anchor.
+    if hits.is_empty() {
+        for (title, url, snippet) in parse_simple_links(html) {
+            hits.push(SearchHit {
+                title,
+                url,
+                snippet,
+            });
+        }
+    }
+    hits
+}
+
+fn parse_simple_links(html: &str) -> Vec<(String, String, String)> {
+    let lower = html.to_lowercase();
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<a ") {
+        let start = pos + rel;
+        let Some(end_rel) = lower[start..].find("</a>") else {
+            break;
+        };
+        let end = start + end_rel + 4;
+        let tag_end = lower[start..].find('>').map(|i| start + i).unwrap_or(start);
+        let tag = &html[start..tag_end + 1];
+        if let Some(href) = attr(tag, "href") {
+            let url = clean_result_url(&href);
+            let title = clean_text(&html[tag_end + 1..end - 4]);
+            if url.starts_with("http")
+                && !title.is_empty()
+                && title.chars().count() > 3
+                && !url.contains("duckduckgo.com")
+            {
+                out.push((title, url, String::new()));
+            }
+        }
+        pos = end;
+    }
+    out
+}
+
+fn find_snippet(html: &str, from: usize) -> String {
+    let lower = html.to_lowercase();
+    let window_end = (from + 4000).min(html.len());
+    let window = &lower[from..window_end];
+    for marker in ["result__snippet", "result-snippet", "result__body"] {
+        if let Some(i) = window.find(marker) {
+            let start = from + i;
+            let tag_end = html[start..].find('>').map(|x| start + x + 1).unwrap_or(start);
+            let tail = &html[tag_end..];
+            let close = tail
+                .to_lowercase()
+                .find("</")
+                .map(|x| tag_end + x)
+                .unwrap_or(tag_end);
+            let text = clean_text(&html[tag_end..close]);
+            if !text.is_empty() {
+                return text;
+            }
+        }
+    }
+    String::new()
+}
+
+fn attr(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_lowercase();
+    let needle = format!("{name}=");
+    let i = lower.find(&needle)?;
+    let rest = &tag[i + needle.len()..];
+    let quote = rest.chars().next()?;
+    if quote == '"' || quote == '\'' {
+        let body = &rest[1..];
+        let end = body.find(quote)?;
+        Some(decode_entities(&body[..end]))
+    } else {
+        let end = rest.find(|c: char| c.is_whitespace() || c == '>')?;
+        Some(decode_entities(&rest[..end]))
+    }
+}
+
+fn clean_result_url(href: &str) -> String {
+    let href = decode_entities(href.trim());
+    if let Some(rest) = href.split("uddg=").nth(1) {
+        let encoded = rest.split('&').next().unwrap_or(rest);
+        return percent_decode(encoded);
+    }
+    if href.starts_with("//") {
+        return format!("https:{href}");
+    }
+    href
+}
+
+fn decode_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let Some(end) = tail.find(';') else {
+            out.push_str(tail);
+            return out;
+        };
+        if end > 12 {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
+        }
+        let entity = &tail[1..end];
+        let decoded = match entity {
+            "amp" => Some("&"),
+            "lt" => Some("<"),
+            "gt" => Some(">"),
+            "quot" => Some("\""),
+            "apos" | "#39" => Some("'"),
+            "nbsp" => Some(" "),
+            "hellip" => Some("…"),
+            "mdash" => Some("—"),
+            "ndash" => Some("–"),
+            "rsquo" => Some("’"),
+            "lsquo" => Some("‘"),
+            "ldquo" => Some("“"),
+            "rdquo" => Some("”"),
+            _ => None,
+        };
+        if let Some(d) = decoded {
+            out.push_str(d);
+            rest = &tail[end + 1..];
+        } else if let Some(num) = entity
+            .strip_prefix('#')
+            .and_then(|n| {
+                if let Some(hex) = n.strip_prefix('x').or_else(|| n.strip_prefix('X')) {
+                    u32::from_str_radix(hex, 16).ok()
+                } else {
+                    n.parse::<u32>().ok()
+                }
+            })
+            .and_then(char::from_u32)
+        {
+            out.push(num);
+            rest = &tail[end + 1..];
+        } else {
+            out.push('&');
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() && bytes[i + 1].is_ascii_hexdigit() && bytes[i + 2].is_ascii_hexdigit() {
+            let hi = (bytes[i + 1] as char).to_digit(16).unwrap_or(0) as u8;
+            let lo = (bytes[i + 2] as char).to_digit(16).unwrap_or(0) as u8;
+            out.push(hi * 16 + lo);
+            i += 3;
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn clean_text(html: &str) -> String {
+    let text = strip_tags(&html.replace('\n', " "));
+    let text = decode_entities(&text);
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn strip_tags(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn validate_url(raw: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(|_| "That isn't a valid web address.".to_string())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("Only http and https links can be opened.".into());
+    }
+    let host = url.host_str().ok_or("That link has no host.")?.to_lowercase();
+    if host == "localhost" || host.ends_with(".local") || host.ends_with(".internal") {
+        return Err("Chalk can only open public websites.".into());
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        let private = match ip {
+            IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_broadcast(),
+            IpAddr::V6(v6) => v6.is_unique_local() || v6.is_unicast_link_local(),
+        };
+        if ip.is_loopback() || private || ip.is_unspecified() || ip.is_multicast() {
+            return Err("Chalk can only open public websites.".into());
+        }
+    }
+    Ok(url)
+}
+
+pub async fn fetch_page(http: &reqwest::Client, raw_url: &str) -> Result<Page, String> {
+    let url = validate_url(raw_url)?;
+    let response = http
+        .get(url.clone())
+        .headers(headers())
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| format!("Couldn't open that page: {}", e.without_url()))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "{} returned HTTP {}. Try another source.",
+            url.host_str().unwrap_or("The site"),
+            response.status()
+        ));
+    }
+    if let Some(len) = response.content_length() {
+        if len as usize > MAX_PAGE_BYTES {
+            return Err("That page is too large to read in one go. Try a more specific article.".into());
+        }
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    if !(content_type.contains("text/html")
+        || content_type.contains("text/plain")
+        || content_type.contains("application/xhtml")
+        || content_type.is_empty())
+    {
+        return Err(format!(
+            "That link is {}, not a readable page.",
+            content_type.split(';').next().unwrap_or("a file")
+        ));
+    }
+    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_PAGE_BYTES {
+        return Err("That page is too large to read in one go.".into());
+    }
+    let body = String::from_utf8_lossy(&bytes).to_string();
+    let final_url = url.to_string();
+    if content_type.contains("text/plain") {
+        let text = body.chars().take(MAX_TEXT_CHARS).collect::<String>();
+        return Ok(Page {
+            title: url.host_str().unwrap_or("Page").to_string(),
+            url: final_url,
+            description: String::new(),
+            text,
+        });
+    }
+    let title = extract_title(&body).unwrap_or_else(|| url.host_str().unwrap_or("Page").to_string());
+    let description = extract_meta(&body, "description")
+        .or_else(|| extract_meta(&body, "og:description"))
+        .unwrap_or_default();
+    let text = html_to_text(&body);
+    if text.chars().count() < 80 {
+        return Err("That page didn't have readable text (it may need JavaScript or a login).".into());
+    }
+    Ok(Page {
+        title,
+        url: final_url,
+        description,
+        text: text.chars().take(MAX_TEXT_CHARS).collect(),
+    })
+}
+
+fn extract_title(html: &str) -> Option<String> {
+    let lower = html.to_lowercase();
+    let start = lower.find("<title")?;
+    let open_end = lower[start..].find('>')? + start + 1;
+    let end = lower[open_end..].find("</title>")? + open_end;
+    let title = clean_text(&html[open_end..end]);
+    (!title.is_empty()).then_some(title)
+}
+
+fn extract_meta(html: &str, name: &str) -> Option<String> {
+    let lower = html.to_lowercase();
+    let needle = format!("name=\"{name}\"");
+    let alt = format!("property=\"{name}\"");
+    let i = lower.find(&needle).or_else(|| lower.find(&alt))?;
+    let start = lower[..i].rfind('<')?;
+    let end = lower[start..].find('>')? + start;
+    let tag = &html[start..end];
+    attr(tag, "content")
+}
+
+pub fn html_to_text(html: &str) -> String {
+    let mut body = html.to_string();
+    for (open, close) in [
+        ("<script", "</script>"),
+        ("<style", "</style>"),
+        ("<noscript", "</noscript>"),
+        ("<svg", "</svg>"),
+        ("<nav", "</nav>"),
+        ("<footer", "</footer>"),
+        ("<header", "</header>"),
+        ("<form", "</form>"),
+    ] {
+        loop {
+            let lower = body.to_lowercase();
+            let Some(start) = lower.find(open) else { break };
+            let Some(rel_end) = lower[start..].find(close) else {
+                body.truncate(start);
+                break;
+            };
+            let end = start + rel_end + close.len();
+            body.replace_range(start..end, " ");
+        }
+    }
+    let mut clean = String::with_capacity(body.len());
+    let mut in_tag = false;
+    let mut tag = String::new();
+    for c in body.chars() {
+        if in_tag {
+            if c == '>' {
+                in_tag = false;
+                let name = tag
+                    .trim()
+                    .trim_start_matches('/')
+                    .split(|c: char| c.is_whitespace() || c == '/' || c == '>')
+                    .next()
+                    .unwrap_or("")
+                    .to_lowercase();
+                if matches!(
+                    name.as_str(),
+                    "p" | "div" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "br"
+                        | "section" | "article" | "blockquote"
+                ) {
+                    clean.push('\n');
+                }
+                tag.clear();
+            } else {
+                tag.push(c);
+            }
+        } else if c == '<' {
+            in_tag = true;
+            tag.clear();
+        } else {
+            clean.push(c);
+        }
+    }
+    let clean = decode_entities(&clean);
+    let mut out = String::new();
+    let mut blank = 0;
+    for line in clean.lines() {
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            blank += 1;
+            if blank <= 1 && !out.is_empty() {
+                out.push('\n');
+            }
+            continue;
+        }
+        blank = 0;
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_readable_text() {
+        let html = "<html><head><title>Hello</title></head><body><nav>menu</nav><p>Hi &amp; welcome.</p><script>x()</script></body></html>";
+        let text = html_to_text(html);
+        assert!(text.contains("Hi & welcome."));
+        assert!(!text.contains("menu"));
+        assert!(!text.contains("x()"));
+    }
+
+    #[test]
+    fn rejects_private_hosts() {
+        assert!(validate_url("http://127.0.0.1/admin").is_err());
+        assert!(validate_url("http://localhost:8080").is_err());
+        assert!(validate_url("https://example.com").is_ok());
+    }
+
+    #[test]
+    fn decodes_ddg_redirects() {
+        assert_eq!(
+            clean_result_url("//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com&rut=x"),
+            "https://example.com"
+        );
+    }
+}

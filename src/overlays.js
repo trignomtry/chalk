@@ -243,7 +243,7 @@ function afterAsk(s, text, opts) {
 // params: { kind: 'deck'|'quiz'|'review'|'session', id?, subjectId?, sessionId? }
 // ---------------------------------------------------------------------------------------
 
-const STUDY_TITLES = { deck: 'Flashcards', review: 'Review', quiz: 'Quiz', session: 'Study session' };
+const STUDY_TITLES = { deck: 'Flashcards', review: 'Review', quiz: 'Quiz', guide: 'Study guide', session: 'Study session' };
 
 const classOptions = (selected, emptyLabel = 'Any class') => [`<option value="">${esc(emptyLabel)}</option>`]
   .concat((C.S.subjects || []).map((x) => `<option value="${esc(x.id)}"${x.id === selected ? ' selected' : ''}>${esc(x.name)}</option>`)).join('');
@@ -271,6 +271,7 @@ const studyOverlay = createOverlay('study', (s) => {
   s.dirty = () => { if (s.needsRefresh) C.refresh('all'); };
   s.acts.close = () => s.close();
   if (kind === 'deck') return studyDeck(s, p.id);
+  if (kind === 'guide') return studyGuide(s, p.id);
   if (kind === 'quiz') return studyQuiz(s, p.id);
   if (kind === 'session') return studySession(s);
   return studyReview(s, p.subjectId);
@@ -485,6 +486,117 @@ async function studyReview(s, subjectId) {
   });
 }
 
+// ---- interactive study guide ----------------------------------------------------------
+
+async function studyGuide(s, id) {
+  let mats;
+  try { mats = await api('/api/materials'); } catch (e) { return failView(s, e, () => { s.html(skel(4)); studyGuide(s, id); }); }
+  if (!s.alive) return;
+  const guide = (mats.guides || []).find((g) => g.id === id);
+  if (!guide || !(guide.sections || []).length) {
+    s.html(empty({ icon: 'book', title: guide ? 'This guide has no sections yet' : 'That guide isn’t here anymore', text: 'Ask Chalk to build one from your class material.', actions: btn('Close', 'close', { kind: 'primary' }) }));
+    return;
+  }
+  s.title(guide.title);
+  s.gd = { guide, i: 0, answers: {}, open: {} };
+  s.acts.prev = () => { if (s.gd.i > 0) { s.gd.i -= 1; guideRender(s); } };
+  s.acts.next = () => {
+    if (s.gd.i < guide.sections.length - 1) { s.gd.i += 1; guideRender(s); return; }
+    s.gd.done = true; guideDone(s);
+  };
+  s.acts['guide-opt'] = (b) => {
+    const sec = guide.sections[s.gd.i];
+    const check = sec.checks.find((c) => c.id === b.dataset.cid);
+    if (!check || s.gd.answers[check.id]) return;
+    const opt = check.options[Number(b.dataset.i)];
+    s.gd.answers[check.id] = { response: opt, correct: lc(normWords(opt)) === lc(normWords(check.answer)) || gradeLocal(check, opt) };
+    guideRender(s);
+  };
+  s.acts['guide-check'] = (b) => {
+    const sec = guide.sections[s.gd.i];
+    const check = sec.checks.find((c) => c.id === b.dataset.cid);
+    if (!check || s.gd.answers[check.id]) return;
+    const ta = s.q(`[data-gsa="${check.id}"]`);
+    const text = trim(ta ? ta.value : '');
+    if (!text) return;
+    s.gd.answers[check.id] = { response: text, correct: gradeLocal(check, text) };
+    guideRender(s);
+  };
+  s.acts['guide-quiz'] = () => {
+    if (guide.quizId) C.overlay.open('study', { kind: 'quiz', id: guide.quizId, subjectId: guide.subjectId });
+    else afterAsk(s, `Make a practice quiz for ${guide.topic || guide.title}.`, guide.subjectId ? { tutor: guide.subjectId } : undefined);
+  };
+  s.acts['guide-deck'] = () => {
+    if (guide.deckId) C.overlay.open('study', { kind: 'deck', id: guide.deckId, subjectId: guide.subjectId });
+    else afterAsk(s, `Make flashcards for ${guide.topic || guide.title}.`, guide.subjectId ? { tutor: guide.subjectId } : undefined);
+  };
+  s.inputs.guide = (t) => {
+    const b = s.q(`[data-act="guide-check"][data-cid="${t.dataset.cid}"]`);
+    if (b) b.disabled = !trim(t.value);
+  };
+  s.keyHandler = null;
+  guideRender(s);
+}
+
+function guideCheckHTML(check, ans, open) {
+  if (!ans) {
+    if ((check.options || []).length) {
+      return `<div class="ov-guide-check"><div class="ov-guide-check-label">Quick check</div><p class="ov-guide-q">${esc(check.prompt)}</p><div class="ov-opts ov-guide-opts">${check.options.map((o, i) => `<button type="button" class="ov-opt" data-act="guide-opt" data-cid="${esc(check.id)}" data-i="${i}"><span class="ov-opt-key">${i + 1}</span><span class="ov-opt-text">${esc(o)}</span></button>`).join('')}</div></div>`;
+    }
+    return `<div class="ov-guide-check"><div class="ov-guide-check-label">Quick check</div><p class="ov-guide-q">${esc(check.prompt)}</p><div class="ov-guide-sa"><textarea class="ov-sa" rows="2" maxlength="600" data-gsa="${esc(check.id)}" data-cid="${esc(check.id)}" data-in="guide" placeholder="Answer from memory">${esc(open?.response || '')}</textarea>${btn('Check', 'guide-check', { small: true, kind: 'primary', data: { cid: check.id }, disabled: !trim(open?.response || '') })}</div></div>`;
+  }
+  const why = usefulWhy(check.explanation, check.answer);
+  return `<div class="ov-guide-check ${ans.correct ? 'is-ok' : 'is-bad'}"><div class="ov-guide-check-label">${ans.correct ? 'Correct' : 'Not quite'}</div><p class="ov-guide-q">${esc(check.prompt)}</p><p class="ov-guide-ans"><span>Answer</span>${esc(check.answer)}</p>${why ? `<p class="ov-guide-why">${esc(why)}</p>` : ''}${check.sourceTitle ? `<p class="ov-hint">From ${esc(check.sourceTitle)}</p>` : ''}</div>`;
+}
+
+function guideRender(s) {
+  const st = s.gd;
+  const g = st.guide;
+  const sec = g.sections[st.i];
+  const answered = (sec.checks || []).filter((c) => st.answers[c.id]).length;
+  const totalChecks = (g.sections || []).reduce((n, x) => n + (x.checks || []).length, 0);
+  const doneChecks = Object.values(st.answers).filter((a) => a.correct).length;
+  const points = (sec.points || []).map((p) => `<li>${esc(p.text)}</li>`).join('');
+  const terms = (sec.terms || []).length ? `<div class="ov-guide-terms"><h4 class="ov-h">Key terms</h4><dl>${sec.terms.map((t) => `<div><dt>${esc(t.term)}</dt><dd>${esc(t.definition)}</dd></div>`).join('')}</dl></div>` : '';
+  const checks = (sec.checks || []).map((c) => guideCheckHTML(c, st.answers[c.id], st.open[c.id])).join('');
+  s.html(`<div class="ov-guide">
+    <div class="ov-prog" role="progressbar" aria-label="Guide progress" aria-valuemin="0" aria-valuemax="${g.sections.length}" aria-valuenow="${st.i}"><span style="width:${Math.round((st.i / g.sections.length) * 100)}%"></span></div>
+    <div class="ov-prog-meta"><span>Section ${st.i + 1} of ${g.sections.length}</span><span>${doneChecks}/${totalChecks} checks right</span></div>
+    <p class="ov-sub">${esc(g.description || '')}</p>
+    <nav class="ov-guide-nav" aria-label="Guide sections">${g.sections.map((x, i) => `<button type="button" class="ov-guide-tab${i === st.i ? ' is-current' : ''}" data-act="guide-jump" data-i="${i}">${i + 1}. ${esc(x.title)}</button>`).join('')}</nav>
+    <article class="ov-guide-sec">
+      <h3 class="ov-guide-title">${esc(sec.title)}</h3>
+      ${sec.intro ? `<p class="ov-guide-intro">${esc(sec.intro)}</p>` : ''}
+      ${points ? `<h4 class="ov-h">What to know</h4><ul class="ov-guide-points">${points}</ul>` : ''}
+      ${terms}
+      ${checks ? `<div class="ov-guide-checks">${checks}</div>` : ''}
+    </article>
+    <div class="ov-actions-sticky">
+      <div class="ov-guide-actions">
+        ${st.i > 0 ? btn('Back', 'prev', { kind: 'ghost', small: true }) : ''}
+        ${btn(st.i === g.sections.length - 1 ? 'Finish guide' : 'Next section', 'next', { kind: 'primary' })}
+      </div>
+      <div class="ov-card-foot"><span>${answered}/${(sec.checks || []).length} checked in this section</span><span class="ov-hint">${g.quizId ? 'Final quiz linked' : 'Ask Chalk for a final quiz'}</span></div>
+    </div>
+  </div>`);
+  s.acts['guide-jump'] = (b) => { st.i = Number(b.dataset.i) || 0; guideRender(s); };
+  s.focus('.ov-guide-sec');
+}
+
+function guideDone(s) {
+  const g = s.gd.guide;
+  const total = g.sections.reduce((n, x) => n + (x.checks || []).length, 0);
+  const right = Object.values(s.gd.answers).filter((a) => a.correct).length;
+  s.html(`<div class="ov-done ov-guide-done">
+    <div class="ov-score"><strong>${right}</strong><span>of ${total}</span></div>
+    <h3 class="ov-done-title">Guide complete</h3>
+    <p class="ov-done-sum">${total ? `${right} of ${total} quick checks right.` : 'You read the whole guide.'} ${right < total ? 'The misses are worth one more pass before the quiz.' : 'Now prove it with retrieval.'}</p>
+    <div class="ov-done-actions">${btn('Take the final quiz', 'guide-quiz', { kind: 'primary' })}${btn('Review flashcards', 'guide-deck', { kind: 'ghost' })}${btn('Close', 'close', { kind: 'ghost' })}</div>
+  </div>`);
+  s.say(`Guide complete. ${right} of ${total} quick checks right.`);
+  s.focus('.ov-done-actions .btn');
+}
+
 // ---- quiz -----------------------------------------------------------------------------
 
 const normWords = (t) => lc(t).split(/[^\p{L}\p{N}]+/u).filter((w) => new TextEncoder().encode(w).length > 1).join(' ');
@@ -500,7 +612,7 @@ function gradeLocal(q, response) {
   const hits = words.filter((w) => nr.includes(w)).length;
   return Math.floor((hits * 100) / words.length) >= 70;
 }
-const isChoiceCorrect = (q, opt) => normWords(opt) === normWords(q.answer) || gradeLocal(q, opt);
+const isChoiceCorrect = (q, opt) => normWords(opt) === normWords(q.answer);
 
 async function studyQuiz(s, id) {
   let mats;
@@ -512,12 +624,23 @@ async function studyQuiz(s, id) {
     return;
   }
   s.title(quiz.title);
-  s.qz = { quiz, i: 0, answers: [], pick: -1, result: null };
+  s.qz = { quiz, questions: quiz.questions.slice(), mode: 'mixed', stage: 'choose', i: 0, answers: [], pick: -1, result: null };
   s.acts.pick = (b) => quizPick(s, Number(b.dataset.i));
   s.acts.check = () => quizCheck(s);
   s.acts.idk = () => quizCheck(s, true);
   s.acts.next = () => quizNext(s);
   s.acts.retake = () => { s.html(skel(4)); studyQuiz(s, id); };
+  s.acts['quiz-mode'] = (b) => {
+    s.qz.mode = b.dataset.mode;
+    quizChoose(s);
+  };
+  s.acts['quiz-start'] = () => {
+    const mode = s.qz.mode;
+    const qs = quiz.questions.filter((q) => mode === 'mixed' || (mode === 'mcq' ? q.kind === 'multiple_choice' : q.kind !== 'multiple_choice'));
+    s.qz.questions = qs.length ? qs : quiz.questions.slice();
+    s.qz.i = 0; s.qz.answers = []; s.qz.pick = -1; s.qz.stage = 'run'; s.qz.result = null;
+    quizRender(s);
+  };
   s.acts.review = () => {
     const { quiz: qz, result: r } = s.qz;
     const missed = (r.review || []).filter((x) => !x.correct).map((x) => qz.questions.find((q) => q.id === x.questionId)).filter(Boolean);
@@ -526,12 +649,33 @@ async function studyQuiz(s, id) {
   };
   s.inputs.sa = (t) => { const b = s.q('[data-act=check]'); if (b) b.disabled = !trim(t.value); };
   s.keyHandler = (e) => quizKeys(s, e);
-  quizRender(s);
+  quizChoose(s);
+}
+
+function quizChoose(s) {
+  const q = s.qz.quiz;
+  const mcq = (q.questions || []).filter((x) => x.kind === 'multiple_choice').length;
+  const short = (q.questions || []).length - mcq;
+  const modeBtn = (mode, label, sub, disabled) => `<button type="button" class="ov-mode${s.qz.mode === mode ? ' is-picked' : ''}" data-act="quiz-mode" data-mode="${mode}"${disabled ? ' disabled' : ''}><span class="ov-mode-title">${esc(label)}</span><span class="ov-mode-sub">${esc(sub)}</span></button>`;
+  s.html(`<div class="ov-quiz-choose">
+    <p class="ov-sub">${esc(q.description || '')}</p>
+    <h3 class="ov-q">How do you want to be quizzed?</h3>
+    <p class="ov-hint">Chalk writes both recall and AP-style application questions from your material. Pick the format that fits what you're testing.</p>
+    <div class="ov-modes" role="radiogroup" aria-label="Quiz format">
+      ${modeBtn('mixed', 'Mixed', `${mcq} multiple choice · ${short} short answer`, mcq + short === 0)}
+      ${modeBtn('mcq', 'Multiple choice', `${mcq} AP-style application questions`, mcq === 0)}
+      ${modeBtn('short', 'Short answer', `${short} recall and explanation questions`, short === 0)}
+    </div>
+    <div class="ov-actions-sticky"><div class="ov-actions-one">${btn('Start quiz', 'quiz-start', { kind: 'primary', cls: 'ov-wide' })}</div><div class="ov-card-foot"><span>${esc(plural((q.questions || []).length, 'question', 'questions'))}</span><span class="ov-hint">${mcq ? 'Server-graded · cite-backed' : ''}</span></div></div>
+  </div>`);
+  s.say('Choose a quiz format.');
+  s.focus('.ov-modes .ov-mode');
 }
 
 function quizRender(s) {
   const st = s.qz;
-  const qs = st.quiz.questions;
+  st.stage = 'run';
+  const qs = st.questions;
   const q = qs[st.i];
   const a = st.answers[st.i];
   const mc = q.kind === 'multiple_choice' && (q.options || []).length > 0;
@@ -587,7 +731,7 @@ function quizPick(s, i) {
 
 function quizCheck(s, idk = false) {
   const st = s.qz;
-  const q = st.quiz.questions[st.i];
+  const q = st.questions[st.i];
   if (st.answers[st.i]) return;
   const mc = q.kind === 'multiple_choice' && (q.options || []).length > 0;
   let rec;
@@ -610,14 +754,14 @@ function quizCheck(s, idk = false) {
 function quizNext(s) {
   const st = s.qz;
   if (!st.answers[st.i]) return;
-  if (st.i < st.quiz.questions.length - 1) { st.i += 1; st.pick = -1; st.draft = ''; quizRender(s); return; }
+  if (st.i < st.questions.length - 1) { st.i += 1; st.pick = -1; st.draft = ''; quizRender(s); return; }
   quizSubmit(s);
 }
 
 async function quizSubmit(s) {
   const st = s.qz;
   s.html(`<div class="ov-saving">${skel(3)}<p class="ov-hint">Scoring your answers…</p></div>`);
-  const answers = st.quiz.questions.map((q, i) => (st.answers[i] ? { questionId: q.id, response: st.answers[i].response } : null)).filter(Boolean);
+  const answers = st.questions.map((q, i) => (st.answers[i] ? { questionId: q.id, response: st.answers[i].response } : null)).filter(Boolean);
   try {
     st.result = await api(`/api/quizzes/${encodeURIComponent(st.quiz.id)}/submit`, { method: 'POST', body: { answers } });
   } catch (e) {
@@ -635,7 +779,7 @@ async function quizSubmit(s) {
 function quizResult(s) {
   const { quiz, result: r } = s.qz;
   const byId = new Map((r.review || []).map((x) => [x.questionId, x]));
-  const missed = quiz.questions.filter((q) => byId.has(q.id) && !byId.get(q.id).correct);
+  const missed = s.qz.questions.filter((q) => byId.has(q.id) && !byId.get(q.id).correct);
   const topics = (r.weakTopics || []).filter(Boolean);
   s.html(`<div class="ov-done ov-quiz-done">
     <div class="ov-score" aria-label="Score: ${r.correct} of ${r.total}"><strong>${r.correct}</strong><span>of ${r.total}</span></div>
@@ -655,8 +799,8 @@ function quizResult(s) {
 
 function quizKeys(s, e) {
   const st = s.qz;
-  if (!st || st.result || e.ctrlKey || e.metaKey || e.altKey) return false;
-  const q = st.quiz.questions[st.i];
+  if (!st || st.stage !== 'run' || st.result || e.ctrlKey || e.metaKey || e.altKey) return false;
+  const q = st.questions[st.i];
   const a = st.answers[st.i];
   const mc = q.kind === 'multiple_choice' && (q.options || []).length > 0;
   if (e.target && e.target.tagName === 'TEXTAREA') {
@@ -1546,6 +1690,7 @@ function docView(s) {
     <div class="ov-chips ov-doc-chips">
       ${cls ? `<span class="ov-chip ov-chip-class">${color ? `<i class="ov-dot" style="background:${esc(color)}"></i>` : ''}${esc(cls)}</span>` : chip('No class yet')}
       ${chip(DOC_KIND_LABEL[kind] || 'Note', kind === 'canvas' ? 'info' : '')}${statusChip}
+      ${d.folder ? `<span class="ov-chip">${ico('folder', 12)}${esc(d.folder)}</span>` : ''}
     </div>
     ${facts.length ? `<p class="ov-hint ov-doc-facts">${esc(facts.join(' · '))}</p>` : ''}
     ${url ? `<p class="ov-doc-link">${ico('link', 15)}<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url.length > 70 ? `${url.slice(0, 70)}…` : url)}</a></p>` : ''}

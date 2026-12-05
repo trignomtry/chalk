@@ -4,38 +4,37 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#f4f1e9">
-<title>Chalk</title>
+<meta name="theme-color" content="#f3efe6">
+<title>Chalk · your life, handled</title>
 <link rel="stylesheet" href="/style.css">
-<link rel="stylesheet" href="/overlays.css">
 </head>
 <body>
 
 <a class="skip-link" href="#composer-input">Skip to the composer</a>
-
-<!-- Toasts are promoted to the top layer by app.js so they stay visible above modal dialogs. -->
 <div id="toasts" role="status" aria-live="polite"></div>
 
 <!-- ───────────── Sign in ───────────── -->
 <section id="auth-screen" class="auth" hidden>
   <div class="auth-art">
-    <div class="brand"><span class="brand-mark">C</span><span class="brand-word">Chalk</span></div>
+    <div class="brand auth-brand"><span class="brand-mark" data-avatar="mini"></span><span class="brand-word">Chalk</span></div>
     <div class="auth-copy">
-      <h1>Tell Chalk what to get done.</h1>
-      <p>Chalk reads your classes, builds flashcards and quizzes from your own notes, and plans your study time, then shows you exactly what it did.</p>
+      <p class="eyebrow">A calmer way to run your days</p>
+      <h1>Your life,<br>handled.</h1>
+      <p class="auth-blurb">Chalk remembers what matters, keeps your calendar honest, looks things up, and quietly follows through while you get on with your day.</p>
       <ul class="auth-points">
-        <li>Works from your own files and Canvas classes</li>
-        <li>One tutor per class, one library for everything</li>
-        <li>Runs on your machine. Your data stays with you</li>
+        <li><span class="dot coral"></span>One long chat that remembers you</li>
+        <li><span class="dot mint"></span>A calendar that actually gets updated</li>
+        <li><span class="dot lilac"></span>A 15-minute check-in, even when the app is closed</li>
       </ul>
     </div>
-    <div class="auth-foot">No setup needed. Add a class and start.</div>
+    <div class="auth-foot">Runs on your machine. Your life stays yours.</div>
   </div>
+
   <div class="auth-form-wrap">
     <form class="auth-card" id="auth-form" novalidate>
-      <div class="brand auth-brand-mobile"><span class="brand-mark">C</span><span class="brand-word">Chalk</span></div>
+      <div class="brand auth-brand-mobile"><span class="brand-mark" data-avatar="mini"></span><span class="brand-word">Chalk</span></div>
       <h2 id="auth-title">Welcome back</h2>
-      <p class="auth-sub" id="auth-sub">Log in to pick up where you left off.</p>
+      <p class="auth-sub" id="auth-sub">Pick up where you left off.</p>
       <label class="field"><span>Username</span>
         <input id="auth-user" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required>
       </label>
@@ -50,94 +49,125 @@
   </div>
 </section>
 
-<!-- ───────────── App shell ───────────── -->
+<!-- ───────────── App ───────────── -->
 <div id="app" class="app" hidden>
-
   <header class="topbar" role="banner">
-    <div class="brand"><span class="brand-mark">C</span><span class="brand-word">Chalk</span></div>
+    <div class="brand">
+      <span class="brand-mark small" data-avatar="mini"></span>
+      <div class="brand-text"><span class="brand-word">Chalk</span><span class="brand-tag">life assistant</span></div>
+    </div>
 
-    <nav class="scope-chips" id="chips" aria-label="Classes"></nav>
+    <div class="top-status" id="top-status" aria-live="polite">
+      <div class="status-avatar"><span data-avatar="status"></span></div>
+      <div class="status-bubble" id="status-bubble"><span id="status-text">Here with you</span><span class="status-dots" aria-hidden="true"><i></i><i></i><i></i></span></div>
+    </div>
 
-    <div class="top-right">
-      <span id="canvas-dot" class="canvas-dot" hidden title="Canvas connected"></span>
-      <button id="model-pill" class="model-pill" type="button" aria-haspopup="menu" aria-expanded="false">
-        <span class="dot" id="model-dot"></span>
-        <span class="model-name" id="model-name">Model</span>
-        <span class="model-caret" data-ic="chevron"></span>
+    <div class="top-actions">
+      <button id="bell-btn" class="icon-btn" type="button" aria-label="Notifications" title="Notifications">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 8-3 8h18s-3-1-3-8"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>
+        <span id="bell-count" class="bell-count" hidden></span>
       </button>
-      <button id="avatar-btn" class="avatar-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="Account menu"><span id="avatar-initials">C</span></button>
+      <button id="calendar-btn" class="btn ghost small" type="button" title="Calendar">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M8 3v4M16 3v4M3 10h18"/></svg>
+        <span class="lbl">Calendar</span>
+      </button>
+      <button id="memory-btn" class="btn ghost small" type="button" title="Edit memory.md">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M6 3h9l4 4v14H6z"/><path d="M9 12h7M9 16h5"/></svg>
+        <span class="lbl">Memory</span>
+      </button>
+      <button id="settings-btn" class="icon-btn" type="button" aria-label="Settings" title="Settings">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.6-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.6V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.6 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+      </button>
+      <button id="model-pill" class="model-pill" type="button" title="Model">
+        <span class="model-dot" id="model-dot"></span>
+        <span class="model-name" id="model-name">Model</span>
+      </button>
+      <button id="account-btn" class="avatar-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="Account"><span id="avatar-initials">C</span></button>
     </div>
   </header>
 
-  <main class="panes" id="panes">
-
-    <!-- Agent pane: the hero. Can go full-screen in the page (Focus). -->
-    <section id="agent" class="agent is-empty" aria-label="Chalk agent">
-      <header class="agent-head">
-        <div class="agent-title">
-          <h1 id="agent-title">Chalk</h1>
-          <p id="agent-sub">Your study agent</p>
+  <main class="shell" id="shell">
+    <section class="chat-pane" id="chat-pane" aria-label="Chat with Chalk">
+      <div class="companion-strip" id="companion-strip">
+        <div class="avatar-stage" id="avatar-stage" aria-hidden="true">
+          <div class="avatar" id="chalk-avatar" data-avatar="stage" data-mood="idle"></div>
         </div>
-        <div class="agent-actions">
-          <button id="scope-switch" class="btn ghost small scope-switch" type="button" aria-haspopup="menu">
-            <span id="scope-switch-label">All classes</span><span data-ic="chevron"></span>
-          </button>
-          <button id="btn-new" class="btn ghost small" type="button" title="Start something new"><span data-ic="plus"></span><span class="lbl">New task</span></button>
-          <button id="btn-library" class="btn ghost small btn-library" type="button" title="Show the library"><span data-ic="library"></span><span class="lbl">Library</span></button>
-          <button id="btn-focus" class="btn ghost small" type="button" aria-pressed="false" title="Full screen (Ctrl/Cmd+Shift+F)"><span data-ic="expand"></span><span class="lbl">Focus</span></button>
+        <div class="companion-copy">
+          <div class="companion-name" id="companion-name">Chalk</div>
+          <div class="companion-line" id="companion-line">Ready when you are.</div>
+          <button class="link-btn" id="wake-btn" type="button">Check in now</button>
         </div>
-      </header>
+      </div>
 
-      <div class="agent-main">
-        <div class="timeline-scroll" id="timeline-scroll" tabindex="-1">
-          <div class="timeline" id="timeline">
-            <div id="notice-slot"></div>
-            <div id="empty-slot"></div>
-            <div id="threads"></div>
-          </div>
+      <div class="feed-wrap" id="feed-wrap">
+        <div class="feed" id="feed" role="log" aria-live="polite" aria-relevant="additions text"></div>
+        <div class="typing" id="typing" hidden>
+          <span class="typing-avatar" data-avatar="mini"></span>
+          <span class="typing-dots" aria-label="Chalk is typing"><i></i><i></i><i></i></span>
         </div>
+      </div>
 
-        <div class="composer-wrap">
-          <form id="composer" class="composer" autocomplete="off">
-            <div class="composer-box">
-              <textarea id="composer-input" rows="1" placeholder="Tell Chalk what to do…" aria-label="Tell Chalk what to do" enterkeyhint="send"></textarea>
-              <div class="composer-row">
-                <button type="button" id="attach-btn" class="icon-btn quiet" aria-label="Add files" title="Add files to your library"><span data-ic="paperclip"></span></button>
-                <span class="composer-hint" id="composer-hint">Enter to send</span>
-                <button type="submit" id="send-btn" class="send-btn" aria-label="Send"><span data-ic="send"></span></button>
-              </div>
+      <div class="composer-wrap">
+        <div class="suggestions" id="suggestions"></div>
+        <form id="composer" class="composer" autocomplete="off">
+          <div class="composer-box">
+            <textarea id="composer-input" rows="1" placeholder="Ask Chalk to plan, remember, look up, or just talk…" aria-label="Message Chalk" enterkeyhint="send"></textarea>
+            <div class="composer-row">
+              <span class="composer-hint">Enter to send · Shift+Enter for a new line</span>
+              <button type="submit" id="send-btn" class="send-btn" aria-label="Send">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+              </button>
+              <button type="button" id="stop-btn" class="stop-btn" aria-label="Stop" hidden><span></span>Stop</button>
             </div>
-            <input type="file" id="file-input" multiple hidden>
-          </form>
-          <div class="suggest-slot" id="suggest-slot"></div>
-        </div>
+          </div>
+        </form>
       </div>
     </section>
 
-    <!-- Study resources pane -->
-    <aside id="library" class="library" aria-label="Study resources">
-      <div class="lib-grab" aria-hidden="true"></div>
-      <header class="lib-head">
-        <div class="lib-title"><h2>Study resources</h2><p id="lib-scope">All classes</p></div>
-        <button id="lib-close" class="icon-btn quiet lib-close" type="button" aria-label="Close the library"><span data-ic="x"></span></button>
+    <aside class="side-panel" id="side-panel" aria-label="Your day">
+      <header class="side-head">
+        <div>
+          <p class="side-date" id="side-date"></p>
+          <h2 id="side-greeting">Good morning</h2>
+        </div>
+        <button id="quick-add" class="quick-add" type="button" title="Add to calendar">+</button>
       </header>
-      <div class="lib-scroll" id="lib-scroll">
-        <div id="lib-body"></div>
-      </div>
-    </aside>
 
-    <div id="lib-scrim" class="lib-scrim"></div>
+      <section class="heartbeat-card" id="heartbeat-card">
+        <div class="hb-top">
+          <span class="hb-orb" id="hb-orb"></span>
+          <div>
+            <div class="hb-title" id="hb-title">Check-ins on</div>
+            <div class="hb-sub" id="hb-sub">Every 15 minutes</div>
+          </div>
+          <button id="hb-toggle" class="switch" type="button" role="switch" aria-checked="true" aria-label="Automatic check-ins"><span></span></button>
+        </div>
+        <div class="hb-foot">
+          <span id="hb-last">Not woken yet</span>
+          <button id="hb-wake" class="link-btn" type="button">Wake now</button>
+        </div>
+      </section>
+
+      <section class="mini-cal" id="mini-cal"></section>
+
+      <section class="agenda" id="agenda"></section>
+
+      <section class="memory-peek" id="memory-peek">
+        <div class="mp-head"><span class="mp-icon">✎</span><span>What Chalk remembers</span></div>
+        <p id="memory-preview">memory.md is empty for now.</p>
+        <button id="memory-peek-btn" class="link-btn" type="button">Open memory.md</button>
+      </section>
+    </aside>
   </main>
 </div>
 
+<dialog id="calendar-dialog" class="dlg wide"><div class="dlg-inner" id="calendar-body"></div></dialog>
+<dialog id="memory-dialog" class="dlg"><div class="dlg-inner" id="memory-body"></div></dialog>
+<dialog id="settings-dialog" class="dlg wide"><div class="dlg-inner" id="settings-body"></div></dialog>
+<dialog id="notifications-dialog" class="dlg"><div class="dlg-inner" id="notifications-body"></div></dialog>
+<dialog id="model-dialog" class="dlg"><div class="dlg-inner" id="model-body"></div></dialog>
 <div id="menu-root"></div>
-<div id="overlay-root"></div>
-
-<div id="drop-overlay" class="drop-overlay" aria-hidden="true">
-  <div class="drop-box"><h2>Drop to add</h2><p id="drop-target-text">Chalk will store it, read it and connect it to your classes.</p></div>
-</div>
 
 <script src="/app.js"></script>
-<script src="/overlays.js"></script>
 </body>
 </html>

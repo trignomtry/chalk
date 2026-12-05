@@ -162,6 +162,13 @@ pub fn library_json(data: &LearnerData, subject: Option<&str>) -> Value {
         .filter(|q| visible_subject(data, Some(&q.subject_id)).is_some())
         .collect();
     quizzes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+    let mut guides: Vec<&crate::workspace::StudyGuide> = data
+        .guides
+        .iter()
+        .filter(|g| !g.archived && !g.sections.is_empty())
+        .filter(|g| visible_subject(data, Some(&g.subject_id)).is_some())
+        .collect();
+    guides.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
 
     // ---- per-subject counts ----
     let mut docs_by: HashMap<&str, usize> = HashMap::new();
@@ -178,6 +185,10 @@ pub fn library_json(data: &LearnerData, subject: Option<&str>) -> Value {
     for q in &quizzes {
         *quizzes_by.entry(q.subject_id.as_str()).or_default() += 1;
     }
+    let mut guides_by: HashMap<&str, usize> = HashMap::new();
+    for g in &guides {
+        *guides_by.entry(g.subject_id.as_str()).or_default() += 1;
+    }
     let mut due_by: HashMap<&str, usize> = HashMap::new();
     for r in data.due_reviews(None) {
         *due_by.entry(r.subject_id.as_str()).or_default() += 1;
@@ -193,6 +204,7 @@ pub fn library_json(data: &LearnerData, subject: Option<&str>) -> Value {
                     "files": docs_by.get(id).copied().unwrap_or(0),
                     "decks": decks_by.get(id).copied().unwrap_or(0),
                     "quizzes": quizzes_by.get(id).copied().unwrap_or(0),
+                    "guides": guides_by.get(id).copied().unwrap_or(0),
                     "dueCards": due_by.get(id).copied().unwrap_or(0),
                 }
             })
@@ -222,6 +234,7 @@ pub fn library_json(data: &LearnerData, subject: Option<&str>) -> Value {
                 "size": d.size,
                 "addedAt": d.created_at,
                 "url": d.url,
+                "folder": d.folder,
             })
         })
         .collect();
@@ -261,12 +274,30 @@ pub fn library_json(data: &LearnerData, subject: Option<&str>) -> Value {
             })
         })
         .collect();
+    let guides_out: Vec<Value> = guides
+        .iter()
+        .filter(|g| keep(Some(g.subject_id.as_str())))
+        .map(|g| {
+            json!({
+                "id": g.id,
+                "subjectId": g.subject_id,
+                "title": g.title,
+                "description": g.description,
+                "sections": g.sections.len(),
+                "checks": g.sections.iter().map(|s| s.checks.len()).sum::<usize>(),
+                "quizId": g.quiz_id,
+                "deckId": g.deck_id,
+                "updatedAt": g.updated_at,
+            })
+        })
+        .collect();
 
     let mut out = json!({
         "subjects": subjects,
         "files": files,
         "decks": decks_out,
         "quizzes": quizzes_out,
+        "guides": guides_out,
     });
     if truncated {
         out["truncated"] = json!(true);
@@ -1504,7 +1535,13 @@ pub fn library_context(data: &LearnerData, subject_id: Option<&str>) -> String {
     let docs = scoped_docs(data, scope);
     let decks = scoped_decks(data, scope);
     let quizzes = scoped_quizzes(data, scope);
-    if docs.is_empty() && decks.is_empty() && quizzes.is_empty() {
+    let guides: Vec<&crate::workspace::StudyGuide> = data
+        .guides
+        .iter()
+        .filter(|g| !g.archived && !g.sections.is_empty())
+        .filter(|g| scope.is_none_or(|s| g.subject_id == s))
+        .collect();
+    if docs.is_empty() && decks.is_empty() && quizzes.is_empty() && guides.is_empty() {
         return NO_MATERIALS.to_string();
     }
     let general = scope.is_none();
@@ -1563,6 +1600,20 @@ pub fn library_context(data: &LearnerData, subject_id: Option<&str>) -> String {
             })
             .collect();
         parts.push(format!("quizzes: {}", join_within(&items, 150)));
+    }
+    if !guides.is_empty() {
+        let items: Vec<String> = guides
+            .iter()
+            .map(|g| {
+                format!(
+                    "[{}] {} ({} sections)",
+                    g.id,
+                    clip(&g.title, 32),
+                    g.sections.len()
+                )
+            })
+            .collect();
+        parts.push(format!("study guides: {}", join_within(&items, 150)));
     }
     clip(&parts.join("; "), 900)
 }
@@ -2279,7 +2330,13 @@ pub(crate) fn list_outcome(data: &LearnerData, scope: Option<&str>) -> ToolOutco
     let docs = scoped_docs(data, scope);
     let decks = scoped_decks(data, scope);
     let quizzes = scoped_quizzes(data, scope);
-    if docs.is_empty() && decks.is_empty() && quizzes.is_empty() {
+    let guides: Vec<&crate::workspace::StudyGuide> = data
+        .guides
+        .iter()
+        .filter(|g| !g.archived && !g.sections.is_empty())
+        .filter(|g| scope.is_none_or(|s| g.subject_id == s))
+        .collect();
+    if docs.is_empty() && decks.is_empty() && quizzes.is_empty() && guides.is_empty() {
         return ToolOutcome::ok("No materials yet.", NO_MATERIALS);
     }
     let general = scope.is_none();
@@ -2339,15 +2396,28 @@ pub(crate) fn list_outcome(data: &LearnerData, scope: Option<&str>) -> ToolOutco
             ));
         }
     }
+    if !guides.is_empty() {
+        out.push_str(&format!("Study guides ({}):\n", guides.len()));
+        for g in guides.iter().take(10) {
+            out.push_str(&format!(
+                "- [{}] {} · {} sections\n",
+                g.id,
+                clip(&g.title, 60),
+                g.sections.len()
+            ));
+        }
+    }
     ToolOutcome::ok(
         format!(
-            "{} file{}, {} deck{}, {} quiz{}",
+            "{} file{}, {} deck{}, {} quiz{}, {} guide{}",
             docs.len(),
             if docs.len() == 1 { "" } else { "s" },
             decks.len(),
             if decks.len() == 1 { "" } else { "s" },
             quizzes.len(),
-            if quizzes.len() == 1 { "" } else { "zes" }
+            if quizzes.len() == 1 { "" } else { "zes" },
+            guides.len(),
+            if guides.len() == 1 { "" } else { "s" }
         ),
         out.trim_end().to_string(),
     )
@@ -3217,6 +3287,7 @@ pub(crate) fn create_quiz_in(
         .map(|s| s.name.clone())
         .unwrap_or_default();
     let top_source = arg_first(args, &["source_id", "source", "document_id"]).to_string();
+    let ap_level = arg_first(args, &["level", "difficulty"]).eq_ignore_ascii_case("ap");
     let title = {
         let t = clean_line(arg_first(args, &["title", "name", "quiz"]));
         if t.is_empty() {
@@ -3314,6 +3385,13 @@ pub(crate) fn create_quiz_in(
                 if choices.len() < 3 {
                     reject(
                         "a multiple-choice question needs at least 3 choices".into(),
+                        &mut rejected,
+                    );
+                    continue;
+                }
+                if ap_level && choices.len() < 4 {
+                    reject(
+                        "AP-style multiple choice needs 4–5 choices (one correct, three plausible distractors)".into(),
                         &mut rejected,
                     );
                     continue;
@@ -3574,12 +3652,13 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "create_quiz",
-            "Save a practice quiz you wrote from passages you read. Each question needs its source_id.",
+            "Save a grounded quiz. Cite each question with source_id; level=ap means 4–5 choice application items.",
             json!({
                 "type": "object",
                 "properties": {
                     "subject_id": { "type": "string", "description": "Class id or name. Optional for a tutor." },
                     "title": { "type": "string" },
+                    "level": { "type": "string", "enum": ["standard", "ap"], "description": "ap = deep conceptual application questions with 4–5 choices." },
                     "questions": {
                         "type": "array",
                         "items": {
@@ -4813,7 +4892,7 @@ mod tests {
         );
         assert!(o.model.contains("[d_scan] Scan · file · processing"));
         assert!(!o.model.contains("d_cells"));
-        assert_eq!(o.summary, "3 files, 0 decks, 0 quizzes");
+        assert_eq!(o.summary, "3 files, 0 decks, 0 quizzes, 0 guides");
         assert!(
             list_outcome(&LearnerData::fresh("t"), None)
                 .model

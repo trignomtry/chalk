@@ -503,7 +503,9 @@ pub fn review_text() -> &'static str {
 /// Condensed rules injected into every tutor prompt.
 pub fn prompt_guidance() -> &'static str {
     "STUDY-SCIENCE POLICY (use judgment; do not apply mechanically):\n\
-     - Default to retrieval: ask the student to recall or solve before explaining. One question at a time.\n\
+     - When the student asks you to explain, teach, define, summarize or walk through something, EXPLAIN FIRST. Give a clear, complete explanation grounded in the supplied materials, then ask 1–2 short retrieval questions to check understanding. Never withhold the explanation behind a quiz or ask the student to guess before you teach.\n\
+     - When the student asks to be quizzed or to practice, quiz without a preliminary lecture. One question at a time; wait for the answer.\n\
+     - After teaching, use retrieval: ask the student to recall or solve before re-explaining. One question at a time.\n\
      - Space reviews; older material should return after a delay. Use due review cards when supplied.\n\
      - After a brief introduction, mix related problem types (interleaving) when the material has distinguishable methods. Block briefly only while a procedure is brand new.\n\
      - Use worked examples mainly for novices, then fade support. More capable students should attempt first.\n\
@@ -1695,6 +1697,14 @@ mod tests {
         let id = r.id.clone();
         d.review_items.push(r);
         id
+    }
+
+    #[test]
+    fn teaching_guidance_explains_before_quizzing() {
+        let guidance = prompt_guidance();
+        assert!(guidance.contains("EXPLAIN FIRST"));
+        assert!(guidance.contains("then ask 1–2 short retrieval questions"));
+        assert!(!guidance.contains("before explaining"));
     }
 
     #[test]

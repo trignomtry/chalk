@@ -16,6 +16,9 @@ pub enum Group {
     Canvas,
     Plan,
     Practice,
+    /// "Quiz me" is a live tutoring flow, not a request to create a quiz artifact.
+    QuizMe,
+    Guide,
     Memory,
     Progress,
     Learn,
@@ -31,6 +34,12 @@ pub struct Intent {
 impl Intent {
     pub fn has(&self, g: Group) -> bool {
         self.groups.contains(&g)
+    }
+
+    /// A request to explain something, with no action attached. These turns should answer
+    /// first and can skip the calendar/tool machinery that only matters for planning.
+    pub fn teach_only(&self) -> bool {
+        !self.actionable && self.has(Group::Learn)
     }
 }
 
@@ -112,24 +121,44 @@ pub fn classify(message: &str, in_class: bool) -> Intent {
         groups.push(Group::Plan);
     }
 
-    let practice = any(
+    let quiz_me = any(
         &m,
         &[
             "quiz me",
             "test me",
+            "drill me",
+            "practice quiz me",
+            "ask me questions",
+            "questions from memory",
+            "pop quiz",
+        ],
+    ) || (any_word(&m, &["quiz", "test"]) && any_word(&m, &["me", "myself"]));
+    if quiz_me {
+        groups.push(Group::QuizMe);
+    }
+    let practice = any(
+        &m,
+        &[
             "flashcard",
             "flash card",
-            "practice",
-            "drill me",
-            "review cards",
-            "due cards",
             "make a quiz",
             "make me a quiz",
+            "create a quiz",
+            "build a quiz",
             "make cards",
+            "review cards",
+            "due cards",
         ],
-    ) || any_word(&m, &["quiz", "quizzes", "cards", "deck", "decks"]);
+    ) || (any_word(&m, &["quiz", "quizzes", "cards", "deck", "decks"]) && !quiz_me);
     if practice {
         groups.push(Group::Practice);
+    }
+    let guide = any(
+        &m,
+        &["study guide", "review guide", "make a guide", "build a guide", "guided review"],
+    );
+    if guide {
+        groups.push(Group::Guide);
     }
 
     let memory = any(
@@ -171,16 +200,14 @@ pub fn classify(message: &str, in_class: bool) -> Intent {
         groups.push(Group::Learn);
     }
 
-    let verbs = any_word(
-        &m,
-        &[
-            "make", "create", "build", "generate", "add", "set", "import", "pull", "schedule", "find", "show", "list",
-            "get", "read", "look", "check", "open", "start", "prepare", "prep", "plan", "move", "delete", "remove",
-            "fetch", "sync", "bring", "save", "queue", "break", "organize", "organise", "fix", "update", "quiz",
-        ],
-    );
     let only_learn = groups == [Group::Learn];
-    let actionable = !groups.is_empty() && !only_learn || (verbs && !only_learn);
+    // "Explain X, then quiz me" is a teaching flow, not an artifact request: the tutor should
+    // answer first and ask the quiz questions in chat. It must not be forced into a tool call.
+    let teaching_flow = groups.contains(&Group::Learn)
+        && groups
+            .iter()
+            .all(|g| matches!(g, Group::Learn | Group::Practice | Group::QuizMe | Group::Guide));
+    let actionable = !groups.is_empty() && !only_learn && !teaching_flow;
 
     Intent { groups, actionable }
 }
@@ -203,15 +230,38 @@ pub fn tool_names(intent: &Intent, in_class: bool, calendar_write: bool) -> Vec<
             }
         }
     };
+    // The one question tool belongs in every turn; a missing detail must never dead-end.
+    // The exception is a live "quiz me" turn: start_quiz *is* the question flow, and offering
+    // ask_student alongside it invites the model to improvise a quiz instead of using it.
+    if !(intent.has(Group::QuizMe) && !intent.teach_only()) {
+        push(&["ask_student"]);
+    }
     if intent.has(Group::Prepare) {
         push(&[
             "prepare_exam_or_workflow",
+            "create_study_guide",
             "search_resources",
             "list_resources",
             "create_flashcards",
             "create_quiz",
             "generate_study_materials",
             "create_study_session",
+            "handoff_to_tutor",
+            "notify_scheduler",
+            "plan_scheduler_checkins",
+        ]);
+    }
+    if intent.has(Group::QuizMe) && !intent.teach_only() {
+        push(&["start_quiz", "search_resources", "list_resources"]);
+    }
+    if intent.has(Group::Guide) {
+        push(&[
+            "create_study_guide",
+            "read_guide",
+            "generate_study_materials",
+            "prepare_exam_or_workflow",
+            "search_resources",
+            "handoff_to_tutor",
         ]);
     }
     if intent.has(Group::Canvas) {
@@ -231,11 +281,13 @@ pub fn tool_names(intent: &Intent, in_class: bool, calendar_write: bool) -> Vec<
             push(&["propose_calendar_change"]);
         }
     }
-    if intent.has(Group::Practice) {
+    if intent.has(Group::Practice) && !intent.teach_only() {
         push(&[
+            "start_quiz",
             "list_due_reviews",
             "create_flashcards",
             "create_quiz",
+            "create_study_guide",
             "search_resources",
             "grade_review_item",
             "log_attempt",
@@ -248,11 +300,15 @@ pub fn tool_names(intent: &Intent, in_class: bool, calendar_write: bool) -> Vec<
     if intent.has(Group::Progress) {
         push(&["get_progress", "get_week_overview", "list_due_reviews"]);
     }
-    if intent.has(Group::Learn) || in_class {
+    if intent.has(Group::Learn) {
+        // An explanation is not a request to make artifacts. Keep the model on the source
+        // material instead of tempting it into a tool call that delays the answer.
+        push(&["search_resources", "read_resource"]);
+    } else if in_class {
         push(&["search_resources", "read_resource", "create_review_item", "create_flashcards"]);
     }
-    // Always available: the basics.
-    push(&["ask_student", "get_week_overview", "search_resources", "list_resources"]);
+    // Always available: the basics, including a deliberate handoff to a class tutor.
+    push(&["get_week_overview", "search_resources", "list_resources", "handoff_to_tutor"]);
     out.truncate(12);
     out
 }
@@ -302,6 +358,20 @@ pub fn fallback_call(
     if intent.has(Group::Prepare) {
         return subject.map(|s| ("prepare_exam_or_workflow", json!({ "subject_id": s })));
     }
+    if intent.has(Group::QuizMe) {
+        let mut args = json!({});
+        if let Some(s) = &subject {
+            args["subject_id"] = json!(s);
+        }
+        return Some(("start_quiz", args));
+    }
+    if intent.has(Group::Guide) {
+        let mut args = json!({});
+        if let Some(s) = &subject {
+            args["subject_id"] = json!(s);
+        }
+        return Some(("create_study_guide", args));
+    }
     if intent.has(Group::Canvas) && canvas_connected {
         if any_word(&m, &["import", "pull", "sync", "bring", "fetch", "add"]) {
             // Pull the materials of every class (or the one named) into the library.
@@ -349,6 +419,11 @@ mod tests {
         let i = classify("explain the electoral college", true);
         assert!(i.has(Group::Learn));
         assert!(!i.actionable);
+        assert!(i.teach_only());
+        let names = tool_names(&i, true, false);
+        assert!(names.contains(&"search_resources"));
+        assert!(!names.contains(&"create_flashcards"));
+        assert!(!names.contains(&"create_quiz"));
     }
 
     #[test]
@@ -377,10 +452,24 @@ mod tests {
     }
 
     #[test]
-    fn quiz_me_is_practice_not_prepare() {
+    fn quiz_me_is_an_interactive_quiz_not_prepare() {
         let i = classify("quiz me on chapter 4", true);
-        assert!(i.has(Group::Practice));
+        assert!(i.has(Group::QuizMe));
+        assert!(!i.has(Group::Practice));
         assert!(!i.has(Group::Prepare));
+        assert!(tool_names(&i, true, false).contains(&"start_quiz"));
+    }
+
+    #[test]
+    fn explain_then_quiz_is_a_teaching_flow_not_a_tool_request() {
+        let i = classify("explain Federalist 51 in detail, then quiz me", true);
+        assert!(i.has(Group::Learn));
+        assert!(i.has(Group::QuizMe));
+        assert!(i.teach_only());
+        assert!(!i.actionable);
+        let names = tool_names(&i, true, false);
+        assert!(!names.contains(&"create_quiz"));
+        assert!(!names.contains(&"generate_study_materials"));
     }
 
     #[test]

@@ -24,13 +24,13 @@ pub struct SourceChunk {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Fact {
-    topic: String,
-    question: String,
-    answer: String,
-    explanation: String,
-    source_title: String,
-    source_document_id: Option<String>,
-    source_excerpt: String,
+    pub(crate) topic: String,
+    pub(crate) question: String,
+    pub(crate) answer: String,
+    pub(crate) explanation: String,
+    pub(crate) source_title: String,
+    pub(crate) source_document_id: Option<String>,
+    pub(crate) source_excerpt: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -147,7 +147,9 @@ pub fn extract_facts(chunk: &SourceChunk, topic_hint: &str) -> Vec<Fact> {
                 if seen.insert(key) {
                     facts.push(Fact {
                         topic: term.clone(),
-                        question: format!("What does “{term}” mean in this material?"),
+                        // Concept-level stem: the student has to choose the explanation that
+                        // actually fits the term, not just recognise a definition.
+                        question: format!("Which statement best explains the role of “{term}” in this material?"),
                         answer: answer.clone(),
                         explanation: format!("From {}: {term} — {answer}", chunk.title),
                         source_title: chunk.title.clone(),
@@ -332,8 +334,14 @@ fn distractors(answer: &str, pool: &[String]) -> Vec<String> {
 }
 
 fn build_questions(facts: &[Fact]) -> Vec<QuizQuestion> {
-    let pool: Vec<String> = facts.iter().map(|f| f.answer.clone()).collect();
-    let terms: Vec<String> = facts.iter().map(|f| f.topic.clone()).collect();
+    let pool: Vec<String> = facts
+        .iter()
+        .filter(|f| {
+            normalized(&f.answer) != normalized(&f.topic)
+                && f.answer.trim().chars().count() >= 8
+        })
+        .map(|f| f.answer.clone())
+        .collect();
     let mut questions = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for (i, f) in facts.iter().enumerate() {
@@ -341,7 +349,8 @@ fn build_questions(facts: &[Fact]) -> Vec<QuizQuestion> {
         if !seen.insert(key) {
             continue;
         }
-        if i % 3 == 2 {
+        let cloze = normalized(&f.answer) == normalized(&f.topic);
+        if i % 3 == 2 || cloze {
             questions.push(QuizQuestion {
                 id: new_id("q"),
                 kind: "short_answer".into(),
@@ -355,10 +364,12 @@ fn build_questions(facts: &[Fact]) -> Vec<QuizQuestion> {
                 source_excerpt: f.source_excerpt.clone(),
             });
         } else {
+            // Distractors must be plausible *answers*, not terms or headings. If the source
+            // doesn't contain enough comparable answers, a short-answer question is more honest
+            // than a multiple-choice item with category-mismatched options.
             let mut options = distractors(&f.answer, &pool);
-            if options.len() < 3 {
-                options = distractors(&f.topic, &terms);
-            }
+            // Three options (two plausible distractors + the answer) is the honest floor for a
+            // small source. More material produces four or five.
             if options.len() < 2 {
                 questions.push(QuizQuestion {
                     id: new_id("q"),
@@ -401,7 +412,7 @@ fn build_questions(facts: &[Fact]) -> Vec<QuizQuestion> {
     questions
 }
 
-fn source_chunks(
+pub(crate) fn source_chunks(
     data: &LearnerData,
     subject_id: &str,
     doc_ids: &[String],
@@ -532,10 +543,22 @@ pub fn generate_for(
         normalized(topic).chars().take(60).collect::<String>()
     );
     let t = now();
-    let existing_deck_idx = data
+    let exact_deck = data
         .decks
         .iter()
         .position(|d| !d.archived && d.generation_key == generation_key);
+    let populated_deck = data.decks.iter().position(|d| {
+        !d.archived
+            && d.subject_id == subject_id
+            && d.event_id.as_deref() == event_id
+            && !d.card_ids.is_empty()
+    });
+    // Prefer a deck that actually has cards. Re-running preparation must not report
+    // "0 flashcards" while a class deck with the same material sits right next to it.
+    let existing_deck_idx = match exact_deck {
+        Some(i) if !data.decks[i].card_ids.is_empty() => Some(i),
+        _ => populated_deck.or(exact_deck),
+    };
     let deck_id = match existing_deck_idx {
         Some(i) => {
             let d = &mut data.decks[i];
@@ -626,7 +649,15 @@ pub fn generate_for(
     let existing_quiz_idx = data
         .quizzes
         .iter()
-        .position(|q| !q.archived && q.generation_key == generation_key);
+        .position(|q| !q.archived && q.generation_key == generation_key)
+        .or_else(|| {
+            data.quizzes.iter().position(|q| {
+                !q.archived
+                    && q.subject_id == subject_id
+                    && q.event_id.as_deref() == event_id
+                    && !q.questions.is_empty()
+            })
+        });
     let quiz = match existing_quiz_idx {
         Some(i) => {
             let quiz = &mut data.quizzes[i];
@@ -716,6 +747,16 @@ pub fn generate_for(
     }
 }
 
+/// Grade one answer. Multiple choice is exact (the UI sends the chosen option text); short
+/// answers use the explainable overlap grader below.
+pub fn grade_quiz_answer(question: &QuizQuestion, response: &str) -> bool {
+    if question.kind == "multiple_choice" {
+        let a = normalized(response);
+        return !a.is_empty() && a == normalized(&question.answer);
+    }
+    grade_answer(question, response)
+}
+
 pub fn grade_answer(question: &QuizQuestion, response: &str) -> bool {
     let normalized_response = normalized(response);
     if normalized_response.is_empty() {
@@ -800,6 +841,38 @@ mod tests {
         assert_eq!(second.new_cards, 0);
         assert_eq!(d.review_items.len(), cards);
         assert_eq!(d.quizzes.len(), quizzes);
+    }
+
+    #[test]
+    fn multiple_choice_options_are_answers_not_headings() {
+        let mut d = LearnerData::fresh("test");
+        d.subjects.push(Subject {
+            id: "gov".into(),
+            name: "Government".into(),
+            ..Default::default()
+        });
+        d.documents.push(Document {
+            id: "d1".into(),
+            subject_id: Some("gov".into()),
+            title: "Government review".into(),
+            content: "Federalist 51: separation of powers and checks and balances protect liberty.\nBrutus 1: a large republic threatens state power and individual liberty.\nCitizens United: independent political spending is protected speech.\nMarbury v. Madison established judicial review.".into(),
+            processing_status: "ready".into(),
+            doc_type: "review_guide".into(),
+            ..Default::default()
+        });
+        let out = generate_for(&mut d, "gov", None, "Government unit 4", &[]);
+        let quiz = out.quiz.expect("quiz");
+        for q in quiz.questions.iter().filter(|q| q.kind == "multiple_choice") {
+            let low_topic = q.topic.to_lowercase();
+            for option in &q.options {
+                assert!(
+                    option.to_lowercase() != low_topic || option == &q.answer,
+                    "topic {low_topic:?} leaked as a distractor in {:?}",
+                    q.prompt
+                );
+            }
+            assert!(q.options.len() >= 3);
+        }
     }
 
     #[test]

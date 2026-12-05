@@ -514,3 +514,42 @@ form.ov-redo { text-align: left; margin-top: 0; padding-top: 0; border-top: 0; }
 @media (prefers-reduced-motion: reduce) {
   .ov-root *, .ov-root *::before, .ov-root *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
+
+/* ── Study guide ─────────────────────────────────────────────────────────────────────── */
+.ov-guide { display: flex; flex-direction: column; gap: 10px; }
+.ov-guide-nav { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: thin; }
+.ov-guide-tab { flex: none; border: 1px solid var(--line-soft); background: var(--panel); border-radius: 99px; padding: 4px 10px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.ov-guide-tab:hover { border-color: var(--accent); color: var(--accent-ink); }
+.ov-guide-tab.is-current { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-ink); font-weight: 650; }
+.ov-guide-sec { border: 1px solid var(--line-soft); background: var(--panel); border-radius: 14px; padding: 16px 18px; }
+.ov-guide-title { font-family: var(--serif); font-size: 23px; font-weight: 600; letter-spacing: -.02em; line-height: 1.2; }
+.ov-guide-intro { color: var(--muted); font-size: 13.5px; line-height: 1.55; margin-top: 5px; }
+.ov-guide-points { margin: 7px 0 0 0; padding-left: 19px; display: flex; flex-direction: column; gap: 6px; font-size: 14px; line-height: 1.5; }
+.ov-guide-terms { margin-top: 14px; }
+.ov-guide-terms dl { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.ov-guide-terms dt { font-weight: 650; font-size: 13px; }
+.ov-guide-terms dd { margin: 1px 0 0; font-size: 13px; color: var(--muted); line-height: 1.45; }
+.ov-guide-checks { display: flex; flex-direction: column; gap: 9px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
+.ov-guide-check { border: 1px solid var(--line-soft); border-radius: 12px; padding: 11px 12px; background: var(--panel-2); }
+.ov-guide-check.is-ok { border-color: color-mix(in srgb, var(--accent) 45%, var(--line-soft)); }
+.ov-guide-check.is-bad { border-color: color-mix(in srgb, var(--danger) 40%, var(--line-soft)); }
+.ov-guide-check-label { font-size: 10.5px; font-weight: 750; letter-spacing: .07em; text-transform: uppercase; color: var(--faint); }
+.ov-guide-q { font-size: 13.8px; font-weight: 600; line-height: 1.45; margin-top: 3px; }
+.ov-guide-ans { font-size: 13px; margin-top: 5px; display: flex; gap: 7px; }
+.ov-guide-ans span { color: var(--faint); font-weight: 650; flex: none; }
+.ov-guide-why { font-size: 12.5px; color: var(--muted); line-height: 1.45; margin-top: 3px; }
+.ov-guide-opts { margin-top: 8px; }
+.ov-guide-sa { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.ov-guide-actions { display: flex; align-items: center; gap: 8px; justify-content: flex-end; }
+.ov-guide-done .ov-score { margin-bottom: 4px; }
+
+/* ── Quiz format chooser ─────────────────────────────────────────────────────────────── */
+.ov-quiz-choose { display: flex; flex-direction: column; gap: 10px; }
+.ov-modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.ov-mode { text-align: left; border: 1px solid var(--line); background: var(--panel); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 3px; min-height: 76px; }
+.ov-mode:hover { border-color: var(--accent); }
+.ov-mode.is-picked { border-color: var(--accent); background: var(--accent-soft); }
+.ov-mode:disabled { opacity: .45; }
+.ov-mode-title { font-size: 13.5px; font-weight: 650; }
+.ov-mode-sub { font-size: 11.5px; color: var(--muted); line-height: 1.35; }
+@media (max-width: 720px) { .ov-modes { grid-template-columns: 1fr; } }
