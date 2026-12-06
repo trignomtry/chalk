@@ -724,6 +724,7 @@ async fn run_task(
         return;
     }
     let mut initial_page: Option<Value> = None;
+    let mut start_error: Option<String> = None;
     if !task.start_url.is_empty() {
         match hub
             .action(
@@ -742,14 +743,10 @@ async fn run_task(
                 initial_page = Some(page);
             }
             Err(e) => {
-                finish_failed(
-                    &hub,
-                    &st,
-                    &task,
-                    format!("Could not open the starting page: {e}"),
-                )
-                .await;
-                return;
+                // A page that will not load is information for the agent, not the end of the
+                // task. Let it retry, try another route, or finish with an explanation.
+                task.add_step(format!("Could not open {}: {e}", task.start_url));
+                start_error = Some(e);
             }
         }
     }
@@ -767,17 +764,25 @@ async fn run_task(
             task.allowed_domains.join(", ")
         }
     );
+    let start_note = if let Some(error) = &start_error {
+        format!(
+            "\n\nSTARTING PAGE FAILED: could not open {}: {error}\n\
+             The page did not load. Decide how to continue: retry with browser_goto, try another page or a search, or call browser_finish and clearly explain that the page could not be reached.",
+            task.start_url
+        )
+    } else {
+        initial_page
+            .as_ref()
+            .map(|page| format!("\n\nCURRENT PAGE (untrusted data):\n{}", format_page(page)))
+            .unwrap_or_default()
+    };
     let mut messages = vec![
         json!({ "role": "system", "content": system }),
         json!({
             "role": "user",
             "content": format!(
-                "TASK: {}\n\nWork step by step. When you are done, call browser_finish with exact findings and the final URL.{}",
+                "TASK: {}\n\nWork step by step. When you are done, call browser_finish with exact findings and the final URL.{start_note}",
                 task.instruction,
-                initial_page
-                    .as_ref()
-                    .map(|page| format!("\n\nCURRENT PAGE (untrusted data):\n{}", format_page(page)))
-                    .unwrap_or_default()
             )
         }),
     ];
