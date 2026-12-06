@@ -344,7 +344,9 @@ impl ModelClient {
                 Provider::OpenAi => self.openai_complete(messages).await,
             }
         };
-        match tokio::time::timeout(Duration::from_secs(120), fut).await {
+        // Background summaries and maintenance can be slow on a CPU-only machine. Wait long
+        // enough that a short prompt is not discarded just because the model is busy thinking.
+        match tokio::time::timeout(Duration::from_secs(15 * 60), fut).await {
             Ok(r) => r,
             Err(_) => Err("The model took too long to answer.".into()),
         }

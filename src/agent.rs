@@ -37,11 +37,19 @@ const CONTEXT_LIMIT: usize = 18;
 const CONTEXT_RESET_SECS: i64 = 2 * 60 * 60;
 const MAX_ROUNDS: usize = 6;
 const MAX_THINKING_STORED: usize = 4000;
-const THINK_BUDGET: usize = 5000;
-const THINK_SECS: u64 = 180;
-const FIRST_EVENT_TIMEOUT: Duration = Duration::from_secs(240);
-const EVENT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-const TURN_DEADLINE: Duration = Duration::from_secs(12 * 60);
+/// A round may think for this many characters before Chalk asks for a direct answer. This is
+/// deliberately huge: useful reasoning on a slow CPU can take a very long time, and only a
+/// runaway loop should hit the cap.
+const THINK_BUDGET: usize = 200_000;
+/// The time counterpart of `THINK_BUDGET`. A model that has not written a single visible
+/// character after three hours is stuck, not thinking.
+const THINK_SECS: u64 = 3 * 60 * 60;
+/// Wait this long for the first event of a round. Prompt processing on a slow CPU can take many
+/// minutes, and a cold model load is even slower.
+const FIRST_EVENT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+/// A model that produces no event at all for this long is treated as stalled. Thinking events
+/// keep resetting this, so a long reasoning pass is never cut off by it.
+const EVENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 pub struct AgentCtx {
     pub st: Arc<AppState>,
@@ -890,16 +898,18 @@ async fn run_internal(
         let mut rx = model.stream(messages.clone(), offered, false, Some(Think::Off));
         let mut reply = None;
         let mut buffered = String::new();
-        let deadline = Instant::now() + Duration::from_secs(150);
+        // Background maintenance runs on the same slow CPU as the chat, so give it the same
+        // patience instead of dropping a heartbeat because a short prompt took a few minutes.
+        let deadline = Instant::now() + Duration::from_secs(30 * 60);
         let mut got = false;
         loop {
             if Instant::now() > deadline {
                 break;
             }
             let wait = if got {
-                Duration::from_secs(60)
+                Duration::from_secs(10 * 60)
             } else {
-                Duration::from_secs(90)
+                Duration::from_secs(15 * 60)
             };
             match tokio::time::timeout(wait, rx.recv()).await {
                 Ok(Some(ModelEvent::Content(text))) => {
@@ -1025,7 +1035,6 @@ fn drive<'a>(
         let mut retried_empty = false;
         let mut fast_retry = false;
         let mut nudges = 0u8;
-        let turn_start = Instant::now();
         let actionable = actionable_hint(message);
 
         for round in 0..MAX_ROUNDS {
@@ -1050,13 +1059,6 @@ fn drive<'a>(
             let mut last_status = String::new();
             let mut runaway = false;
             loop {
-                if turn_start.elapsed() > TURN_DEADLINE {
-                    round_error = Some(
-                        "That took too long, so I stopped. Try again, or ask for something smaller."
-                            .into(),
-                    );
-                    break;
-                }
                 let wait = if got_any {
                     EVENT_IDLE_TIMEOUT
                 } else {

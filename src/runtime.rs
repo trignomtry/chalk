@@ -47,7 +47,9 @@ const WARM_PING_EVERY: Duration = Duration::from_secs(8 * 60);
 /// A load that fails (almost always "not enough free memory right now") is retried on its own.
 const MAX_AUTO_RETRIES: u32 = 30;
 /// How long a chat waits for a model that is still loading before giving up.
-const LOAD_WAIT: Duration = Duration::from_secs(6 * 60);
+// A cold load on a slow, memory-constrained Mac can take a long time. Keep showing the
+// "Loading…" status instead of failing the first message after a restart.
+const LOAD_WAIT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
