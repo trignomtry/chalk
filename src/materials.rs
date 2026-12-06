@@ -149,7 +149,9 @@ pub fn extract_facts(chunk: &SourceChunk, topic_hint: &str) -> Vec<Fact> {
                         topic: term.clone(),
                         // Concept-level stem: the student has to choose the explanation that
                         // actually fits the term, not just recognise a definition.
-                        question: format!("Which statement best explains the role of “{term}” in this material?"),
+                        question: format!(
+                            "Which statement best explains the role of “{term}” in this material?"
+                        ),
                         answer: answer.clone(),
                         explanation: format!("From {}: {term} — {answer}", chunk.title),
                         source_title: chunk.title.clone(),
@@ -337,8 +339,7 @@ fn build_questions(facts: &[Fact]) -> Vec<QuizQuestion> {
     let pool: Vec<String> = facts
         .iter()
         .filter(|f| {
-            normalized(&f.answer) != normalized(&f.topic)
-                && f.answer.trim().chars().count() >= 8
+            normalized(&f.answer) != normalized(&f.topic) && f.answer.trim().chars().count() >= 8
         })
         .map(|f| f.answer.clone())
         .collect();
@@ -862,7 +863,11 @@ mod tests {
         });
         let out = generate_for(&mut d, "gov", None, "Government unit 4", &[]);
         let quiz = out.quiz.expect("quiz");
-        for q in quiz.questions.iter().filter(|q| q.kind == "multiple_choice") {
+        for q in quiz
+            .questions
+            .iter()
+            .filter(|q| q.kind == "multiple_choice")
+        {
             let low_topic = q.topic.to_lowercase();
             for option in &q.options {
                 assert!(

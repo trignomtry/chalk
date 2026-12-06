@@ -107,10 +107,17 @@ pub struct Canvas {
 pub fn normalize_base_url(input: &str) -> Result<String, String> {
     let raw = input.trim();
     if raw.is_empty() {
-        return Err("Enter your school's Canvas address, e.g. https://school.instructure.com".into());
+        return Err(
+            "Enter your school's Canvas address, e.g. https://school.instructure.com".into(),
+        );
     }
-    let with_scheme = if raw.contains("://") { raw.to_string() } else { format!("https://{raw}") };
-    let url = Url::parse(&with_scheme).map_err(|_| "That doesn't look like a valid web address.".to_string())?;
+    let with_scheme = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("https://{raw}")
+    };
+    let url = Url::parse(&with_scheme)
+        .map_err(|_| "That doesn't look like a valid web address.".to_string())?;
 
     if url.scheme() != "https" {
         return Err("The Canvas address must start with https://".into());
@@ -118,12 +125,16 @@ pub fn normalize_base_url(input: &str) -> Result<String, String> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err("Leave the username/password out of the Canvas address.".into());
     }
-    let host = url.host_str().ok_or_else(|| "That address has no hostname.".to_string())?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| "That address has no hostname.".to_string())?;
     let lower = host.to_ascii_lowercase();
     // Canvas is always served from a real DNS name. Refusing IP literals and
     // local names keeps this from being used to poke at the host's own network.
     if looks_local(&lower) {
-        return Err("Use your school's public Canvas address (like school.instructure.com).".into());
+        return Err(
+            "Use your school's public Canvas address (like school.instructure.com).".into(),
+        );
     }
 
     let mut origin = format!("https://{lower}");
@@ -150,7 +161,8 @@ fn looks_local(host: &str) -> bool {
 
 impl Canvas {
     pub fn new(base_url: &str, token: &str) -> Result<Self, CanvasError> {
-        let base = Url::parse(base_url).map_err(|_| CanvasError("Saved Canvas address is invalid.".into()))?;
+        let base = Url::parse(base_url)
+            .map_err(|_| CanvasError("Saved Canvas address is invalid.".into()))?;
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(25))
@@ -184,13 +196,18 @@ impl Canvas {
     async fn get(&self, url: Url) -> Result<(Value, Option<Url>), CanvasError> {
         // Defence in depth: only ever send the token to the configured Canvas origin.
         if url.origin() != self.base.origin() {
-            return Err(CanvasError("Refusing to follow a link to a different host.".into()));
+            return Err(CanvasError(
+                "Refusing to follow a link to a different host.".into(),
+            ));
         }
         let resp = self
             .http
             .get(url)
             .bearer_auth(&self.token)
-            .header(header::ACCEPT, "application/json+canvas-string-ids, application/json")
+            .header(
+                header::ACCEPT,
+                "application/json+canvas-string-ids, application/json",
+            )
             .send()
             .await?;
 
@@ -207,30 +224,56 @@ impl Canvas {
             .find_map(next_link)
             .and_then(|u| Url::parse(&u).ok());
         let bytes = read_limited(resp, MAX_JSON_BYTES).await?;
-        let body: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| CanvasError("Canvas sent a reply that wasn't JSON — check the Canvas address.".into()))?;
+        let body: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            CanvasError("Canvas sent a reply that wasn't JSON — check the Canvas address.".into())
+        })?;
         Ok((body, next))
     }
 
     /// Confirms the address + token work; returns the Canvas user's display name.
     pub async fn whoami(&self) -> Result<String, CanvasError> {
-        let url = self.base.join("/api/v1/users/self").map_err(|e| CanvasError(e.to_string()))?;
+        let url = self
+            .base
+            .join("/api/v1/users/self")
+            .map_err(|e| CanvasError(e.to_string()))?;
         let (v, _) = self.get(url).await?;
-        Ok(v["name"].as_str().or(v["short_name"].as_str()).unwrap_or("Canvas user").to_string())
+        Ok(v["name"]
+            .as_str()
+            .or(v["short_name"].as_str())
+            .unwrap_or("Canvas user")
+            .to_string())
     }
 
     /// Everything with a due date in the given local calendar month, soonest first.
-    pub async fn assignments_in_month(&self, year: i32, month: u32) -> Result<Vec<Assignment>, CanvasError> {
-        let (start, end) = month_bounds(year, month).ok_or_else(|| CanvasError("That isn't a valid month.".into()))?;
+    pub async fn assignments_in_month(
+        &self,
+        year: i32,
+        month: u32,
+    ) -> Result<Vec<Assignment>, CanvasError> {
+        let (start, end) = month_bounds(year, month)
+            .ok_or_else(|| CanvasError("That isn't a valid month.".into()))?;
         self.assignments_between(start, end).await
     }
 
     /// Everything due in `[start, end)`, soonest first (the planner API, all courses).
-    pub async fn assignments_between(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> Result<Vec<Assignment>, CanvasError> {
-        let mut url = self.base.join("/api/v1/planner/items").map_err(|e| CanvasError(e.to_string()))?;
+    pub async fn assignments_between(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<Assignment>, CanvasError> {
+        let mut url = self
+            .base
+            .join("/api/v1/planner/items")
+            .map_err(|e| CanvasError(e.to_string()))?;
         url.query_pairs_mut()
-            .append_pair("start_date", &start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-            .append_pair("end_date", &end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            .append_pair(
+                "start_date",
+                &start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            )
+            .append_pair(
+                "end_date",
+                &end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            )
             .append_pair("per_page", "100");
 
         let mut out: Vec<Assignment> = Vec::new();
@@ -246,7 +289,9 @@ impl Canvas {
             if let Some(items) = body.as_array() {
                 for item in items {
                     if let Some(a) = parse_item(item, &self.base) {
-                        let due = DateTime::parse_from_rfc3339(&a.due_at).map(|d| d.with_timezone(&Utc)).ok();
+                        let due = DateTime::parse_from_rfc3339(&a.due_at)
+                            .map(|d| d.with_timezone(&Utc))
+                            .ok();
                         // Planner's date filter is loose around the edges; enforce the window ourselves.
                         if due.is_some_and(|d| d >= start && d < end) {
                             out.push(a);
@@ -304,7 +349,12 @@ pub fn human_size(bytes: u64) -> String {
 /// Reads a response body, refusing anything over `max` bytes (checks the declared
 /// length first, then enforces the limit while streaming).
 async fn read_limited(mut resp: reqwest::Response, max: u64) -> Result<Vec<u8>, CanvasError> {
-    let too_big = || CanvasError(format!("That file is larger than the {} limit.", human_size(max)));
+    let too_big = || {
+        CanvasError(format!(
+            "That file is larger than the {} limit.",
+            human_size(max)
+        ))
+    };
     if resp.content_length().is_some_and(|n| n > max) {
         return Err(too_big());
     }
@@ -423,13 +473,24 @@ pub fn is_valid_id(id: &str) -> bool {
 }
 
 fn check_id(id: &str) -> Result<(), CanvasError> {
-    if is_valid_id(id) { Ok(()) } else { Err(CanvasError(format!("“{}” isn't a valid Canvas id.", clean_inline(id, 30)))) }
+    if is_valid_id(id) {
+        Ok(())
+    } else {
+        Err(CanvasError(format!(
+            "“{}” isn't a valid Canvas id.",
+            clean_inline(id, 30)
+        )))
+    }
 }
 
 /// One tidy line from untrusted text: control characters and runs of whitespace
 /// collapse to single spaces, and the result is cut at `max` characters.
 pub fn clean_inline(s: &str, max: usize) -> String {
-    let joined = s.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    let joined = s
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     if joined.chars().count() <= max {
         joined
     } else {
@@ -440,17 +501,25 @@ pub fn clean_inline(s: &str, max: usize) -> String {
 }
 
 fn str_field(v: &Value, key: &str) -> String {
-    v.get(key).and_then(Value::as_str).map(|s| s.trim().to_string()).unwrap_or_default()
+    v.get(key)
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
 }
 
 /// Absolute URL for `raw` if it stays on the Canvas origin.
 fn same_origin_url(base: &Url, raw: &str) -> Option<String> {
-    base.join(raw.trim()).ok().filter(|u| u.origin() == base.origin()).map(|u| u.to_string())
+    base.join(raw.trim())
+        .ok()
+        .filter(|u| u.origin() == base.origin())
+        .map(|u| u.to_string())
 }
 
 pub fn parse_course(v: &Value) -> Option<Course> {
     // Courses closed by date come back as `{id, access_restricted_by_date: true}` with no name.
-    if v["access_restricted_by_date"].as_bool() == Some(true) || v["workflow_state"].as_str() == Some("deleted") {
+    if v["access_restricted_by_date"].as_bool() == Some(true)
+        || v["workflow_state"].as_str() == Some("deleted")
+    {
         return None;
     }
     let id = id_of(&v["id"])?;
@@ -463,7 +532,11 @@ pub fn parse_course(v: &Value) -> Option<Course> {
         id,
         name,
         code: clean_inline(v["course_code"].as_str().unwrap_or(""), 40),
-        term: if term.eq_ignore_ascii_case("default term") { String::new() } else { term },
+        term: if term.eq_ignore_ascii_case("default term") {
+            String::new()
+        } else {
+            term
+        },
     })
 }
 
@@ -500,8 +573,16 @@ pub fn parse_module(v: &Value) -> Option<Module> {
         .as_array()
         .map(|a| a.iter().filter_map(parse_module_item).collect())
         .unwrap_or_default();
-    let items_count = v["items_count"].as_u64().map(|n| n as usize).unwrap_or(items.len());
-    Some(Module { id, name, items, items_count })
+    let items_count = v["items_count"]
+        .as_u64()
+        .map(|n| n as usize)
+        .unwrap_or(items.len());
+    Some(Module {
+        id,
+        name,
+        items,
+        items_count,
+    })
 }
 
 pub fn parse_page_info(v: &Value, base: &Url) -> Option<PageInfo> {
@@ -516,7 +597,11 @@ pub fn parse_page_info(v: &Value, base: &Url) -> Option<PageInfo> {
         .unwrap_or_default();
     Some(PageInfo {
         page_id: id_of(&v["page_id"]).unwrap_or_default(),
-        title: if title.is_empty() { slug.clone() } else { title },
+        title: if title.is_empty() {
+            slug.clone()
+        } else {
+            title
+        },
         slug,
         updated_at: str_field(v, "updated_at"),
         html_url,
@@ -533,18 +618,36 @@ pub fn parse_file(v: &Value, base: &Url) -> Option<CanvasFile> {
     let id = id_of(&v["id"])?;
     let file_name = str_field(v, "filename");
     let display = str_field(v, "display_name");
-    let name = clean_inline(if display.is_empty() { &file_name } else { &display }, 140);
+    let name = clean_inline(
+        if display.is_empty() {
+            &file_name
+        } else {
+            &display
+        },
+        140,
+    );
     if name.is_empty() {
         return None;
     }
-    let size = v["size"].as_u64().or_else(|| v["size"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0);
+    let size = v["size"]
+        .as_u64()
+        .or_else(|| v["size"].as_str().and_then(|s| s.parse().ok()))
+        .unwrap_or(0);
     let content_type = {
         let c = str_field(v, "content-type");
-        if c.is_empty() { str_field(v, "content_type") } else { c }
+        if c.is_empty() {
+            str_field(v, "content_type")
+        } else {
+            c
+        }
     };
     let updated_at = {
         let u = str_field(v, "updated_at");
-        if u.is_empty() { str_field(v, "modified_at") } else { u }
+        if u.is_empty() {
+            str_field(v, "modified_at")
+        } else {
+            u
+        }
     };
     // `url` normally points at the Canvas host; if a school serves files from another
     // domain, rebuild the canonical same-origin download link instead of trusting it.
@@ -555,15 +658,23 @@ pub fn parse_file(v: &Value, base: &Url) -> Option<CanvasFile> {
         u.set_query(Some("download_frd=1"));
         u.to_string()
     });
-    let locked = v["locked_for_user"].as_bool().unwrap_or(false) || v["hidden_for_user"].as_bool().unwrap_or(false);
+    let locked = v["locked_for_user"].as_bool().unwrap_or(false)
+        || v["hidden_for_user"].as_bool().unwrap_or(false);
     let html_url = {
         let mut u = base.clone();
         u.set_path(&format!("/files/{id}"));
-        v["html_url"].as_str().and_then(|h| same_origin_url(base, h)).unwrap_or_else(|| u.to_string())
+        v["html_url"]
+            .as_str()
+            .and_then(|h| same_origin_url(base, h))
+            .unwrap_or_else(|| u.to_string())
     };
     Some(CanvasFile {
         id,
-        file_name: if file_name.is_empty() { name.clone() } else { file_name },
+        file_name: if file_name.is_empty() {
+            name.clone()
+        } else {
+            file_name
+        },
         name,
         size,
         content_type,
@@ -590,7 +701,10 @@ pub fn parse_announcement(v: &Value, base: &Url) -> Option<Announcement> {
         title,
         posted_at: posted,
         text: html_to_text(v["message"].as_str().unwrap_or("")),
-        html_url: v["html_url"].as_str().and_then(|u| same_origin_url(base, u)).unwrap_or_default(),
+        html_url: v["html_url"]
+            .as_str()
+            .and_then(|u| same_origin_url(base, u))
+            .unwrap_or_default(),
     })
 }
 
@@ -606,11 +720,18 @@ pub fn parse_course_assignment(v: &Value, base: &Url) -> Option<CourseAssignment
         due_at: Some(str_field(v, "due_at")).filter(|s| !s.is_empty()),
         points: v["points_possible"].as_f64(),
         text: html_to_text(v["description"].as_str().unwrap_or("")),
-        html_url: v["html_url"].as_str().and_then(|u| same_origin_url(base, u)).unwrap_or_default(),
+        html_url: v["html_url"]
+            .as_str()
+            .and_then(|u| same_origin_url(base, u))
+            .unwrap_or_default(),
         updated_at: str_field(v, "updated_at"),
         submission_types: v["submission_types"]
             .as_array()
-            .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(str::to_string))
+                    .collect()
+            })
             .unwrap_or_default(),
     })
 }
@@ -662,7 +783,11 @@ impl Canvas {
     pub async fn courses(&self) -> Result<Vec<Course>, CanvasError> {
         let url = self.api_url(
             &["courses"],
-            &[("enrollment_state", "active"), ("include[]", "term"), ("per_page", "100")],
+            &[
+                ("enrollment_state", "active"),
+                ("include[]", "term"),
+                ("per_page", "100"),
+            ],
         )?;
         let mut seen = std::collections::HashSet::new();
         let mut out: Vec<Course> = self
@@ -695,7 +820,9 @@ impl Canvas {
         let raw = self.get_list(url, MAX_MODULES).await?;
         let mut out = Vec::new();
         for v in &raw {
-            let Some(mut m) = parse_module(v) else { continue };
+            let Some(mut m) = parse_module(v) else {
+                continue;
+            };
             if m.items.is_empty() && m.items_count > 0 && v["items"].is_null() {
                 // Best effort: a failure here just leaves the module without its item list.
                 if let Ok(items) = self.module_items(course_id, &m.id).await {
@@ -707,9 +834,16 @@ impl Canvas {
         Ok(out)
     }
 
-    async fn module_items(&self, course_id: &str, module_id: &str) -> Result<Vec<ModuleItem>, CanvasError> {
+    async fn module_items(
+        &self,
+        course_id: &str,
+        module_id: &str,
+    ) -> Result<Vec<ModuleItem>, CanvasError> {
         check_id(module_id)?;
-        let url = self.api_url(&["courses", course_id, "modules", module_id, "items"], &[("per_page", "100")])?;
+        let url = self.api_url(
+            &["courses", course_id, "modules", module_id, "items"],
+            &[("per_page", "100")],
+        )?;
         Ok(self
             .get_list(url, 200)
             .await?
@@ -723,7 +857,11 @@ impl Canvas {
         check_id(course_id)?;
         let url = self.api_url(
             &["courses", course_id, "pages"],
-            &[("sort", "updated_at"), ("order", "desc"), ("per_page", "100")],
+            &[
+                ("sort", "updated_at"),
+                ("order", "desc"),
+                ("per_page", "100"),
+            ],
         )?;
         Ok(self
             .get_list(url, MAX_PAGES_LISTED)
@@ -742,7 +880,8 @@ impl Canvas {
         }
         let url = self.api_url(&["courses", course_id, "pages", slug], &[])?;
         let (v, _) = self.get(url).await?;
-        parse_page(&v, &self.base).ok_or_else(|| CanvasError("Canvas sent a page without a title.".into()))
+        parse_page(&v, &self.base)
+            .ok_or_else(|| CanvasError("Canvas sent a page without a title.".into()))
     }
 
     /// Course files, newest first (name, size, type, updated_at, download link).
@@ -750,7 +889,11 @@ impl Canvas {
         check_id(course_id)?;
         let url = self.api_url(
             &["courses", course_id, "files"],
-            &[("sort", "updated_at"), ("order", "desc"), ("per_page", "100")],
+            &[
+                ("sort", "updated_at"),
+                ("order", "desc"),
+                ("per_page", "100"),
+            ],
         )?;
         Ok(self
             .get_list(url, MAX_FILES_LISTED)
@@ -765,17 +908,24 @@ impl Canvas {
         check_id(file_id)?;
         let url = self.api_url(&["files", file_id], &[])?;
         let (v, _) = self.get(url).await?;
-        parse_file(&v, &self.base).ok_or_else(|| CanvasError("Canvas sent a file without a name.".into()))
+        parse_file(&v, &self.base)
+            .ok_or_else(|| CanvasError("Canvas sent a file without a name.".into()))
     }
 
     /// Announcements posted in the last `since_days` days, newest first.
-    pub async fn announcements(&self, course_id: &str, since_days: i64) -> Result<Vec<Announcement>, CanvasError> {
+    pub async fn announcements(
+        &self,
+        course_id: &str,
+        since_days: i64,
+    ) -> Result<Vec<Announcement>, CanvasError> {
         check_id(course_id)?;
         let code = format!("course_{course_id}");
         let since = (Utc::now() - chrono::Duration::days(since_days.clamp(1, 1500)))
             .format("%Y-%m-%d")
             .to_string();
-        let end = (Utc::now() + chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+        let end = (Utc::now() + chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
         let url = self.api_url(
             &["announcements"],
             &[
@@ -829,11 +979,17 @@ impl Canvas {
             )));
         }
         if file.locked {
-            return Err(CanvasError(format!("“{}” is locked in Canvas.", clean_inline(&file.name, 60))));
+            return Err(CanvasError(format!(
+                "“{}” is locked in Canvas.",
+                clean_inline(&file.name, 60)
+            )));
         }
-        let url = Url::parse(&file.url).map_err(|_| CanvasError("That file has no usable download link.".into()))?;
+        let url = Url::parse(&file.url)
+            .map_err(|_| CanvasError("That file has no usable download link.".into()))?;
         if url.origin() != self.base.origin() {
-            return Err(CanvasError("Refusing to follow a link to a different host.".into()));
+            return Err(CanvasError(
+                "Refusing to follow a link to a different host.".into(),
+            ));
         }
         self.download(url, MAX_DOWNLOAD_BYTES).await
     }
@@ -846,7 +1002,9 @@ impl Canvas {
                 Hop::Done(d) => return Ok(d),
             }
         }
-        Err(CanvasError("Canvas sent the file through too many redirects.".into()))
+        Err(CanvasError(
+            "Canvas sent the file through too many redirects.".into(),
+        ))
     }
 
     /// One download request. GET only; never follows a redirect by itself.
@@ -859,7 +1017,10 @@ impl Canvas {
             external = self.external_client(url).await?;
             &external
         };
-        let mut req = client.get(url.clone()).header(header::ACCEPT, "*/*").timeout(DOWNLOAD_TIMEOUT);
+        let mut req = client
+            .get(url.clone())
+            .header(header::ACCEPT, "*/*")
+            .timeout(DOWNLOAD_TIMEOUT);
         if same_origin {
             // The token goes to the Canvas origin and nowhere else.
             req = req.bearer_auth(&self.token);
@@ -871,16 +1032,20 @@ impl Canvas {
                 .headers()
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| CanvasError("Canvas redirected the download without saying where.".into()))?;
-            let next = url
-                .join(location)
-                .map_err(|_| CanvasError("Canvas redirected the download to an invalid address.".into()))?;
+                .ok_or_else(|| {
+                    CanvasError("Canvas redirected the download without saying where.".into())
+                })?;
+            let next = url.join(location).map_err(|_| {
+                CanvasError("Canvas redirected the download to an invalid address.".into())
+            })?;
             return Ok(Hop::Redirect(next));
         }
         if !status.is_success() {
             return Err(if same_origin {
                 if status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED {
-                    CanvasError("Canvas won't let this token download that file (it may be locked).".into())
+                    CanvasError(
+                        "Canvas won't let this token download that file (it may be locked).".into(),
+                    )
                 } else {
                     status_error(status)
                 }
@@ -892,10 +1057,19 @@ impl Canvas {
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+            .map(|s| {
+                s.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            })
             .unwrap_or_default();
         let bytes = read_limited(resp, limit).await?;
-        Ok(Hop::Done(Download { bytes, content_type }))
+        Ok(Hop::Done(Download {
+            bytes,
+            content_type,
+        }))
     }
 
     /// A credential-free client for a host the download was redirected to. The host
@@ -1056,7 +1230,12 @@ impl TextWriter {
                 }
             } else if ch.is_whitespace() {
                 self.space = true;
-            } else if ch.is_control() || matches!(ch, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{ad}') {
+            } else if ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{ad}'
+                )
+            {
                 // dropped
             } else {
                 self.lead();
@@ -1158,14 +1337,16 @@ impl TextWriter {
 fn block_level(name: &str) -> Option<u8> {
     match name {
         "p" | "blockquote" | "table" | "figure" | "hr" | "dl" => Some(2),
-        "div" | "section" | "article" | "header" | "footer" | "aside" | "nav" | "main" | "thead" | "tbody"
-        | "tfoot" | "dt" | "dd" | "figcaption" | "form" | "fieldset" | "address" | "details" | "summary"
-        | "caption" | "center" => Some(1),
+        "div" | "section" | "article" | "header" | "footer" | "aside" | "nav" | "main"
+        | "thead" | "tbody" | "tfoot" | "dt" | "dd" | "figcaption" | "form" | "fieldset"
+        | "address" | "details" | "summary" | "caption" | "center" => Some(1),
         _ => None,
     }
 }
 
-const SKIPPED_ELEMENTS: [&str; 8] = ["script", "style", "noscript", "template", "svg", "title", "iframe", "object"];
+const SKIPPED_ELEMENTS: [&str; 8] = [
+    "script", "style", "noscript", "template", "svg", "title", "iframe", "object",
+];
 
 fn convert_html(html: &str) -> String {
     let mut end = html.len().min(MAX_HTML_BYTES);
@@ -1209,18 +1390,20 @@ fn convert_html(html: &str) -> String {
                 Some(e) => i += e + 1,
                 None => break,
             },
-            Some(b'/') if bytes.get(i + 2).is_some_and(u8::is_ascii_alphabetic) => match rest.find('>') {
-                Some(e) => {
-                    let name: String = rest[2..e]
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':')
-                        .collect::<String>()
-                        .to_ascii_lowercase();
-                    w.close(&name);
-                    i += e + 1;
+            Some(b'/') if bytes.get(i + 2).is_some_and(u8::is_ascii_alphabetic) => {
+                match rest.find('>') {
+                    Some(e) => {
+                        let name: String = rest[2..e]
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':')
+                            .collect::<String>()
+                            .to_ascii_lowercase();
+                        w.close(&name);
+                        i += e + 1;
+                    }
+                    None => break,
                 }
-                None => break,
-            },
+            }
             Some(c) if c.is_ascii_alphabetic() => match find_tag_end(rest) {
                 Some(e) => {
                     let inner = &rest[1..e];
@@ -1380,7 +1563,9 @@ fn entity_text(name: &str) -> Option<String> {
             Some(hex) => u32::from_str_radix(hex, 16).ok()?,
             None => num.parse::<u32>().ok()?,
         };
-        return char::from_u32(code).filter(|c| *c != '\0').map(String::from);
+        return char::from_u32(code)
+            .filter(|c| *c != '\0')
+            .map(String::from);
     }
     let s = match name {
         "amp" => "&",
@@ -1500,7 +1685,10 @@ fn match_tokens(s: &str) -> Vec<String> {
 
 /// Lowercase letters and digits only ("GOV 101-003" → "gov101003").
 pub fn compact_text(s: &str) -> String {
-    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 fn one_edit_apart(a: &str, b: &str) -> bool {
@@ -1508,7 +1696,11 @@ fn one_edit_apart(a: &str, b: &str) -> bool {
     if a.len().abs_diff(b.len()) > 1 {
         return false;
     }
-    let (short, long) = if a.len() <= b.len() { (&a, &b) } else { (&b, &a) };
+    let (short, long) = if a.len() <= b.len() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
     let mut i = 0;
     while i < short.len() && short[i] == long[i] {
         i += 1;
@@ -1527,7 +1719,8 @@ fn token_matches(q: &str, h: &str) -> bool {
     if q.bytes().all(|b| b.is_ascii_digit()) || h.bytes().all(|b| b.is_ascii_digit()) {
         return false; // numbers must match exactly ("10" is not "101")
     }
-    (q.chars().count() >= 3 && h.starts_with(q)) || (q.chars().count() >= 5 && h.chars().count() >= 5 && one_edit_apart(q, h))
+    (q.chars().count() >= 3 && h.starts_with(q))
+        || (q.chars().count() >= 5 && h.chars().count() >= 5 && one_edit_apart(q, h))
 }
 
 /// How well `query` names something called `name` (with course `code` and `term`):
@@ -1550,10 +1743,15 @@ pub fn name_match_score(query: &str, name: &str, code: &str, term: &str) -> u32 
     for f in [name, code, term] {
         hay.extend(match_tokens(f));
     }
-    let matched = q_tokens.iter().filter(|q| hay.iter().any(|h| token_matches(q, h))).count();
+    let matched = q_tokens
+        .iter()
+        .filter(|q| hay.iter().any(|h| token_matches(q, h)))
+        .count();
     let all_exact = q_tokens.iter().all(|q| hay.iter().any(|h| h == q));
     let contiguous = q_compact.chars().count() >= 3
-        && [name, code].iter().any(|f| !f.trim().is_empty() && compact_text(f).contains(&q_compact));
+        && [name, code]
+            .iter()
+            .any(|f| !f.trim().is_empty() && compact_text(f).contains(&q_compact));
     if matched == q_tokens.len() {
         let mut score = 70;
         if contiguous {
@@ -1604,7 +1802,14 @@ pub fn match_course<'a>(courses: &'a [Course], query: &str) -> CourseMatch<'a> {
         [(a, c), (b, _), ..] if a >= &(b + 10) => CourseMatch::One(c),
         [(best, _), ..] => {
             let best = *best;
-            CourseMatch::Many(scored.iter().filter(|(s, _)| *s + 10 > best).map(|(_, c)| *c).take(6).collect())
+            CourseMatch::Many(
+                scored
+                    .iter()
+                    .filter(|(s, _)| *s + 10 > best)
+                    .map(|(_, c)| *c)
+                    .take(6)
+                    .collect(),
+            )
         }
     }
 }
@@ -1664,7 +1869,12 @@ fn next_link(header: &str) -> Option<String> {
         if !is_next {
             return None;
         }
-        Some(target.trim_start_matches('<').trim_end_matches('>').to_string())
+        Some(
+            target
+                .trim_start_matches('<')
+                .trim_end_matches('>')
+                .to_string(),
+        )
     })
 }
 
@@ -1678,7 +1888,10 @@ fn parse_item(item: &Value, base: &Url) -> Option<Assignment> {
         _ => return None,
     };
     let plannable = &item["plannable"];
-    let title = plannable["title"].as_str().or(plannable["name"].as_str())?.to_string();
+    let title = plannable["title"]
+        .as_str()
+        .or(plannable["name"].as_str())?
+        .to_string();
 
     // Prefer the real due date; `plannable_date` is Canvas' sort date for the item.
     let due_at = plannable["due_at"]
@@ -1690,7 +1903,9 @@ fn parse_item(item: &Value, base: &Url) -> Option<Assignment> {
     // Canvas sends `submissions: false` for items that can't be submitted.
     let subs = &item["submissions"];
     let flag = |k: &str| subs.get(k).and_then(Value::as_bool).unwrap_or(false);
-    let marked_done = item["planner_override"]["marked_complete"].as_bool().unwrap_or(false);
+    let marked_done = item["planner_override"]["marked_complete"]
+        .as_bool()
+        .unwrap_or(false);
     let status = if flag("excused") {
         "excused"
     } else if flag("graded") {
@@ -1705,7 +1920,9 @@ fn parse_item(item: &Value, base: &Url) -> Option<Assignment> {
         "not submitted"
     };
 
-    let points = plannable["points_possible"].as_f64().or(item["plannable"]["points"].as_f64());
+    let points = plannable["points_possible"]
+        .as_f64()
+        .or(item["plannable"]["points"].as_f64());
     let url = item["html_url"]
         .as_str()
         .and_then(|p| base.join(p).ok())
@@ -1713,7 +1930,10 @@ fn parse_item(item: &Value, base: &Url) -> Option<Assignment> {
         .map(|u| u.to_string());
 
     Some(Assignment {
-        course: item["context_name"].as_str().unwrap_or("(no course)").to_string(),
+        course: item["context_name"]
+            .as_str()
+            .unwrap_or("(no course)")
+            .to_string(),
         title,
         kind,
         due_at,
@@ -1745,14 +1965,29 @@ pub fn format_items_for_model(items: &[Assignment], label: &str) -> String {
     for a in items {
         let due = DateTime::parse_from_rfc3339(&a.due_at).ok();
         let when = due
-            .map(|d| d.with_timezone(&Local).format("%a %b %-d, %-I:%M%P").to_string())
+            .map(|d| {
+                d.with_timezone(&Local)
+                    .format("%a %b %-d, %-I:%M%P")
+                    .to_string()
+            })
             .unwrap_or_else(|| a.due_at.clone());
         let overdue = due.is_some_and(|d| d.with_timezone(&Utc) < now)
             && matches!(a.status, "not submitted" | "missing" | "late");
-        let state = if overdue { "OVERDUE, not submitted".to_string() } else { a.status.to_string() };
+        let state = if overdue {
+            "OVERDUE, not submitted".to_string()
+        } else {
+            a.status.to_string()
+        };
         let pts = a.points.map(|p| format!(" | {p} pts")).unwrap_or_default();
-        let kind = if a.kind == "assignment" { String::new() } else { format!(" [{}]", a.kind) };
-        s.push_str(&format!("- {when} | {} | {}{kind}{pts} | {state}\n", a.course, a.title));
+        let kind = if a.kind == "assignment" {
+            String::new()
+        } else {
+            format!(" [{}]", a.kind)
+        };
+        s.push_str(&format!(
+            "- {when} | {} | {}{kind}{pts} | {state}\n",
+            a.course, a.title
+        ));
     }
     s
 }
@@ -1789,7 +2024,10 @@ pub(crate) mod testutil {
 
     impl Recorded {
         pub fn header(&self, name: &str) -> Option<&str> {
-            self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+            self.headers
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
         }
         pub fn route(&self) -> &str {
             self.path.split('?').next().unwrap_or("")
@@ -1816,10 +2054,20 @@ pub(crate) mod testutil {
             Self::ok(body, "application/json")
         }
         pub fn status(code: u16) -> Self {
-            Reply { status: code, headers: Vec::new(), body: Vec::new(), omit_length: false }
+            Reply {
+                status: code,
+                headers: Vec::new(),
+                body: Vec::new(),
+                omit_length: false,
+            }
         }
         pub fn redirect(to: &str) -> Self {
-            Reply { status: 302, headers: vec![("Location".into(), to.into())], body: Vec::new(), omit_length: false }
+            Reply {
+                status: 302,
+                headers: vec![("Location".into(), to.into())],
+                body: Vec::new(),
+                omit_length: false,
+            }
         }
         pub fn with_header(mut self, k: &str, v: &str) -> Self {
             self.headers.push((k.into(), v.into()));
@@ -1881,7 +2129,11 @@ pub(crate) mod testutil {
                         .filter_map(|l| l.split_once(':'))
                         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
                         .collect();
-                    let rec = Recorded { method, path, headers };
+                    let rec = Recorded {
+                        method,
+                        path,
+                        headers,
+                    };
                     log.lock().unwrap().push(rec.clone());
                     let reply = handler(&rec, &base);
                     let mut head = format!("HTTP/1.1 {} X\r\n", reply.status);
@@ -1914,7 +2166,10 @@ mod tests {
 
     #[test]
     fn normalizes_canvas_addresses() {
-        assert_eq!(normalize_base_url("school.instructure.com/").unwrap(), "https://school.instructure.com");
+        assert_eq!(
+            normalize_base_url("school.instructure.com/").unwrap(),
+            "https://school.instructure.com"
+        );
         assert_eq!(
             normalize_base_url("https://School.Instructure.com/courses/12").unwrap(),
             "https://school.instructure.com"
@@ -1931,7 +2186,10 @@ mod tests {
     #[test]
     fn finds_next_link() {
         let h = r#"<https://s.instructure.com/api/v1/planner/items?page=1>; rel="current",<https://s.instructure.com/api/v1/planner/items?page=2>; rel="next",<https://s.instructure.com/api/v1/planner/items?page=1>; rel="first""#;
-        assert_eq!(next_link(h).unwrap(), "https://s.instructure.com/api/v1/planner/items?page=2");
+        assert_eq!(
+            next_link(h).unwrap(),
+            "https://s.instructure.com/api/v1/planner/items?page=2"
+        );
         assert!(next_link(r#"<https://s/x?page=1>; rel="last""#).is_none());
     }
 
@@ -1962,7 +2220,10 @@ mod tests {
         assert_eq!(a.course, "CS 101");
         assert_eq!(a.status, "submitted");
         assert_eq!(a.points, Some(20.0));
-        assert_eq!(a.url.as_deref(), Some("https://school.instructure.com/courses/1/assignments/9"));
+        assert_eq!(
+            a.url.as_deref(),
+            Some("https://school.instructure.com/courses/1/assignments/9")
+        );
 
         // `submissions: false` is what Canvas sends for non-submittable items.
         let quiz = json!({
@@ -1980,8 +2241,20 @@ mod tests {
         assert!(parse_item(&evil, &base()).unwrap().url.is_none());
 
         // Not schoolwork → skipped.
-        assert!(parse_item(&json!({"plannable_type": "announcement", "plannable": {"title": "Hi"}}), &base()).is_none());
-        assert!(parse_item(&json!({"plannable_type": "planner_note", "plannable": {"title": "Hi"}}), &base()).is_none());
+        assert!(
+            parse_item(
+                &json!({"plannable_type": "announcement", "plannable": {"title": "Hi"}}),
+                &base()
+            )
+            .is_none()
+        );
+        assert!(
+            parse_item(
+                &json!({"plannable_type": "planner_note", "plannable": {"title": "Hi"}}),
+                &base()
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -2018,16 +2291,31 @@ mod tests {
         assert!(t.contains("- Tissues"), "{t}");
         assert!(t.contains("  - Epithelial"), "{t}");
         assert!(t.contains("1. One") && t.contains("2. Two"), "{t}");
-        assert!(t.contains("Day | Topic") && t.contains("Mon | Mitosis"), "{t}");
-        assert!(!t.contains("alert") && !t.contains("color:red") && !t.contains('<') && !t.contains("/courses/1"), "{t}");
+        assert!(
+            t.contains("Day | Topic") && t.contains("Mon | Mitosis"),
+            "{t}"
+        );
+        assert!(
+            !t.contains("alert")
+                && !t.contains("color:red")
+                && !t.contains('<')
+                && !t.contains("/courses/1"),
+            "{t}"
+        );
         // No runs of blank lines.
         assert!(!t.contains("\n\n\n"), "{t}");
     }
 
     #[test]
     fn html_entities_decode_once() {
-        assert_eq!(decode_entities("&amp;lt; &lt;b&gt; &#8217; &#x2014; &unknown; a &amp b"), "&lt; <b> ’ — &unknown; a &amp b");
-        assert_eq!(html_to_text("<p>a &lt; b and 5 &gt; 3</p>"), "a < b and 5 > 3");
+        assert_eq!(
+            decode_entities("&amp;lt; &lt;b&gt; &#8217; &#x2014; &unknown; a &amp b"),
+            "&lt; <b> ’ — &unknown; a &amp b"
+        );
+        assert_eq!(
+            html_to_text("<p>a &lt; b and 5 &gt; 3</p>"),
+            "a < b and 5 > 3"
+        );
         // A bare "<" that doesn't start a tag is text.
         assert_eq!(html_to_text("if a < b then c"), "if a < b then c");
         assert_eq!(html_to_text("1 <3 2"), "1 <3 2");
@@ -2043,7 +2331,9 @@ mod tests {
         assert_eq!(html_to_text("<div"), "<div");
         assert_eq!(html_to_text(""), "");
         assert_eq!(html_to_text("   \n\t "), "");
-        assert!(html_to_text("<title>Hidden</title><noscript>nope</noscript>Shown").contains("Shown"));
+        assert!(
+            html_to_text("<title>Hidden</title><noscript>nope</noscript>Shown").contains("Shown")
+        );
         assert!(!html_to_text("<title>Hidden</title>Shown").contains("Hidden"));
         let t = html_to_text("<p>Résumé — 日本語</p><p>Done</p>");
         assert!(t.contains("Résumé — 日本語") && t.contains("Done"));
@@ -2060,7 +2350,9 @@ mod tests {
         assert_eq!(html_to_text("a<br>b<br><br>c"), "a\nb\n\nc");
         let pre = html_to_text("<pre>def f():\n    return 1</pre>");
         assert!(pre.contains("def f():\n    return 1"), "{pre}");
-        let eq = html_to_text(r#"Solve <img class="equation_image" data-equation-content="x^2 + 1 = 5" alt="LaTeX: x^2"> now"#);
+        let eq = html_to_text(
+            r#"Solve <img class="equation_image" data-equation-content="x^2 + 1 = 5" alt="LaTeX: x^2"> now"#,
+        );
         assert_eq!(eq, "Solve x^2 + 1 = 5 now");
         // Ordinary images contribute nothing.
         assert_eq!(html_to_text(r#"A<img src="x.png" alt="logo">B"#), "AB");
@@ -2073,26 +2365,40 @@ mod tests {
     fn parses_courses() {
         let ok = json!({"id": 12, "name": " Intro to Biology ", "course_code": "BIO 101", "term": {"name": "Fall 2026"}});
         let c = parse_course(&ok).unwrap();
-        assert_eq!((c.id.as_str(), c.name.as_str(), c.code.as_str(), c.term.as_str()), ("12", "Intro to Biology", "BIO 101", "Fall 2026"));
+        assert_eq!(
+            (
+                c.id.as_str(),
+                c.name.as_str(),
+                c.code.as_str(),
+                c.term.as_str()
+            ),
+            ("12", "Intro to Biology", "BIO 101", "Fall 2026")
+        );
         // String ids (canvas-string-ids) and the placeholder term.
-        let s = parse_course(&json!({"id": "99", "name": "Gov", "term": {"name": "Default Term"}})).unwrap();
+        let s = parse_course(&json!({"id": "99", "name": "Gov", "term": {"name": "Default Term"}}))
+            .unwrap();
         assert_eq!((s.id.as_str(), s.term.as_str()), ("99", ""));
         // Restricted or nameless courses are skipped.
         assert!(parse_course(&json!({"id": 5, "access_restricted_by_date": true})).is_none());
         assert!(parse_course(&json!({"id": 5, "name": "  "})).is_none());
-        assert!(parse_course(&json!({"id": 5, "name": "X", "access_restricted_by_date": true})).is_none());
+        assert!(
+            parse_course(&json!({"id": 5, "name": "X", "access_restricted_by_date": true}))
+                .is_none()
+        );
     }
 
     #[test]
     fn parses_modules_pages_files() {
         let b = base();
-        let m = parse_module(&json!({"id": "3", "name": "Unit 1", "items_count": 4, "items": [
-            {"title": "Cells", "type": "Page", "indent": 0},
-            {"title": "Lecture 1.pdf", "type": "File", "indent": 1},
-            {"title": "Week 2", "type": "SubHeader"},
-            {"title": "Quiz 1", "type": "Quiz"},
-            {"type": "Page"}
-        ]}))
+        let m = parse_module(
+            &json!({"id": "3", "name": "Unit 1", "items_count": 4, "items": [
+                {"title": "Cells", "type": "Page", "indent": 0},
+                {"title": "Lecture 1.pdf", "type": "File", "indent": 1},
+                {"title": "Week 2", "type": "SubHeader"},
+                {"title": "Quiz 1", "type": "Quiz"},
+                {"type": "Page"}
+            ]}),
+        )
         .unwrap();
         assert_eq!(m.items.len(), 4);
         assert_eq!(m.items_count, 4);
@@ -2106,7 +2412,10 @@ mod tests {
             &b,
         )
         .unwrap();
-        assert_eq!((p.info.slug.as_str(), p.info.page_id.as_str()), ("cell-structure", "7"));
+        assert_eq!(
+            (p.info.slug.as_str(), p.info.page_id.as_str()),
+            ("cell-structure", "7")
+        );
         assert_eq!(p.text, "## Cells\n\nMembranes & walls");
         assert!(p.info.html_url.is_empty(), "off-origin links are dropped");
         assert!(parse_page_info(&json!({"title": "No slug"}), &b).is_none());
@@ -2118,12 +2427,26 @@ mod tests {
             &b,
         )
         .unwrap();
-        assert_eq!((f.name.as_str(), f.file_name.as_str(), f.size, f.content_type.as_str()), ("Lecture 1.pdf", "lecture_1.pdf", 12345, "application/pdf"));
-        assert!(f.url.starts_with("https://school.instructure.com/files/5/download"));
+        assert_eq!(
+            (
+                f.name.as_str(),
+                f.file_name.as_str(),
+                f.size,
+                f.content_type.as_str()
+            ),
+            ("Lecture 1.pdf", "lecture_1.pdf", 12345, "application/pdf")
+        );
+        assert!(
+            f.url
+                .starts_with("https://school.instructure.com/files/5/download")
+        );
         assert!(!f.locked);
         // A download link on another host is replaced by the canonical same-origin one.
         let g = parse_file(&json!({"id": 6, "display_name": "x.pdf", "url": "https://files.elsewhere.example/6?token=1", "locked_for_user": true}), &b).unwrap();
-        assert_eq!(g.url, "https://school.instructure.com/files/6/download?download_frd=1");
+        assert_eq!(
+            g.url,
+            "https://school.instructure.com/files/6/download?download_frd=1"
+        );
         assert!(g.locked);
         assert!(parse_file(&json!({"id": 1}), &b).is_none());
     }
@@ -2138,7 +2461,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(a.text, "Now on Friday.");
-        assert_eq!(a.html_url, "https://school.instructure.com/courses/1/discussion_topics/9");
+        assert_eq!(
+            a.html_url,
+            "https://school.instructure.com/courses/1/discussion_topics/9"
+        );
         let s = parse_course_assignment(
             &json!({"id": "20", "name": "Lab 1", "description": "<p>Write a report.</p>", "due_at": "2026-10-09T23:59:00Z",
                     "points_possible": 20.0, "submission_types": ["online_upload"], "updated_at": "2026-09-30T00:00:00Z"}),
@@ -2147,24 +2473,46 @@ mod tests {
         .unwrap();
         assert_eq!((s.text.as_str(), s.points), ("Write a report.", Some(20.0)));
         assert_eq!(s.submission_types, vec!["online_upload"]);
-        let none = parse_course_assignment(&json!({"id": 21, "name": "Empty", "description": null, "due_at": ""}), &b).unwrap();
+        let none = parse_course_assignment(
+            &json!({"id": 21, "name": "Empty", "description": null, "due_at": ""}),
+            &b,
+        )
+        .unwrap();
         assert!(none.text.is_empty() && none.due_at.is_none());
     }
 
     #[test]
     fn api_urls_are_built_safely() {
         let c = Canvas::new("https://school.instructure.com", "t").unwrap();
-        let u = c.api_url(&["courses", "12", "pages", "my page/x", "..", "."], &[("include[]", "term")]).unwrap();
-        assert_eq!(u.as_str(), "https://school.instructure.com/api/v1/courses/12/pages/my%20page%2Fx?include%5B%5D=term");
-        assert!(is_valid_id("123") && !is_valid_id("") && !is_valid_id("../1") && !is_valid_id("12a"));
+        let u = c
+            .api_url(
+                &["courses", "12", "pages", "my page/x", "..", "."],
+                &[("include[]", "term")],
+            )
+            .unwrap();
+        assert_eq!(
+            u.as_str(),
+            "https://school.instructure.com/api/v1/courses/12/pages/my%20page%2Fx?include%5B%5D=term"
+        );
+        assert!(
+            is_valid_id("123") && !is_valid_id("") && !is_valid_id("../1") && !is_valid_id("12a")
+        );
         assert!(check_id("1; DROP").is_err());
-        assert_eq!(c.course_url("12", "/files/3"), "https://school.instructure.com/courses/12/files/3");
+        assert_eq!(
+            c.course_url("12", "/files/3"),
+            "https://school.instructure.com/courses/12/files/3"
+        );
     }
 
     // ---- fuzzy course matching ----
 
     fn sample_courses() -> Vec<Course> {
-        let mk = |id: &str, name: &str, code: &str, term: &str| Course { id: id.into(), name: name.into(), code: code.into(), term: term.into() };
+        let mk = |id: &str, name: &str, code: &str, term: &str| Course {
+            id: id.into(),
+            name: name.into(),
+            code: code.into(),
+            term: term.into(),
+        };
         vec![
             mk("1001", "Introduction to Biology", "BIO 101", "Fall 2026"),
             mk("1002", "American Government", "GOV 101", "Fall 2026"),
@@ -2176,7 +2524,10 @@ mod tests {
     fn one<'a>(m: CourseMatch<'a>) -> &'a str {
         match m {
             CourseMatch::One(c) => c.id.as_str(),
-            CourseMatch::Many(v) => panic!("ambiguous: {:?}", v.iter().map(|c| &c.name).collect::<Vec<_>>()),
+            CourseMatch::Many(v) => panic!(
+                "ambiguous: {:?}",
+                v.iter().map(|c| &c.name).collect::<Vec<_>>()
+            ),
             CourseMatch::None => panic!("no match"),
         }
     }
@@ -2203,7 +2554,10 @@ mod tests {
         match match_course(&cs, "bio") {
             CourseMatch::Many(v) => {
                 let ids: Vec<&str> = v.iter().map(|c| c.id.as_str()).collect();
-                assert!(ids.contains(&"1001") && ids.contains(&"1003") && !ids.contains(&"1002"), "{ids:?}");
+                assert!(
+                    ids.contains(&"1001") && ids.contains(&"1003") && !ids.contains(&"1002"),
+                    "{ids:?}"
+                );
             }
             _ => panic!("expected ambiguity"),
         }
@@ -2218,7 +2572,9 @@ mod tests {
     // ---- network: pagination, caps, headers ----
 
     fn course_json(id: u32, name: &str) -> String {
-        format!(r#"{{"id": "{id}", "name": "{name}", "course_code": "C{id}", "term": {{"name": "Default Term"}}}}"#)
+        format!(
+            r#"{{"id": "{id}", "name": "{name}", "course_code": "C{id}", "term": {{"name": "Default Term"}}}}"#
+        )
     }
 
     #[tokio::test]
@@ -2227,18 +2583,31 @@ mod tests {
             // The `next` link carries a bare `page=2`; the first request only has `per_page=100`.
             let second_page = req.path.contains("?page=") || req.path.contains("&page=");
             match req.route() {
-                "/api/v1/courses" if !second_page => Reply::json(&format!("[{}, {{\"id\": \"2\", \"access_restricted_by_date\": true}}]", course_json(1, "Alpha")))
-                    .with_header("Link", &format!("<{base}/api/v1/courses?page=2>; rel=\"next\"")),
+                "/api/v1/courses" if !second_page => Reply::json(&format!(
+                    "[{}, {{\"id\": \"2\", \"access_restricted_by_date\": true}}]",
+                    course_json(1, "Alpha")
+                ))
+                .with_header(
+                    "Link",
+                    &format!("<{base}/api/v1/courses?page=2>; rel=\"next\""),
+                ),
                 "/api/v1/courses" => Reply::json(&format!("[{}]", course_json(3, "Beta"))),
                 // endless pagination
-                "/api/v1/courses/7/files" => Reply::json(r#"[{"id": "1", "display_name": "a.txt"}]"#)
-                    .with_header("Link", &format!("<{base}/api/v1/courses/7/files?page=9>; rel=\"next\"")),
+                "/api/v1/courses/7/files" => {
+                    Reply::json(r#"[{"id": "1", "display_name": "a.txt"}]"#).with_header(
+                        "Link",
+                        &format!("<{base}/api/v1/courses/7/files?page=9>; rel=\"next\""),
+                    )
+                }
                 _ => Reply::status(404),
             }
         });
         let c = Canvas::for_test(&server.base(), "SECRET-TOKEN");
         let courses = c.courses().await.unwrap();
-        assert_eq!(courses.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["Alpha", "Beta"]);
+        assert_eq!(
+            courses.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["Alpha", "Beta"]
+        );
         // A runaway Link chain stops at MAX_PAGES.
         let files = c.files("7").await.unwrap();
         assert_eq!(files.len(), MAX_PAGES);
@@ -2246,24 +2615,40 @@ mod tests {
         let err = c.pages("7").await.unwrap_err();
         assert!(err.is_unavailable(), "{err}");
         assert!(server.hits().iter().all(|h| h.method == "GET"));
-        assert!(server.hits().iter().all(|h| h.header("authorization") == Some("Bearer SECRET-TOKEN")));
+        assert!(
+            server
+                .hits()
+                .iter()
+                .all(|h| h.header("authorization") == Some("Bearer SECRET-TOKEN"))
+        );
         assert!(!err.to_string().contains("SECRET"));
     }
 
     #[tokio::test]
     async fn course_material_requests_are_well_formed() {
         let server = serve(|req, _| match req.route() {
-            "/api/v1/courses/12" => Reply::json(r#"{"id": 12, "syllabus_body": "<h1>Syllabus</h1><p>Exam 1: Oct 14</p>"}"#),
-            "/api/v1/courses/12/modules" => Reply::json(r#"[{"id": "3", "name": "Unit 1", "items_count": 2}]"#),
-            "/api/v1/courses/12/modules/3/items" => Reply::json(r#"[{"title": "Cells", "type": "Page"}, {"title": "Quiz", "type": "Quiz"}]"#),
+            "/api/v1/courses/12" => Reply::json(
+                r#"{"id": 12, "syllabus_body": "<h1>Syllabus</h1><p>Exam 1: Oct 14</p>"}"#,
+            ),
+            "/api/v1/courses/12/modules" => {
+                Reply::json(r#"[{"id": "3", "name": "Unit 1", "items_count": 2}]"#)
+            }
+            "/api/v1/courses/12/modules/3/items" => Reply::json(
+                r#"[{"title": "Cells", "type": "Page"}, {"title": "Quiz", "type": "Quiz"}]"#,
+            ),
             "/api/v1/announcements" => Reply::json(
                 r#"[{"id": "1", "title": "Old", "message": "x", "posted_at": "2026-01-01T00:00:00Z"}, {"id": "2", "title": "New", "message": "y", "posted_at": "2026-02-01T00:00:00Z"}]"#,
             ),
-            "/api/v1/courses/12/pages/my%20page" => Reply::json(r#"{"page_id": 1, "url": "my-page", "title": "My page", "body": "<p>Hi</p>"}"#),
+            "/api/v1/courses/12/pages/my%20page" => Reply::json(
+                r#"{"page_id": 1, "url": "my-page", "title": "My page", "body": "<p>Hi</p>"}"#,
+            ),
             _ => Reply::status(404),
         });
         let c = Canvas::for_test(&server.base(), "tok");
-        assert_eq!(c.syllabus("12").await.unwrap(), "# Syllabus\n\nExam 1: Oct 14");
+        assert_eq!(
+            c.syllabus("12").await.unwrap(),
+            "# Syllabus\n\nExam 1: Oct 14"
+        );
         // Canvas left the items out of the module listing, so they are fetched per module.
         let mods = c.modules("12").await.unwrap();
         assert_eq!((mods.len(), mods[0].items.len()), (1, 2));
@@ -2271,10 +2656,24 @@ mod tests {
         assert_eq!(anns[0].title, "New", "newest first");
         assert_eq!(c.page("12", "my page").await.unwrap().text, "Hi");
         let hits = server.hits();
-        let syl = hits.iter().find(|h| h.route() == "/api/v1/courses/12").unwrap();
-        assert!(syl.path.contains("include%5B%5D=syllabus_body"), "{}", syl.path);
-        let ann = hits.iter().find(|h| h.route() == "/api/v1/announcements").unwrap();
-        assert!(ann.path.contains("context_codes%5B%5D=course_12") && ann.path.contains("start_date="), "{}", ann.path);
+        let syl = hits
+            .iter()
+            .find(|h| h.route() == "/api/v1/courses/12")
+            .unwrap();
+        assert!(
+            syl.path.contains("include%5B%5D=syllabus_body"),
+            "{}",
+            syl.path
+        );
+        let ann = hits
+            .iter()
+            .find(|h| h.route() == "/api/v1/announcements")
+            .unwrap();
+        assert!(
+            ann.path.contains("context_codes%5B%5D=course_12") && ann.path.contains("start_date="),
+            "{}",
+            ann.path
+        );
         // Ids are validated before anything is requested.
         let before = server.hits().len();
         assert!(c.syllabus("12/../../users").await.is_err());
@@ -2303,21 +2702,38 @@ mod tests {
         let host = serve(|_, _| Reply::ok("PDFDATA", "application/pdf"));
         let host_base = host.base();
         let canvas_srv = serve(move |req, _| match req.route() {
-            "/files/5/download" => Reply::redirect(&format!("{host_base}/blob/abc?signature=s3cret")),
+            "/files/5/download" => {
+                Reply::redirect(&format!("{host_base}/blob/abc?signature=s3cret"))
+            }
             _ => Reply::status(404),
         });
         let c = Canvas::for_test(&canvas_srv.base(), "SECRET-TOKEN");
-        let got = c.download_file(&file_at(&canvas_srv.base(), "5", 7)).await.unwrap();
+        let got = c
+            .download_file(&file_at(&canvas_srv.base(), "5", 7))
+            .await
+            .unwrap();
         assert_eq!(got.bytes, b"PDFDATA");
         assert_eq!(got.content_type, "application/pdf");
 
         let canvas_hit = &canvas_srv.hits()[0];
-        assert_eq!(canvas_hit.header("authorization"), Some("Bearer SECRET-TOKEN"));
+        assert_eq!(
+            canvas_hit.header("authorization"),
+            Some("Bearer SECRET-TOKEN")
+        );
         let host_hits = host.hits();
         assert_eq!(host_hits.len(), 1);
         assert_eq!(host_hits[0].method, "GET");
-        assert!(host_hits[0].header("authorization").is_none(), "token leaked to the second host: {:?}", host_hits[0].headers);
-        assert!(host_hits[0].headers.iter().all(|(_, v)| !v.contains("SECRET-TOKEN")));
+        assert!(
+            host_hits[0].header("authorization").is_none(),
+            "token leaked to the second host: {:?}",
+            host_hits[0].headers
+        );
+        assert!(
+            host_hits[0]
+                .headers
+                .iter()
+                .all(|(_, v)| !v.contains("SECRET-TOKEN"))
+        );
         assert!(!host_hits[0].path.contains("SECRET-TOKEN"));
     }
 
@@ -2330,11 +2746,21 @@ mod tests {
             _ => Reply::status(404),
         });
         let c = Canvas::for_test(&srv.base(), "SECRET-TOKEN");
-        let got = c.download_file(&file_at(&srv.base(), "1", 2)).await.unwrap();
+        let got = c
+            .download_file(&file_at(&srv.base(), "1", 2))
+            .await
+            .unwrap();
         assert_eq!(got.bytes, b"ok");
-        assert!(srv.hits().iter().all(|h| h.header("authorization") == Some("Bearer SECRET-TOKEN")));
+        assert!(
+            srv.hits()
+                .iter()
+                .all(|h| h.header("authorization") == Some("Bearer SECRET-TOKEN"))
+        );
 
-        let err = c.download_file(&file_at(&srv.base(), "2", 2)).await.unwrap_err();
+        let err = c
+            .download_file(&file_at(&srv.base(), "2", 2))
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("too many redirects"), "{err}");
         assert_eq!(srv.hits_for("/files/2/download"), MAX_REDIRECTS + 1);
         assert!(!err.to_string().contains("SECRET"));
@@ -2350,7 +2776,7 @@ mod tests {
         let c = Canvas::new(&srv.base(), "SECRET-TOKEN").unwrap();
         let file = file_at(&srv.base(), "5", 7);
         for bad in [
-            format!("{}/x", evil.base()),              // plain http, loopback IP
+            format!("{}/x", evil.base()),             // plain http, loopback IP
             "http://files.example.com/x".to_string(), // http
             "https://127.0.0.1/x".to_string(),
             "https://localhost/x".to_string(),
@@ -2359,7 +2785,7 @@ mod tests {
             "https://printer.local/x".to_string(),
             "https://metadata.internal/x".to_string(),
             "https://[::1]/x".to_string(),
-            "https://2130706433/x".to_string(),        // decimal form of 127.0.0.1
+            "https://2130706433/x".to_string(), // decimal form of 127.0.0.1
             "https://169.254.169.254/latest/meta-data".to_string(),
             "https://user:pw@files.example.com/x".to_string(),
             "https://files.example.com:8443/x".to_string(),
@@ -2370,16 +2796,45 @@ mod tests {
             let err = c.download_file(&file).await.expect_err(&bad);
             assert!(!err.to_string().contains("SECRET"), "{bad}: {err}");
         }
-        assert!(evil.hits().is_empty(), "the loopback host must never be contacted");
+        assert!(
+            evil.hits().is_empty(),
+            "the loopback host must never be contacted"
+        );
         // The shape of a legitimate pre-signed URL passes the static check.
-        assert!(check_external_url(&Url::parse("https://bucket.s3.amazonaws.com/path/file.pdf?X-Amz-Signature=abc").unwrap()).is_ok());
-        assert!(check_external_url(&Url::parse("https://instructure-uploads.s3.amazonaws.com:443/a").unwrap()).is_ok());
+        assert!(
+            check_external_url(
+                &Url::parse("https://bucket.s3.amazonaws.com/path/file.pdf?X-Amz-Signature=abc")
+                    .unwrap()
+            )
+            .is_ok()
+        );
+        assert!(
+            check_external_url(
+                &Url::parse("https://instructure-uploads.s3.amazonaws.com:443/a").unwrap()
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn public_ip_check() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        for private in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255", "::1", "fc00::1", "fe80::1", "::ffff:10.0.0.1", "::"] {
+        for private in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+            "::",
+        ] {
             assert!(!is_public_ip(ip(private)), "{private}");
         }
         for public in ["8.8.8.8", "52.216.0.1", "2606:4700::1111", "::ffff:8.8.8.8"] {
@@ -2404,25 +2859,55 @@ mod tests {
         let c = Canvas::for_test(&srv.base(), "tok");
         let u = |id: &str| Url::parse(&format!("{}/files/{id}/download", srv.base())).unwrap();
         // declared length over the limit
-        assert!(c.download(u("1"), 1000).await.unwrap_err().to_string().contains("larger"));
+        assert!(
+            c.download(u("1"), 1000)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("larger")
+        );
         // undeclared length: enforced while streaming
-        assert!(c.download(u("2"), 1000).await.unwrap_err().to_string().contains("larger"));
+        assert!(
+            c.download(u("2"), 1000)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("larger")
+        );
         // within the limit
         assert_eq!(c.download(u("3"), 1000).await.unwrap().bytes.len(), 500);
         // the listing's size is checked before any request is made
         let before = srv.hits().len();
         let big = file_at(&srv.base(), "1", MAX_DOWNLOAD_BYTES + 1);
-        assert!(c.download_file(&big).await.unwrap_err().to_string().contains("limit"));
+        assert!(
+            c.download_file(&big)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("limit")
+        );
         let mut locked = file_at(&srv.base(), "1", 10);
         locked.locked = true;
-        assert!(c.download_file(&locked).await.unwrap_err().to_string().contains("locked"));
+        assert!(
+            c.download_file(&locked)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("locked")
+        );
         assert_eq!(srv.hits().len(), before);
         // a link on another host is refused outright
         let mut foreign = file_at(&srv.base(), "1", 10);
         foreign.url = "https://files.example.com/x".into();
         assert!(c.download_file(&foreign).await.is_err());
         // permission and missing-file errors are friendly
-        assert!(c.download(u("4"), 1000).await.unwrap_err().to_string().contains("locked"));
+        assert!(
+            c.download(u("4"), 1000)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("locked")
+        );
         assert!(c.download(u("5"), 1000).await.is_err());
     }
 
@@ -2431,7 +2916,16 @@ mod tests {
         // The module doc promises GET only: no request method other than GET appears in the code.
         let src = include_str!("canvas.rs");
         let code = src.split("#[cfg(test)]").next().unwrap();
-        for forbidden in [".post(", ".put(", ".delete(", ".patch(", "Method::POST", "Method::PUT", "Method::DELETE", "Method::PATCH"] {
+        for forbidden in [
+            ".post(",
+            ".put(",
+            ".delete(",
+            ".patch(",
+            "Method::POST",
+            "Method::PUT",
+            "Method::DELETE",
+            "Method::PATCH",
+        ] {
             assert!(!code.contains(forbidden), "found {forbidden}");
         }
     }

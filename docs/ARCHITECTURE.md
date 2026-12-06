@@ -112,7 +112,8 @@ follow-up can act without messaging; `notify: true` allows one short message.
 
 `nextAt` is recomputed from completion, so a slow local model never overlaps itself. Quiet hours
 suppress delivery but let the model act silently. The module-level `WAKING` guard prevents a
-heartbeat and a follow-up from running at the same time.
+heartbeat and a normal follow-up from running at the same time. Scheduled browser tasks have their
+own 10-second clock and do not wait for a slow heartbeat wake.
 
 ## Life tools
 
@@ -120,7 +121,8 @@ heartbeat and a follow-up from running at the same time.
 
 `list_calendar`, `create_calendar_event`, `update_calendar_event`, `delete_calendar_event`,
 `get_today`, `remember`, `forget_memory`, `search_memory`, `search_conversation`, `web_search`,
-`open_website`, `set_heartbeat`, `schedule_followup`, `list_followups`, `cancel_followup`,
+`open_website`, `start_browser_agent`, `check_browser_agent`, `stop_browser_agent`,
+`schedule_browser_task`, `set_heartbeat`, `schedule_followup`, `list_followups`, `cancel_followup`,
 `pause_assistant`, `resume_assistant`, plus `ask_user` injected by the agent.
 
 Calendar writes enforce `aiCalendarWrite`, detect overlaps with `learner::conflicts_for`, stamp
@@ -141,6 +143,26 @@ supplied title so a stale id does not dead-end the person.
 
 The design assumes a residential IP: it makes ordinary browser-like requests, not a crawler
 fleet. Results are cited in the chat with source chips.
+
+## Browser
+
+`src/browser.rs`, `src/browser_api.rs` and `browser/bridge.py`:
+
+- one persistent Playwright/Chromium profile per account under `data/browsers/<username>/`;
+- the Rust server starts a localhost Python bridge with a random bearer token and never attaches
+  to the person's everyday browser;
+- the main model spawns a separate browser sub-agent with browser-only tools. The sub-agent cannot
+  see memory, calendar, files or the main conversation, and reports exact findings through
+  `check_browser_agent` or a proactive completion note;
+- snapshots are text-only: visible text, numbered interactive elements and injection warnings.
+  No screenshots, uploads or downloads;
+- agent actions are refused for passwords, payment fields, login/contact/booking/account-changing
+  controls, private/local/metadata hosts and file/data/javascript navigation;
+- `POST /api/browser/*` exposes start, snapshot, action, takeover, close and stop to the signed-in
+  person's browser panel only. User actions enable takeover, cancel an in-flight agent and block
+  further agent actions until released;
+- `schedule_browser_task` stores a `ScheduledTask` with `kind: "browser"` and its own first URL and
+  domain scope; the follow-up loop starts it without waiting for a heartbeat model wake.
 
 ## Calendar integration
 
@@ -164,5 +186,6 @@ worker is not spawned. See `README.md` for the full list.
 - person: `data/learners/<username>.json`
 - memory: `data/learners/memory/<username>.md`
 - uploads: `data/learners/files/<username>/`
+- browser profiles: `data/browsers/<username>/` (mode `0700`)
 - atomic writes, mode `0600`
 - full JSON export from Settings

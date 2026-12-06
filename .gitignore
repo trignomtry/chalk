@@ -5,3 +5,5 @@
 .env
 /.service
 /.claude
+__pycache__/
+*.pyc

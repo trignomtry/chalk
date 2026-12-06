@@ -75,7 +75,8 @@ pub fn classify(message: &str, in_class: bool) -> Intent {
             "ready for",
             "cram",
         ],
-    ) || any_word(&m, &["exam", "midterm", "final", "finals", "test"]) && !any(&m, &["test me", "quiz me"]);
+    ) || any_word(&m, &["exam", "midterm", "final", "finals", "test"])
+        && !any(&m, &["test me", "quiz me"]);
     if prepare {
         groups.push(Group::Prepare);
     }
@@ -93,8 +94,31 @@ pub fn classify(message: &str, in_class: bool) -> Intent {
             "course materials",
             "course files",
         ],
-    ) || (any_word(&m, &["import", "sync", "pull", "fetch"]) && any_word(&m, &["classes", "courses", "materials", "files", "assignments", "class", "course"]))
-        || any_word(&m, &["assignment", "assignments", "homework", "due", "deadline", "deadlines", "modules"]);
+    ) || (any_word(&m, &["import", "sync", "pull", "fetch"])
+        && any_word(
+            &m,
+            &[
+                "classes",
+                "courses",
+                "materials",
+                "files",
+                "assignments",
+                "class",
+                "course",
+            ],
+        ))
+        || any_word(
+            &m,
+            &[
+                "assignment",
+                "assignments",
+                "homework",
+                "due",
+                "deadline",
+                "deadlines",
+                "modules",
+            ],
+        );
     if canvas {
         groups.push(Group::Canvas);
     }
@@ -155,7 +179,13 @@ pub fn classify(message: &str, in_class: bool) -> Intent {
     }
     let guide = any(
         &m,
-        &["study guide", "review guide", "make a guide", "build a guide", "guided review"],
+        &[
+            "study guide",
+            "review guide",
+            "make a guide",
+            "build a guide",
+            "guided review",
+        ],
     );
     if guide {
         groups.push(Group::Guide);
@@ -163,7 +193,16 @@ pub fn classify(message: &str, in_class: bool) -> Intent {
 
     let memory = any(
         &m,
-        &["remember that", "remember i", "don't forget", "forget that", "i prefer", "call me ", "i learn best", "note that"],
+        &[
+            "remember that",
+            "remember i",
+            "don't forget",
+            "forget that",
+            "i prefer",
+            "call me ",
+            "i learn best",
+            "note that",
+        ],
     );
     if memory {
         groups.push(Group::Memory);
@@ -171,7 +210,15 @@ pub fn classify(message: &str, in_class: bool) -> Intent {
 
     let progress = any(
         &m,
-        &["my progress", "how am i doing", "my grades", "my stats", "my streak", "weak spots", "weakest"],
+        &[
+            "my progress",
+            "how am i doing",
+            "my grades",
+            "my stats",
+            "my streak",
+            "weak spots",
+            "weakest",
+        ],
     );
     if progress {
         groups.push(Group::Progress);
@@ -204,9 +251,12 @@ pub fn classify(message: &str, in_class: bool) -> Intent {
     // "Explain X, then quiz me" is a teaching flow, not an artifact request: the tutor should
     // answer first and ask the quiz questions in chat. It must not be forced into a tool call.
     let teaching_flow = groups.contains(&Group::Learn)
-        && groups
-            .iter()
-            .all(|g| matches!(g, Group::Learn | Group::Practice | Group::QuizMe | Group::Guide));
+        && groups.iter().all(|g| {
+            matches!(
+                g,
+                Group::Learn | Group::Practice | Group::QuizMe | Group::Guide
+            )
+        });
     let actionable = !groups.is_empty() && !only_learn && !teaching_flow;
 
     Intent { groups, actionable }
@@ -274,9 +324,18 @@ pub fn tool_names(intent: &Intent, in_class: bool, calendar_write: bool) -> Vec<
         ]);
     }
     if intent.has(Group::Plan) {
-        push(&["get_week_overview", "list_calendar_events", "create_study_session", "plan_study_week"]);
+        push(&[
+            "get_week_overview",
+            "list_calendar_events",
+            "create_study_session",
+            "plan_study_week",
+        ]);
         if calendar_write {
-            push(&["create_calendar_event", "update_calendar_event", "delete_calendar_event"]);
+            push(&[
+                "create_calendar_event",
+                "update_calendar_event",
+                "delete_calendar_event",
+            ]);
         } else {
             push(&["propose_calendar_change"]);
         }
@@ -295,7 +354,12 @@ pub fn tool_names(intent: &Intent, in_class: bool, calendar_write: bool) -> Vec<
         ]);
     }
     if intent.has(Group::Memory) {
-        push(&["remember", "update_memory", "forget_memory", "search_memory"]);
+        push(&[
+            "remember",
+            "update_memory",
+            "forget_memory",
+            "search_memory",
+        ]);
     }
     if intent.has(Group::Progress) {
         push(&["get_progress", "get_week_overview", "list_due_reviews"]);
@@ -305,10 +369,20 @@ pub fn tool_names(intent: &Intent, in_class: bool, calendar_write: bool) -> Vec<
         // material instead of tempting it into a tool call that delays the answer.
         push(&["search_resources", "read_resource"]);
     } else if in_class {
-        push(&["search_resources", "read_resource", "create_review_item", "create_flashcards"]);
+        push(&[
+            "search_resources",
+            "read_resource",
+            "create_review_item",
+            "create_flashcards",
+        ]);
     }
     // Always available: the basics, including a deliberate handoff to a class tutor.
-    push(&["get_week_overview", "search_resources", "list_resources", "handoff_to_tutor"]);
+    push(&[
+        "get_week_overview",
+        "search_resources",
+        "list_resources",
+        "handoff_to_tutor",
+    ]);
     out.truncate(12);
     out
 }
@@ -324,7 +398,10 @@ pub fn match_subject(data: &LearnerData, text: &str) -> Option<String> {
             score = 100 + name.len();
         } else {
             // Token overlap and prefix ("gov" → "government").
-            for tok in name.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 3) {
+            for tok in name
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| w.len() >= 3)
+            {
                 if word(&t, tok) {
                     score += 10 + tok.len();
                 } else if t
@@ -409,7 +486,10 @@ mod tests {
 
     #[test]
     fn exam_prep_is_actionable() {
-        let i = classify("I have a government exam on Friday, get me ready for it", false);
+        let i = classify(
+            "I have a government exam on Friday, get me ready for it",
+            false,
+        );
         assert!(i.has(Group::Prepare));
         assert!(i.actionable);
     }
@@ -506,7 +586,8 @@ mod tests {
             ..Default::default()
         });
         let i = classify("get me ready for my government exam", false);
-        let (name, args) = fallback_call(&i, "get me ready for my government exam", &d, None, false).unwrap();
+        let (name, args) =
+            fallback_call(&i, "get me ready for my government exam", &d, None, false).unwrap();
         assert_eq!(name, "prepare_exam_or_workflow");
         assert_eq!(args["subject_id"], "s1");
     }

@@ -28,8 +28,8 @@ use tokio::task::JoinSet;
 use crate::{
     AppState,
     canvas::{
-        self, Announcement, Canvas, CanvasFile, Course, CourseAssignment, CourseMatch, DATA_LABEL, Module,
-        PageInfo, clean_inline, human_size,
+        self, Announcement, Canvas, CanvasFile, Course, CourseAssignment, CourseMatch, DATA_LABEL,
+        Module, PageInfo, clean_inline, human_size,
     },
     docs,
     learner::{Document, LearnerData, MemoryItem, Provenance, new_id, now, today_local},
@@ -254,10 +254,16 @@ fn day_of_epoch(ts: i64) -> String {
 
 /// Finds the course the model or student meant. With no name given, a class tutor
 /// defaults to its own subject and a student with one course gets that course.
-async fn resolve_course(ctx: &ToolContext, canvas: &Canvas, query: &str) -> Result<Course, ToolOutcome> {
+async fn resolve_course(
+    ctx: &ToolContext,
+    canvas: &Canvas,
+    query: &str,
+) -> Result<Course, ToolOutcome> {
     let courses = canvas.courses().await.map_err(canvas_err)?;
     if courses.is_empty() {
-        return Err(ToolOutcome::err("This student has no active Canvas courses."));
+        return Err(ToolOutcome::err(
+            "This student has no active Canvas courses.",
+        ));
     }
     let mut q = query.trim().to_string();
     if q.is_empty()
@@ -305,13 +311,24 @@ async fn list_courses(ctx: &ToolContext) -> ToolOutcome {
         Err(e) => return canvas_err(e),
     };
     if courses.is_empty() {
-        return ToolOutcome::ok("No active courses.", "Canvas shows no active courses for this student.");
+        return ToolOutcome::ok(
+            "No active courses.",
+            "Canvas shows no active courses for this student.",
+        );
     }
-    let info = ctx.st.learners.read(&ctx.username, imported_info).unwrap_or_default();
+    let info = ctx
+        .st
+        .learners
+        .read(&ctx.username, imported_info)
+        .unwrap_or_default();
     let mut out = format!("{DATA_LABEL}\n{} active courses:\n", courses.len());
     let mut imported = 0;
     for c in &courses {
-        let term = if c.term.is_empty() { String::new() } else { format!(" · {}", c.term) };
+        let term = if c.term.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", c.term)
+        };
         let state = match info.get(&c.id) {
             Some(i) => {
                 imported += 1;
@@ -319,10 +336,19 @@ async fn list_courses(ctx: &ToolContext) -> ToolOutcome {
             }
             None => "not imported".to_string(),
         };
-        out.push_str(&format!("- id {} · {}{} · {}\n", c.id, course_label(c), term, state));
+        out.push_str(&format!(
+            "- id {} · {}{} · {}\n",
+            c.id,
+            course_label(c),
+            term,
+            state
+        ));
     }
     out.push_str("Pass the id to canvas_course_overview, or to canvas_import_course to add it to the library.");
-    ToolOutcome::ok(format!("{} courses ({} imported)", courses.len(), imported), out)
+    ToolOutcome::ok(
+        format!("{} courses ({} imported)", courses.len(), imported),
+        out,
+    )
 }
 
 // ---- canvas_course_overview ----------------------------------------------------------------------------
@@ -342,7 +368,11 @@ struct OverviewData<'a> {
 /// Maps a Canvas error to a short phrase; "forbidden/not found" on a course section
 /// almost always means the teacher hid that tab from students.
 fn section_error(e: canvas::CanvasError) -> String {
-    if e.is_unavailable() { "hidden from students in this course".to_string() } else { e.to_string() }
+    if e.is_unavailable() {
+        "hidden from students in this course".to_string()
+    } else {
+        e.to_string()
+    }
 }
 
 fn file_ext(f: &CanvasFile) -> String {
@@ -350,22 +380,51 @@ fn file_ext(f: &CanvasFile) -> String {
     if !e.is_empty() {
         return e;
     }
-    f.content_type.rsplit('/').next().unwrap_or("").chars().take(8).collect()
+    f.content_type
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(8)
+        .collect()
 }
 
 fn build_overview(d: &OverviewData, now: DateTime<Utc>) -> String {
     let c = d.course;
     let mut out = format!("{DATA_LABEL}\n");
-    let term = if c.term.is_empty() { String::new() } else { format!(" · {}", c.term) };
-    let code = if c.code.is_empty() { String::new() } else { format!(" ({})", c.code) };
-    out.push_str(&format!("COURSE {}{} · id {}{}\n", trunc(&c.name, 60), code, c.id, term));
+    let term = if c.term.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", c.term)
+    };
+    let code = if c.code.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", c.code)
+    };
+    out.push_str(&format!(
+        "COURSE {}{} · id {}{}\n",
+        trunc(&c.name, 60),
+        code,
+        c.id,
+        term
+    ));
     out.push_str(&match d.imported {
-        Some(i) => format!("IN CHALK: imported, {} items (last change {})\n", i.items, day_of_epoch(i.last_at)),
-        None => "IN CHALK: not imported yet (canvas_import_course adds it to the library)\n".to_string(),
+        Some(i) => format!(
+            "IN CHALK: imported, {} items (last change {})\n",
+            i.items,
+            day_of_epoch(i.last_at)
+        ),
+        None => {
+            "IN CHALK: not imported yet (canvas_import_course adds it to the library)\n".to_string()
+        }
     });
 
     out.push_str(&match &d.syllabus {
-        Ok(t) if !t.trim().is_empty() => format!("SYLLABUS (canvas_read kind=syllabus): {}\n", excerpt(t, 300)),
+        Ok(t) if !t.trim().is_empty() => format!(
+            "SYLLABUS (canvas_read kind=syllabus): {}\n",
+            excerpt(t, 300)
+        ),
         Ok(_) => "SYLLABUS: none on the Syllabus tab (look in files)\n".to_string(),
         Err(e) => format!("SYLLABUS: unavailable ({e})\n"),
     });
@@ -383,7 +442,10 @@ fn build_overview(d: &OverviewData, now: DateTime<Utc>) -> String {
                 .collect();
             upcoming.sort_by(|x, y| x.due_at.cmp(&y.due_at));
             if upcoming.is_empty() {
-                format!("DUE SOON: nothing upcoming ({} assignments in total)\n", a.len())
+                format!(
+                    "DUE SOON: nothing upcoming ({} assignments in total)\n",
+                    a.len()
+                )
             } else {
                 let shown: Vec<String> = upcoming
                     .iter()
@@ -411,9 +473,19 @@ fn build_overview(d: &OverviewData, now: DateTime<Utc>) -> String {
             let shown: Vec<String> = m
                 .iter()
                 .take(6)
-                .map(|m| format!("{} ({} items)", trunc(&m.name, 35), m.items_count.max(m.items.len())))
+                .map(|m| {
+                    format!(
+                        "{} ({} items)",
+                        trunc(&m.name, 35),
+                        m.items_count.max(m.items.len())
+                    )
+                })
                 .collect();
-            let more = if m.len() > 6 { format!(" · +{} more", m.len() - 6) } else { String::new() };
+            let more = if m.len() > 6 {
+                format!(" · +{} more", m.len() - 6)
+            } else {
+                String::new()
+            };
             format!("MODULES ({}): {}{}\n", m.len(), shown.join(" · "), more)
         }
         Err(e) => format!("MODULES: unavailable ({e})\n"),
@@ -425,7 +497,14 @@ fn build_overview(d: &OverviewData, now: DateTime<Utc>) -> String {
             let shown: Vec<String> = a
                 .iter()
                 .take(4)
-                .map(|a| format!("{} “{}” (id {})", short_day(&a.posted_at), trunc(&a.title, 50), a.id))
+                .map(|a| {
+                    format!(
+                        "{} “{}” (id {})",
+                        short_day(&a.posted_at),
+                        trunc(&a.title, 50),
+                        a.id
+                    )
+                })
                 .collect();
             format!("ANNOUNCEMENTS (newest): {}\n", shown.join("; "))
         }
@@ -435,19 +514,31 @@ fn build_overview(d: &OverviewData, now: DateTime<Utc>) -> String {
     out.push_str(&match &d.files {
         Ok(f) if f.is_empty() => "FILES: none\n".to_string(),
         Ok(f) => {
-            let (readable, other): (Vec<&CanvasFile>, Vec<&CanvasFile>) =
-                f.iter().partition(|f| classify_file(&f.file_name, &f.content_type).is_ok());
+            let (readable, other): (Vec<&CanvasFile>, Vec<&CanvasFile>) = f
+                .iter()
+                .partition(|f| classify_file(&f.file_name, &f.content_type).is_ok());
             let shown: Vec<String> = readable
                 .iter()
                 .take(10)
-                .map(|f| format!("{} ({}, {}, id {})", trunc(&f.name, 40), file_ext(f), human_size(f.size), f.id))
+                .map(|f| {
+                    format!(
+                        "{} ({}, {}, id {})",
+                        trunc(&f.name, 40),
+                        file_ext(f),
+                        human_size(f.size),
+                        f.id
+                    )
+                })
                 .collect();
             let mut line = format!("FILES ({}): {}", f.len(), shown.join("; "));
             if readable.len() > 10 {
                 line.push_str(&format!("; +{} more readable", readable.len() - 10));
             }
             if !other.is_empty() {
-                line.push_str(&format!("; {} videos/images/archives not readable", other.len()));
+                line.push_str(&format!(
+                    "; {} videos/images/archives not readable",
+                    other.len()
+                ));
             }
             line.push('\n');
             line
@@ -463,7 +554,11 @@ fn build_overview(d: &OverviewData, now: DateTime<Utc>) -> String {
                 .take(8)
                 .map(|p| format!("“{}” (id {})", trunc(&p.title, 35), trunc(&p.slug, 28)))
                 .collect();
-            let more = if p.len() > 8 { format!("; +{} more", p.len() - 8) } else { String::new() };
+            let more = if p.len() > 8 {
+                format!("; +{} more", p.len() - 8)
+            } else {
+                String::new()
+            };
             format!("PAGES ({}): {}{}\n", p.len(), shown.join("; "), more)
         }
         Err(e) => format!("PAGES: unavailable ({e})\n"),
@@ -493,7 +588,11 @@ async fn course_overview(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         canvas.announcements(id, 60),
         canvas.assignments(id)
     );
-    let info = ctx.st.learners.read(&ctx.username, imported_info).unwrap_or_default();
+    let info = ctx
+        .st
+        .learners
+        .read(&ctx.username, imported_info)
+        .unwrap_or_default();
     let data = OverviewData {
         course: &course,
         imported: info.get(id),
@@ -504,7 +603,10 @@ async fn course_overview(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         announcements: announcements.map_err(section_error),
         assignments: assignments.map_err(section_error),
     };
-    ToolOutcome::ok(format!("Looked through {}", course_label(&course)), build_overview(&data, Utc::now()))
+    ToolOutcome::ok(
+        format!("Looked through {}", course_label(&course)),
+        build_overview(&data, Utc::now()),
+    )
 }
 
 // ---- canvas_read ---------------------------------------------------------------------------------------
@@ -539,7 +641,10 @@ fn cache_put(key: String, label: String, item: ReadItem) {
     let mut map = read_cache().lock().unwrap_or_else(|e| e.into_inner());
     map.retain(|_, (at, _, _)| at.elapsed() < READ_CACHE_TTL);
     if map.len() >= READ_CACHE_MAX
-        && let Some(oldest) = map.iter().min_by_key(|(_, (at, _, _))| *at).map(|(k, _)| k.clone())
+        && let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, (at, _, _))| *at)
+            .map(|(k, _)| k.clone())
     {
         map.remove(&oldest);
     }
@@ -594,7 +699,14 @@ fn pick_item<'a, T>(
         [(a, one), (b, _), ..] if *a >= *b + 10 => Pick::One(one),
         [(best, _), ..] => {
             let best = *best;
-            Pick::Many(scored.iter().filter(|(s, _)| *s + 10 > best).map(|(_, i)| *i).take(6).collect())
+            Pick::Many(
+                scored
+                    .iter()
+                    .filter(|(s, _)| *s + 10 > best)
+                    .map(|(_, i)| *i)
+                    .take(6)
+                    .collect(),
+            )
         }
     }
 }
@@ -645,7 +757,9 @@ fn resolve_in<'a, T>(
 /// (an extension is added when only the content type says what it is), `Err` the reason
 /// it is skipped.
 fn classify_file(file_name: &str, mime: &str) -> Result<String, &'static str> {
-    const READABLE: [&str; 12] = ["pdf", "docx", "pptx", "xlsx", "txt", "md", "markdown", "csv", "tsv", "html", "htm", "rtf"];
+    const READABLE: [&str; 12] = [
+        "pdf", "docx", "pptx", "xlsx", "txt", "md", "markdown", "csv", "tsv", "html", "htm", "rtf",
+    ];
     let ext = docs::extension(file_name);
     if READABLE.contains(&ext.as_str()) {
         return Ok(file_name.to_string());
@@ -666,15 +780,25 @@ fn classify_file(file_name: &str, mime: &str) -> Result<String, &'static str> {
         return Ok(format!("{file_name}.{e}"));
     }
     let is = |exts: &[&str]| exts.contains(&ext.as_str());
-    if m.starts_with("video/") || is(&["mp4", "mov", "avi", "mkv", "webm", "m4v", "wmv", "mpg", "mpeg"]) {
+    if m.starts_with("video/")
+        || is(&[
+            "mp4", "mov", "avi", "mkv", "webm", "m4v", "wmv", "mpg", "mpeg",
+        ])
+    {
         Err("videos")
     } else if m.starts_with("audio/") || is(&["mp3", "wav", "m4a", "aac", "flac", "ogg"]) {
         Err("audio files")
-    } else if m.starts_with("image/") || is(&["png", "jpg", "jpeg", "gif", "webp", "heic", "bmp", "svg", "tif", "tiff"]) {
+    } else if m.starts_with("image/")
+        || is(&[
+            "png", "jpg", "jpeg", "gif", "webp", "heic", "bmp", "svg", "tif", "tiff",
+        ])
+    {
         Err("images")
     } else if is(&["zip", "rar", "7z", "tar", "gz", "tgz"]) || m.contains("zip") {
         Err("archives")
-    } else if is(&["doc", "ppt", "xls", "odt", "odp", "ods", "pages", "key", "numbers"]) {
+    } else if is(&[
+        "doc", "ppt", "xls", "odt", "odp", "ods", "pages", "key", "numbers",
+    ]) {
         Err("old Office formats (save as PDF or DOCX)")
     } else if m.starts_with("text/") {
         Ok(format!("{file_name}.txt"))
@@ -695,7 +819,11 @@ struct FileText {
 }
 
 /// Downloads a Canvas file (bounded by `deadline`) and extracts its text with `docs.rs`.
-async fn fetch_file_text(canvas: &Canvas, file: &CanvasFile, deadline: Option<Instant>) -> Result<FileText, String> {
+async fn fetch_file_text(
+    canvas: &Canvas,
+    file: &CanvasFile,
+    deadline: Option<Instant>,
+) -> Result<FileText, String> {
     let extract_name = classify_file(&file.file_name, &file.content_type).map_err(|reason| {
         format!(
             "“{}” can't be read ({reason}). Chalk reads PDF, Word, PowerPoint, Excel and text files.",
@@ -715,12 +843,18 @@ async fn fetch_file_text(canvas: &Canvas, file: &CanvasFile, deadline: Option<In
         .map_err(|e| e.to_string())?;
     let hash = docs::hash_bytes(&dl.bytes);
     let size = dl.bytes.len() as u64;
-    let mime = if dl.content_type.is_empty() { file.content_type.clone() } else { dl.content_type.clone() };
+    let mime = if dl.content_type.is_empty() {
+        file.content_type.clone()
+    } else {
+        dl.content_type.clone()
+    };
     let mime_for_extract = mime.clone();
     let bytes = dl.bytes;
-    let ex = tokio::task::spawn_blocking(move || docs::extract(&extract_name, &mime_for_extract, &bytes))
-        .await
-        .map_err(|_| format!("Couldn't read “{}”.", trunc(&file.name, 60)))?;
+    let ex = tokio::task::spawn_blocking(move || {
+        docs::extract(&extract_name, &mime_for_extract, &bytes)
+    })
+    .await
+    .map_err(|_| format!("Couldn't read “{}”.", trunc(&file.name, 60)))?;
     Ok(FileText {
         text: ex.text,
         note: ex.note,
@@ -741,8 +875,16 @@ fn split_parts(text: &str, max: usize) -> Vec<String> {
             parts.push(rest.to_string());
             break;
         }
-        let cut = rest.char_indices().nth(max).map(|(i, _)| i).unwrap_or(rest.len());
-        let split = rest[..cut].rfind('\n').filter(|i| *i > cut / 2).map(|i| i + 1).unwrap_or(cut);
+        let cut = rest
+            .char_indices()
+            .nth(max)
+            .map(|(i, _)| i)
+            .unwrap_or(rest.len());
+        let split = rest[..cut]
+            .rfind('\n')
+            .filter(|i| *i > cut / 2)
+            .map(|i| i + 1)
+            .unwrap_or(cut);
         parts.push(rest[..split].trim_end().to_string());
         rest = rest[split..].trim_start();
     }
@@ -751,13 +893,20 @@ fn split_parts(text: &str, max: usize) -> Vec<String> {
 
 fn render_part(label: &str, item: &ReadItem, part: usize) -> String {
     if item.text.trim().is_empty() {
-        let note = if item.note.is_empty() { "It has no readable text." } else { item.note.as_str() };
+        let note = if item.note.is_empty() {
+            "It has no readable text."
+        } else {
+            item.note.as_str()
+        };
         return format!("{DATA_LABEL} {label}\n{note}");
     }
     let parts = split_parts(&item.text, READ_PART_CHARS);
     let total = parts.len();
     if part > total {
-        return format!("{DATA_LABEL} {label}\nThat item only has {total} part{}.", if total == 1 { "" } else { "s" });
+        return format!(
+            "{DATA_LABEL} {label}\nThat item only has {total} part{}.",
+            if total == 1 { "" } else { "s" }
+        );
     }
     let mut out = format!("{DATA_LABEL} {label}");
     if total > 1 {
@@ -787,7 +936,9 @@ async fn read_item(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     let id = arg(args, "id");
     let part = int_arg(args, "part").unwrap_or(1).clamp(1, 500) as usize;
     let Some(kind) = normalize_kind(&arg(args, "kind")) else {
-        return ToolOutcome::err("kind must be one of: syllabus, page, file, announcement, assignment.");
+        return ToolOutcome::err(
+            "kind must be one of: syllabus, page, file, announcement, assignment.",
+        );
     };
     // The tutor scope is part of the key: an empty `course` means a different course in each class chat.
     let key = format!(
@@ -808,21 +959,34 @@ async fn read_item(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                 Ok(i) => i,
                 Err(msg) => return ToolOutcome::err(msg),
             };
-            let label = format!("{} · {kind} “{}”", trunc(&course.name, 60), trunc(&item.title, 80));
+            let label = format!(
+                "{} · {kind} “{}”",
+                trunc(&course.name, 60),
+                trunc(&item.title, 80)
+            );
             cache_put(key, label.clone(), item.clone());
             (label, item)
         }
     };
     let parts = split_parts(&item.text, READ_PART_CHARS).len();
     let summary = if parts > 1 {
-        format!("Read {kind} “{}” (part {} of {parts})", trunc(&item.title, 60), part.min(parts))
+        format!(
+            "Read {kind} “{}” (part {} of {parts})",
+            trunc(&item.title, 60),
+            part.min(parts)
+        )
     } else {
         format!("Read {kind} “{}”", trunc(&item.title, 60))
     };
     ToolOutcome::ok(summary, render_part(&label, &item, part))
 }
 
-async fn fetch_read_item(canvas: &Canvas, course: &Course, kind: &str, id: &str) -> Result<ReadItem, String> {
+async fn fetch_read_item(
+    canvas: &Canvas,
+    course: &Course,
+    kind: &str,
+    id: &str,
+) -> Result<ReadItem, String> {
     let cid = course.id.as_str();
     let err = |e: canvas::CanvasError| format!("Canvas error: {e}");
     match kind {
@@ -832,7 +996,9 @@ async fn fetch_read_item(canvas: &Canvas, course: &Course, kind: &str, id: &str)
             if text.trim().is_empty() {
                 // Many teachers upload the syllabus as a file instead of using the Syllabus tab.
                 if let Ok(files) = canvas.files(cid).await
-                    && let Some(f) = files.iter().find(|f| f.name.to_lowercase().contains("syllabus"))
+                    && let Some(f) = files
+                        .iter()
+                        .find(|f| f.name.to_lowercase().contains("syllabus"))
                 {
                     note = format!(
                         "The Syllabus tab is empty, but there is a file “{}”: canvas_read kind=file id={}.",
@@ -843,22 +1009,40 @@ async fn fetch_read_item(canvas: &Canvas, course: &Course, kind: &str, id: &str)
                     note = "This course has no syllabus on Canvas.".to_string();
                 }
             }
-            Ok(ReadItem { title: "Syllabus".into(), text, note })
+            Ok(ReadItem {
+                title: "Syllabus".into(),
+                text,
+                note,
+            })
         }
         "page" => {
-            let slug_guess = id.rsplit("/pages/").next().unwrap_or(id).split(['?', '#']).next().unwrap_or(id).trim();
+            let slug_guess = id
+                .rsplit("/pages/")
+                .next()
+                .unwrap_or(id)
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(id)
+                .trim();
             let pages = canvas.pages(cid).await;
             let slug = match pages {
                 Ok(list) => {
-                    if let Some(p) = list
-                        .iter()
-                        .find(|p| p.slug.eq_ignore_ascii_case(slug_guess) || (!p.page_id.is_empty() && p.page_id == slug_guess))
-                    {
+                    if let Some(p) = list.iter().find(|p| {
+                        p.slug.eq_ignore_ascii_case(slug_guess)
+                            || (!p.page_id.is_empty() && p.page_id == slug_guess)
+                    }) {
                         p.slug.clone()
                     } else {
-                        resolve_in("page", &list, id, "pages", |p: &PageInfo| p.slug.as_str(), |p: &PageInfo| p.title.as_str())?
-                            .slug
-                            .clone()
+                        resolve_in(
+                            "page",
+                            &list,
+                            id,
+                            "pages",
+                            |p: &PageInfo| p.slug.as_str(),
+                            |p: &PageInfo| p.title.as_str(),
+                        )?
+                        .slug
+                        .clone()
                     }
                 }
                 // Page list hidden: try the name as the page address.
@@ -866,23 +1050,46 @@ async fn fetch_read_item(canvas: &Canvas, course: &Course, kind: &str, id: &str)
                 Err(e) => return Err(err(e)),
             };
             let page = canvas.page(cid, &slug).await.map_err(err)?;
-            Ok(ReadItem { title: page.info.title, text: page.text, note: String::new() })
+            Ok(ReadItem {
+                title: page.info.title,
+                text: page.text,
+                note: String::new(),
+            })
         }
         "file" => {
             let file = if let Some(fid) = numeric_ref(id, "files") {
                 canvas.file(&fid).await.map_err(err)?
             } else {
                 let files = canvas.files(cid).await.map_err(err)?;
-                resolve_in("file", &files, id, "files", |f: &CanvasFile| f.id.as_str(), |f: &CanvasFile| f.name.as_str())?.clone()
+                resolve_in(
+                    "file",
+                    &files,
+                    id,
+                    "files",
+                    |f: &CanvasFile| f.id.as_str(),
+                    |f: &CanvasFile| f.name.as_str(),
+                )?
+                .clone()
             };
             let ft = fetch_file_text(canvas, &file, None).await?;
             let note = if ft.text.trim().is_empty() {
-                let why = if ft.note.is_empty() { "It has no readable text." } else { ft.note.as_str() };
-                format!("“{}” has no text layer I can read (a scan or image-only file?). {why}", trunc(&file.name, 60))
+                let why = if ft.note.is_empty() {
+                    "It has no readable text."
+                } else {
+                    ft.note.as_str()
+                };
+                format!(
+                    "“{}” has no text layer I can read (a scan or image-only file?). {why}",
+                    trunc(&file.name, 60)
+                )
             } else {
                 ft.note
             };
-            Ok(ReadItem { title: file.name, text: ft.text, note })
+            Ok(ReadItem {
+                title: file.name,
+                text: ft.text,
+                note,
+            })
         }
         "announcement" => {
             let list = canvas.announcements(cid, 400).await.map_err(err)?;
@@ -910,7 +1117,11 @@ async fn fetch_read_item(canvas: &Canvas, course: &Course, kind: &str, id: &str)
                 |a: &CourseAssignment| a.id.as_str(),
                 |a: &CourseAssignment| a.name.as_str(),
             )?;
-            Ok(ReadItem { title: a.name.clone(), text: assignment_text(a), note: String::new() })
+            Ok(ReadItem {
+                title: a.name.clone(),
+                text: assignment_text(a),
+                note: String::new(),
+            })
         }
         _ => Err("kind must be one of: syllabus, page, file, announcement, assignment.".into()),
     }
@@ -959,7 +1170,14 @@ struct Prepared {
     doc_type: String,
 }
 
-fn text_item(canvas_ref: String, version: String, kind: &'static str, title: &str, text: String, url: Option<String>) -> Prepared {
+fn text_item(
+    canvas_ref: String,
+    version: String,
+    kind: &'static str,
+    title: &str,
+    text: String,
+    url: Option<String>,
+) -> Prepared {
     let title = trunc(&clean_inline(title, 200), 100);
     let content: String = text.chars().take(MAX_DOC_CHARS).collect();
     let doc_type = match kind {
@@ -988,7 +1206,9 @@ fn file_item(course_id: &str, file: &CanvasFile, ft: FileText) -> Prepared {
     let mut note = ft.note;
     let content: String = ft.text.chars().take(MAX_DOC_CHARS).collect();
     if ft.text.chars().count() > MAX_DOC_CHARS {
-        note = format!("Kept the first {MAX_DOC_CHARS} characters. {note}").trim().to_string();
+        note = format!("Kept the first {MAX_DOC_CHARS} characters. {note}")
+            .trim()
+            .to_string();
     }
     if content.trim().is_empty() && note.is_empty() {
         note = "No readable text in this file.".into();
@@ -1015,7 +1235,11 @@ fn file_version(f: &CanvasFile) -> String {
 }
 
 fn initial_status(p: &Prepared) -> &'static str {
-    if p.content.trim().chars().count() >= MIN_PROCESS_CHARS { "pending" } else { "ready" }
+    if p.content.trim().chars().count() >= MIN_PROCESS_CHARS {
+        "pending"
+    } else {
+        "ready"
+    }
 }
 
 #[derive(Default, Debug)]
@@ -1036,7 +1260,11 @@ fn apply_prepared(data: &mut LearnerData, subject_id: &str, items: Vec<Prepared>
     let t = now();
     for it in items {
         let status = initial_status(&it);
-        if let Some(d) = data.documents.iter_mut().find(|d| d.canvas_ref == it.canvas_ref) {
+        if let Some(d) = data
+            .documents
+            .iter_mut()
+            .find(|d| d.canvas_ref == it.canvas_ref)
+        {
             if d.hash == it.hash {
                 d.canvas_version = it.version.clone();
                 if d.subject_id.is_none() {
@@ -1064,7 +1292,11 @@ fn apply_prepared(data: &mut LearnerData, subject_id: &str, items: Vec<Prepared>
             *stats.updated.entry(it.kind).or_default() += 1;
             continue;
         }
-        if let Some(d) = data.documents.iter_mut().find(|d| !d.hash.is_empty() && d.hash == it.hash) {
+        if let Some(d) = data
+            .documents
+            .iter_mut()
+            .find(|d| !d.hash.is_empty() && d.hash == it.hash)
+        {
             // The same bytes are already in the library (often the student's own upload).
             if d.canvas_ref.is_empty() {
                 d.canvas_ref = it.canvas_ref.clone();
@@ -1128,10 +1360,11 @@ fn enqueue_pending_canvas_jobs(data: &mut LearnerData) -> usize {
         .collect();
     let mut active = data.jobs.iter().filter(|j| j.active()).count();
     for d in &pending {
-        let has_job = data
-            .jobs
-            .iter()
-            .any(|j| j.kind == JOB_DOCUMENT_PROCESS && j.active() && j.document_id.as_deref() == Some(d.id.as_str()));
+        let has_job = data.jobs.iter().any(|j| {
+            j.kind == JOB_DOCUMENT_PROCESS
+                && j.active()
+                && j.document_id.as_deref() == Some(d.id.as_str())
+        });
         if has_job || active >= workspace::max_active_jobs() {
             continue;
         }
@@ -1164,7 +1397,10 @@ struct PumpGuard(String);
 
 impl Drop for PumpGuard {
     fn drop(&mut self) {
-        let mut set = PUMPING.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = PUMPING
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         set.remove(&self.0);
     }
 }
@@ -1179,7 +1415,10 @@ fn spawn_pump(st: Arc<AppState>, username: String) {
 /// running the worker until every imported document has been read (one pump per student).
 async fn pump(st: Arc<AppState>, username: String) {
     {
-        let mut set = PUMPING.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = PUMPING
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !set.insert(username.clone()) {
             return; // the running pump re-checks for new documents as it goes
         }
@@ -1187,7 +1426,10 @@ async fn pump(st: Arc<AppState>, username: String) {
     let guard = PumpGuard(username.clone());
     let mut stalled = 0;
     for _ in 0..400 {
-        let Ok(pending) = st.learners.update(&username, |d| Ok(enqueue_pending_canvas_jobs(d))) else {
+        let Ok(pending) = st
+            .learners
+            .update(&username, |d| Ok(enqueue_pending_canvas_jobs(d)))
+        else {
             break;
         };
         if pending == 0 {
@@ -1196,7 +1438,12 @@ async fn pump(st: Arc<AppState>, username: String) {
         worker::run_user_now(st.clone(), &username).await;
         let after = st
             .learners
-            .read(&username, |d| d.documents.iter().filter(|d| d.source == "canvas" && d.processing_status == "pending").count())
+            .read(&username, |d| {
+                d.documents
+                    .iter()
+                    .filter(|d| d.source == "canvas" && d.processing_status == "pending")
+                    .count()
+            })
             .unwrap_or(0);
         if after >= pending {
             stalled += 1;
@@ -1216,7 +1463,11 @@ async fn pump(st: Arc<AppState>, username: String) {
     // Documents added while this pump was finishing.
     let left = st
         .learners
-        .read(&username, |d| d.documents.iter().any(|d| d.source == "canvas" && d.processing_status == "pending"))
+        .read(&username, |d| {
+            d.documents
+                .iter()
+                .any(|d| d.source == "canvas" && d.processing_status == "pending")
+        })
         .unwrap_or(false);
     if left {
         spawn_pump(st, username);
@@ -1248,7 +1499,10 @@ fn subject_score(subject: &str, course: &Course) -> u32 {
 /// The subject this course's material belongs to: the one it was imported into before,
 /// else the best name/code match among the student's subjects, else a new subject.
 /// Returns (subject id, name, created).
-fn ensure_subject(data: &mut LearnerData, course: &Course) -> Result<(String, String, bool), String> {
+fn ensure_subject(
+    data: &mut LearnerData,
+    course: &Course,
+) -> Result<(String, String, bool), String> {
     let prefix = format!("course:{}:", course.id);
     let used: Vec<String> = data
         .documents
@@ -1264,9 +1518,11 @@ fn ensure_subject(data: &mut LearnerData, course: &Course) -> Result<(String, St
 
     // A subject that already holds a different course's material only counts on an exact match.
     let claimed_elsewhere = |sid: &str, data: &LearnerData| {
-        data.documents
-            .iter()
-            .any(|d| d.subject_id.as_deref() == Some(sid) && d.canvas_ref.starts_with("course:") && !d.canvas_ref.starts_with(&prefix))
+        data.documents.iter().any(|d| {
+            d.subject_id.as_deref() == Some(sid)
+                && d.canvas_ref.starts_with("course:")
+                && !d.canvas_ref.starts_with(&prefix)
+        })
     };
     let mut best: Option<(u32, String, String)> = None;
     for s in data.subjects.iter().filter(|s| !s.archived) {
@@ -1283,25 +1539,44 @@ fn ensure_subject(data: &mut LearnerData, course: &Course) -> Result<(String, St
     }
 
     let wanted = trunc(&course.name, 60);
-    if let Some(s) = data.subjects.iter_mut().find(|s| s.archived && s.name.eq_ignore_ascii_case(&wanted)) {
+    if let Some(s) = data
+        .subjects
+        .iter_mut()
+        .find(|s| s.archived && s.name.eq_ignore_ascii_case(&wanted))
+    {
         s.archived = false;
         return Ok((s.id.clone(), s.name.clone(), false));
     }
     if data.subjects.len() >= 24 {
-        return Err("Chalk already has 24 subjects. Archive one before importing another course.".into());
+        return Err(
+            "Chalk already has 24 subjects. Archive one before importing another course.".into(),
+        );
     }
-    let taken = |n: &str, data: &LearnerData| data.subjects.iter().any(|s| s.name.eq_ignore_ascii_case(n));
+    let taken =
+        |n: &str, data: &LearnerData| data.subjects.iter().any(|s| s.name.eq_ignore_ascii_case(n));
     let mut name = wanted;
     if taken(&name, data) {
-        let tag = if course.code.is_empty() { course.id.clone() } else { course.code.clone() };
+        let tag = if course.code.is_empty() {
+            course.id.clone()
+        } else {
+            course.code.clone()
+        };
         name = trunc(&format!("{} ({tag})", course.name), 60);
     }
     if taken(&name, data) {
         name = trunc(&format!("{} ({})", course.name, course.id), 60);
     }
     let description = {
-        let code = if course.code.is_empty() { String::new() } else { format!(" {}", course.code) };
-        let term = if course.term.is_empty() { String::new() } else { format!(" · {}", course.term) };
+        let code = if course.code.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", course.code)
+        };
+        let term = if course.term.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", course.term)
+        };
         format!("Canvas course{code}{term}")
     };
     let s = data.add_subject(&name, &description);
@@ -1311,9 +1586,18 @@ fn ensure_subject(data: &mut LearnerData, course: &Course) -> Result<(String, St
             id: new_id("mem"),
             category: "academic".into(),
             title: format!("Studying {}", s.name),
-            text: format!("Added {} as a subject on {} from Canvas.", s.name, today_local()),
+            text: format!(
+                "Added {} as a subject on {} from Canvas.",
+                s.name,
+                today_local()
+            ),
             confidence: 0.85,
-            provenance: vec![Provenance { source: "canvas".into(), reference: Some(course.id.clone()), note: None, at: now() }],
+            provenance: vec![Provenance {
+                source: "canvas".into(),
+                reference: Some(course.id.clone()),
+                note: None,
+                at: now(),
+            }],
             ..Default::default()
         },
     );
@@ -1364,7 +1648,12 @@ fn progress_update(username: &str, f: impl FnOnce(&mut ImportProgress)) {
 }
 
 pub fn progress_snapshot(username: &str) -> ImportProgress {
-    progress_map().lock().unwrap_or_else(|e| e.into_inner()).get(username).cloned().unwrap_or_default()
+    progress_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(username)
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// Marks an import as running for this student, or returns `None` when one already is.
@@ -1378,7 +1667,11 @@ fn begin_import(username: &str) -> Option<ImportGuard> {
     }
     map.insert(
         username.to_string(),
-        ImportProgress { running: true, started_at: Some(now()), ..Default::default() },
+        ImportProgress {
+            running: true,
+            started_at: Some(now()),
+            ..Default::default()
+        },
     );
     Some(ImportGuard(username.to_string()))
 }
@@ -1419,7 +1712,11 @@ impl CoursePlan {
             + self.pages.len()
             + self.files.len()
             + self.announcements.len()
-            + self.assignments.iter().filter(|a| !a.text.trim().is_empty()).count()
+            + self
+                .assignments
+                .iter()
+                .filter(|a| !a.text.trim().is_empty())
+                .count()
     }
 }
 
@@ -1435,7 +1732,12 @@ async fn plan_course(canvas: &Canvas, course: &Course) -> CoursePlan {
     );
     let mut errors = Vec::new();
     let mut notes = Vec::new();
-    fn take<T: Default>(r: Result<T, canvas::CanvasError>, what: &str, errors: &mut Vec<String>, notes: &mut Vec<String>) -> T {
+    fn take<T: Default>(
+        r: Result<T, canvas::CanvasError>,
+        what: &str,
+        errors: &mut Vec<String>,
+        notes: &mut Vec<String>,
+    ) -> T {
         match r {
             Ok(v) => v,
             Err(e) if e.is_unavailable() => {
@@ -1497,7 +1799,11 @@ fn modules_outline(course: &Course, modules: &[Module]) -> String {
 /// Decides what to import: what is already known to be current is counted as unchanged,
 /// what can't be read is counted as skipped (with the reason), and the rest is split into
 /// material in hand and pages/files to fetch (newest first, within the per-call limits).
-fn build_work(canvas: &Canvas, plan: &CoursePlan, existing: &HashMap<String, (String, String)>) -> Collected {
+fn build_work(
+    canvas: &Canvas,
+    plan: &CoursePlan,
+    existing: &HashMap<String, (String, String)>,
+) -> Collected {
     let course = &plan.course;
     let cid = course.id.as_str();
     let mut out = Collected::default();
@@ -1523,7 +1829,11 @@ fn build_work(canvas: &Canvas, plan: &CoursePlan, existing: &HashMap<String, (St
         ));
     }
     for a in &plan.announcements {
-        let body = format!("Posted {}\n\n{}", a.posted_at.chars().take(10).collect::<String>(), a.text);
+        let body = format!(
+            "Posted {}\n\n{}",
+            a.posted_at.chars().take(10).collect::<String>(),
+            a.text
+        );
         out.ready.push(text_item(
             format!("course:{cid}:announcement:{}", a.id),
             String::new(),
@@ -1533,7 +1843,11 @@ fn build_work(canvas: &Canvas, plan: &CoursePlan, existing: &HashMap<String, (St
             Some(a.html_url.clone()).filter(|u| !u.is_empty()),
         ));
     }
-    for a in plan.assignments.iter().filter(|a| !a.text.trim().is_empty()) {
+    for a in plan
+        .assignments
+        .iter()
+        .filter(|a| !a.text.trim().is_empty())
+    {
         out.ready.push(text_item(
             format!("course:{cid}:assignment:{}", a.id),
             a.updated_at.clone(),
@@ -1547,9 +1861,20 @@ fn build_work(canvas: &Canvas, plan: &CoursePlan, existing: &HashMap<String, (St
     // Pages: fetched only when new or changed.
     let mut pages: Vec<&PageInfo> = Vec::new();
     for p in &plan.pages {
-        let key = format!("course:{cid}:page:{}", if p.page_id.is_empty() { &p.slug } else { &p.page_id });
+        let key = format!(
+            "course:{cid}:page:{}",
+            if p.page_id.is_empty() {
+                &p.slug
+            } else {
+                &p.page_id
+            }
+        );
         match existing.get(&key) {
-            Some((version, hash)) if !p.updated_at.is_empty() && *version == p.updated_at && !hash.is_empty() => out.unchanged += 1,
+            Some((version, hash))
+                if !p.updated_at.is_empty() && *version == p.updated_at && !hash.is_empty() =>
+            {
+                out.unchanged += 1
+            }
             _ => pages.push(p),
         }
     }
@@ -1564,7 +1889,9 @@ fn build_work(canvas: &Canvas, plan: &CoursePlan, existing: &HashMap<String, (St
     let mut files: Vec<&CanvasFile> = Vec::new();
     for f in &plan.files {
         if f.locked {
-            *out.skipped.entry("locked or hidden files".into()).or_default() += 1;
+            *out.skipped
+                .entry("locked or hidden files".into())
+                .or_default() += 1;
             continue;
         }
         if let Err(reason) = classify_file(&f.file_name, &f.content_type) {
@@ -1572,12 +1899,21 @@ fn build_work(canvas: &Canvas, plan: &CoursePlan, existing: &HashMap<String, (St
             continue;
         }
         if f.size > canvas::MAX_DOWNLOAD_BYTES {
-            *out.skipped.entry(format!("files over {}", human_size(canvas::MAX_DOWNLOAD_BYTES))).or_default() += 1;
+            *out.skipped
+                .entry(format!(
+                    "files over {}",
+                    human_size(canvas::MAX_DOWNLOAD_BYTES)
+                ))
+                .or_default() += 1;
             continue;
         }
         let key = format!("course:{cid}:file:{}", f.id);
         match existing.get(&key) {
-            Some((version, hash)) if !f.updated_at.is_empty() && *version == file_version(f) && !hash.is_empty() => out.unchanged += 1,
+            Some((version, hash))
+                if !f.updated_at.is_empty() && *version == file_version(f) && !hash.is_empty() =>
+            {
+                out.unchanged += 1
+            }
             _ => files.push(f),
         }
     }
@@ -1600,16 +1936,32 @@ async fn fetch_work(canvas: Canvas, course_id: String, work: Work, deadline: Ins
     match work {
         Work::Page(info) => {
             let left = deadline.saturating_duration_since(Instant::now());
-            let res = tokio::time::timeout(left.min(Duration::from_secs(30)), canvas.page(&course_id, &info.slug)).await;
+            let res = tokio::time::timeout(
+                left.min(Duration::from_secs(30)),
+                canvas.page(&course_id, &info.slug),
+            )
+            .await;
             match res {
-                Err(_) => Fetched::Failed(format!("Page “{}” took too long.", trunc(&info.title, 50))),
+                Err(_) => {
+                    Fetched::Failed(format!("Page “{}” took too long.", trunc(&info.title, 50)))
+                }
                 Ok(Err(e)) => Fetched::Failed(format!("Page “{}”: {e}", trunc(&info.title, 50))),
-                Ok(Ok(page)) if page.text.trim().is_empty() => Fetched::Skipped("empty pages".into()),
+                Ok(Ok(page)) if page.text.trim().is_empty() => {
+                    Fetched::Skipped("empty pages".into())
+                }
                 Ok(Ok(page)) => {
-                    let key = if page.info.page_id.is_empty() { page.info.slug.clone() } else { page.info.page_id.clone() };
+                    let key = if page.info.page_id.is_empty() {
+                        page.info.slug.clone()
+                    } else {
+                        page.info.page_id.clone()
+                    };
                     let url = Some(page.info.html_url.clone())
                         .filter(|u| !u.is_empty())
-                        .or_else(|| Some(canvas.course_url(&course_id, &format!("pages/{}", page.info.slug))));
+                        .or_else(|| {
+                            Some(
+                                canvas.course_url(&course_id, &format!("pages/{}", page.info.slug)),
+                            )
+                        });
                     Fetched::Item(Box::new(text_item(
                         format!("course:{course_id}:page:{key}"),
                         page.info.updated_at.clone(),
@@ -1672,7 +2024,13 @@ struct Budget {
 
 /// Imports the given courses: lists everything first (so progress has a total), then files
 /// each course's material into the library, then starts the background reading of it.
-async fn import_courses(st: &Arc<AppState>, username: &str, canvas: &Canvas, courses: Vec<Course>, budget: Budget) -> Vec<CourseReport> {
+async fn import_courses(
+    st: &Arc<AppState>,
+    username: &str,
+    canvas: &Canvas,
+    courses: Vec<Course>,
+    budget: Budget,
+) -> Vec<CourseReport> {
     let total_deadline = Instant::now() + budget.total;
     progress_update(username, |p| p.courses_total = courses.len());
 
@@ -1692,7 +2050,12 @@ async fn import_courses(st: &Arc<AppState>, username: &str, canvas: &Canvas, cou
         let report = import_one(st, username, canvas, plan, deadline).await;
         progress_update(username, |p| {
             p.courses_done += 1;
-            p.errors.extend(report.errors.iter().map(|e| format!("{}: {e}", report.course_name)));
+            p.errors.extend(
+                report
+                    .errors
+                    .iter()
+                    .map(|e| format!("{}: {e}", report.course_name)),
+            );
         });
         reports.push(report);
     }
@@ -1700,7 +2063,13 @@ async fn import_courses(st: &Arc<AppState>, username: &str, canvas: &Canvas, cou
     reports
 }
 
-async fn import_one(st: &Arc<AppState>, username: &str, canvas: &Canvas, plan: CoursePlan, deadline: Instant) -> CourseReport {
+async fn import_one(
+    st: &Arc<AppState>,
+    username: &str,
+    canvas: &Canvas,
+    plan: CoursePlan,
+    deadline: Instant,
+) -> CourseReport {
     let course = plan.course.clone();
     let mut report = CourseReport {
         course_name: course.name.clone(),
@@ -1717,14 +2086,21 @@ async fn import_one(st: &Arc<AppState>, username: &str, canvas: &Canvas, plan: C
             .documents
             .iter()
             .filter(|d| d.canvas_ref.starts_with(&prefix))
-            .map(|d| (d.canvas_ref.clone(), (d.canvas_version.clone(), d.hash.clone())))
+            .map(|d| {
+                (
+                    d.canvas_ref.clone(),
+                    (d.canvas_version.clone(), d.hash.clone()),
+                )
+            })
             .collect();
         Ok((sid, name, created, existing))
     });
     let (subject_id, subject_name, created, existing) = match prep {
         Ok(v) => v,
         Err(e) => {
-            report.errors.push(e.trim_start_matches("storage: ").to_string());
+            report
+                .errors
+                .push(e.trim_start_matches("storage: ").to_string());
             return report;
         }
     };
@@ -1759,7 +2135,9 @@ async fn import_one(st: &Arc<AppState>, username: &str, canvas: &Canvas, plan: C
             let (canvas, cid) = (canvas.clone(), course.id.clone());
             set.spawn(async move { fetch_work(canvas, cid, work, deadline).await });
         }
-        let Some(joined) = set.join_next().await else { break };
+        let Some(joined) = set.join_next().await else {
+            break;
+        };
         match joined {
             Ok(Fetched::Item(p)) => buffer.push(*p),
             Ok(Fetched::Skipped(reason)) => {
@@ -1779,12 +2157,20 @@ async fn import_one(st: &Arc<AppState>, username: &str, canvas: &Canvas, plan: C
                 });
             }
             Err(_) => {
-                report.errors.push("A download stopped unexpectedly.".to_string());
+                report
+                    .errors
+                    .push("A download stopped unexpectedly.".to_string());
                 progress_update(username, |p| p.done += 1);
             }
         }
         if buffer.len() >= FLUSH_EVERY {
-            flush(st, username, &subject_id, std::mem::take(&mut buffer), &mut report);
+            flush(
+                st,
+                username,
+                &subject_id,
+                std::mem::take(&mut buffer),
+                &mut report,
+            );
         }
     }
     flush(st, username, &subject_id, buffer, &mut report);
@@ -1793,7 +2179,12 @@ async fn import_one(st: &Arc<AppState>, username: &str, canvas: &Canvas, plan: C
     // Tell the tutor the material exists.
     let total_for_course = st
         .learners
-        .read(username, |d| d.documents.iter().filter(|d| d.canvas_ref.starts_with(&format!("course:{}:", course.id))).count())
+        .read(username, |d| {
+            d.documents
+                .iter()
+                .filter(|d| d.canvas_ref.starts_with(&format!("course:{}:", course.id)))
+                .count()
+        })
         .unwrap_or(0);
     if report.changed() > 0 {
         let sid = subject_id.clone();
@@ -1807,14 +2198,24 @@ async fn import_one(st: &Arc<AppState>, username: &str, canvas: &Canvas, plan: C
 }
 
 /// Writes a batch of prepared documents and folds the result into the report and progress.
-fn flush(st: &Arc<AppState>, username: &str, subject_id: &str, items: Vec<Prepared>, report: &mut CourseReport) {
+fn flush(
+    st: &Arc<AppState>,
+    username: &str,
+    subject_id: &str,
+    items: Vec<Prepared>,
+    report: &mut CourseReport,
+) {
     if items.is_empty() {
         return;
     }
     let count = items.len();
-    match st.learners.update(username, |data| Ok(apply_prepared(data, subject_id, items))) {
+    match st
+        .learners
+        .update(username, |data| Ok(apply_prepared(data, subject_id, items)))
+    {
         Ok(stats) => {
-            let changed: usize = stats.new.values().sum::<usize>() + stats.updated.values().sum::<usize>();
+            let changed: usize =
+                stats.new.values().sum::<usize>() + stats.updated.values().sum::<usize>();
             for (k, v) in stats.new {
                 *report.new_by_kind.entry(k).or_default() += v;
             }
@@ -1832,14 +2233,23 @@ fn flush(st: &Arc<AppState>, username: &str, subject_id: &str, items: Vec<Prepar
             });
         }
         Err(e) => {
-            report.errors.push(format!("Couldn't save to your library: {}", e.trim_start_matches("storage: ")));
+            report.errors.push(format!(
+                "Couldn't save to your library: {}",
+                e.trim_start_matches("storage: ")
+            ));
             progress_update(username, |p| p.done += count);
         }
     }
 }
 
 /// The subject-memory item and tutor-context note that tell the tutor the material exists.
-fn record_import(data: &mut LearnerData, subject_id: &str, course: &Course, total: usize, first_import: bool) {
+fn record_import(
+    data: &mut LearnerData,
+    subject_id: &str,
+    course: &Course,
+    total: usize,
+    first_import: bool,
+) {
     let date = today_local();
     if first_import {
         data.add_memory(
@@ -1848,7 +2258,10 @@ fn record_import(data: &mut LearnerData, subject_id: &str, course: &Course, tota
                 id: new_id("mem"),
                 category: "resource".into(),
                 title: "Canvas materials imported".into(),
-                text: format!("Imported {total} materials from Canvas ({}) on {date}.", course.name),
+                text: format!(
+                    "Imported {total} materials from Canvas ({}) on {date}.",
+                    course.name
+                ),
                 subject_id: Some(subject_id.to_string()),
                 confidence: 0.8,
                 provenance: vec![Provenance {
@@ -1878,7 +2291,11 @@ fn record_import(data: &mut LearnerData, subject_id: &str, course: &Course, tota
 // ---- canvas_import_course (tool) -----------------------------------------------------------------------
 
 fn plural(n: usize, word: &str) -> String {
-    if n == 1 { format!("1 {word}") } else { format!("{n} {word}s") }
+    if n == 1 {
+        format!("1 {word}")
+    } else {
+        format!("{n} {word}s")
+    }
 }
 
 fn join_and(parts: Vec<String>) -> String {
@@ -1892,16 +2309,29 @@ fn join_and(parts: Vec<String>) -> String {
 /// "12 files, 5 pages and the syllabus" (long) or "12 files · 5 pages · syllabus" (short).
 fn describe_kinds(by_kind: &BTreeMap<&'static str, usize>, long: bool) -> Vec<String> {
     let mut parts = Vec::new();
-    for (kind, word) in [("file", "file"), ("page", "page"), ("announcement", "announcement"), ("assignment", "assignment")] {
+    for (kind, word) in [
+        ("file", "file"),
+        ("page", "page"),
+        ("announcement", "announcement"),
+        ("assignment", "assignment"),
+    ] {
         if let Some(&n) = by_kind.get(kind).filter(|n| **n > 0) {
             parts.push(plural(n, word));
         }
     }
     if by_kind.get("syllabus").is_some_and(|n| *n > 0) {
-        parts.push(if long { "the syllabus".into() } else { "syllabus".into() });
+        parts.push(if long {
+            "the syllabus".into()
+        } else {
+            "syllabus".into()
+        });
     }
     if by_kind.get("modules").is_some_and(|n| *n > 0) {
-        parts.push(if long { "the module outline".into() } else { "modules".into() });
+        parts.push(if long {
+            "the module outline".into()
+        } else {
+            "modules".into()
+        });
     }
     parts
 }
@@ -1909,16 +2339,27 @@ fn describe_kinds(by_kind: &BTreeMap<&'static str, usize>, long: bool) -> Vec<St
 fn report_outcome(r: &CourseReport) -> ToolOutcome {
     let changed = r.changed();
     if changed == 0 && r.unchanged == 0 && r.skipped_total() == 0 && !r.errors.is_empty() {
-        return ToolOutcome::err(format!("Couldn't import {}: {}", r.course_name, r.errors.join(" ")));
+        return ToolOutcome::err(format!(
+            "Couldn't import {}: {}",
+            r.course_name,
+            r.errors.join(" ")
+        ));
     }
     let new_total: usize = r.new_by_kind.values().sum();
     let updated_total: usize = r.updated_by_kind.values().sum();
     let by_kind = r.changed_by_kind();
 
     let summary = if changed > 0 {
-        format!("Imported {} from {}", join_and(describe_kinds(&by_kind, true)), r.course_name)
+        format!(
+            "Imported {} from {}",
+            join_and(describe_kinds(&by_kind, true)),
+            r.course_name
+        )
     } else if r.unchanged > 0 {
-        format!("{} is already up to date ({} already imported)", r.course_name, r.unchanged)
+        format!(
+            "{} is already up to date ({} already imported)",
+            r.course_name, r.unchanged
+        )
     } else {
         format!("Nothing to import from {}", r.course_name)
     };
@@ -1927,10 +2368,18 @@ fn report_outcome(r: &CourseReport) -> ToolOutcome {
         "{new_total} new, {updated_total} updated, {} unchanged. Filed under the subject “{}”{}.\n",
         r.unchanged,
         r.subject_name,
-        if r.subject_created { " (created for this course)" } else { "" }
+        if r.subject_created {
+            " (created for this course)"
+        } else {
+            ""
+        }
     );
     if r.skipped_total() > 0 {
-        let parts: Vec<String> = r.skipped.iter().map(|(reason, n)| format!("{n} {reason}")).collect();
+        let parts: Vec<String> = r
+            .skipped
+            .iter()
+            .map(|(reason, n)| format!("{n} {reason}"))
+            .collect();
         d.push_str(&format!("Not imported: {}.\n", parts.join(", ")));
     }
     if r.no_text > 0 {
@@ -1955,7 +2404,11 @@ fn report_outcome(r: &CourseReport) -> ToolOutcome {
     if changed > 0 {
         d.push_str("Chalk is now reading the new material in the background (dates, requirements, tutor context, study sets). Say what was imported; don't claim flashcards exist yet.\n");
         if !r.titles.is_empty() {
-            let titles: Vec<String> = r.titles.iter().map(|t| format!("“{}”", trunc(t, 50))).collect();
+            let titles: Vec<String> = r
+                .titles
+                .iter()
+                .map(|t| format!("“{}”", trunc(t, 50)))
+                .collect();
             d.push_str(&format!("{DATA_LABEL} new items: {}\n", titles.join(", ")));
         }
     }
@@ -1966,7 +2419,13 @@ fn report_outcome(r: &CourseReport) -> ToolOutcome {
         format!("{} unchanged", plural(r.unchanged, "material"))
     };
     ToolOutcome::ok(summary, d.trim_end().to_string())
-        .with_artifact("course", &r.subject_id, &r.course_name, &subtitle, Some(&r.subject_id))
+        .with_artifact(
+            "course",
+            &r.subject_id,
+            &r.course_name,
+            &subtitle,
+            Some(&r.subject_id),
+        )
         .refresh("library")
 }
 
@@ -1991,7 +2450,9 @@ async fn import_course_tool(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         let p = progress_snapshot(&ctx.username);
         return ToolOutcome::err(format!(
             "A Canvas import is already running{} ({} of {} items). Wait for it to finish.",
-            p.course_name.map(|n| format!(" for {n}")).unwrap_or_default(),
+            p.course_name
+                .map(|n| format!(" for {n}"))
+                .unwrap_or_default(),
             p.done,
             p.total
         ));
@@ -2000,7 +2461,10 @@ async fn import_course_tool(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     let (st, username) = (ctx.st.clone(), ctx.username.clone());
     let handle = tokio::spawn(async move {
         let _guard = guard;
-        let budget = Budget { per_course: TOOL_BUDGET, total: TOOL_BUDGET };
+        let budget = Budget {
+            per_course: TOOL_BUDGET,
+            total: TOOL_BUDGET,
+        };
         import_courses(&st, &username, &canvas, vec![course], budget).await
     });
     match handle.await {
@@ -2024,7 +2488,10 @@ async fn import_all_tool(ctx: &ToolContext, canvas: Canvas) -> ToolOutcome {
     let (st, username) = (ctx.st.clone(), ctx.username.clone());
     let handle = tokio::spawn(async move {
         let _guard = guard;
-        let budget = Budget { per_course: TOOL_BUDGET, total: TOOL_BUDGET * 2 };
+        let budget = Budget {
+            per_course: TOOL_BUDGET,
+            total: TOOL_BUDGET * 2,
+        };
         import_courses(&st, &username, &canvas, courses, budget).await
     });
     let Ok(reports) = handle.await else {
@@ -2043,8 +2510,13 @@ async fn import_all_tool(ctx: &ToolContext, canvas: Canvas) -> ToolOutcome {
         detail.push_str(&format!("{}\n", o.model));
         out_ui.push(o);
     }
-    let summary = format!("Imported materials from {} of {} classes", ok, reports.len());
-    let mut result = ToolOutcome::ok(summary, format!("{}\n{detail}", summaries.join("\n"))).refresh("library");
+    let summary = format!(
+        "Imported materials from {} of {} classes",
+        ok,
+        reports.len()
+    );
+    let mut result =
+        ToolOutcome::ok(summary, format!("{}\n{detail}", summaries.join("\n"))).refresh("library");
     // Keep each class's outcome card.
     for o in out_ui {
         for ev in o.ui {
@@ -2064,9 +2536,13 @@ fn error_response(status: StatusCode, msg: impl Into<String>) -> Response {
 
 fn client_for(user: &store::User) -> Result<Canvas, Response> {
     let Some(cfg) = &user.canvas else {
-        return Err(error_response(StatusCode::CONFLICT, "Canvas isn't connected yet."));
+        return Err(error_response(
+            StatusCode::CONFLICT,
+            "Canvas isn't connected yet.",
+        ));
     };
-    Canvas::new(&cfg.base_url, &cfg.token).map_err(|e| error_response(StatusCode::BAD_GATEWAY, e.to_string()))
+    Canvas::new(&cfg.base_url, &cfg.token)
+        .map_err(|e| error_response(StatusCode::BAD_GATEWAY, e.to_string()))
 }
 
 /// `GET /api/canvas/courses` → `[{id,name,code,term,imported,importedAt?,items?,subjectId?}]`.
@@ -2079,7 +2555,10 @@ pub async fn api_courses(st: &Arc<AppState>, user: &store::User) -> Response {
         Ok(c) => c,
         Err(e) => return error_response(StatusCode::BAD_GATEWAY, e.to_string()),
     };
-    let info = st.learners.read(&user.username, imported_info).unwrap_or_default();
+    let info = st
+        .learners
+        .read(&user.username, imported_info)
+        .unwrap_or_default();
     let list: Vec<Value> = courses
         .iter()
         .map(|c| {
@@ -2102,16 +2581,14 @@ pub async fn api_import_start(st: Arc<AppState>, user: store::User, body: &[u8])
         Ok(c) => c,
         Err(r) => return r,
     };
-    let requested: Option<String> = serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|v| {
-            let id = v.get("courseId").or_else(|| v.get("course_id"))?;
-            match id {
-                Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
-                Value::Number(n) => Some(n.to_string()),
-                _ => None,
-            }
-        });
+    let requested: Option<String> = serde_json::from_slice::<Value>(body).ok().and_then(|v| {
+        let id = v.get("courseId").or_else(|| v.get("course_id"))?;
+        match id {
+            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }
+    });
     let Some(guard) = begin_import(&user.username) else {
         return (
             StatusCode::CONFLICT,
@@ -2132,22 +2609,33 @@ pub async fn api_import_start(st: Arc<AppState>, user: store::User, body: &[u8])
             None => match canvas::match_course(&courses, q) {
                 CourseMatch::One(c) => vec![c.clone()],
                 _ => {
-                    progress_update(&user.username, |p| p.errors.push("That course isn't one of your active Canvas courses.".into()));
-                    return error_response(StatusCode::NOT_FOUND, "That course isn't one of your active Canvas courses.");
+                    progress_update(&user.username, |p| {
+                        p.errors
+                            .push("That course isn't one of your active Canvas courses.".into())
+                    });
+                    return error_response(
+                        StatusCode::NOT_FOUND,
+                        "That course isn't one of your active Canvas courses.",
+                    );
                 }
             },
         },
         None => courses,
     };
     if selected.is_empty() {
-        progress_update(&user.username, |p| p.errors.push("No active Canvas courses to import.".into()));
+        progress_update(&user.username, |p| {
+            p.errors.push("No active Canvas courses to import.".into())
+        });
         return error_response(StatusCode::NOT_FOUND, "No active Canvas courses to import.");
     }
     let total_courses = selected.len();
     let username = user.username.clone();
     tokio::spawn(async move {
         let _guard = guard;
-        let budget = Budget { per_course: BACKGROUND_COURSE_BUDGET, total: BACKGROUND_TOTAL_BUDGET };
+        let budget = Budget {
+            per_course: BACKGROUND_COURSE_BUDGET,
+            total: BACKGROUND_TOTAL_BUDGET,
+        };
         import_courses(&st, &username, &canvas, selected, budget).await;
     });
     Json(json!({ "started": true, "courses": total_courses })).into_response()

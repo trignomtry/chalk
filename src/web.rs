@@ -41,15 +41,16 @@ fn headers() -> reqwest::header::HeaderMap {
             "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5",
         ),
     );
-    h.insert(
-        ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    h.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     h.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     h
 }
 
-pub async fn search(http: &reqwest::Client, query: &str, limit: usize) -> Result<Vec<SearchHit>, String> {
+pub async fn search(
+    http: &reqwest::Client,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>, String> {
     let query = query.trim();
     if query.is_empty() {
         return Err("A search needs a query.".into());
@@ -77,7 +78,10 @@ pub async fn search(http: &reqwest::Client, query: &str, limit: usize) -> Result
             return Ok(hits);
         }
     }
-    Err("The web search came back empty. Try a more specific query, or open a site directly.".into())
+    Err(
+        "The web search came back empty. Try a more specific query, or open a site directly."
+            .into(),
+    )
 }
 
 async fn searxng(
@@ -90,11 +94,7 @@ async fn searxng(
         .map_err(|e| e.to_string())?;
     let response = http
         .get(url)
-        .query(&[
-            ("q", query),
-            ("format", "json"),
-            ("safesearch", "1"),
-        ])
+        .query(&[("q", query), ("format", "json"), ("safesearch", "1")])
         .headers(headers())
         .timeout(Duration::from_secs(20))
         .send()
@@ -231,7 +231,10 @@ fn find_snippet(html: &str, from: usize) -> String {
     for marker in ["result__snippet", "result-snippet", "result__body"] {
         if let Some(i) = window.find(marker) {
             let start = from + i;
-            let tag_end = html[start..].find('>').map(|x| start + x + 1).unwrap_or(start);
+            let tag_end = html[start..]
+                .find('>')
+                .map(|x| start + x + 1)
+                .unwrap_or(start);
             let tail = &html[tag_end..];
             let close = tail
                 .to_lowercase()
@@ -337,7 +340,11 @@ fn percent_decode(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() && bytes[i + 1].is_ascii_hexdigit() && bytes[i + 2].is_ascii_hexdigit() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
             let hi = (bytes[i + 1] as char).to_digit(16).unwrap_or(0) as u8;
             let lo = (bytes[i + 2] as char).to_digit(16).unwrap_or(0) as u8;
             out.push(hi * 16 + lo);
@@ -374,11 +381,15 @@ fn strip_tags(html: &str) -> String {
 }
 
 fn validate_url(raw: &str) -> Result<reqwest::Url, String> {
-    let url = reqwest::Url::parse(raw.trim()).map_err(|_| "That isn't a valid web address.".to_string())?;
+    let url = reqwest::Url::parse(raw.trim())
+        .map_err(|_| "That isn't a valid web address.".to_string())?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err("Only http and https links can be opened.".into());
     }
-    let host = url.host_str().ok_or("That link has no host.")?.to_lowercase();
+    let host = url
+        .host_str()
+        .ok_or("That link has no host.")?
+        .to_lowercase();
     if host == "localhost" || host.ends_with(".local") || host.ends_with(".internal") {
         return Err("Chalk can only open public websites.".into());
     }
@@ -412,7 +423,9 @@ pub async fn fetch_page(http: &reqwest::Client, raw_url: &str) -> Result<Page, S
     }
     if let Some(len) = response.content_length() {
         if len as usize > MAX_PAGE_BYTES {
-            return Err("That page is too large to read in one go. Try a more specific article.".into());
+            return Err(
+                "That page is too large to read in one go. Try a more specific article.".into(),
+            );
         }
     }
     let content_type = response
@@ -446,13 +459,16 @@ pub async fn fetch_page(http: &reqwest::Client, raw_url: &str) -> Result<Page, S
             text,
         });
     }
-    let title = extract_title(&body).unwrap_or_else(|| url.host_str().unwrap_or("Page").to_string());
+    let title =
+        extract_title(&body).unwrap_or_else(|| url.host_str().unwrap_or("Page").to_string());
     let description = extract_meta(&body, "description")
         .or_else(|| extract_meta(&body, "og:description"))
         .unwrap_or_default();
     let text = html_to_text(&body);
     if text.chars().count() < 80 {
-        return Err("That page didn't have readable text (it may need JavaScript or a login).".into());
+        return Err(
+            "That page didn't have readable text (it may need JavaScript or a login).".into(),
+        );
     }
     Ok(Page {
         title,
@@ -521,8 +537,19 @@ pub fn html_to_text(html: &str) -> String {
                     .to_lowercase();
                 if matches!(
                     name.as_str(),
-                    "p" | "div" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "br"
-                        | "section" | "article" | "blockquote"
+                    "p" | "div"
+                        | "li"
+                        | "tr"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                        | "br"
+                        | "section"
+                        | "article"
+                        | "blockquote"
                 ) {
                     clean.push('\n');
                 }

@@ -47,10 +47,18 @@ impl OrganizeReport {
             parts.push(format!("filed {} in a class", self.assigned));
         }
         if self.refiled > 0 {
-            parts.push(format!("updated {} folder{}", self.refiled, if self.refiled == 1 { "" } else { "s" }));
+            parts.push(format!(
+                "updated {} folder{}",
+                self.refiled,
+                if self.refiled == 1 { "" } else { "s" }
+            ));
         }
         if self.missing > 0 {
-            parts.push(format!("{} original{} missing", self.missing, if self.missing == 1 { "" } else { "s" }));
+            parts.push(format!(
+                "{} original{} missing",
+                self.missing,
+                if self.missing == 1 { "" } else { "s" }
+            ));
         }
         if parts.is_empty() {
             "Everything was already filed.".into()
@@ -331,7 +339,8 @@ mod tests {
     use crate::learner::Subject;
 
     fn tmp() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("chalk-organize-{}", crate::learner::new_id("t")));
+        let dir =
+            std::env::temp_dir().join(format!("chalk-organize-{}", crate::learner::new_id("t")));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -385,10 +394,7 @@ mod tests {
         ));
         let r = organize(&mut d, &base, "trig");
         assert_eq!(r.moved, 1);
-        assert_eq!(
-            d.documents[0].folder,
-            "Government / Review guides"
-        );
+        assert_eq!(d.documents[0].folder, "Government / Review guides");
         assert!(base.join(&d.documents[0].stored_path).is_file());
         assert!(!original.exists());
         // The destination is readable and inside the user's folder.
@@ -429,8 +435,12 @@ mod tests {
             name: "Government".into(),
             ..Default::default()
         });
-        d.documents
-            .push(mkdoc("doc_1", Some("gov"), "review_guide", "files/trig/doc_1__review.pdf"));
+        d.documents.push(mkdoc(
+            "doc_1",
+            Some("gov"),
+            "review_guide",
+            "files/trig/doc_1__review.pdf",
+        ));
         let first = organize(&mut d, &base, "trig");
         assert_eq!(first.moved, 1);
         let second = organize(&mut d, &base, "trig");
@@ -440,7 +450,10 @@ mod tests {
 
     #[test]
     fn path_components_are_safe() {
-        assert_eq!(slug("AP Government: Unit 4 / Review"), "ap-government-unit-4-review");
+        assert_eq!(
+            slug("AP Government: Unit 4 / Review"),
+            "ap-government-unit-4-review"
+        );
         assert_eq!(slug("../../etc/passwd"), "etc-passwd");
         assert!(!is_inside(Path::new("../etc/passwd")));
         assert!(is_inside(Path::new("files/trig/x.pdf")));

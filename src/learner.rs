@@ -679,6 +679,40 @@ pub struct ScheduledTask {
     /// user or heartbeat
     #[serde(default)]
     pub source: String,
+    /// Empty/"followup" for the normal model follow-up, "browser" for a Playwright sub-agent.
+    #[serde(default)]
+    pub kind: String,
+    /// Optional first page for a scheduled browser task.
+    #[serde(default)]
+    pub start_url: String,
+    /// Optional domain allowlist for a scheduled browser task.
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+}
+
+/// A completed or failed browser sub-agent run, shown in the browser panel and export.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserRun {
+    pub id: String,
+    pub instruction: String,
+    #[serde(default)]
+    pub start_url: String,
+    /// running, done, failed, cancelled
+    pub status: String,
+    #[serde(default)]
+    pub report: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub finished_at: i64,
+    /// chat, scheduled or ui
+    #[serde(default)]
+    pub source: String,
 }
 
 /// Next fire time for a repeating internal follow-up. Returns `None` for one-shot tasks.
@@ -897,6 +931,9 @@ pub struct LearnerData {
     /// Internal follow-ups the assistant scheduled for itself.
     #[serde(default)]
     pub scheduled_tasks: Vec<ScheduledTask>,
+    /// Finished browser sub-agent runs, newest last.
+    #[serde(default)]
+    pub browser_runs: Vec<BrowserRun>,
     #[serde(default)]
     pub milestones: Vec<Milestone>,
     // ---- proactive workspace ----

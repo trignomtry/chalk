@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 
 use crate::{
     learner::{
-        self, CalendarEvent, LearnerData, MemoryItem, Provenance, ReviewItem, StudySession, add_days,
-        days_between, new_id, now, session_seconds, today_local,
+        self, CalendarEvent, LearnerData, MemoryItem, Provenance, ReviewItem, StudySession,
+        add_days, days_between, new_id, now, session_seconds, today_local,
     },
     materials, study,
 };
@@ -988,21 +988,22 @@ pub fn agent_message(
         return false;
     }
     let already = data.threads.get(thread_key).is_some_and(|t| {
-        t.messages
-            .iter()
-            .rev()
-            .take(30)
-            .any(|m| m.content == text || (!key.is_empty() && m.context_key.as_deref() == Some(key)))
+        t.messages.iter().rev().take(30).any(|m| {
+            m.content == text || (!key.is_empty() && m.context_key.as_deref() == Some(key))
+        })
     });
     if already {
         return false;
     }
     let t = now();
-    let thread = data.threads.entry(thread_key.to_string()).or_insert_with(|| learner::Thread {
-        key: thread_key.to_string(),
-        updated_at: t,
-        ..Default::default()
-    });
+    let thread = data
+        .threads
+        .entry(thread_key.to_string())
+        .or_insert_with(|| learner::Thread {
+            key: thread_key.to_string(),
+            updated_at: t,
+            ..Default::default()
+        });
     thread.messages.push(learner::StoredMessage {
         id: new_id("msg"),
         role: "assistant".into(),
@@ -2239,7 +2240,13 @@ pub fn record_quiz_submission(
             &quiz.subject_id,
         );
     }
-    record_feedback(data, "quiz", &quiz.id, "completed", &format!("{correct}/{total}"));
+    record_feedback(
+        data,
+        "quiz",
+        &quiz.id,
+        "completed",
+        &format!("{correct}/{total}"),
+    );
     Ok(json!({
         "attempt": attempt,
         "score": score,

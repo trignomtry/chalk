@@ -28,6 +28,18 @@ use crate::{
 };
 
 pub fn spawn(st: Arc<AppState>) {
+    // Due follow-ups (including scheduled browser sub-agents) have their own clock so a slow
+    // heartbeat model wake can never hold them up.
+    let followup_st = st.clone();
+    tokio::spawn(async move {
+        sleep_secs(8).await;
+        loop {
+            if let Err(e) = run_due_followups(followup_st.clone()).await {
+                eprintln!("follow-up: {e}");
+            }
+            sleep_secs(10).await;
+        }
+    });
     tokio::spawn(async move {
         let tick = std::env::var("HEARTBEAT_TICK_SECS")
             .ok()
@@ -36,9 +48,6 @@ pub fn spawn(st: Arc<AppState>) {
             .clamp(10, 300);
         sleep_secs(8).await;
         loop {
-            if let Err(e) = run_due_followups(st.clone()).await {
-                eprintln!("follow-up: {e}");
-            }
             if let Err(e) = run_due(st.clone(), false).await {
                 eprintln!("heartbeat: {e}");
             }
@@ -215,7 +224,7 @@ fn note_actions(actions: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-async fn deliver_proactive(
+pub(crate) async fn deliver_proactive(
     st: &Arc<AppState>,
     username: &str,
     message: &str,
@@ -371,6 +380,12 @@ async fn run_due_followups(st: Arc<AppState>) -> Result<(), String> {
             .active(&username, learner::GENERAL_THREAD)
             .is_some()
         {
+            continue;
+        }
+        if due.kind == "browser" {
+            if let Err(e) = crate::browser::run_scheduled(st.clone(), username.clone(), due).await {
+                eprintln!("browser follow-up {username}: {e}");
+            }
             continue;
         }
         if let Err(e) = wake_followup(st.clone(), &username, due).await {

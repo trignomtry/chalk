@@ -235,7 +235,11 @@ fn today_date() -> NaiveDate {
     Local::now().date_naive()
 }
 
-fn find_exam_event<'a>(data: &'a LearnerData, subject_id: Option<&str>, text: &str) -> Option<&'a CalendarEvent> {
+fn find_exam_event<'a>(
+    data: &'a LearnerData,
+    subject_id: Option<&str>,
+    text: &str,
+) -> Option<&'a CalendarEvent> {
     let lower = text.to_lowercase();
     let today = today_local();
     data.events
@@ -255,11 +259,22 @@ fn find_subject(data: &LearnerData, text: &str) -> Option<String> {
 
 /// Detect a test/exam mention and the most likely date. Used by every agent, so a student only
 /// has to say it once.
-pub fn detect_exam(data: &LearnerData, message: &str, subject_id: Option<&str>) -> Option<(String, String, Option<String>, Vec<String>)> {
+pub fn detect_exam(
+    data: &LearnerData,
+    message: &str,
+    subject_id: Option<&str>,
+) -> Option<(String, String, Option<String>, Vec<String>)> {
     let lower = message.to_lowercase();
-    let is_exam = ["exam", "test", "midterm", "final", "unit test", "assessment"]
-        .iter()
-        .any(|w| lower.contains(w))
+    let is_exam = [
+        "exam",
+        "test",
+        "midterm",
+        "final",
+        "unit test",
+        "assessment",
+    ]
+    .iter()
+    .any(|w| lower.contains(w))
         && !lower.contains("quiz me")
         && !lower.contains("practice test");
     if !is_exam {
@@ -279,7 +294,9 @@ pub fn detect_exam(data: &LearnerData, message: &str, subject_id: Option<&str>) 
     }
     // Fall back to a date in the sentence, then to a weekday name.
     let mut date = String::new();
-    for token in message.split(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | ';' | ':' | '!' | '?')) {
+    for token in
+        message.split(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | ';' | ':' | '!' | '?'))
+    {
         if let Some(d) = parse_date_loose(token) {
             date = d.format("%Y-%m-%d").to_string();
             break;
@@ -289,7 +306,9 @@ pub fn detect_exam(data: &LearnerData, message: &str, subject_id: Option<&str>) 
         let today = today_date();
         for word in message.split(|c: char| !c.is_alphanumeric()) {
             if let Some(w) = weekday_index(word) {
-                date = date_for_weekday(today, w, false).format("%Y-%m-%d").to_string();
+                date = date_for_weekday(today, w, false)
+                    .format("%Y-%m-%d")
+                    .to_string();
                 break;
             }
         }
@@ -405,7 +424,13 @@ pub fn ensure_intake(
         });
         // Put the intake in the scheduler thread immediately; the student sees a real message,
         // not a hidden job. The worker will still emit a notification on delivery.
-        workspace::agent_message(data, SCHEDULER_THREAD, &body, &format!("scheduler_intake:{id}"), None);
+        workspace::agent_message(
+            data,
+            SCHEDULER_THREAD,
+            &body,
+            &format!("scheduler_intake:{id}"),
+            None,
+        );
     }
     if let Some(i) = existing
         && let Some(plan) = data.scheduler.plans.get_mut(i)
@@ -424,9 +449,8 @@ pub fn ensure_intake(
 /// rows when the model and the deterministic parser both save the same schedule.
 fn upsert_hall(halls: &mut Vec<StudyHall>, mut hall: StudyHall) -> bool {
     let hall_days: Vec<String> = hall.days.iter().map(|d| normalize_day(d)).collect();
-    let same_days = |days: &[String]| {
-        days.iter().map(|d| normalize_day(d)).collect::<Vec<_>>() == hall_days
-    };
+    let same_days =
+        |days: &[String]| days.iter().map(|d| normalize_day(d)).collect::<Vec<_>>() == hall_days;
     if halls.iter().any(|h| {
         h.label.eq_ignore_ascii_case(&hall.label)
             && same_days(&h.days)
@@ -435,9 +459,10 @@ fn upsert_hall(halls: &mut Vec<StudyHall>, mut hall: StudyHall) -> bool {
     }) {
         return false;
     }
-    if let Some(existing) = halls.iter_mut().find(|h| {
-        same_days(&h.days) && h.start == hall.start && h.end == hall.end
-    }) {
+    if let Some(existing) = halls
+        .iter_mut()
+        .find(|h| same_days(&h.days) && h.start == hall.start && h.end == hall.end)
+    {
         existing.label = hall.label.clone();
         existing.days = hall_days;
         return false;
@@ -488,7 +513,10 @@ pub fn capture_schedule_answer(data: &mut LearnerData, message: &str) -> bool {
         .collect();
 
     // "study hall Wednesday 2nd period 10:15-11:00"
-    if lower.contains("study hall") || lower.contains("free period") || lower.contains("study period") {
+    if lower.contains("study hall")
+        || lower.contains("free period")
+        || lower.contains("study period")
+    {
         let times = find_time_range(message);
         let label = if lower.contains("2nd") || lower.contains("second") {
             "2nd period".to_string()
@@ -503,7 +531,11 @@ pub fn capture_schedule_answer(data: &mut LearnerData, message: &str) -> bool {
         };
         let hall = StudyHall {
             label,
-            days: if days.is_empty() { data.scheduler.school_days.clone() } else { days.clone() },
+            days: if days.is_empty() {
+                data.scheduler.school_days.clone()
+            } else {
+                days.clone()
+            },
             start: times.0,
             end: times.1,
         };
@@ -513,24 +545,38 @@ pub fn capture_schedule_answer(data: &mut LearnerData, message: &str) -> bool {
     }
 
     // "senior early out", "I leave at 12:30", "I don't take early out"
-    if lower.contains("early out") || lower.contains("senior out") || lower.contains("early release") || lower.contains("leave at") {
-        let no = ["don't", "do not", "dont", "no ", "not ", "never", "nope", "full day", "stay"]
-            .iter()
-            .any(|n| lower.contains(n));
-        let yes = ["yes", "yeah", "yep", "i do", "i take", "i have", "senior", "leave at", "out at"]
-            .iter()
-            .any(|y| lower.contains(y));
+    if lower.contains("early out")
+        || lower.contains("senior out")
+        || lower.contains("early release")
+        || lower.contains("leave at")
+    {
+        let no = [
+            "don't", "do not", "dont", "no ", "not ", "never", "nope", "full day", "stay",
+        ]
+        .iter()
+        .any(|n| lower.contains(n));
+        let yes = [
+            "yes", "yeah", "yep", "i do", "i take", "i have", "senior", "leave at", "out at",
+        ]
+        .iter()
+        .any(|y| lower.contains(y));
         // Look at the early-out clause specifically, so a study-hall time earlier in the
         // sentence does not become "early out at 11:00".
-        let time = time_in_clause(message, &["early out", "early release", "leave at", "out at"])
-            .or_else(|| {
-                let times = find_time_range(message);
-                (!times.0.is_empty()).then(|| if times.1.is_empty() { times.0 } else { times.1 })
-            })
-            .unwrap_or_else(|| data.scheduler.early_out.time.clone());
+        let time = time_in_clause(
+            message,
+            &["early out", "early release", "leave at", "out at"],
+        )
+        .or_else(|| {
+            let times = find_time_range(message);
+            (!times.0.is_empty()).then(|| if times.1.is_empty() { times.0 } else { times.1 })
+        })
+        .unwrap_or_else(|| data.scheduler.early_out.time.clone());
         // Only use weekdays named in the early-out clause; "study hall Wed/Fri ... early out
         // at 12:30" must not make senior early out Wed/Fri-only.
-        let early_days = days_in_clause(message, &["early out", "early release", "leave at", "out at"]);
+        let early_days = days_in_clause(
+            message,
+            &["early out", "early release", "leave at", "out at"],
+        );
         if no && !yes {
             if data.scheduler.early_out.available {
                 data.scheduler.early_out.available = false;
@@ -548,7 +594,9 @@ pub fn capture_schedule_answer(data: &mut LearnerData, message: &str) -> bool {
     }
 
     // School day boundaries: "school is 8:15 to 3:05".
-    if lower.contains("school") && (lower.contains("start") || lower.contains("end") || lower.contains("to ")) {
+    if lower.contains("school")
+        && (lower.contains("start") || lower.contains("end") || lower.contains("to "))
+    {
         let times = find_time_range(message);
         if !times.0.is_empty() {
             data.scheduler.school_start = times.0;
@@ -570,7 +618,9 @@ fn find_time_range(text: &str) -> (String, String) {
     while i < chars.len() {
         if chars[i].is_ascii_digit() {
             let start = i;
-            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == ':' || chars[i] == '.') {
+            while i < chars.len()
+                && (chars[i].is_ascii_digit() || chars[i] == ':' || chars[i] == '.')
+            {
                 i += 1;
             }
             let raw: String = chars[start..i].iter().collect();
@@ -589,7 +639,10 @@ fn find_time_range(text: &str) -> (String, String) {
                 let after = text[i..].trim_start().to_lowercase();
                 if hour < 12 && (after.starts_with("pm") || after.starts_with("p.m")) {
                     hour += 12;
-                } else if (1..=6).contains(&hour) && !after.starts_with("am") && !after.starts_with("a.m") {
+                } else if (1..=6).contains(&hour)
+                    && !after.starts_with("am")
+                    && !after.starts_with("a.m")
+                {
                     hour += 12;
                 }
                 times.push(format!("{hour:02}:{m:02}"));
@@ -646,7 +699,13 @@ fn time_in_clause(text: &str, needles: &[&str]) -> Option<String> {
     (!first.is_empty()).then_some(first)
 }
 
-fn add_window(data: &LearnerData, date: &str, start: &str, minutes: i32, label: &str) -> Option<String> {
+fn add_window(
+    data: &LearnerData,
+    date: &str,
+    start: &str,
+    minutes: i32,
+    label: &str,
+) -> Option<String> {
     let start_t = NaiveTime::parse_from_str(start, "%H:%M").ok()?;
     if start_t.hour() >= 21 {
         return None;
@@ -682,7 +741,8 @@ fn add_window(data: &LearnerData, date: &str, start: &str, minutes: i32, label: 
 /// time that is actually free.
 pub fn study_windows(data: &LearnerData, plan: &ExamPlan, limit: usize) -> Vec<String> {
     let today = today_date();
-    let exam = parse_date_loose(&plan.exam_date).unwrap_or_else(|| today + chrono::Duration::days(7));
+    let exam =
+        parse_date_loose(&plan.exam_date).unwrap_or_else(|| today + chrono::Duration::days(7));
     let days = (exam - today).num_days().clamp(0, 21);
     let mut out: Vec<String> = Vec::new();
 
@@ -710,7 +770,13 @@ pub fn study_windows(data: &LearnerData, plan: &ExamPlan, limit: usize) -> Vec<S
             } else {
                 ("10:00".into(), 40)
             };
-            if let Some(w) = add_window(data, &date_s, &start, minutes, &format!("{} study hall", hall.label)) {
+            if let Some(w) = add_window(
+                data,
+                &date_s,
+                &start,
+                minutes,
+                &format!("{} study hall", hall.label),
+            ) {
                 out.push(format!("{w} (study hall)"));
             }
             if out.len() >= limit {
@@ -723,7 +789,13 @@ pub fn study_windows(data: &LearnerData, plan: &ExamPlan, limit: usize) -> Vec<S
     for offset in 0..=days.min(10) {
         let date = today + chrono::Duration::days(offset);
         let ws = day_short(date.weekday().num_days_from_monday());
-        if !data.scheduler.school_days.iter().any(|d| normalize_day(d) == ws) && !data.scheduler.school_days.is_empty() {
+        if !data
+            .scheduler
+            .school_days
+            .iter()
+            .any(|d| normalize_day(d) == ws)
+            && !data.scheduler.school_days.is_empty()
+        {
             continue;
         }
         if date == exam {
@@ -782,10 +854,16 @@ fn early_out_advice(data: &LearnerData, plan: &ExamPlan, windows: &[String]) -> 
         (
             format!(
                 "Stay for the study hall window on {} and take the early out on a lighter day. The exam is in {days} day{}, and that supervised block is the most reliable focused time you have.",
-                windows.first().cloned().unwrap_or_else(|| "your next free window".into()),
+                windows
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "your next free window".into()),
                 if days == 1 { "" } else { "s" }
             ),
-            format!("Free windows: {}. Leaving early would remove at least one of them.", windows.join("; ")),
+            format!(
+                "Free windows: {}. Leaving early would remove at least one of them.",
+                windows.join("; ")
+            ),
         )
     } else if days <= 3 {
         (
@@ -798,7 +876,11 @@ fn early_out_advice(data: &LearnerData, plan: &ExamPlan, windows: &[String]) -> 
                 "Keep the early out for now. {} is {} days out, and the free windows I found are {}.",
                 plan.title,
                 days,
-                if windows.is_empty() { "not scheduled yet".into() } else { windows.first().cloned().unwrap_or_default() }
+                if windows.is_empty() {
+                    "not scheduled yet".into()
+                } else {
+                    windows.first().cloned().unwrap_or_default()
+                }
             ),
             "Revisit this three days before the exam, when the trade-off is clearer.".into(),
         )
@@ -824,7 +906,12 @@ pub fn replan(data: &mut LearnerData) -> usize {
             plan.status = "done".into();
             plan.updated_at = t;
             data.scheduler.plans[idx] = plan.clone();
-            for m in data.scheduler.messages.iter_mut().filter(|m| m.plan_id == plan.id && m.status == "pending") {
+            for m in data
+                .scheduler
+                .messages
+                .iter_mut()
+                .filter(|m| m.plan_id == plan.id && m.status == "pending")
+            {
                 m.status = "cancelled".into();
             }
             continue;
@@ -1055,8 +1142,16 @@ pub fn context(data: &LearnerData) -> String {
         } else {
             s.school_days.join(", ")
         },
-        if s.school_start.is_empty() { "?" } else { &s.school_start },
-        if s.school_end.is_empty() { "?" } else { &s.school_end },
+        if s.school_start.is_empty() {
+            "?"
+        } else {
+            &s.school_start
+        },
+        if s.school_end.is_empty() {
+            "?"
+        } else {
+            &s.school_end
+        },
     ));
     if s.study_halls.is_empty() {
         out.push_str("STUDY HALL: not saved yet. Ask which days and period/time.\n");
@@ -1072,7 +1167,15 @@ pub fn context(data: &LearnerData) -> String {
                     if h.start.is_empty() {
                         String::new()
                     } else {
-                        format!(" {}{}", h.start, if h.end.is_empty() { String::new() } else { format!("–{}", h.end) })
+                        format!(
+                            " {}{}",
+                            h.start,
+                            if h.end.is_empty() {
+                                String::new()
+                            } else {
+                                format!("–{}", h.end)
+                            }
+                        )
                     }
                 )
             })
@@ -1107,7 +1210,11 @@ pub fn context(data: &LearnerData) -> String {
             out.push_str(&format!(
                 "- {} · {} · {} · status {}\n",
                 p.title,
-                if p.exam_date.is_empty() { "date unknown" } else { &p.exam_date },
+                if p.exam_date.is_empty() {
+                    "date unknown"
+                } else {
+                    &p.exam_date
+                },
                 p.subject_id
                     .as_deref()
                     .and_then(|id| data.subject(id))
@@ -1131,7 +1238,12 @@ pub fn context(data: &LearnerData) -> String {
         out.push_str(&format!("COMMITMENTS: {}.\n", upcoming.join("; ")));
         upcoming.clear();
     }
-    if let Some(next) = s.messages.iter().filter(|m| m.status == "pending").min_by_key(|m| m.deliver_at) {
+    if let Some(next) = s
+        .messages
+        .iter()
+        .filter(|m| m.status == "pending")
+        .min_by_key(|m| m.deliver_at)
+    {
         let d = Local
             .timestamp_opt(next.deliver_at, 0)
             .single()
@@ -1242,7 +1354,10 @@ pub fn save_schedule(
         }
     }
     if let Some(e) = early_out {
-        if s.early_out.available != e.available || s.early_out.time != e.time || s.early_out.days != e.days {
+        if s.early_out.available != e.available
+            || s.early_out.time != e.time
+            || s.early_out.days != e.days
+        {
             s.early_out = e;
             changed = true;
         }
@@ -1338,7 +1453,10 @@ mod tests {
             .find(|m| m.kind == "three_day")
             .map(|m| m.body.clone())
             .unwrap_or_default();
-        capture_schedule_answer(&mut d, "I have study hall Monday and Wednesday 2nd period 10:15-11:00");
+        capture_schedule_answer(
+            &mut d,
+            "I have study hall Monday and Wednesday 2nd period 10:15-11:00",
+        );
         replan(&mut d);
         let after = d
             .scheduler

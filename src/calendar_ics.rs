@@ -35,7 +35,10 @@ pub async fn sync(st: &Arc<AppState>, username: &str) -> Result<usize, String> {
         .await
         .map_err(|e| format!("Couldn't reach the calendar feed: {}", e.without_url()))?;
     if !response.status().is_success() {
-        return Err(format!("The calendar feed returned HTTP {}.", response.status()));
+        return Err(format!(
+            "The calendar feed returned HTTP {}.",
+            response.status()
+        ));
     }
     let body = response.bytes().await.map_err(|e| e.to_string())?;
     if body.len() > 8_000_000 {
@@ -51,8 +54,7 @@ pub async fn sync(st: &Arc<AppState>, username: &str) -> Result<usize, String> {
         let t = now();
         for mut incoming in parsed.clone() {
             if let Some(existing) = data.events.iter_mut().find(|e| {
-                e.external_id.as_deref() == incoming.external_id.as_deref()
-                    && e.source == "ics"
+                e.external_id.as_deref() == incoming.external_id.as_deref() && e.source == "ics"
             }) {
                 let completed = existing.completed;
                 let local_notes = existing.notes.clone();
@@ -79,7 +81,11 @@ pub async fn sync(st: &Arc<AppState>, username: &str) -> Result<usize, String> {
 /// Parse VEVENT blocks into Chalk calendar events. Deliberately handles the common subset:
 /// all-day and timed events, location, description, and daily/weekly recurrence.
 pub fn parse_ics(text: &str) -> Vec<CalendarEvent> {
-    let unfolded = text.replace("\r\n", "\n").replace('\r', "\n").replace("\n ", "").replace("\n\t", "");
+    let unfolded = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace("\n ", "")
+        .replace("\n\t", "");
     let mut events = Vec::new();
     let mut in_event = false;
     let mut props: Vec<(String, String)> = Vec::new();
@@ -127,9 +133,7 @@ fn event_from_props(props: &[(String, String)]) -> Option<CalendarEvent> {
     if summary.trim().is_empty() {
         return None;
     }
-    if prop(props, "STATUS")
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("CANCELLED"))
-    {
+    if prop(props, "STATUS").is_some_and(|s| s.trim().eq_ignore_ascii_case("CANCELLED")) {
         return None;
     }
     let start_raw = prop(props, "DTSTART")?;
@@ -140,9 +144,9 @@ fn event_from_props(props: &[(String, String)]) -> Option<CalendarEvent> {
         .and_then(|(_, t)| t)
         .or_else(|| {
             prop(props, "DURATION").and_then(|dur| {
-                start_time.as_deref().and_then(|start| {
-                    add_duration(start, dur)
-                })
+                start_time
+                    .as_deref()
+                    .and_then(|start| add_duration(start, dur))
             })
         });
     let uid = prop(props, "UID").unwrap_or("").trim().to_string();
@@ -172,8 +176,12 @@ fn event_from_props(props: &[(String, String)]) -> Option<CalendarEvent> {
                 .and_then(|v| parse_ics_datetime(v).map(|(d, _)| d))
         })
     });
-    let description = prop(props, "DESCRIPTION").map(unescape_ics).unwrap_or_default();
-    let location = prop(props, "LOCATION").map(unescape_ics).unwrap_or_default();
+    let description = prop(props, "DESCRIPTION")
+        .map(unescape_ics)
+        .unwrap_or_default();
+    let location = prop(props, "LOCATION")
+        .map(unescape_ics)
+        .unwrap_or_default();
     let kind = infer_kind(&summary);
     let t = now();
     Some(CalendarEvent {
@@ -209,9 +217,18 @@ fn infer_kind(summary: &str) -> String {
         "travel".into()
     } else if s.contains("due") || s.contains("deadline") || s.contains("submit") {
         "deadline".into()
-    } else if s.contains("meeting") || s.contains("appointment") || s.contains("call") || s.contains("dentist") || s.contains("doctor") {
+    } else if s.contains("meeting")
+        || s.contains("appointment")
+        || s.contains("call")
+        || s.contains("dentist")
+        || s.contains("doctor")
+    {
         "appointment".into()
-    } else if s.contains("focus") || s.contains("deep work") || s.contains("workout") || s.contains("gym") {
+    } else if s.contains("focus")
+        || s.contains("deep work")
+        || s.contains("workout")
+        || s.contains("gym")
+    {
         "focus".into()
     } else {
         "other".into()
@@ -296,10 +313,7 @@ pub fn export(data: &LearnerData) -> String {
         match &e.start_time {
             Some(start) => {
                 out.push_str(&format!("DTSTART:{date}T{}\r\n", start.replace(':', "")));
-                let end = e
-                    .end_time
-                    .clone()
-                    .or_else(|| add_duration(start, "PT60M"));
+                let end = e.end_time.clone().or_else(|| add_duration(start, "PT60M"));
                 if let Some(end) = end {
                     out.push_str(&format!("DTEND:{date}T{}\r\n", end.replace(':', "")));
                 }
@@ -347,7 +361,8 @@ mod tests {
 
     #[test]
     fn parses_an_all_day_event() {
-        let ics = "BEGIN:VEVENT\nUID:xyz\nSUMMARY:Birthday\nDTSTART;VALUE=DATE:20261212\nEND:VEVENT";
+        let ics =
+            "BEGIN:VEVENT\nUID:xyz\nSUMMARY:Birthday\nDTSTART;VALUE=DATE:20261212\nEND:VEVENT";
         let events = parse_ics(ics);
         assert_eq!(events[0].date, "2026-12-12");
         assert!(events[0].start_time.is_none());

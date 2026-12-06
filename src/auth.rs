@@ -57,7 +57,9 @@ pub struct AuthConfig {
 impl AuthConfig {
     pub fn from_env() -> Self {
         let on = |k: &str| env::var(k).is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
-        Self { force_secure_cookies: on("COOKIE_SECURE") }
+        Self {
+            force_secure_cookies: on("COOKIE_SECURE"),
+        }
     }
 }
 
@@ -80,7 +82,12 @@ impl Limiter {
         let now = Instant::now();
         let v = map.get_mut(key)?;
         v.retain(|t| now.duration_since(*t) < window);
-        if v.len() >= max { v.first().map(|oldest| window.saturating_sub(now.duration_since(*oldest))) } else { None }
+        if v.len() >= max {
+            v.first()
+                .map(|oldest| window.saturating_sub(now.duration_since(*oldest)))
+        } else {
+            None
+        }
     }
 
     fn hit(&self, key: &str) {
@@ -88,7 +95,10 @@ impl Limiter {
         let now = Instant::now();
         if map.len() > 10_000 {
             // Keep memory bounded if someone sprays unique keys.
-            map.retain(|_, v| v.last().is_some_and(|t| now.duration_since(*t) < Duration::from_secs(3600)));
+            map.retain(|_, v| {
+                v.last()
+                    .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(3600))
+            });
         }
         map.entry(key.to_string()).or_default().push(now);
     }
@@ -120,7 +130,10 @@ fn too_many(wait: Duration) -> Response {
     let mins = wait.as_secs().div_ceil(60).max(1);
     json_error(
         StatusCode::TOO_MANY_REQUESTS,
-        format!("Too many attempts. Try again in {mins} minute{}.", if mins == 1 { "" } else { "s" }),
+        format!(
+            "Too many attempts. Try again in {mins} minute{}.",
+            if mins == 1 { "" } else { "s" }
+        ),
     )
 }
 
@@ -130,7 +143,10 @@ fn hash_password(password: &str) -> Result<String, String> {
     let mut raw = [0u8; 16];
     rand::fill(&mut raw);
     let salt = SaltString::encode_b64(&raw).map_err(|e| e.to_string())?;
-    Argon2::default().hash_password(password.as_bytes(), &salt).map(|h| h.to_string()).map_err(|e| e.to_string())
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| e.to_string())
 }
 
 /// A real hash of a throwaway password, verified against when the username doesn't exist
@@ -146,7 +162,9 @@ pub fn warm_up() {
 }
 
 async fn hash_blocking(password: String) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || hash_password(&password)).await.map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// `true` only if `stored` is a real hash and `password` matches it.
@@ -154,8 +172,12 @@ async fn verify_blocking(stored: Option<String>, password: String) -> bool {
     tokio::task::spawn_blocking(move || {
         let real = stored.is_some();
         let hash = stored.unwrap_or_else(|| dummy_hash().to_string());
-        let Ok(parsed) = PasswordHash::new(&hash) else { return false };
-        let ok = Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok();
+        let Ok(parsed) = PasswordHash::new(&hash) else {
+            return false;
+        };
+        let ok = Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok();
         ok && real
     })
     .await
@@ -181,10 +203,14 @@ fn clean_username(raw: &str) -> Result<(String, String), &'static str> {
 
 fn check_password(password: &str) -> Result<(), String> {
     if password.chars().count() < MIN_PASSWORD {
-        return Err(format!("Password must be at least {MIN_PASSWORD} characters."));
+        return Err(format!(
+            "Password must be at least {MIN_PASSWORD} characters."
+        ));
     }
     if password.len() > MAX_PASSWORD_BYTES {
-        return Err(format!("Password is too long (at most {MAX_PASSWORD_BYTES} bytes)."));
+        return Err(format!(
+            "Password is too long (at most {MAX_PASSWORD_BYTES} bytes)."
+        ));
     }
     Ok(())
 }
@@ -211,7 +237,8 @@ fn use_secure(st: &AppState, headers: &HeaderMap) -> bool {
 }
 
 fn session_cookie(value: &str, max_age: i64, secure: bool) -> HeaderValue {
-    let mut c = format!("{SESSION_COOKIE}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax");
+    let mut c =
+        format!("{SESSION_COOKIE}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax");
     if secure {
         c.push_str("; Secure");
     }
@@ -231,15 +258,24 @@ fn logged_in(st: &AppState, headers: &HeaderMap, username: &str) -> Response {
         Ok(sid) => sid,
         Err(e) => {
             eprintln!("could not start session: {e}");
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Couldn't save your session. Check the Chalk server log.");
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Couldn't save your session. Check the Chalk server log.",
+            );
         }
     };
     let Some(user) = st.store.session_user(&sid) else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Couldn't start your session.");
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Couldn't start your session.",
+        );
     };
     let mut resp = Json(me_json(&user)).into_response();
     let h = resp.headers_mut();
-    h.append(header::SET_COOKIE, session_cookie(&sid, store::SESSION_TTL_SECS, use_secure(st, headers)));
+    h.append(
+        header::SET_COOKIE,
+        session_cookie(&sid, store::SESSION_TTL_SECS, use_secure(st, headers)),
+    );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
 }
@@ -269,7 +305,10 @@ pub async fn signup(
 
     // Hashing is the expensive part, so it's what we limit.
     let ip_key = format!("signup-ip:{}", client_ip(&headers, peer));
-    if let Some(wait) = st.limiter.blocked(&ip_key, SIGNUP_MAX_PER_IP, SIGNUP_WINDOW) {
+    if let Some(wait) = st
+        .limiter
+        .blocked(&ip_key, SIGNUP_MAX_PER_IP, SIGNUP_WINDOW)
+    {
         return too_many(wait);
     }
     st.limiter.hit(&ip_key);
@@ -278,7 +317,10 @@ pub async fn signup(
         Ok(h) => h,
         Err(e) => {
             eprintln!("password hashing failed: {e}");
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Couldn't create the account. Check the Chalk server log.");
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Couldn't create the account. Check the Chalk server log.",
+            );
         }
     };
     match st.store.create_user(&id, &display, &hash) {
@@ -286,7 +328,10 @@ pub async fn signup(
         Err(CreateError::Taken) => json_error(StatusCode::CONFLICT, "That username is taken."),
         Err(CreateError::Io(e)) => {
             eprintln!("could not save new account: {e}");
-            json_error(StatusCode::INTERNAL_SERVER_ERROR, "Couldn't save the account. Check the Chalk server log.")
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Couldn't save the account. Check the Chalk server log.",
+            )
         }
     }
 }
@@ -301,7 +346,9 @@ pub async fn login(
     let wrong = || json_error(StatusCode::UNAUTHORIZED, "Wrong username or password.");
 
     // A name that couldn't be a valid username can't exist; still go through the motions.
-    let id = clean_username(&body.username).map(|(id, _)| id).unwrap_or_default();
+    let id = clean_username(&body.username)
+        .map(|(id, _)| id)
+        .unwrap_or_default();
     if body.password.len() > MAX_PASSWORD_BYTES {
         return wrong();
     }
@@ -316,7 +363,11 @@ pub async fn login(
         return too_many(wait);
     }
 
-    let stored = if id.is_empty() { None } else { st.store.password_hash(&id) };
+    let stored = if id.is_empty() {
+        None
+    } else {
+        st.store.password_hash(&id)
+    };
     if !verify_blocking(stored, body.password).await {
         st.limiter.hit(&user_key);
         st.limiter.hit(&ip_key);
@@ -332,7 +383,10 @@ pub async fn logout(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         st.store.end_session(&sid);
     }
     let mut resp = StatusCode::NO_CONTENT.into_response();
-    resp.headers_mut().append(header::SET_COOKIE, session_cookie("", 0, use_secure(&st, &headers)));
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        session_cookie("", 0, use_secure(&st, &headers)),
+    );
     resp
 }
 
@@ -342,7 +396,10 @@ mod tests {
 
     #[test]
     fn usernames() {
-        assert_eq!(clean_username("  Trig_N ").unwrap(), ("trig_n".to_string(), "Trig_N".to_string()));
+        assert_eq!(
+            clean_username("  Trig_N ").unwrap(),
+            ("trig_n".to_string(), "Trig_N".to_string())
+        );
         assert!(clean_username("ab").is_err());
         assert!(clean_username("a".repeat(21).as_str()).is_err());
         assert!(clean_username("9lives").is_err());
@@ -386,7 +443,10 @@ mod tests {
     #[test]
     fn client_ip_trusts_proxy_only_from_loopback() {
         let mut h = HeaderMap::new();
-        h.insert("x-forwarded-for", HeaderValue::from_static("6.6.6.6, 203.0.113.9"));
+        h.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("6.6.6.6, 203.0.113.9"),
+        );
         let loopback: SocketAddr = "127.0.0.1:5555".parse().unwrap();
         let remote: SocketAddr = "198.51.100.7:5555".parse().unwrap();
         // behind our own proxy: the last entry is the one the proxy saw

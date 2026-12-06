@@ -33,7 +33,7 @@ use mistralrs::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, Mutex as AsyncMutex, RwLock};
+use tokio::sync::{Mutex as AsyncMutex, RwLock, mpsc};
 
 use crate::model::{ModelEvent, ModelReply, Think};
 
@@ -171,7 +171,11 @@ impl Inference {
 
     /// Record that the model was just used.
     fn touch(&self) {
-        *self.inner.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        *self
+            .inner
+            .last_used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
 
     fn idle_for(&self) -> Duration {
@@ -395,10 +399,7 @@ impl Inference {
                     .trim_end_matches('.')
                     .to_string();
                 if !status.retryable {
-                    return Err(format!(
-                        "Chalk couldn't load {}: {error}.",
-                        label_for(id)
-                    ));
+                    return Err(format!("Chalk couldn't load {}: {error}.", label_for(id)));
                 }
                 let tries = self.inner.retries.load(Ordering::SeqCst);
                 if tries >= MAX_AUTO_RETRIES || Instant::now() >= deadline {
@@ -465,7 +466,8 @@ impl Inference {
                     return;
                 }
             };
-            let request = match request_builder(&messages, &tools, require_tool, think, max_tokens) {
+            let request = match request_builder(&messages, &tools, require_tool, think, max_tokens)
+            {
                 Ok(r) => r,
                 Err(e) => {
                     let _ = tx.send(ModelEvent::Error(e)).await;
@@ -476,7 +478,9 @@ impl Inference {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = tx
-                        .send(ModelEvent::Error(format!("mistral.rs couldn't start the reply: {e}")))
+                        .send(ModelEvent::Error(format!(
+                            "mistral.rs couldn't start the reply: {e}"
+                        )))
                         .await;
                     return;
                 }
@@ -486,7 +490,9 @@ impl Inference {
                 match event {
                     Response::Chunk(chunk) => {
                         for choice in &chunk.choices {
-                            if let Some(c) = choice.delta.content.as_deref().filter(|s| !s.is_empty()) {
+                            if let Some(c) =
+                                choice.delta.content.as_deref().filter(|s| !s.is_empty())
+                            {
                                 reply.content.push_str(c);
                                 if tx.send(ModelEvent::Content(c.to_string())).await.is_err() {
                                     return;
@@ -530,7 +536,12 @@ impl Inference {
     }
 
     /// Non-streaming completion for summaries and background maintenance.
-    pub async fn complete(&self, id: &str, messages: Vec<Value>, max_tokens: u32) -> Result<String, String> {
+    pub async fn complete(
+        &self,
+        id: &str,
+        messages: Vec<Value>,
+        max_tokens: u32,
+    ) -> Result<String, String> {
         let model = self.ready_model(id).await?;
         let request = request_builder(&messages, &[], false, Think::Off, max_tokens)?;
         let response = model
@@ -552,7 +563,11 @@ impl Inference {
     pub async fn import_ollama(&self) -> Result<usize, String> {
         let _gate = self.inner.import_gate.lock().await;
         {
-            let mut importing = self.inner.importing.lock().unwrap_or_else(|e| e.into_inner());
+            let mut importing = self
+                .inner
+                .importing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if *importing {
                 return Ok(self.imported_models().len());
             }
@@ -563,7 +578,11 @@ impl Inference {
             .await
             .map_err(|e| format!("Couldn't import Ollama models: {e}"))
             .and_then(|r| r);
-        let mut importing = self.inner.importing.lock().unwrap_or_else(|e| e.into_inner());
+        let mut importing = self
+            .inner
+            .importing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         *importing = false;
         result
     }
@@ -655,21 +674,25 @@ impl Inference {
                     return;
                 }
             }
-            let missing: Vec<(&'static str, &'static str, &'static str, Option<&'static str>)> =
-                crate::models::CATALOG
-                    .iter()
-                    .filter(|c| this.local_model(c.id).is_none() && !this.cached_in_hub(c.id))
-                    .filter_map(|c| {
-                        Some((
-                            c.id,
-                            c.download_repo?,
-                            c.download_file?,
-                            (c.mmproj_required || vision_enabled())
-                                .then_some(c.download_mmproj)
-                                .flatten(),
-                        ))
-                    })
-                    .collect();
+            let missing: Vec<(
+                &'static str,
+                &'static str,
+                &'static str,
+                Option<&'static str>,
+            )> = crate::models::CATALOG
+                .iter()
+                .filter(|c| this.local_model(c.id).is_none() && !this.cached_in_hub(c.id))
+                .filter_map(|c| {
+                    Some((
+                        c.id,
+                        c.download_repo?,
+                        c.download_file?,
+                        (c.mmproj_required || vision_enabled())
+                            .then_some(c.download_mmproj)
+                            .flatten(),
+                    ))
+                })
+                .collect();
             {
                 let mut state = this
                     .inner
@@ -735,7 +758,10 @@ impl Inference {
     }
 }
 
-fn build_model(inference: &Inference, id: &str) -> impl std::future::Future<Output = Result<Model, String>> {
+fn build_model(
+    inference: &Inference,
+    id: &str,
+) -> impl std::future::Future<Output = Result<Model, String>> {
     let id = id.to_string();
     let local = inference.local_model(&id);
     let hub = inference.hub_dir().to_path_buf();
@@ -744,7 +770,8 @@ fn build_model(inference: &Inference, id: &str) -> impl std::future::Future<Outp
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(16_384)
         .clamp(2_048, 131_072);
-    let logging = std::env::var("MISTRALRS_LOG").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let logging =
+        std::env::var("MISTRALRS_LOG").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     // Chalk only sends text, so the projector is skipped by default. Some architectures
     // (Gemma 4) are multimodal-only and refuse to load without it; for those Chalk always
     // loads it, and `MISTRALRS_VISION=1` remains the opt-in for other multimodal models.
@@ -758,9 +785,9 @@ fn build_model(inference: &Inference, id: &str) -> impl std::future::Future<Outp
     let load_projector = use_vision || needs_projector;
     async move {
         let result = if let Some(path) = local {
-            let dir = path.parent().ok_or_else(|| {
-                format!("The model file for {id} has no parent directory.")
-            })?;
+            let dir = path
+                .parent()
+                .ok_or_else(|| format!("The model file for {id} has no parent directory."))?;
             let file = path
                 .file_name()
                 .and_then(|f| f.to_str())
@@ -777,19 +804,20 @@ fn build_model(inference: &Inference, id: &str) -> impl std::future::Future<Outp
                     dir.display()
                 ));
             }
-            let builder = GgufModelBuilder::new(
-                dir.to_string_lossy().to_string(),
-                vec![file],
-            )
-            .with_max_num_seqs(1)
-            .with_max_model_len(context)
-            .from_hf_cache_path(hub.clone());
+            let builder = GgufModelBuilder::new(dir.to_string_lossy().to_string(), vec![file])
+                .with_max_num_seqs(1)
+                .with_max_model_len(context)
+                .from_hf_cache_path(hub.clone());
             let builder = if let Some(mmproj) = mmproj {
                 builder.with_mmproj_files(vec![mmproj])
             } else {
                 builder
             };
-            let builder = if logging { builder.with_logging() } else { builder };
+            let builder = if logging {
+                builder.with_logging()
+            } else {
+                builder
+            };
             builder.build().await
         } else if let Some(entry) = catalog
             && let (Some(repo), Some(file)) = (entry.download_repo, entry.download_file)
@@ -813,7 +841,11 @@ fn build_model(inference: &Inference, id: &str) -> impl std::future::Future<Outp
             } else {
                 builder
             };
-            let builder = if logging { builder.with_logging() } else { builder };
+            let builder = if logging {
+                builder.with_logging()
+            } else {
+                builder
+            };
             builder.build().await
         } else {
             return Err(format!(
@@ -998,13 +1030,15 @@ fn request_builder(
             "assistant" if message["tool_calls"].is_array() => {
                 let calls = message["tool_calls"]
                     .as_array()
-                    .map(|a| a.iter().enumerate().filter_map(|(i, c)| tool_call(c, i)).collect())
+                    .map(|a| {
+                        a.iter()
+                            .enumerate()
+                            .filter_map(|(i, c)| tool_call(c, i))
+                            .collect()
+                    })
                     .unwrap_or_default();
-                request = request.add_message_with_tool_call(
-                    TextMessageRole::Assistant,
-                    content,
-                    calls,
-                );
+                request =
+                    request.add_message_with_tool_call(TextMessageRole::Assistant, content, calls);
             }
             "tool" => {
                 let id = message["tool_call_id"]
@@ -1027,13 +1061,11 @@ fn request_builder(
     }
     let tools: Vec<Tool> = tools.iter().filter_map(convert_tool).collect();
     if !tools.is_empty() {
-        request = request
-            .set_tools(tools)
-            .set_tool_choice(if require_tool {
-                ToolChoice::Required
-            } else {
-                ToolChoice::Auto
-            });
+        request = request.set_tools(tools).set_tool_choice(if require_tool {
+            ToolChoice::Required
+        } else {
+            ToolChoice::Auto
+        });
     }
     request = request
         .set_sampler_max_len(max_tokens as usize)
@@ -1175,7 +1207,10 @@ impl Inner {
             let layer = |media: &str| -> Option<(String, u64)> {
                 manifest["layers"].as_array()?.iter().find_map(|layer| {
                     if layer["mediaType"].as_str() == Some(media) {
-                        Some((layer["digest"].as_str()?.to_string(), layer["size"].as_u64()?))
+                        Some((
+                            layer["digest"].as_str()?.to_string(),
+                            layer["size"].as_u64()?,
+                        ))
                     } else {
                         None
                     }
@@ -1199,13 +1234,18 @@ impl Inner {
                 }
             }
             let mmproj = projector.and_then(|(proj_digest, proj_size)| {
-                let source = ollama_root.join("blobs").join(proj_digest.replace(':', "-"));
+                let source = ollama_root
+                    .join("blobs")
+                    .join(proj_digest.replace(':', "-"));
                 if !source.is_file() {
                     return None;
                 }
                 let name = format!("{}-mmproj-{}.gguf", safe_name(&id), short_hash(&id));
                 let target = self.ollama_dir.join(&name);
-                let present = target.metadata().map(|m| m.len() == proj_size).unwrap_or(false);
+                let present = target
+                    .metadata()
+                    .map(|m| m.len() == proj_size)
+                    .unwrap_or(false);
                 if present || link_or_copy(&source, &target).is_ok() {
                     Some(name)
                 } else {
@@ -1243,9 +1283,8 @@ fn read_index(path: &Path) -> ImportIndex {
 }
 
 fn vision_enabled() -> bool {
-    std::env::var("MISTRALRS_VISION").is_ok_and(|v| {
-        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
-    })
+    std::env::var("MISTRALRS_VISION")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"))
 }
 
 fn download_one(hub: &Path, repo: &str, file: &str) -> Result<(), String> {
@@ -1294,7 +1333,11 @@ fn ollama_models_dir() -> PathBuf {
         .ok()
         .filter(|v| !v.trim().is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var("HOME").ok().map(|h| Path::new(&h).join(".ollama/models")))
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| Path::new(&h).join(".ollama/models"))
+        })
         .unwrap_or_else(|| PathBuf::from(".ollama/models"))
 }
 
@@ -1395,7 +1438,11 @@ mod tests {
             Some("qwen3.5:2b")
         );
         assert_eq!(
-            ollama_id(root, Path::new("/m/registry.ollama.ai/hf.co/user/model/Q4_K_M")).as_deref(),
+            ollama_id(
+                root,
+                Path::new("/m/registry.ollama.ai/hf.co/user/model/Q4_K_M")
+            )
+            .as_deref(),
             Some("hf.co/user/model:Q4_K_M")
         );
     }
@@ -1446,8 +1493,12 @@ mod tests {
             "Gemma 4 · E2B needs its companion vision projector"
         ));
         assert!(!load_error_is_retryable("invalid GGUF file"));
-        assert!(load_error_is_retryable("failed to allocate memory for model"));
-        assert!(load_error_is_retryable("connection reset while downloading"));
+        assert!(load_error_is_retryable(
+            "failed to allocate memory for model"
+        ));
+        assert!(load_error_is_retryable(
+            "connection reset while downloading"
+        ));
         let memory = friendly_load_error(
             "gemma4:e2b",
             "Primary device cpu needs 4821 MiB, but only 2440 MiB is usable under the memory goal",
@@ -1475,7 +1526,10 @@ mod tests {
     #[ignore = "loads a 2 GB model from the local Ollama install"]
     async fn loads_a_real_ollama_model() {
         let inference = Inference::new(std::env::temp_dir().join("chalk-runtime-load"));
-        inference.import_ollama().await.expect("import Ollama models");
+        inference
+            .import_ollama()
+            .await
+            .expect("import Ollama models");
         inference.ensure_loaded("qwen3.5:2b");
         for _ in 0..600 {
             let status = inference.status();

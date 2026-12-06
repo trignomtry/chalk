@@ -11,11 +11,12 @@ use serde_json::{Value, json};
 use crate::{
     AppState,
     canvas::{self, Canvas},
+    guides,
     learner::{
         self, CalendarEvent, CalendarProposal, LearnerData, MemoryItem, Provenance, add_days,
         days_between, new_id, now, today_local,
     },
-    guides, materials, scheduler, study, worker,
+    materials, scheduler, study, worker,
     workspace::{self, BackgroundJob, Recommendation},
 };
 
@@ -700,16 +701,24 @@ fn attach_artifacts(
             .card_ids
             .iter()
             .filter(|id| {
-                data.review_items
-                    .iter()
-                    .any(|r| &r.id == *id && !r.archived && r.due.as_str() <= today_local().as_str())
+                data.review_items.iter().any(|r| {
+                    &r.id == *id && !r.archived && r.due.as_str() <= today_local().as_str()
+                })
             })
             .count();
         out = out.with_artifact(
             "deck",
             &d.id,
             &d.title,
-            &format!("{} cards{}", d.card_ids.len(), if due > 0 { format!(" · {due} due") } else { String::new() }),
+            &format!(
+                "{} cards{}",
+                d.card_ids.len(),
+                if due > 0 {
+                    format!(" · {due} due")
+                } else {
+                    String::new()
+                }
+            ),
             Some(d.subject_id.as_str()),
         );
     }
@@ -2309,7 +2318,11 @@ fn week_overview(ctx: &ToolContext) -> ToolOutcome {
         .map(|item| {
             let title = item["title"].as_str().unwrap_or("").trim();
             let date = item["date"].as_str().unwrap_or("").trim();
-            if date.is_empty() { title.to_string() } else { format!("{title} ({date})") }
+            if date.is_empty() {
+                title.to_string()
+            } else {
+                format!("{title} ({date})")
+            }
         })
         .filter(|t| !t.is_empty())
         .collect();
@@ -2434,8 +2447,16 @@ fn generate_materials(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             let guide = guides::generate_for(
                 data,
                 &subject_id,
-                if event_id.is_empty() { None } else { Some(event_id) },
-                if topic.is_empty() { subject_name.as_str() } else { topic },
+                if event_id.is_empty() {
+                    None
+                } else {
+                    Some(event_id)
+                },
+                if topic.is_empty() {
+                    subject_name.as_str()
+                } else {
+                    topic
+                },
                 &doc_ids,
                 quiz_id.as_deref(),
                 deck_id.as_deref(),
@@ -2446,7 +2467,15 @@ fn generate_materials(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                 guide_checks = g.sections.iter().map(|s| s.checks.len()).sum();
             }
         }
-        Ok((generated, subject_id, deck_id, quiz_id, guide_id, guide_sections, guide_checks))
+        Ok((
+            generated,
+            subject_id,
+            deck_id,
+            quiz_id,
+            guide_id,
+            guide_sections,
+            guide_checks,
+        ))
     });
     match out {
         Ok((generated, subject_id, deck_id, quiz_id, guide_id, guide_sections, guide_checks)) => {
@@ -2513,15 +2542,9 @@ fn generate_materials(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                     Some(&subject_id),
                 );
             }
-            attach_artifacts(
-                ctx,
-                out,
-                deck_id.as_deref(),
-                quiz_id.as_deref(),
-                None,
-            )
-            .refresh("library")
-            .refresh("week")
+            attach_artifacts(ctx, out, deck_id.as_deref(), quiz_id.as_deref(), None)
+                .refresh("library")
+                .refresh("week")
         }
         Err(e) if !e.starts_with("storage:") => ToolOutcome::err(e),
         Err(e) => ToolOutcome::err(format!("Could not generate materials: {e}")),
@@ -2562,11 +2585,7 @@ fn read_guide(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                 if g.subject_id.is_empty() {
                     String::new()
                 } else {
-                    format!(
-                        " · {}",
-                        g.subject_id
-                            .as_str()
-                    )
+                    format!(" · {}", g.subject_id.as_str())
                 },
                 g.description
             );
@@ -2591,7 +2610,10 @@ fn read_guide(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                     text.push('\n');
                 }
                 for check in &section.checks {
-                    text.push_str(&format!("Check: {}\nAnswer: {}\n", check.prompt, check.answer));
+                    text.push_str(&format!(
+                        "Check: {}\nAnswer: {}\n",
+                        check.prompt, check.answer
+                    ));
                 }
             }
             text.push_str(&format!(
@@ -2599,10 +2621,7 @@ fn read_guide(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                 g.quiz_id.as_deref().unwrap_or("none"),
                 g.deck_id.as_deref().unwrap_or("none")
             ));
-            ToolOutcome::ok(
-                format!("Read “{}”", g.title),
-                clip_text(&text, 14_000),
-            )
+            ToolOutcome::ok(format!("Read “{}”", g.title), clip_text(&text, 14_000))
         }
         Ok((None, choices)) => ToolOutcome::err(format!(
             "No study guide matches “{}”. Options: {}",
@@ -2634,7 +2653,10 @@ fn create_study_guide(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     let out = ctx.st.learners.update(&ctx.username, |data| {
         let subject_id = resolve_subject_id(data, args)
             .or_else(|| ctx.subject_id.clone())
-            .ok_or_else(|| "Which class is this guide for? Pass subject_id or open that class first.".to_string())?;
+            .ok_or_else(|| {
+                "Which class is this guide for? Pass subject_id or open that class first."
+                    .to_string()
+            })?;
         let subject_name = data
             .subject(&subject_id)
             .map(|s| s.name.clone())
@@ -2643,11 +2665,7 @@ fn create_study_guide(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             .then(|| data.events.iter().find(|e| e.id == event_id).cloned())
             .flatten();
         let docs = if doc_ids.is_empty() {
-            worker::material_docs_for_exam(
-                data,
-                &subject_id,
-                event.as_ref().map(|e| e.id.as_str()),
-            )
+            worker::material_docs_for_exam(data, &subject_id, event.as_ref().map(|e| e.id.as_str()))
         } else {
             doc_ids.clone()
         };
@@ -2669,7 +2687,15 @@ fn create_study_guide(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             &docs,
         );
         if generated.needs_input {
-            return Ok((subject_name, generated.needs_input, generated.note, None, None, None, None));
+            return Ok((
+                subject_name,
+                generated.needs_input,
+                generated.note,
+                None,
+                None,
+                None,
+                None,
+            ));
         }
         let guide = guides::generate_for(
             data,
@@ -2690,8 +2716,16 @@ fn create_study_guide(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         let mut note = guide.note;
         note.push_str(&format!(
             " Link: deck {}, quiz {}.",
-            generated.deck.as_ref().map(|d| d.id.clone()).unwrap_or_else(|| "none".into()),
-            generated.quiz.as_ref().map(|q| q.id.clone()).unwrap_or_else(|| "none".into())
+            generated
+                .deck
+                .as_ref()
+                .map(|d| d.id.clone())
+                .unwrap_or_else(|| "none".into()),
+            generated
+                .quiz
+                .as_ref()
+                .map(|q| q.id.clone())
+                .unwrap_or_else(|| "none".into())
         ));
         worker::add_tutor_context(
             data,
@@ -2741,15 +2775,9 @@ fn create_study_guide(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                     None,
                 );
             }
-            attach_artifacts(
-                ctx,
-                out,
-                deck.as_deref(),
-                quiz.as_deref(),
-                None,
-            )
-            .refresh("library")
-            .refresh("week")
+            attach_artifacts(ctx, out, deck.as_deref(), quiz.as_deref(), None)
+                .refresh("library")
+                .refresh("week")
         }
         Err(e) if !e.starts_with("storage:") => ToolOutcome::err(e),
         Err(e) => ToolOutcome::err(format!("Could not build the guide: {e}")),
@@ -2869,13 +2897,37 @@ fn quiz_mode(mode: &str, topic: &str, quiz: &workspace::Quiz) -> &'static str {
     // auto: read the request and the material. AP/conceptual work benefits from application
     // MCQs; vocabulary/date recall is better as short answer; otherwise mix both.
     let t = topic.to_lowercase();
-    let conceptual = ["ap ", "concept", "why", "compare", "analy", "apply", "argument", "interpret", "explain", "essay"]
+    let conceptual = [
+        "ap ",
+        "concept",
+        "why",
+        "compare",
+        "analy",
+        "apply",
+        "argument",
+        "interpret",
+        "explain",
+        "essay",
+    ]
+    .iter()
+    .any(|w| t.contains(w));
+    let recall = [
+        "vocab",
+        "definition",
+        "define",
+        "date",
+        "term",
+        "who ",
+        "timeline",
+        "memorize",
+    ]
+    .iter()
+    .any(|w| t.contains(w));
+    let mcq = quiz
+        .questions
         .iter()
-        .any(|w| t.contains(w));
-    let recall = ["vocab", "definition", "define", "date", "term", "who ", "timeline", "memorize"]
-        .iter()
-        .any(|w| t.contains(w));
-    let mcq = quiz.questions.iter().filter(|q| q.kind == "multiple_choice").count();
+        .filter(|q| q.kind == "multiple_choice")
+        .count();
     let short = quiz.questions.len().saturating_sub(mcq);
     if conceptual && mcq > 0 {
         "mcq"
@@ -2937,7 +2989,8 @@ fn start_quiz(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         .unwrap_or(6)
         .clamp(3, 15) as usize;
     let out = ctx.st.learners.update(&ctx.username, |data| {
-        let Some(subject_id) = resolve_subject_id(data, args).or_else(|| ctx.subject_id.clone()) else {
+        let Some(subject_id) = resolve_subject_id(data, args).or_else(|| ctx.subject_id.clone())
+        else {
             return Ok(StartedQuiz {
                 run: workspace::QuizRun::default(),
                 quiz: workspace::Quiz::default(),
@@ -2945,7 +2998,12 @@ fn start_quiz(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                 subject_name: String::new(),
                 needs_input: false,
                 needs_subject: true,
-                subject_options: data.active_subjects().iter().take(6).map(|s| s.name.clone()).collect(),
+                subject_options: data
+                    .active_subjects()
+                    .iter()
+                    .take(6)
+                    .map(|s| s.name.clone())
+                    .collect(),
                 note: String::new(),
             });
         };
@@ -2966,7 +3024,13 @@ fn start_quiz(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                 .collect();
             candidates.sort_by_key(|q| std::cmp::Reverse(q.updated_at));
             if !event_id.is_empty() {
-                candidates.sort_by_key(|q| if q.event_id.as_deref() == Some(event_id.as_str()) { 0 } else { 1 });
+                candidates.sort_by_key(|q| {
+                    if q.event_id.as_deref() == Some(event_id.as_str()) {
+                        0
+                    } else {
+                        1
+                    }
+                });
             }
             candidates.first().map(|q| (*q).clone())
         };
@@ -2978,7 +3042,11 @@ fn start_quiz(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                 data,
                 &subject_id,
                 event.as_ref().map(|e| e.id.as_str()),
-                if topic.is_empty() { &subject_name } else { &topic },
+                if topic.is_empty() {
+                    &subject_name
+                } else {
+                    &topic
+                },
                 &[],
             );
             if generated.needs_input {
@@ -3053,7 +3121,8 @@ fn start_quiz(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             .cloned()
             .ok_or_else(|| "That quiz has no usable questions.".to_string())?;
         // Keep only the newest active run per thread; completed history stays for progress.
-        data.quiz_runs.retain(|r| r.completed_at.is_some() || r.thread_key != run.thread_key);
+        data.quiz_runs
+            .retain(|r| r.completed_at.is_some() || r.thread_key != run.thread_key);
         data.quiz_runs.push(run.clone());
         if data.quiz_runs.len() > 60 {
             let mut finished: Vec<usize> = data
@@ -3067,7 +3136,11 @@ fn start_quiz(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             while data.quiz_runs.len() > 60 {
                 if let Some(i) = finished.first().copied() {
                     data.quiz_runs.remove(i);
-                    finished = finished.into_iter().filter(|x| *x != i).map(|x| if x > i { x - 1 } else { x }).collect();
+                    finished = finished
+                        .into_iter()
+                        .filter(|x| *x != i)
+                        .map(|x| if x > i { x - 1 } else { x })
+                        .collect();
                 } else {
                     break;
                 }
@@ -3239,11 +3312,16 @@ fn string_list(args: &Value, key: &str) -> Vec<String> {
 
 fn get_schedule_context(ctx: &ToolContext) -> ToolOutcome {
     let out = ctx.st.learners.read(&ctx.username, |data| {
-        (crate::scheduler::context(data), crate::scheduler::summary(data))
+        (
+            crate::scheduler::context(data),
+            crate::scheduler::summary(data),
+        )
     });
     match out {
         Ok((text, summary)) => {
-            let next = summary["nextCheckin"]["at"].as_str().unwrap_or("nothing queued");
+            let next = summary["nextCheckin"]["at"]
+                .as_str()
+                .unwrap_or("nothing queued");
             ToolOutcome::ok(
                 format!("Next check-in: {next}"),
                 format!("{text}\nNext delivery: {next}.\n"),
@@ -3256,21 +3334,29 @@ fn get_schedule_context(ctx: &ToolContext) -> ToolOutcome {
 fn save_school_schedule(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     let school_days = string_list(args, "school_days");
     let study_days = string_list(args, "study_hall_days");
-    let study_hall = (!study_days.is_empty() || !str_arg(args, "study_hall_label").is_empty()).then(|| scheduler::StudyHall {
-        label: {
-            let l = str_arg(args, "study_hall_label");
-            if l.is_empty() { "Study hall".to_string() } else { l.to_string() }
-        },
-        days: study_days,
-        start: str_arg(args, "study_hall_start").to_string(),
-        end: str_arg(args, "study_hall_end").to_string(),
-    });
-    let early = args.get("early_out").and_then(Value::as_bool).map(|available| scheduler::EarlyOut {
-        available,
-        time: str_arg(args, "early_out_time").to_string(),
-        days: Vec::new(),
-        note: String::new(),
-    });
+    let study_hall = (!study_days.is_empty() || !str_arg(args, "study_hall_label").is_empty())
+        .then(|| scheduler::StudyHall {
+            label: {
+                let l = str_arg(args, "study_hall_label");
+                if l.is_empty() {
+                    "Study hall".to_string()
+                } else {
+                    l.to_string()
+                }
+            },
+            days: study_days,
+            start: str_arg(args, "study_hall_start").to_string(),
+            end: str_arg(args, "study_hall_end").to_string(),
+        });
+    let early = args
+        .get("early_out")
+        .and_then(Value::as_bool)
+        .map(|available| scheduler::EarlyOut {
+            available,
+            time: str_arg(args, "early_out_time").to_string(),
+            days: Vec::new(),
+            note: String::new(),
+        });
     let out = ctx.st.learners.update(&ctx.username, |data| {
         let changed = scheduler::save_schedule(
             data,
@@ -3287,18 +3373,32 @@ fn save_school_schedule(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     });
     match out {
         Ok((changed, revised, summary)) => {
-            let next = summary["nextCheckin"]["at"].as_str().unwrap_or("none queued");
+            let next = summary["nextCheckin"]["at"]
+                .as_str()
+                .unwrap_or("none queued");
             let advice = summary["plans"]
                 .as_array()
                 .and_then(|p| p.first())
                 .and_then(|p| p["earlyOutAdvice"].as_str())
                 .unwrap_or("");
             ToolOutcome::ok(
-                if changed { "Schedule saved." } else { "Schedule was already up to date." },
+                if changed {
+                    "Schedule saved."
+                } else {
+                    "Schedule was already up to date."
+                },
                 format!(
                     "{}\nScheduler revised {revised} check-in(s). Next: {next}. {}",
-                    if changed { "Saved the student's school week." } else { "No new schedule fields." },
-                    if advice.is_empty() { String::new() } else { format!("Early-out advice: {advice}") }
+                    if changed {
+                        "Saved the student's school week."
+                    } else {
+                        "No new schedule fields."
+                    },
+                    if advice.is_empty() {
+                        String::new()
+                    } else {
+                        format!("Early-out advice: {advice}")
+                    }
                 ),
             )
             .refresh("week")
@@ -3338,13 +3438,19 @@ fn plan_scheduler_checkins(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                     "- {}: {} ({}). {}\n",
                     p["title"].as_str().unwrap_or("Exam"),
                     p["examDate"].as_str().unwrap_or("date open"),
-                    p["daysUntil"].as_i64().map(|d| format!("{d} days")).unwrap_or_default(),
+                    p["daysUntil"]
+                        .as_i64()
+                        .map(|d| format!("{d} days"))
+                        .unwrap_or_default(),
                     p["earlyOutAdvice"].as_str().unwrap_or("")
                 ));
                 if let Some(w) = p["studyWindows"].as_array() {
                     lines.push_str(&format!(
                         "  Windows: {}\n",
-                        w.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ")
+                        w.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("; ")
                     ));
                 }
             }
@@ -3889,7 +3995,10 @@ fn prepare_exam(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                     "Study guide: {} sections, {} quick checks{}.\n",
                     p.guide_sections,
                     p.guide_checks,
-                    p.guide_id.as_deref().map(|id| format!(" ({id})")).unwrap_or_default()
+                    p.guide_id
+                        .as_deref()
+                        .map(|id| format!(" ({id})"))
+                        .unwrap_or_default()
                 ));
             }
             if !weak_text.is_empty() {
@@ -3924,7 +4033,11 @@ fn prepare_exam(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                     p.title,
                     p.cards,
                     p.questions,
-                    if p.guide_sections > 0 { format!(", a {}-section study guide", p.guide_sections) } else { String::new() }
+                    if p.guide_sections > 0 {
+                        format!(", a {}-section study guide", p.guide_sections)
+                    } else {
+                        String::new()
+                    }
                 ),
                 s,
             );
@@ -3937,7 +4050,10 @@ fn prepare_exam(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                     "guide",
                     gid,
                     &guide_title,
-                    &format!("{} sections · {} quick checks", p.guide_sections, p.guide_checks),
+                    &format!(
+                        "{} sections · {} quick checks",
+                        p.guide_sections, p.guide_checks
+                    ),
                     Some(&p.subject_id),
                 );
             }
@@ -4187,7 +4303,10 @@ async fn canvas_assignments(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     };
     let days = args
         .get("days")
-        .and_then(|d| d.as_i64().or_else(|| d.as_str().and_then(|s| s.trim().parse().ok())))
+        .and_then(|d| {
+            d.as_i64()
+                .or_else(|| d.as_str().and_then(|s| s.trim().parse().ok()))
+        })
         .filter(|d| *d > 0);
     if let Some(days) = days {
         let days = days.clamp(1, 60);

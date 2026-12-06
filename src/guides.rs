@@ -11,9 +11,7 @@ use std::collections::HashSet;
 use crate::{
     learner::{LearnerData, new_id, now},
     materials::{self, Fact, SourceChunk, normalized},
-    workspace::{
-        GuidePoint, GuideSection, GuideTerm, QuizQuestion, StudyGuide,
-    },
+    workspace::{GuidePoint, GuideSection, GuideTerm, QuizQuestion, StudyGuide},
 };
 
 #[derive(Debug, Clone, Default)]
@@ -102,21 +100,12 @@ fn section_groups(chunks: &[SourceChunk], facts: &[Fact]) -> Vec<(String, String
     }
     // Facts can come from event notes or subject memories with no matching chunk.
     if groups.is_empty() && !facts.is_empty() {
-        groups.push((
-            "Key ideas".into(),
-            String::new(),
-            facts.to_vec(),
-        ));
+        groups.push(("Key ideas".into(), String::new(), facts.to_vec()));
     }
     groups
 }
 
-fn check_for(
-    fact: &Fact,
-    pool: &[String],
-    seed: usize,
-    source_title: &str,
-) -> QuizQuestion {
+fn check_for(fact: &Fact, pool: &[String], seed: usize, source_title: &str) -> QuizQuestion {
     let mut options: Vec<String> = Vec::new();
     for candidate in pool {
         if candidate.eq_ignore_ascii_case(&fact.answer) || candidate.len() < 2 {
@@ -242,7 +231,12 @@ fn build_section(
                 source_excerpt: fact.source_excerpt.clone(),
             });
         } else {
-            checks.push(check_for(fact, all_answers, seed + used, &fact.source_title));
+            checks.push(check_for(
+                fact,
+                all_answers,
+                seed + used,
+                &fact.source_title,
+            ));
         }
         used += 1;
     }
@@ -276,7 +270,9 @@ pub fn generate_for(
     };
     let subject_name = subject.name.clone();
     let event = event_id.and_then(|id| data.events.iter().find(|e| e.id == id));
-    let event_title = event.map(|e| e.title.clone()).unwrap_or_else(|| topic.to_string());
+    let event_title = event
+        .map(|e| e.title.clone())
+        .unwrap_or_else(|| topic.to_string());
     let notes = event.map(|e| e.notes.clone()).unwrap_or_default();
     let chunks = materials::source_chunks(data, subject_id, doc_ids, &notes);
     if chunks.is_empty() {
@@ -333,8 +329,7 @@ pub fn generate_for(
     let all_answers: Vec<String> = facts
         .iter()
         .filter(|f| {
-            normalized(&f.answer) != normalized(&f.topic)
-                && f.answer.trim().chars().count() >= 8
+            normalized(&f.answer) != normalized(&f.topic) && f.answer.trim().chars().count() >= 8
         })
         .map(|f| f.answer.clone())
         .collect();
@@ -368,7 +363,10 @@ pub fn generate_for(
         ),
         topic: topic.to_string(),
         event_id: event_id.map(str::to_string),
-        source_document_ids: chunks.iter().filter_map(|c| c.document_id.clone()).collect(),
+        source_document_ids: chunks
+            .iter()
+            .filter_map(|c| c.document_id.clone())
+            .collect(),
         sections: sections.clone(),
         quiz_id: quiz_id.map(str::to_string),
         deck_id: deck_id.map(str::to_string),
@@ -433,8 +431,28 @@ mod tests {
     #[test]
     fn is_idempotent_and_links_quiz() {
         let mut d = learner();
-        let first = generate_for(&mut d, "gov", None, "Government exam", &[], Some("quiz_1"), Some("deck_1")).guide.unwrap();
-        let second = generate_for(&mut d, "gov", None, "Government exam", &[], Some("quiz_2"), Some("deck_2")).guide.unwrap();
+        let first = generate_for(
+            &mut d,
+            "gov",
+            None,
+            "Government exam",
+            &[],
+            Some("quiz_1"),
+            Some("deck_1"),
+        )
+        .guide
+        .unwrap();
+        let second = generate_for(
+            &mut d,
+            "gov",
+            None,
+            "Government exam",
+            &[],
+            Some("quiz_2"),
+            Some("deck_2"),
+        )
+        .guide
+        .unwrap();
         assert_eq!(d.guides.len(), 1);
         assert_eq!(first.id, second.id);
         assert_eq!(second.quiz_id.as_deref(), Some("quiz_2"));

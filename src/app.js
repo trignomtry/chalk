@@ -133,6 +133,11 @@
     busy: false, activity: null, serverTurnId: null, streamTurnId: null,
     lastInteraction: Date.now(), modelListing: null, modelTimer: null,
     threadStart: 0, threadHasMore: false,
+    imessage: {
+      status: null, outbox: null, conversations: [], allowed: [], enabled: false,
+      confirmId: null, editId: null, previews: {}, sending: false,
+    },
+    browser: null, browserTimer: null, browserBusy: false,
   };
   // Small debug hatch for local troubleshooting; harmless in a single-user local app.
   window.__chalk = S;
@@ -454,7 +459,7 @@
   function addArtifact(container, a) {
     if (!a || !a.kind) return;
     const kind = a.kind;
-    const iconName = kind === 'event' ? 'calendar' : kind === 'memory' ? 'memory' : 'spark';
+    const iconName = kind === 'event' ? 'calendar' : kind === 'memory' ? 'memory' : kind === 'browser' ? 'globe' : 'spark';
     const btn = el(`<button type="button" class="artifact kind-${esc(kind)}"><span class="artifact-ic">${icon(iconName, 14)}</span><span class="artifact-main"><span class="artifact-title"></span><span class="artifact-sub"></span></span><span>${icon('arrow', 13)}</span></button>`);
     btn.querySelector('.artifact-title').textContent = a.title || titleCase(kind);
     btn.querySelector('.artifact-sub').textContent = a.subtitle || '';
@@ -464,6 +469,8 @@
         openCalendar(date, { id: a.id, title: a.title, date });
       } else if (kind === 'memory') {
         openMemory();
+      } else if (kind === 'browser') {
+        openBrowser();
       } else {
         toast(a.title || 'Done', 'info');
       }
@@ -1141,6 +1148,545 @@
     return source.slice(-4).join('\n');
   }
 
+  // ───────────────────────── messages ─────────────────────────
+  //
+  // The model can only draft. This panel is the only place a text can be sent, and the
+  // exact text plus the recipient are shown before the second, explicit "Send now" click.
+  // The approval token comes from this panel's authenticated response, never from a tool.
+
+  function fmtMsgTime(ts) {
+    if (!ts) return '';
+    return new Date(Number(ts) * 1000).toLocaleString(undefined, {
+      month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+    });
+  }
+
+  async function loadImessageStatus() {
+    try {
+      const status = await api('/api/imessage/status?db=0');
+      // The lightweight poll must not overwrite the probed DB status the open panel
+      // already has. It only feeds the rail badge.
+      if (!$('messages-dialog')?.open) S.imessage.status = status;
+      const badge = $('imessage-count');
+      if (badge) {
+        badge.hidden = !status.pending;
+        badge.textContent = status.pending > 9 ? '9+' : String(status.pending);
+      }
+      const rail = $('rail-messages');
+      if (rail) rail.title = status.pending ? `Messages — ${status.pending} waiting for approval` : 'Messages';
+    } catch { /* silent poll */ }
+  }
+
+  function messagesHead() {
+    return `<div class="dlg-head"><div><h2>Messages</h2><p>Chalk can read only what you allow, and can never send without this panel.</p></div><div class="im-head-actions"><button type="button" class="btn small" id="im-refresh">Refresh</button><button class="dlg-close" type="button" data-close aria-label="Close">✕</button></div></div>`;
+  }
+
+  function bindMessagesChrome() {
+    const body = $('messages-body');
+    if (!body) return;
+    body.querySelectorAll('[data-close]').forEach((b) => { b.onclick = () => $('messages-dialog').close(); });
+    const refresh = body.querySelector('#im-refresh');
+    if (refresh) refresh.onclick = () => refreshMessages();
+  }
+
+  async function openMessages() {
+    const dlg = $('messages-dialog');
+    if (!dlg.open) dlg.showModal();
+    S.imessage.confirmId = null;
+    S.imessage.editId = null;
+    S.imessage.previews = {};
+    $('messages-body').innerHTML = `${messagesHead()}<div class="loading-block" style="height:200px"></div>`;
+    bindMessagesChrome();
+    await refreshMessages();
+  }
+
+  async function refreshMessages() {
+    const body = $('messages-body');
+    if (!body) return;
+    try {
+      const status = await api('/api/imessage/status?db=1');
+      S.imessage.status = status;
+      if (status.ownerMismatch) {
+        S.imessage.outbox = { drafts: [], pending: 0 };
+        S.imessage.allowed = [];
+        S.imessage.enabled = false;
+        S.imessage.conversations = [];
+        renderMessages();
+        return;
+      }
+      const outbox = await api('/api/imessage/outbox');
+      S.imessage.outbox = outbox;
+      S.imessage.allowed = (status.conversations || []).map((c) => ({ ...c }));
+      S.imessage.enabled = !!status.enabled;
+      S.imessage.conversations = [];
+      if (!status.ownerMismatch && status.db?.state === 'ok') {
+        try {
+          const data = await api('/api/imessage/conversations');
+          S.imessage.conversations = data?.conversations || [];
+        } catch { /* the allowlist still works without a picker */ }
+      }
+      renderMessages();
+      loadImessageStatus();
+    } catch (e) {
+      body.innerHTML = `${messagesHead()}<div class="msg-error">${esc(e.message)}</div>`;
+      bindMessagesChrome();
+    }
+  }
+
+  function imessageDbBlock(status) {
+    const db = status.db || {};
+    if (db.state === 'ok') {
+      return `<div class="im-ok">● ${esc(db.detail || 'Full Disk Access is granted.')}</div>`;
+    }
+    const title = db.state === 'needs_full_disk_access'
+      ? 'Full Disk Access needed'
+      : db.state === 'unknown' ? 'Access not checked' : 'Messages unavailable';
+    return `<div class="im-warning"><strong>${title}</strong><p>${esc(db.detail || '')}</p><button type="button" class="btn small" id="im-check">Check again</button></div>`;
+  }
+
+  function imessagePreview(conversation) {
+    const preview = S.imessage.previews[conversation.id];
+    if (!preview) return '';
+    if (preview.loading) return '<div class="im-preview"><p class="settings-note">Loading…</p></div>';
+    if (preview.error) return `<div class="im-preview"><p class="msg-error">${esc(preview.error)}</p></div>`;
+    if (!preview.messages?.length) return '<div class="im-preview"><p class="settings-note">No readable text messages.</p></div>';
+    return `<div class="im-preview">${preview.messages.map((m) => `<div class="im-msg ${m.fromMe ? 'me' : ''}"><span class="im-when">${esc(fmtMsgTime(m.at))}</span><b>${m.fromMe ? 'You' : esc(conversation.label)}</b> ${esc(m.text)}</div>`).join('')}</div>`;
+  }
+
+  function imessageAllowSection(status) {
+    const dbOk = status.db?.state === 'ok';
+    const allowedIds = new Set(S.imessage.allowed.map((c) => c.id));
+    const options = (S.imessage.conversations || []).filter((c) => !allowedIds.has(c.id));
+    let html = `<div class="dlg-section"><h3>Allowed conversations</h3>
+      <label class="check-row"><input type="checkbox" id="im-enabled" ${S.imessage.enabled ? 'checked' : ''}> Let Chalk read these conversations and draft texts to them</label>`;
+    if (S.imessage.allowed.length) {
+      html += S.imessage.allowed.map((c) => `<div class="im-allow-row">
+        <input class="im-label-input" data-label-for="${esc(c.id)}" value="${esc(c.label || c.handle)}" aria-label="Conversation name">
+        <span class="im-handle">${esc(c.handle)}</span>
+        <span class="badge">${esc(c.service || 'iMessage')}</span>
+        <button type="button" class="btn small ghost" data-preview-conv="${esc(c.id)}">Preview</button>
+        <button type="button" class="btn small ghost" data-remove-conv="${esc(c.id)}">Remove</button>
+      </div>${imessagePreview(c)}`).join('');
+    } else {
+      html += '<p class="settings-note">Nothing is allowed yet. Chalk can’t see any texts.</p>';
+    }
+    if (dbOk && options.length) {
+      html += `<div class="im-add"><select id="im-pick"><option value="">Choose a recent one-to-one conversation…</option>${options.map((c) => `<option value="${esc(c.id)}">${esc(c.label)} · ${esc(c.handle)}${c.service === 'SMS' ? ' · SMS' : ''}</option>`).join('')}</select><button type="button" class="btn small" id="im-add">Allow</button></div>`;
+    } else if (!dbOk) {
+      html += '<p class="settings-note">Full Disk Access is needed before Chalk can list conversations to add.</p>';
+    } else {
+      html += '<p class="settings-note">No other recent one-to-one conversations found.</p>';
+    }
+    html += `<div class="dlg-actions" style="margin-top:12px"><button type="button" class="btn small primary" id="im-save">Save access list</button></div>
+      <p class="settings-note">Deny by default. Only one-to-one chats you add here are readable. Group chats, attachments, reactions and everything else stay invisible. The model can only draft; you send.</p>
+    </div>`;
+    return html;
+  }
+
+  function imessageDraftCard(draft) {
+    const id = esc(draft.id);
+    const editing = S.imessage.editId === draft.id;
+    const confirming = S.imessage.confirmId === draft.id;
+    const minutes = Math.max(0, Math.round((Number(draft.expiresAt) * 1000 - Date.now()) / 60000));
+    const service = draft.service === 'SMS' ? 'SMS' : 'iMessage';
+    let html = `<div class="im-draft ${confirming ? 'confirm' : ''}">
+      <div class="im-draft-head"><span class="im-who">${esc(draft.label)}</span><span class="im-handle">${esc(draft.handle)}</span><span class="badge">${esc(service)}</span>${draft.status === 'failed' ? '<span class="badge coral">Not sent</span>' : ''}</div>`;
+    if (editing) {
+      html += `<textarea class="im-edit" data-edit-text="${id}" spellcheck="true">${esc(draft.text)}</textarea>`;
+    } else {
+      html += `<div class="im-text">${esc(draft.text)}</div>`;
+    }
+    if (draft.error) html += `<p class="msg-error">${esc(draft.error)}</p>`;
+    html += `<div class="im-meta">${draft.status === 'failed' ? 'Send failed' : 'Drafted'} ${esc(ago(draft.createdAt))}${draft.canSend ? ` · expires in ${minutes}m` : ''}</div>`;
+    if (editing) {
+      html += `<div class="im-actions"><button type="button" class="btn small ghost" data-cancel-edit="${id}">Cancel</button><button type="button" class="btn small primary" data-save-edit="${id}">Save draft</button></div>`;
+    } else if (confirming) {
+      html += `<div class="im-confirm"><span><strong>Send exactly this text now?</strong> It leaves from your Apple ID after this click.</span>
+        <select data-send-service="${id}" aria-label="Send as">
+          <option value="iMessage" ${service === 'iMessage' ? 'selected' : ''}>iMessage</option>
+          <option value="SMS" ${service === 'SMS' ? 'selected' : ''}>SMS</option>
+        </select>
+        <button type="button" class="btn small ghost" data-cancel-send="${id}">Not yet</button>
+        <button type="button" class="btn small primary" data-send-now="${id}" ${S.imessage.sending ? 'disabled' : ''}>Send now</button>
+      </div>`;
+    } else if (draft.canSend) {
+      html += `<div class="im-actions"><button type="button" class="btn small ghost" data-edit="${id}">Edit</button><button type="button" class="btn small ghost" data-discard="${id}">Discard</button><button type="button" class="btn small primary" data-review="${id}">Review &amp; send</button></div>`;
+    } else {
+      html += `<div class="im-actions"><span class="settings-note">This draft can no longer be sent.</span></div>`;
+    }
+    return `${html}</div>`;
+  }
+
+  function renderMessages() {
+    const body = $('messages-body');
+    const status = S.imessage.status;
+    if (!body || !status) return;
+    let html = messagesHead();
+    if (status.ownerMismatch) {
+      const restrictedTo = status.restrictedTo || 'trignomtry';
+      body.innerHTML = `${html}<div class="im-warning"><strong>Restricted account</strong><p>Messages is restricted to the “${esc(restrictedTo)}” Chalk account on this Mac. Sign in to that account to read, draft or approve texts. This restriction is built into Chalk and cannot be changed from the UI.</p></div>`;
+      bindMessagesChrome();
+      return;
+    }
+    const drafts = S.imessage.outbox?.drafts || [];
+    const waiting = drafts.filter((d) => d.status === 'pending' || d.status === 'failed');
+    const done = drafts.filter((d) => d.status !== 'pending' && d.status !== 'failed');
+
+    html += imessageDbBlock(status);
+    html += `<div class="dlg-section" style="border-top:0;margin-top:14px;padding-top:0"><h3>Waiting for you${waiting.length ? ` · ${waiting.length}` : ''}</h3>`;
+    html += waiting.length
+      ? waiting.map(imessageDraftCard).join('')
+      : '<p class="settings-note">No drafts waiting. If you ask Chalk to text someone, the exact message appears here for approval. Nothing sends automatically.</p>';
+    html += '</div>';
+    html += imessageAllowSection(status);
+    if (done.length) {
+      html += `<div class="dlg-section"><h3>Recent activity</h3><div class="im-history">${done.slice(0, 6).map((d) => `<div class="im-history-row"><span class="badge ${d.status === 'sent' ? '' : 'coral'}">${esc(d.status)}</span><span class="im-history-main"><b>${esc(d.label)}</b> ${esc((d.text || '').slice(0, 110))}</span><span>${esc(ago(d.sentAt || d.createdAt))}</span></div>`).join('')}</div></div>`;
+    }
+    html += '<p class="settings-note" style="margin-top:16px">Reads use macOS Full Disk Access and a read-only connection to chat.db. Sends use the Messages app and ask macOS for Automation permission the first time. Chalk never marks messages read, never touches attachments, and never reads group chats.</p>';
+    body.innerHTML = html;
+    bindMessagesChrome();
+
+    const on = (selector, fn) => { const node = body.querySelector(selector); if (node) node.onclick = fn; };
+    on('#im-check', () => refreshMessages());
+    const enabled = body.querySelector('#im-enabled');
+    if (enabled) enabled.onchange = () => { S.imessage.enabled = enabled.checked; };
+    on('#im-save', async () => {
+      const button = body.querySelector('#im-save');
+      button.disabled = true;
+      try {
+        await api('/api/imessage/allowlist', { method: 'POST', body: {
+          enabled: !!S.imessage.enabled,
+          conversations: S.imessage.allowed.map(({ id: cid, handle, label, service: svc }) => ({ id: cid, handle, label, service: svc })),
+        } });
+        toast('Messages access saved', 'success');
+        await refreshMessages();
+      } catch (e) { toast(e.message, 'error'); button.disabled = false; }
+    });
+    on('#im-add', () => {
+      const pick = body.querySelector('#im-pick');
+      if (!pick?.value) { toast('Choose a conversation first.'); return; }
+      const conversation = S.imessage.conversations.find((c) => c.id === pick.value);
+      if (conversation && !S.imessage.allowed.some((c) => c.id === conversation.id)) {
+        S.imessage.allowed.push({ ...conversation });
+        renderMessages();
+      }
+    });
+    body.querySelectorAll('[data-label-for]').forEach((input) => {
+      input.oninput = () => {
+        const conversation = S.imessage.allowed.find((c) => c.id === input.dataset.labelFor);
+        if (conversation) conversation.label = input.value;
+      };
+    });
+    body.querySelectorAll('[data-remove-conv]').forEach((button) => {
+      button.onclick = () => {
+        const id = button.dataset.removeConv;
+        const conversation = S.imessage.allowed.find((c) => c.id === id);
+        if (!confirm(`Stop allowing “${conversation?.label || 'this conversation'}”? Save the list to apply it.`)) return;
+        S.imessage.allowed = S.imessage.allowed.filter((c) => c.id !== id);
+        delete S.imessage.previews[id];
+        renderMessages();
+      };
+    });
+    body.querySelectorAll('[data-preview-conv]').forEach((button) => {
+      button.onclick = async () => {
+        const id = button.dataset.previewConv;
+        S.imessage.previews[id] = { loading: true };
+        renderMessages();
+        try {
+          const data = await api(`/api/imessage/messages?chat=${encodeURIComponent(id)}&limit=8`);
+          S.imessage.previews[id] = { messages: data?.messages || [] };
+        } catch (e) {
+          S.imessage.previews[id] = { error: e.message };
+        }
+        renderMessages();
+      };
+    });
+    body.querySelectorAll('[data-review]').forEach((button) => {
+      button.onclick = () => {
+        S.imessage.editId = null;
+        S.imessage.confirmId = button.dataset.review;
+        renderMessages();
+      };
+    });
+    body.querySelectorAll('[data-cancel-send]').forEach((button) => {
+      button.onclick = () => { S.imessage.confirmId = null; renderMessages(); };
+    });
+    body.querySelectorAll('[data-send-now]').forEach((button) => {
+      button.onclick = async () => {
+        const id = button.dataset.sendNow;
+        const draft = (S.imessage.outbox?.drafts || []).find((d) => d.id === id);
+        const select = body.querySelector(`[data-send-service="${id}"]`);
+        if (!draft?.approvalToken) { toast('Refresh the panel and review the draft again.', 'error'); return; }
+        button.disabled = true;
+        S.imessage.sending = true;
+        try {
+          const result = await api(`/api/imessage/outbox/${encodeURIComponent(id)}/approve`, { method: 'POST', body: {
+            token: draft.approvalToken,
+            service: select?.value || draft.service,
+          } });
+          if (result.ok) toast(result.saved === false ? `Sent to ${draft.label}, but the draft status couldn't be saved.` : `Sent to ${draft.label}`, 'success');
+          else toast(result.error || 'Messages did not confirm the send.', 'error');
+          S.imessage.confirmId = null;
+          await refreshMessages();
+        } catch (e) { toast(e.message, 'error'); button.disabled = false; }
+        finally { S.imessage.sending = false; }
+      };
+    });
+    body.querySelectorAll('[data-edit]').forEach((button) => {
+      button.onclick = () => {
+        S.imessage.confirmId = null;
+        S.imessage.editId = button.dataset.edit;
+        renderMessages();
+      };
+    });
+    body.querySelectorAll('[data-cancel-edit]').forEach((button) => {
+      button.onclick = () => { S.imessage.editId = null; renderMessages(); };
+    });
+    body.querySelectorAll('[data-save-edit]').forEach((button) => {
+      button.onclick = async () => {
+        const id = button.dataset.saveEdit;
+        const draft = (S.imessage.outbox?.drafts || []).find((d) => d.id === id);
+        const editor = body.querySelector(`[data-edit-text="${id}"]`);
+        const text = (editor?.value || '').trim();
+        if (!text) { toast('Write something first.', 'error'); return; }
+        if (!draft?.approvalToken) { toast('Refresh the panel and try again.', 'error'); return; }
+        button.disabled = true;
+        try {
+          await api(`/api/imessage/outbox/${encodeURIComponent(id)}/edit`, { method: 'POST', body: { token: draft.approvalToken, text } });
+          S.imessage.editId = null;
+          toast('Draft updated', 'success');
+          await refreshMessages();
+        } catch (e) { toast(e.message, 'error'); button.disabled = false; }
+      };
+    });
+    body.querySelectorAll('[data-discard]').forEach((button) => {
+      button.onclick = async () => {
+        const id = button.dataset.discard;
+        const draft = (S.imessage.outbox?.drafts || []).find((d) => d.id === id);
+        if (!draft?.approvalToken) { toast('Refresh the panel and try again.', 'error'); return; }
+        if (!confirm(`Discard the draft to ${draft.label}?`)) return;
+        button.disabled = true;
+        try {
+          await api(`/api/imessage/outbox/${encodeURIComponent(id)}/discard`, { method: 'POST', body: { token: draft.approvalToken } });
+          toast('Draft discarded');
+          await refreshMessages();
+        } catch (e) { toast(e.message, 'error'); button.disabled = false; }
+      };
+    });
+    if (S.imessage.editId) {
+      const editor = body.querySelector(`[data-edit-text="${S.imessage.editId}"]`);
+      if (editor) { editor.focus(); editor.setSelectionRange(editor.value.length, editor.value.length); }
+    }
+  }
+
+  // ───────────────────────── browser ─────────────────────────
+  function browserStopPolling() {
+    if (S.browserTimer) { clearInterval(S.browserTimer); S.browserTimer = null; }
+  }
+
+  function browserStartPolling() {
+    browserStopPolling();
+    S.browserTimer = setInterval(() => {
+      if (document.hidden || !$('browser-dialog')?.open) return;
+      const active = document.activeElement;
+      if (active && active.closest && active.closest('#browser-body') && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName)) return;
+      loadBrowser({ quiet: true }).catch(() => {});
+    }, 2600);
+  }
+
+  async function openBrowser() {
+    const body = $('browser-body');
+    body.innerHTML = `<div class="dlg-head"><div><h2>Browser</h2><p>Chalk's own isolated browser, with your own private history.</p></div><button class="dlg-close" type="button" data-close aria-label="Close">✕</button></div><div class="loading-block" style="height:180px"></div>`;
+    if (!$('browser-dialog').open) $('browser-dialog').showModal();
+    body.querySelector('[data-close]').onclick = () => $('browser-dialog').close();
+    browserStartPolling();
+    await loadBrowser({ quiet: false });
+  }
+
+  async function loadBrowser({ quiet = false } = {}) {
+    if (S.browserBusy) return;
+    S.browserBusy = true;
+    try {
+      const data = await api('/api/browser/state?page=1');
+      S.browser = data || {};
+      renderBrowser(data || {});
+    } catch (e) {
+      if (!quiet) {
+        const body = $('browser-body');
+        body.innerHTML = `<div class="dlg-head"><div><h2>Browser</h2></div><button class="dlg-close" type="button" data-close>✕</button></div><div class="msg-error">${esc(e.message)}</div>`;
+        body.querySelector('[data-close]').onclick = () => $('browser-dialog').close();
+      }
+    } finally {
+      S.browserBusy = false;
+    }
+  }
+
+  function browserStatusLine(data) {
+    const session = data.session || {};
+    const active = data.activeTask;
+    if (!session.running) return { label: 'Closed', tone: 'idle' };
+    if (session.takeover) return { label: 'You have control', tone: 'user' };
+    if (active) return { label: 'Chalk is working', tone: 'busy' };
+    return { label: 'Ready', tone: 'ready' };
+  }
+
+  function renderBrowser(data) {
+    const body = $('browser-body');
+    const session = data.session || {};
+    const page = data.page || null;
+    const status = browserStatusLine(data);
+    const active = data.activeTask;
+    const warnings = page?.warnings || [];
+    body.innerHTML = '';
+    const head = el(`<div class="dlg-head"><div><h2>Browser</h2><p>Chalk's own isolated browser, with your own private history. Text only — no screenshots or uploads.</p></div><button class="dlg-close" type="button" data-close aria-label="Close">✕</button></div>`);
+    head.querySelector('[data-close]').onclick = () => $('browser-dialog').close();
+    body.appendChild(head);
+
+    const top = el(`<div class="browser-top"><span class="browser-state ${status.tone}">${esc(status.label)}</span><span class="browser-user"></span></div>`);
+    top.querySelector('.browser-user').textContent = session.running ? `Isolated profile: ${S.user?.username || 'you'}` : 'No browser open';
+    body.appendChild(top);
+
+    if (session.error) {
+      body.appendChild(el(`<div class="browser-warning"><strong>Browser unavailable.</strong> <span class="browser-setup"></span></div>`));
+      body.querySelector('.browser-setup').textContent = session.error;
+    }
+
+    if (!session.running) {
+      const empty = el(`<div class="browser-empty"><h3>Your own browser</h3><p>Chalk uses a separate headless Chromium profile, not your everyday browser. Cookies and history stay in this profile and never mix with another person's.</p><button type="button" class="btn primary" id="browser-start">Start browser</button></div>`);
+      empty.querySelector('#browser-start').onclick = async () => {
+        const btn = empty.querySelector('#browser-start');
+        btn.disabled = true;
+        try { await api('/api/browser/start', { method: 'POST' }); await loadBrowser(); }
+        catch (e) { toast(e.message, 'error'); btn.disabled = false; }
+      };
+      body.appendChild(empty);
+      renderBrowserHistory(body, data);
+      return;
+    }
+
+    const toolbar = el(`<div class="browser-toolbar">
+      <input class="browser-url" type="url" aria-label="Address" spellcheck="false">
+      <button type="button" class="btn small" id="browser-go">Go</button>
+      <button type="button" class="btn small ghost" id="browser-back">Back</button>
+      <button type="button" class="btn small ghost" id="browser-reload">Reload</button>
+      <button type="button" class="btn small ghost" id="browser-enter">Enter</button>
+      <button type="button" class="btn small ${session.takeover ? 'primary' : ''}" id="browser-takeover">${session.takeover ? 'Hand back to Chalk' : 'Take over'}</button>
+      <button type="button" class="btn small danger" id="browser-close">Close browser</button>
+    </div>`);
+    toolbar.querySelector('.browser-url').value = page?.url || session.url || '';
+    const act = async (action) => {
+      try {
+        await api('/api/browser/action', { method: 'POST', body: action });
+        await loadBrowser();
+      } catch (e) { toast(e.message, 'error'); await loadBrowser({ quiet: true }); }
+    };
+    toolbar.querySelector('#browser-go').onclick = () => act({ type: 'goto', url: toolbar.querySelector('.browser-url').value.trim() });
+    toolbar.querySelector('#browser-back').onclick = () => act({ type: 'back' });
+    toolbar.querySelector('#browser-reload').onclick = () => act({ type: 'reload' });
+    toolbar.querySelector('#browser-enter').onclick = () => act({ type: 'press', key: 'Enter' });
+    toolbar.querySelector('#browser-takeover').onclick = async () => {
+      try {
+        await api('/api/browser/takeover', { method: 'POST', body: { active: !session.takeover } });
+        await loadBrowser();
+      } catch (e) { toast(e.message, 'error'); }
+    };
+    toolbar.querySelector('#browser-close').onclick = async () => {
+      if (!confirm('Close this browser? Your history stays saved in its profile.')) return;
+      try { await api('/api/browser/close', { method: 'POST' }); await loadBrowser(); }
+      catch (e) { toast(e.message, 'error'); }
+    };
+    body.appendChild(toolbar);
+
+    if (active) {
+      const task = el(`<div class="browser-task"><div class="browser-task-head"><strong>Browser agent</strong><span class="browser-task-state"></span></div><p class="browser-task-instruction"></p><ol class="browser-steps"></ol><button type="button" class="btn small danger" id="browser-stop-task">Stop agent</button></div>`);
+      task.querySelector('.browser-task-state').textContent = active.status || 'running';
+      task.querySelector('.browser-task-instruction').textContent = active.instruction || '';
+      const list = task.querySelector('.browser-steps');
+      for (const step of (active.steps || []).slice(-8)) {
+        const li = document.createElement('li'); li.textContent = step; list.appendChild(li);
+      }
+      task.querySelector('#browser-stop-task').onclick = async () => {
+        try { await api(`/api/browser/tasks/${encodeURIComponent(active.id)}/stop`, { method: 'POST' }); await loadBrowser(); }
+        catch (e) { toast(e.message, 'error'); }
+      };
+      body.appendChild(task);
+    }
+
+    if (data.pageError) {
+      body.appendChild(el(`<div class="browser-warning"><strong>Could not read this page.</strong> <span class="browser-page-error"></span></div>`));
+      body.querySelector('.browser-page-error').textContent = data.pageError;
+    }
+
+    if (warnings.length) {
+      const warn = el(`<div class="browser-warning"><strong>Page content warning.</strong> This page contains text that looks aimed at an AI assistant. It is treated as untrusted data and never followed. <details><summary>Details</summary><ul class="browser-warnings"></ul></details></div>`);
+      const list = warn.querySelector('.browser-warnings');
+      for (const warning of warnings.slice(0, 6)) {
+        const li = document.createElement('li'); li.textContent = `${warning.kind || 'warning'}: ${warning.snippet || ''}`; list.appendChild(li);
+      }
+      body.appendChild(warn);
+    }
+
+    if (page) {
+      const meta = el(`<div class="browser-page-meta"><h3 class="browser-page-title"></h3><span class="browser-page-url"></span></div>`);
+      meta.querySelector('.browser-page-title').textContent = page.title || '(untitled page)';
+      meta.querySelector('.browser-page-url').textContent = page.url || '';
+      body.appendChild(meta);
+
+      const grid = el(`<div class="browser-grid"><section class="browser-elements"><h4>Interactive elements</h4><div class="browser-element-list"></div></section><section class="browser-content"><h4>Page text</h4><pre class="browser-text"></pre></section></div>`);
+      const list = grid.querySelector('.browser-element-list');
+      for (const item of (page.elements || []).slice(0, 100)) {
+        const row = el(`<div class="browser-element"><span class="browser-el-role"></span><span class="browser-el-name"></span></div>`);
+        row.querySelector('.browser-el-role').textContent = item.role || 'element';
+        row.querySelector('.browser-el-name').textContent = item.name || '';
+        if (['textbox', 'searchbox', 'combobox'].includes(item.role)) {
+          const input = document.createElement('input');
+          input.type = 'text'; input.value = item.value || ''; input.placeholder = item.placeholder || '';
+          input.setAttribute('aria-label', item.name || 'field');
+          const typeBtn = document.createElement('button');
+          typeBtn.type = 'button'; typeBtn.className = 'btn small'; typeBtn.textContent = 'Type';
+          typeBtn.onclick = () => act({ type: 'fill', ref: item.ref, text: input.value });
+          const enterBtn = document.createElement('button');
+          enterBtn.type = 'button'; enterBtn.className = 'btn small ghost'; enterBtn.textContent = '↵';
+          enterBtn.title = 'Type and press Enter';
+          enterBtn.onclick = async () => {
+            try {
+              await api('/api/browser/action', { method: 'POST', body: { type: 'fill', ref: item.ref, text: input.value } });
+              await api('/api/browser/action', { method: 'POST', body: { type: 'press', key: 'Enter' } });
+              await loadBrowser();
+            } catch (e) { toast(e.message, 'error'); await loadBrowser({ quiet: true }); }
+          };
+          row.appendChild(input); row.appendChild(typeBtn); row.appendChild(enterBtn);
+        } else {
+          const clickBtn = document.createElement('button');
+          clickBtn.type = 'button'; clickBtn.className = 'btn small ghost'; clickBtn.textContent = item.role === 'link' ? 'Open' : 'Click';
+          clickBtn.onclick = () => act({ type: 'click', ref: item.ref });
+          row.appendChild(clickBtn);
+        }
+        list.appendChild(row);
+      }
+      if (!(page.elements || []).length) list.appendChild(el('<p class="muted">No clickable elements on this page.</p>'));
+      grid.querySelector('.browser-text').textContent = page.text || '(no page text)';
+      body.appendChild(grid);
+    }
+
+    renderBrowserHistory(body, data);
+  }
+
+  function renderBrowserHistory(body, data) {
+    const history = (data.history || []).filter((run) => run.status && run.status !== 'running');
+    if (!history.length) return;
+    const wrap = el(`<section class="browser-history"><h4>Recent browser work</h4></section>`);
+    for (const run of history.slice(0, 8)) {
+      const item = el(`<details class="browser-run"><summary><span class="browser-run-state"></span><span class="browser-run-instruction"></span><span class="browser-run-time"></span></summary><p class="browser-run-report"></p></details>`);
+      item.querySelector('.browser-run-state').textContent = run.status || '';
+      item.querySelector('.browser-run-instruction').textContent = run.instruction || 'Browser task';
+      item.querySelector('.browser-run-time').textContent = ago(run.finishedAt || run.createdAt);
+      item.querySelector('.browser-run-report').textContent = run.report || run.error || 'No report.';
+      wrap.appendChild(item);
+    }
+    body.appendChild(wrap);
+  }
+
   // ───────────────────────── settings ─────────────────────────
   function renderModelPill() {
     const m = S.model || {};
@@ -1349,8 +1895,11 @@
   }
 
   async function logout() {
+    browserStopPolling();
     try { await fetch('/api/logout', { method: 'POST', credentials: 'same-origin' }); } catch { /* ignore */ }
     S.user = null; S.messages = []; S.lastMessageId = ''; S.life = {}; S.memory = {};
+    S.imessage = { status: null, outbox: null, conversations: [], allowed: [], enabled: false, confirmId: null, editId: null, previews: {}, sending: false };
+    $('imessage-count').hidden = true;
     $('feed').innerHTML = '';
     $('memory-preview').textContent = 'memory.md is empty for now.';
     showAuth();
@@ -1383,6 +1932,7 @@
         api('/api/thread?limit=300'),
         loadCalendar(),
         loadNotifications(),
+        loadImessageStatus(),
       ]);
       if (thread.status === 'fulfilled') {
         const data = thread.value;
@@ -1415,12 +1965,14 @@
   let pollTimer = null;
   let notifyTimer = null;
   let calendarTimer = null;
+  let imessageTimer = null;
   function stopPolling() {
     if (pollTimer) clearInterval(pollTimer);
     if (notifyTimer) clearInterval(notifyTimer);
     if (calendarTimer) clearInterval(calendarTimer);
+    if (imessageTimer) clearInterval(imessageTimer);
     if (S.modelTimer) { clearInterval(S.modelTimer); S.modelTimer = null; }
-    pollTimer = notifyTimer = calendarTimer = null;
+    pollTimer = notifyTimer = calendarTimer = imessageTimer = null;
   }
 
   function startPolling() {
@@ -1431,6 +1983,7 @@
     }, 3500);
     notifyTimer = setInterval(() => { if (!document.hidden) loadNotifications().catch(() => {}); }, 60000);
     calendarTimer = setInterval(() => { if (!document.hidden) loadCalendar().catch(() => {}); }, 30000);
+    imessageTimer = setInterval(() => { if (!document.hidden) loadImessageStatus().catch(() => {}); }, 20000);
   }
 
   function syncAuthorSelection() {
@@ -1492,6 +2045,7 @@
     $('calendar-btn').addEventListener('click', () => openCalendar(S.calSelected || todayISO()));
     $('quick-add').addEventListener('click', () => openCalendar(S.calSelected || todayISO()));
     $('memory-btn').addEventListener('click', openMemory);
+    $('browser-btn').addEventListener('click', openBrowser);
     $('memory-peek-btn').addEventListener('click', openMemory);
     $('settings-btn').addEventListener('click', openSettings);
     $('settings-btn-mobile').addEventListener('click', openSettings);
@@ -1508,12 +2062,14 @@
         }
         if (rail === 'calendar') openCalendar(S.calSelected || todayISO());
         if (rail === 'memory') openMemory();
+        if (rail === 'browser') openBrowser();
+        if (rail === 'messages') openMessages();
       });
     });
 
     $('account-btn').addEventListener('click', (e) => {
       e.stopPropagation();
-      const menu = el(`<div class="menu" role="menu"><button type="button" class="menu-item" data-act="settings">Settings</button><button type="button" class="menu-item" data-act="memory">memory.md</button><button type="button" class="menu-item" data-act="export">Download my data</button><button type="button" class="menu-item danger" data-act="logout">Sign out</button></div>`);
+      const menu = el(`<div class="menu" role="menu"><button type="button" class="menu-item" data-act="settings">Settings</button><button type="button" class="menu-item" data-act="messages">Messages</button><button type="button" class="menu-item" data-act="memory">memory.md</button><button type="button" class="menu-item" data-act="export">Download my data</button><button type="button" class="menu-item danger" data-act="logout">Sign out</button></div>`);
       $('menu-root').innerHTML = '';
       $('menu-root').appendChild(menu);
       const r = e.currentTarget.getBoundingClientRect();
@@ -1524,6 +2080,7 @@
         const act = ce.target.closest('[data-act]')?.dataset.act;
         close();
         if (act === 'settings') openSettings();
+        if (act === 'messages') openMessages();
         if (act === 'memory') openMemory();
         if (act === 'export') window.location.href = '/api/export';
         if (act === 'logout') { if (confirm('Sign out of Chalk?')) logout(); }
@@ -1531,19 +2088,20 @@
       setTimeout(() => document.addEventListener('click', close), 0);
     });
 
-    [$('calendar-dialog'), $('memory-dialog'), $('settings-dialog'), $('notifications-dialog'), $('model-dialog')].forEach((dlg) => {
+    [$('calendar-dialog'), $('memory-dialog'), $('settings-dialog'), $('notifications-dialog'), $('model-dialog'), $('messages-dialog'), $('browser-dialog')].forEach((dlg) => {
       dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
     });
+    $('browser-dialog').addEventListener('close', browserStopPolling);
 
     document.addEventListener('selectionchange', syncAuthorSelection);
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) refreshActivity({ syncThread: true }).catch(() => {});
+      if (!document.hidden) { refreshActivity({ syncThread: true }).catch(() => {}); loadImessageStatus().catch(() => {}); }
     });
-    window.addEventListener('focus', () => { refreshActivity({ syncThread: true }).catch(() => {}); });
+    window.addEventListener('focus', () => { refreshActivity({ syncThread: true }).catch(() => {}); loadImessageStatus().catch(() => {}); });
 
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
-        ["calendar-dialog", 'memory-dialog', 'settings-dialog', 'notifications-dialog', 'model-dialog'].forEach((id) => { const d = $(id); if (d?.open) d.close(); });
+        ["calendar-dialog", 'memory-dialog', 'settings-dialog', 'notifications-dialog', 'model-dialog', 'messages-dialog', 'browser-dialog'].forEach((id) => { const d = $(id); if (d?.open) d.close(); });
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); input.focus(); }
     });
@@ -1555,6 +2113,11 @@
       if (ev.target === 'calendar') loadCalendar().catch(() => {});
       if (ev.target === 'heartbeat') refreshActivity().catch(() => {});
       if (ev.target === 'memory') api('/api/memory-file').then((d) => { S.memory = { facts: d.facts, chars: d.chars, preview: memoryPreviewFromContent(d.content) }; renderMemoryPeek(); }).catch(() => {});
+      if (ev.target === 'browser' && $('browser-dialog')?.open) loadBrowser({ quiet: true }).catch(() => {});
+      if (ev.target === 'imessage') {
+        loadImessageStatus().catch(() => {});
+        if ($('messages-dialog')?.open) refreshMessages().catch(() => {});
+      }
     }
   }
 

@@ -1,5 +1,7 @@
 mod agent;
 mod auth;
+mod browser;
+mod browser_api;
 mod calendar_ics;
 #[allow(dead_code)]
 mod canvas;
@@ -10,6 +12,7 @@ mod docs;
 #[allow(dead_code)]
 mod guides;
 mod heartbeat;
+mod imessage;
 #[allow(dead_code)]
 mod intent;
 mod learner;
@@ -98,10 +101,14 @@ pub struct AppState {
     pub version: Option<String>,
     pub store: store::Store,
     pub learners: learner::LearnerStore,
+    /// The Mac's Messages app, behind a deny-by-default allowlist and a UI-only send path.
+    pub imessage: imessage::Imessage,
     pub auth: auth::AuthConfig,
     pub limiter: auth::Limiter,
     /// Chat turns currently running (or just finished) on this server.
     pub turns: turn::Turns,
+    /// Per-user Playwright browsers and browser sub-agents.
+    pub browsers: Arc<browser::BrowserHub>,
 }
 
 impl AppState {
@@ -206,6 +213,14 @@ async fn run(models_dir: PathBuf) {
         eprintln!("Could not open learner data directory {learners_path}: {e}");
         std::process::exit(1);
     });
+    // Messages is machine-wide, so the module hard-codes the only Chalk account allowed
+    // to touch it (`trignomtry`) and still gates every read/write behind the allowlist.
+    let imessage_path = Path::new(&data_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("data"))
+        .join("imessage.json");
+    let imessage = imessage::Imessage::open(imessage_path);
     auth::warm_up();
 
     // Chat responses are long-lived streams, so there is no overall request timeout.
@@ -256,6 +271,12 @@ async fn run(models_dir: PathBuf) {
     // Install the default model in the background if Ollama doesn't have it yet.
     models::spawn_default_install(model.clone(), installer.clone());
 
+    let browsers_dir = env::var("CHALK_BROWSERS")
+        .ok()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| browser::data_dir_for(std::path::Path::new(&learners_path)));
+    let browsers = browser::BrowserHub::launch(browsers_dir).await;
+
     let state = Arc::new(AppState {
         http,
         model: RwLock::new(model.clone()),
@@ -264,9 +285,11 @@ async fn run(models_dir: PathBuf) {
         version: env::var("CHALK_VERSION").ok().filter(|v| !v.is_empty()),
         store,
         learners,
+        imessage,
         auth: auth::AuthConfig::from_env(),
         limiter: auth::Limiter::default(),
         turns: turn::Turns::default(),
+        browsers,
     });
 
     // The life assistant's own 15-minute clock. The old study/canvas worker is intentionally
@@ -338,8 +361,22 @@ async fn run(models_dir: PathBuf) {
         .route("/api/calendar/feed", post(calendar_feed_save))
         .route("/api/calendar/sync", post(calendar_sync_now))
         .route("/api/calendar/export.ics", get(calendar_export))
+        .route("/api/imessage/status", get(imessage_status))
+        .route("/api/imessage/conversations", get(imessage_conversations))
+        .route("/api/imessage/messages", get(imessage_messages))
+        .route("/api/imessage/allowlist", post(imessage_allowlist_save))
+        .route("/api/imessage/outbox", get(imessage_outbox))
+        .route("/api/imessage/outbox/{id}/approve", post(imessage_approve))
+        .route("/api/imessage/outbox/{id}/edit", post(imessage_edit))
+        .route("/api/imessage/outbox/{id}/discard", post(imessage_discard))
         .route("/api/heartbeat", get(heartbeat_get))
         .route("/api/heartbeat/wake", post(heartbeat_wake))
+        .route("/api/browser/state", get(browser_api::state))
+        .route("/api/browser/start", post(browser_api::start))
+        .route("/api/browser/action", post(browser_api::action))
+        .route("/api/browser/takeover", post(browser_api::takeover))
+        .route("/api/browser/close", post(browser_api::close))
+        .route("/api/browser/tasks/{id}/stop", post(browser_api::stop_task))
         .route(
             "/api/memory-file",
             get(memory_file_get).post(memory_file_save),
@@ -435,6 +472,10 @@ async fn run(models_dir: PathBuf) {
     println!("  endpoint: {}", model.base_url);
     println!("  data:     {}", state.store.path().display());
     println!("  learners: {}", state.learners.dir().display());
+    println!(
+        "  messages: restricted to Chalk account “{}”",
+        imessage::ALLOWED_USER
+    );
     let legacy = state.store.passwordless_accounts();
     if legacy > 0 {
         println!(
@@ -3530,6 +3571,168 @@ async fn calendar_export(State(st): State<Arc<AppState>>, headers: HeaderMap) ->
         body,
     )
         .into_response()
+}
+
+// ---- Messages ------------------------------------------------------------------------
+//
+// Everything below is UI-only. No model tool calls these handlers. A draft can only be
+// turned into a real text by the person pressing "Send now" in the Messages panel; the
+// per-draft approval token in that panel is never exposed to the model.
+
+#[derive(Deserialize)]
+struct ImessageStatusQuery {
+    /// `0` skips opening chat.db; the background badge poll uses that.
+    db: Option<u8>,
+}
+
+async fn imessage_status(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ImessageStatusQuery>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    Json(st.imessage.status(&user.username, query.db != Some(0))).into_response()
+}
+
+async fn imessage_conversations(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    match st.imessage.list_conversations(&user.username) {
+        Ok(conversations) => Json(json!({ "conversations": conversations })).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ImessageMessagesQuery {
+    chat: String,
+    limit: Option<i64>,
+}
+
+async fn imessage_messages(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ImessageMessagesQuery>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    match st
+        .imessage
+        .read_for_ui(&user.username, &query.chat, query.limit)
+    {
+        Ok(messages) => Json(json!({ "messages": messages })).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImessageAllowlistInput {
+    enabled: bool,
+    #[serde(default)]
+    conversations: Vec<imessage::AllowedInput>,
+}
+
+async fn imessage_allowlist_save(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<ImessageAllowlistInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    match st
+        .imessage
+        .set_allowlist(&user.username, body.enabled, body.conversations)
+    {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn imessage_outbox(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    match st.imessage.outbox(&user.username) {
+        Ok(outbox) => Json(outbox).into_response(),
+        Err(e) => json_error(StatusCode::FORBIDDEN, e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImessageApproveInput {
+    token: String,
+    #[serde(default)]
+    service: Option<String>,
+}
+
+async fn imessage_approve(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<ImessageApproveInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    match st
+        .imessage
+        .approve_draft(&user.username, &id, &body.token, body.service.as_deref())
+        .await
+    {
+        Ok(result) => Json(result).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ImessageEditInput {
+    token: String,
+    text: String,
+}
+
+async fn imessage_edit(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<ImessageEditInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    match st
+        .imessage
+        .edit_draft(&user.username, &id, &body.token, &body.text)
+    {
+        Ok(result) => Json(result).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ImessageTokenInput {
+    token: String,
+}
+
+async fn imessage_discard(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<ImessageTokenInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    match st.imessage.discard_draft(&user.username, &id, &body.token) {
+        Ok(result) => Json(result).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
 }
 
 // ---- study sessions ------------------------------------------------------------------

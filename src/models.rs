@@ -138,7 +138,8 @@ impl Installer {
     }
 
     pub fn is_installing(&self, model: &str) -> bool {
-        self.state(model).is_some_and(|s| !s.done && s.error.is_none())
+        self.state(model)
+            .is_some_and(|s| !s.done && s.error.is_none())
     }
 
     fn set(&self, model: &str, state: PullState) {
@@ -192,7 +193,11 @@ impl Installer {
 
     fn update(&self, model: &str, f: impl FnOnce(&mut PullState)) {
         let mut map = self.lock();
-        if let Some(s) = map.iter_mut().find(|(k, _)| same_model(k, model)).map(|(_, v)| v) {
+        if let Some(s) = map
+            .iter_mut()
+            .find(|(k, _)| same_model(k, model))
+            .map(|(_, v)| v)
+        {
             f(s);
         }
     }
@@ -248,13 +253,13 @@ async fn pull(
             }
             let total: f64 = layers.values().map(|(_, t)| t).sum();
             let done: f64 = layers.values().map(|(d, _)| d).sum();
-            let pct = if total > 0.0 { (done / total * 100.0) as f32 } else { 0.0 };
+            let pct = if total > 0.0 {
+                (done / total * 100.0) as f32
+            } else {
+                0.0
+            };
             let label = if status.starts_with("pulling") && total > 0.0 {
-                format!(
-                    "Downloading {:.1} of {:.1} GB",
-                    done / 1e9,
-                    total / 1e9
-                )
+                format!("Downloading {:.1} of {:.1} GB", done / 1e9, total / 1e9)
             } else if status.is_empty() {
                 "Installing".to_string()
             } else {

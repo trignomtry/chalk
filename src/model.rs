@@ -39,7 +39,12 @@ impl Provider {
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
-        match id.trim().to_lowercase().replace(['.', '-', '_'], "").as_str() {
+        match id
+            .trim()
+            .to_lowercase()
+            .replace(['.', '-', '_'], "")
+            .as_str()
+        {
             "ollama" => Some(Provider::Ollama),
             "mistralrs" | "mistral" => Some(Provider::MistralRs),
             "openai" | "openaicompatible" | "compatible" => Some(Provider::OpenAi),
@@ -301,14 +306,7 @@ impl ModelClient {
                 // all the thinking. Chalk enforces tool use itself (nudge, then fallback), so the
                 // engine is always left on automatic.
                 let _ = require_tool;
-                return engine.stream(
-                    &self.model,
-                    messages,
-                    tools,
-                    false,
-                    think,
-                    self.max_tokens,
-                );
+                return engine.stream(&self.model, messages, tools, false, think, self.max_tokens);
             }
             let problem = "mistral.rs isn't attached to this server. Restart Chalk.";
             tokio::spawn(async move {
@@ -390,7 +388,8 @@ impl ModelClient {
             }
             Provider::MistralRs => {
                 let Some(engine) = &self.engine else {
-                    status.error = Some("mistral.rs isn't attached to this server. Restart Chalk.".into());
+                    status.error =
+                        Some("mistral.rs isn't attached to this server. Restart Chalk.".into());
                     return status;
                 };
                 let engine_status = engine.status();
@@ -653,7 +652,10 @@ impl ModelClient {
         let mut extras = serde_json::Map::new();
         if let Some(effort) = self.openai_effort() {
             extras.insert("reasoning_effort".into(), json!(effort));
-            extras.insert("chat_template_kwargs".into(), json!({ "enable_thinking": true }));
+            extras.insert(
+                "chat_template_kwargs".into(),
+                json!({ "enable_thinking": true }),
+            );
         }
         let send = |body: &Value| {
             let mut req = self.http.post(self.openai_url()).json(body);
@@ -998,7 +1000,10 @@ mod tests {
             assert_eq!(Provider::from_id(p.id()), Some(p));
         }
         assert_eq!(Provider::from_id("mistral.rs"), Some(Provider::MistralRs));
-        assert_eq!(Provider::from_id("openai_compatible"), Some(Provider::OpenAi));
+        assert_eq!(
+            Provider::from_id("openai_compatible"),
+            Some(Provider::OpenAi)
+        );
     }
 
     #[test]
@@ -1012,7 +1017,8 @@ mod tests {
         let c = parse_text_tool_calls(xml);
         assert_eq!(c.len(), 1);
         assert_eq!(c[0]["function"]["name"], "prepare_exam_or_workflow");
-        let args: Value = serde_json::from_str(c[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        let args: Value =
+            serde_json::from_str(c[0]["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(args["subject"], "Government");
         assert_eq!(args["limit"], 3);
 
