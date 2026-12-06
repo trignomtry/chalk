@@ -105,6 +105,8 @@ pub struct AppState {
     pub imessage: imessage::Imessage,
     pub auth: auth::AuthConfig,
     pub limiter: auth::Limiter,
+    /// Short-lived state/PKCE pairs for in-progress Vortice sign-ins.
+    pub logins: auth::PendingLogins,
     /// Chat turns currently running (or just finished) on this server.
     pub turns: turn::Turns,
     /// Per-user Playwright browsers and browser sub-agents.
@@ -221,7 +223,6 @@ async fn run(models_dir: PathBuf) {
         .unwrap_or_else(|| Path::new("data"))
         .join("imessage.json");
     let imessage = imessage::Imessage::open(imessage_path);
-    auth::warm_up();
 
     // Chat responses are long-lived streams, so there is no overall request timeout.
     let http = reqwest::Client::builder()
@@ -288,6 +289,7 @@ async fn run(models_dir: PathBuf) {
         imessage,
         auth: auth::AuthConfig::from_env(),
         limiter: auth::Limiter::default(),
+        logins: auth::PendingLogins::default(),
         turns: turn::Turns::default(),
         browsers,
     });
@@ -450,8 +452,8 @@ async fn run(models_dir: PathBuf) {
             "/api/canvas/import",
             get(canvas_import_status).post(canvas_import_start),
         )
-        .route("/api/signup", post(auth::signup))
-        .route("/api/login", post(auth::login))
+        .route("/auth/vortice", get(auth::start))
+        .route("/auth/vortice/callback", get(auth::callback))
         .route("/api/logout", post(auth::logout))
         .with_state(state.clone());
 
@@ -476,12 +478,14 @@ async fn run(models_dir: PathBuf) {
         "  messages: restricted to Chalk account “{}”",
         imessage::ALLOWED_USER
     );
-    let legacy = state.store.passwordless_accounts();
-    if legacy > 0 {
-        println!(
-            "  note:   {legacy} account(s) in the data file have no password (left over from the old Vortice \
-             login). They can't log in and their usernames stay reserved; delete them from the file to free the names."
-        );
+    match &state.auth.vortice {
+        Some(vortice) => {
+            println!("  sign-in:  Vortice ({})", vortice.issuer);
+            println!("  callback: {}", vortice.redirect_uri());
+        }
+        None => println!(
+            "  sign-in:  Vortice not configured (set VORTICE_CLIENT_ID and VORTICE_CLIENT_SECRET)"
+        ),
     }
     axum::serve(
         listener,
@@ -623,7 +627,7 @@ pub fn me_json(user: &store::User) -> Value {
 
 async fn me(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let body = match auth::current_user(&st, &headers) {
-        None => json!({ "logged_in": false }),
+        None => json!({ "logged_in": false, "sign_in": auth::sign_in_json(&st) }),
         Some((_, user)) => me_json(&user),
     };
     let mut resp = Json(body).into_response();

@@ -31,21 +31,17 @@
   </div>
 
   <div class="auth-form-wrap">
-    <form class="auth-card" id="auth-form" novalidate>
+    <div class="auth-card">
       <div class="brand auth-brand-mobile"><span class="brand-word">Chalk</span></div>
-      <h2 id="auth-title">Welcome back</h2>
-      <p class="auth-sub" id="auth-sub">Pick up where you left off.</p>
-      <label class="field"><span>Username</span>
-        <input id="auth-user" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required>
-      </label>
-      <label class="field"><span>Password</span>
-        <input id="auth-pass" type="password" autocomplete="current-password" required>
-      </label>
-      <p class="hint" id="auth-hint" hidden>Username: 3 to 20 letters, numbers or underscores. Password: at least 8 characters.</p>
-      <button id="auth-submit" class="btn primary block" type="submit">Log in</button>
+      <h2>Welcome back</h2>
+      <p class="auth-sub">Sign in with your Vortice account to pick up where you left off.</p>
+      <a id="auth-vortice" class="btn primary block auth-vortice" href="/auth/vortice">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>
+        Sign in with Vortice
+      </a>
       <p id="auth-msg" class="form-error" role="alert"></p>
-      <p class="auth-switch"><span id="auth-switch-text">New here?</span> <a href="#" id="auth-switch">Create an account</a></p>
-    </form>
+      <p class="auth-note">Chalk has no password of its own. You'll sign in at <strong>vortice.app</strong>, then come straight back here.</p>
+    </div>
   </div>
 </section>
 

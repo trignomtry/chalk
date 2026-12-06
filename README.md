@@ -6,9 +6,35 @@ Chalk is a local-first **life assistant**. It remembers what matters, keeps your
 ./run-local.sh
 ```
 
-Then open <http://localhost:8087>.
+Then open <http://127.0.0.1:8087> (or the `PUBLIC_URL` you configure below).
 
-One-time requirements: [Rust](https://rustup.rs) 1.94 or newer (the repo pins the toolchain in `rust-toolchain.toml`). By default Chalk runs its model **inside the app** with mistral.rs; you can switch to [Ollama](https://ollama.com/download) or an OpenAI-compatible model server in Settings. The first embedded build takes several minutes and is cached afterwards.
+One-time requirements: [Rust](https://rustup.rs) 1.94 or newer (the repo pins the toolchain in `rust-toolchain.toml`) and a [Vortice](https://vortice.app) account. By default Chalk runs its model **inside the app** with mistral.rs; you can switch to [Ollama](https://ollama.com/download) or an OpenAI-compatible model server in Settings. The first embedded build takes several minutes and is cached afterwards.
+
+## Sign in
+
+Chalk has no passwords of its own. It signs you in with **Vortice** using OAuth 2.0 with PKCE, then keeps its own 30-day server-side session cookie. Your Vortice password and browser session never reach Chalk, and Chalk never stores the Vortice access token.
+
+The first Vortice sign-in links the existing local account with the same username, so `trignomtry` keeps its memory, calendar and Messages data. Later sign-ins use the stable Vortice account id (`sub`).
+
+### One-time Vortice setup
+
+1. Sign in at <https://vortice.app> with a full (non-guest) account whose email is verified.
+2. Open <https://vortice.app/dash/developers/> and create an app:
+   - **Name:** Chalk
+   - **Homepage:** `http://127.0.0.1:8087` (or leave it blank)
+   - **Redirect URI:** `http://127.0.0.1:8087/auth/vortice/callback` — exact, including scheme and port
+   - **Scopes:** `profile` and `email`
+3. Copy the `client_id` (`vc_…`) and the `client_secret` (`vcs_…`). The secret is shown only once.
+4. Put them in `.env` next to this README:
+   ```bash
+   VORTICE_CLIENT_ID=vc_...
+   VORTICE_CLIENT_SECRET=vcs_...
+   VORTICE_ISSUER=https://vortice.app
+   PUBLIC_URL=http://127.0.0.1:8087
+   ```
+5. Restart Chalk and open the exact `PUBLIC_URL`. Click **Sign in with Vortice**.
+
+If you open Chalk at `http://localhost:8087` instead, set `PUBLIC_URL=http://localhost:8087` and register `http://localhost:8087/auth/vortice/callback` on the Vortice app. `localhost` and `127.0.0.1` are different redirect URIs to Vortice. For a public HTTPS deployment, use that origin in both places.
 
 ## What it does now
 
@@ -105,6 +131,9 @@ Useful environment variables:
 | `PORT` / `BIND` | Server address (default `8087`, `127.0.0.1`) |
 | `CHALK_DATA` | Account file (default `data/chalk.json`) |
 | `CHALK_LEARNERS` | Per-person data directory |
+| `VORTICE_CLIENT_ID` / `VORTICE_CLIENT_SECRET` | OAuth client from <https://vortice.app/dash/developers/> (required to sign in) |
+| `VORTICE_ISSUER` | Vortice origin (default `https://vortice.app`) |
+| `PUBLIC_URL` | Exact origin Chalk is opened at; its `/auth/vortice/callback` must be registered on the Vortice app (default `http://127.0.0.1:8087`) |
 | `CHALK_DEV_STATIC` | Read `index.html`, `app.js`, `style.css` from disk on every request |
 | `MODEL_PROVIDER`, `MODEL_URL`, `MODEL` | Model engine and endpoint |
 | `HEARTBEAT_TICK_SECS` | How often the server checks whether a heartbeat is due (default 30) |
@@ -130,6 +159,7 @@ Those modules (`study.rs`, `resources.rs`, `canvas*.rs`, `scheduler.rs`, `tools.
 
 | Area | Files |
 |---|---|
+| Vortice OAuth sign-in and server-side sessions | `src/auth.rs` |
 | Chat, model/tool loop, context reset | `src/agent.rs` |
 | Life tools (calendar, memory, web, scheduling, heartbeat control) | `src/life_tools.rs` |
 | `memory.md` storage and capture | `src/memory.rs` |
@@ -165,4 +195,4 @@ python3 browser/demo_site.py --port 8799
 
 The demo path needs `CHALK_BROWSER_ALLOW_LOCAL=1` because Chalk blocks loopback addresses by default.
 
-Data is stored per person at `data/learners/<username>.json`, with originals under `data/learners/files/<username>/` and memory at `data/learners/memory/<username>.md`. Browser profiles live under `data/browsers/<username>/`. Writes are atomic and mode `0600`. The server listens on localhost by default. Nothing is sent anywhere except the model endpoint you configure and the public web requests the assistant makes when you ask it to look something up.
+Data is stored per person at `data/learners/<username>.json`, with originals under `data/learners/files/<username>/` and memory at `data/learners/memory/<username>.md`. Browser profiles live under `data/browsers/<username>/`. Writes are atomic and mode `0600`. The server listens on localhost by default. Only accounts linked to a Vortice identity can sign in; a first sign-in links the existing local account with the same username. Nothing is sent anywhere except Vortice during sign-in, the model endpoint you configure, and the public web requests the assistant makes when you ask it to look something up.

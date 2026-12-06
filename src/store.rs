@@ -1,10 +1,14 @@
-//! Tiny persistent store: accounts (username + password hash), their saved Canvas
+//! Tiny persistent store: accounts (linked to Vortice), their saved Canvas
 //! credentials, and login sessions.
 //!
 //! Everything lives in one JSON file (default `data/chalk.json`, override with
 //! `CHALK_DATA`), written atomically and readable only by the account running Chalk
 //! (mode 0600, in a 0700 directory). A Canvas access token is stored in plain text
 //! in that file, so protect the file like you would the token itself.
+//!
+//! Accounts no longer have passwords. `vortice_sub` is the stable key from
+//! `/oauth/userinfo`; the lowercase username is the local data key so existing
+//! files keep working.
 
 use std::{
     collections::HashMap,
@@ -37,14 +41,14 @@ pub struct CanvasConfig {
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct User {
-    /// Lowercase username. This is the stable account id.
+    /// Lowercase username. This is also the local data key.
     pub username: String,
-    /// The username as the person typed it (letters/digits/underscore only).
+    /// The case-preserving name from Vortice (letters/digits/underscore only).
     pub display_name: String,
-    /// Argon2id hash in PHC string format. Empty for accounts left over from the old
-    /// Vortice login: those have no password, so they can't log in and can't be claimed.
+    /// Stable Vortice account id from `/oauth/userinfo`. Older local accounts
+    /// start without one and are linked on their first Vortice sign-in.
     #[serde(default)]
-    pub password_hash: String,
+    pub vortice_sub: Option<String>,
     #[serde(default)]
     pub canvas: Option<CanvasConfig>,
     pub created_at: i64,
@@ -70,15 +74,24 @@ struct Db {
     /// The model the in-process mistral.rs engine should load.
     #[serde(default)]
     mistral_model: Option<String>,
+    /// Bumped when the sign-in scheme changes. Version 2 means "Vortice only".
+    #[serde(default)]
+    auth_version: u32,
 }
+
+/// Password-era sessions are cleared once when the data file is opened.
+const AUTH_VERSION: u32 = 2;
 
 pub struct Store {
     path: PathBuf,
     db: Mutex<Db>,
 }
 
-pub enum CreateError {
-    Taken,
+/// Why a Vortice identity could not be attached to a local account.
+#[derive(Debug)]
+pub enum LinkError {
+    /// The matching local username is linked to a different Vortice account.
+    UsernameLinked,
     Io(io::Error),
 }
 
@@ -105,7 +118,7 @@ impl Store {
                 let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
             }
         }
-        let db = match fs::read_to_string(&path) {
+        let mut db = match fs::read_to_string(&path) {
             Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -116,10 +129,29 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Db::default(),
             Err(e) => return Err(e),
         };
-        Ok(Self {
+        let migrated = db.auth_version < AUTH_VERSION;
+        let cleared = if migrated {
+            let cleared = db.sessions.len();
+            // Old password cookies must not outlive the switch to Vortice.
+            db.sessions.clear();
+            // Removing `password_hash` from `User` above also drops the hashes
+            // on the next save; this migration persists that rewrite.
+            db.auth_version = AUTH_VERSION;
+            cleared
+        } else {
+            0
+        };
+        let store = Self {
             path,
             db: Mutex::new(db),
-        })
+        };
+        if migrated {
+            store.persist(&store.lock())?;
+            if cleared > 0 {
+                println!("auth: cleared {cleared} session(s) from the password sign-in era");
+            }
+        }
+        Ok(store)
     }
 
     pub fn path(&self) -> &Path {
@@ -147,43 +179,74 @@ impl Store {
         fs::rename(&tmp, &self.path)
     }
 
-    /// Creates an account. The name check and the insert happen under one lock, so two
-    /// people can't both get the same username. Names of old passwordless accounts
-    /// count as taken.
-    pub fn create_user(
+    /// Links a Vortice identity to a local account, creating the account if
+    /// this is its first visit.
+    ///
+    /// A first sign-in whose username already exists locally claims that
+    /// account. That is how the original `trignomtry` data (memory, calendar,
+    /// Messages allowlist) survives the switch. Later sign-ins use the stable
+    /// Vortice `sub`, so a changed display name doesn't move the data.
+    pub fn link_vortice_user(
         &self,
+        sub: &str,
         username: &str,
         display_name: &str,
-        password_hash: &str,
-    ) -> Result<(), CreateError> {
+    ) -> Result<User, LinkError> {
         let mut db = self.lock();
-        if db.users.contains_key(username) {
-            return Err(CreateError::Taken);
-        }
         let t = now();
-        db.users.insert(
-            username.to_string(),
-            User {
-                username: username.to_string(),
-                display_name: display_name.to_string(),
-                password_hash: password_hash.to_string(),
-                canvas: None,
-                created_at: t,
-                last_login: t,
-            },
-        );
+
+        // Already linked: refresh the casing and last login, but keep the
+        // local username (and therefore the data paths) as they are.
+        if let Some(owner) = db
+            .users
+            .values()
+            .find(|u| u.vortice_sub.as_deref() == Some(sub))
+            .map(|u| u.username.clone())
+        {
+            let previous = db.users.get(&owner).cloned();
+            let user = db.users.get_mut(&owner).expect("owner exists");
+            user.display_name = display_name.to_string();
+            user.last_login = t;
+            let out = user.clone();
+            if let Err(e) = self.persist(&db) {
+                if let Some(previous) = previous {
+                    db.users.insert(owner, previous);
+                }
+                return Err(LinkError::Io(e));
+            }
+            return Ok(out);
+        }
+
+        if let Some(previous) = db.users.get(username).cloned() {
+            if previous.vortice_sub.is_some() {
+                return Err(LinkError::UsernameLinked);
+            }
+            let user = db.users.get_mut(username).expect("checked above");
+            user.vortice_sub = Some(sub.to_string());
+            user.display_name = display_name.to_string();
+            user.last_login = t;
+            let out = user.clone();
+            if let Err(e) = self.persist(&db) {
+                db.users.insert(username.to_string(), previous);
+                return Err(LinkError::Io(e));
+            }
+            return Ok(out);
+        }
+
+        let user = User {
+            username: username.to_string(),
+            display_name: display_name.to_string(),
+            vortice_sub: Some(sub.to_string()),
+            canvas: None,
+            created_at: t,
+            last_login: t,
+        };
+        db.users.insert(username.to_string(), user.clone());
         if let Err(e) = self.persist(&db) {
             db.users.remove(username);
-            return Err(CreateError::Io(e));
+            return Err(LinkError::Io(e));
         }
-        Ok(())
-    }
-
-    /// The account's password hash, or `None` if there's no such account or it has no password.
-    pub fn password_hash(&self, username: &str) -> Option<String> {
-        let db = self.lock();
-        let h = &db.users.get(username)?.password_hash;
-        (!h.is_empty()).then(|| h.clone())
+        Ok(user)
     }
 
     /// Starts a login session for an existing account and returns its id.
@@ -215,23 +278,14 @@ impl Store {
         if s.expires_at <= now() {
             return None;
         }
-        // Accounts without a password (left over from the old Vortice login) are inert.
+        // Only accounts that have completed a Vortice sign-in are live.
         db.users
             .get(&s.username)
-            .filter(|u| !u.password_hash.is_empty())
+            .filter(|u| u.vortice_sub.is_some())
             .cloned()
     }
 
-    /// How many accounts exist without a password (left over from the old Vortice login).
-    pub fn passwordless_accounts(&self) -> usize {
-        self.lock()
-            .users
-            .values()
-            .filter(|u| u.password_hash.is_empty())
-            .count()
-    }
-
-    /// A copy of one account without exposing the password hash to callers.
+    /// A copy of one account.
     pub fn user(&self, username: &str) -> Option<User> {
         self.lock().users.get(username).cloned()
     }
@@ -241,7 +295,7 @@ impl Store {
         self.lock()
             .users
             .values()
-            .filter(|u| !u.password_hash.is_empty())
+            .filter(|u| u.vortice_sub.is_some())
             .map(|u| u.username.clone())
             .collect()
     }
@@ -288,5 +342,136 @@ impl Store {
             db.mistral_model = Some(model.to_string());
         }
         self.persist(&db)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_path(tag: &str) -> PathBuf {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("chalk-store-{tag}-{}-{n}.json", std::process::id()))
+    }
+
+    fn legacy_user(username: &str) -> User {
+        User {
+            username: username.into(),
+            display_name: username.into(),
+            vortice_sub: None,
+            canvas: None,
+            created_at: 1,
+            last_login: 1,
+        }
+    }
+
+    #[test]
+    fn first_login_claims_the_matching_username() {
+        let path = temp_path("claim");
+        let store = Store::open(&path).unwrap();
+        {
+            let mut db = store.lock();
+            db.users
+                .insert("trignomtry".into(), legacy_user("trignomtry"));
+            store.persist(&db).unwrap();
+        }
+
+        let user = store
+            .link_vortice_user("sub-1", "trignomtry", "Trignomtry")
+            .unwrap();
+        assert_eq!(user.username, "trignomtry");
+        assert_eq!(user.vortice_sub.as_deref(), Some("sub-1"));
+        assert_eq!(user.display_name, "Trignomtry");
+        assert_eq!(user.created_at, 1, "the local account keeps its history");
+
+        // The same Vortice sub always wins, even if the passed username differs.
+        let again = store
+            .link_vortice_user("sub-1", "someone_else", "Trignomtry")
+            .unwrap();
+        assert_eq!(again.username, "trignomtry");
+
+        let sid = store.start_session("trignomtry").unwrap();
+        assert!(store.session_user(&sid).is_some());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_username_linked_to_another_sub_is_rejected() {
+        let path = temp_path("conflict");
+        let store = Store::open(&path).unwrap();
+        store.link_vortice_user("sub-a", "alice", "Alice").unwrap();
+        store.link_vortice_user("sub-b", "bob", "Bob").unwrap();
+
+        assert!(matches!(
+            store.link_vortice_user("sub-c", "bob", "Bob"),
+            Err(LinkError::UsernameLinked)
+        ));
+        // The sub is authoritative, so asking for a different username with an
+        // existing sub still returns the original account.
+        let alice = store.link_vortice_user("sub-a", "bob", "Alice").unwrap();
+        assert_eq!(alice.username, "alice");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migration_clears_password_sessions_and_hashes() {
+        let path = temp_path("migrate");
+        let raw = serde_json::json!({
+            "users": {
+                "trignomtry": {
+                    "username": "trignomtry",
+                    "display_name": "trignomtry",
+                    "password_hash": "$argon2id$legacy",
+                    "created_at": 1,
+                    "last_login": 1
+                }
+            },
+            "sessions": {
+                "old-session": {
+                    "username": "trignomtry",
+                    "expires_at": 9_999_999_999_i64
+                }
+            },
+            "auth_version": 0
+        });
+        fs::write(&path, raw.to_string()).unwrap();
+
+        let store = Store::open(&path).unwrap();
+        assert!(store.lock().sessions.is_empty());
+        assert!(store.session_user("old-session").is_none());
+        assert_eq!(store.lock().auth_version, AUTH_VERSION);
+
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("password_hash"));
+        assert!(saved.contains("\"auth_version\": 2"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unlinked_accounts_cannot_hold_a_session() {
+        let path = temp_path("unlinked");
+        let store = Store::open(&path).unwrap();
+        {
+            let mut db = store.lock();
+            db.users.insert("old".into(), legacy_user("old"));
+            db.sessions.insert(
+                "sid".into(),
+                Session {
+                    username: "old".into(),
+                    expires_at: now() + 60,
+                },
+            );
+            store.persist(&db).unwrap();
+        }
+        assert!(store.session_user("sid").is_none());
+        assert!(store.usernames().is_empty());
+
+        let linked = store.link_vortice_user("sub", "new", "New").unwrap();
+        assert_eq!(linked.vortice_sub.as_deref(), Some("sub"));
+        assert_eq!(store.usernames(), vec!["new".to_string()]);
+        let _ = fs::remove_file(&path);
     }
 }

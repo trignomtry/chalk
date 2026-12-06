@@ -23,6 +23,7 @@ fn test_state(tag: &str) -> Arc<AppState> {
         imessage: crate::imessage::Imessage::open(dir.join("imessage.json")),
         auth: crate::auth::AuthConfig::from_env(),
         limiter: crate::auth::Limiter::default(),
+        logins: crate::auth::PendingLogins::default(),
         turns: crate::turn::Turns::default(),
         browsers: crate::browser::BrowserHub::detached(dir.join("browser")),
     })
@@ -1277,7 +1278,7 @@ async fn import_tool_and_rest_endpoints() {
     let user = store::User {
         username: user_name.into(),
         display_name: user_name.into(),
-        password_hash: String::new(),
+        vortice_sub: None,
         canvas: Some(store::CanvasConfig {
             base_url: srv.base(),
             token: TOKEN.into(),

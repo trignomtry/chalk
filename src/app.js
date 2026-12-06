@@ -1867,26 +1867,36 @@
   }
 
   // ───────────────────────── auth ─────────────────────────
-  let authMode = 'login';
+  let signInInfo = null;
+  let authNotice = takeLoginError();
 
-  function setAuthMode(mode) {
-    authMode = mode;
-    const signup = mode === 'signup';
-    $('auth-title').textContent = signup ? 'Make a quieter day.' : 'Welcome back';
-    $('auth-sub').textContent = signup ? 'One account. Everything stays on this machine.' : 'Pick up where you left off.';
-    $('auth-submit').textContent = signup ? 'Create account' : 'Log in';
-    $('auth-hint').hidden = !signup;
-    $('auth-switch-text').textContent = signup ? 'Already have an account?' : 'New here?';
-    $('auth-switch').textContent = signup ? 'Log in' : 'Create an account';
-    $('auth-pass').autocomplete = signup ? 'new-password' : 'current-password';
+  function takeLoginError() {
+    try {
+      const url = new URL(location.href);
+      const code = url.searchParams.get('login_error');
+      if (!code) return '';
+      url.searchParams.delete('login_error');
+      history.replaceState(null, '', url.pathname + url.hash);
+      return {
+        denied: 'Vortice sign-in was cancelled.',
+        expired: 'That sign-in link expired. Try again.',
+        failed: 'Vortice could not complete the sign-in. Try again.',
+      }[code] || 'Vortice sign-in could not be completed. Try again.';
+    } catch { return ''; }
   }
 
   function showAuth() {
     stopPolling();
     $('app').hidden = true;
     $('auth-screen').hidden = false;
-    setAuthMode(authMode);
-    setTimeout(() => $('auth-user')?.focus(), 80);
+    const unavailable = signInInfo && signInInfo.enabled === false;
+    const link = $('auth-vortice');
+    link.setAttribute('aria-disabled', unavailable ? 'true' : 'false');
+    $('auth-msg').textContent = authNotice || (unavailable
+      ? 'Vortice sign-in is not configured. Add VORTICE_CLIENT_ID and VORTICE_CLIENT_SECRET to .env, then restart Chalk.'
+      : '');
+    authNotice = '';
+    if (!unavailable) setTimeout(() => link.focus(), 80);
   }
 
   function showApp() {
@@ -1909,6 +1919,7 @@
   async function boot() {
     try {
       const me = await fetch('/api/me', { credentials: 'same-origin', cache: 'no-store' }).then((r) => r.json());
+      signInInfo = me.sign_in || null;
       if (!me.logged_in) { showAuth(); return; }
       const bs = await api('/api/bootstrap');
       if (!bs.logged_in) { showAuth(); return; }
@@ -1947,9 +1958,8 @@
       setStatus('Ready', 'idle');
       updateComposer();
     } catch (e) {
-      if (e.status === 401) showAuth();
-      else {
-        showAuth();
+      showAuth();
+      if (e.status !== 401) {
         $('auth-msg').textContent = e.message || 'Could not reach the Chalk server.';
       }
     }
@@ -2001,29 +2011,6 @@
 
   // ───────────────────────── static bindings ─────────────────────────
   function bindStatic() {
-    $('auth-form').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const username = readText($('auth-user').value);
-      const password = $('auth-pass').value;
-      const btn = $('auth-submit');
-      btn.disabled = true;
-      $('auth-msg').textContent = '';
-      try {
-        const res = await fetch(authMode === 'signup' ? '/api/signup' : '/api/login', {
-          method: 'POST', credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username, password }),
-        });
-        const text = await res.text();
-        let data = null; try { data = text ? JSON.parse(text) : null; } catch { /* ignore */ }
-        if (!res.ok) throw new Error(data?.error || `Could not ${authMode === 'signup' ? 'create the account' : 'log in'} (${res.status}).`);
-        $('auth-pass').value = '';
-        await boot();
-      } catch (err) { $('auth-msg').textContent = err.message; }
-      finally { btn.disabled = false; }
-    });
-    $('auth-switch').addEventListener('click', (e) => { e.preventDefault(); setAuthMode(authMode === 'login' ? 'signup' : 'login'); });
-
     const input = $('composer-input');
     input.addEventListener('input', () => { autosize(input); updateComposer(); S.lastInteraction = Date.now(); });
     input.addEventListener('keydown', (e) => {
