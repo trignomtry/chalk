@@ -4,6 +4,10 @@
 //! every new context window. It is deliberately human-readable and editable: the person
 //! can open it in the app, and the model can update it through tools. It survives context
 //! resets, model swaps and restarts.
+//!
+//! Memory is for durable facts, not the calendar. Scheduled items are rejected on write and
+//! scrubbed from old files on load, so deleting or moving a calendar event never leaves a
+//! stale copy behind.
 
 use chrono::Local;
 
@@ -17,15 +21,7 @@ const DATES: &str = "## Important dates";
 const NOTES: &str = "## Notes";
 const RECENT: &str = "## Recent context";
 
-const ALL_SECTIONS: [&str; 7] = [
-    ABOUT,
-    PREFERENCES,
-    PEOPLE,
-    GOALS,
-    DATES,
-    NOTES,
-    RECENT,
-];
+const ALL_SECTIONS: [&str; 7] = [ABOUT, PREFERENCES, PEOPLE, GOALS, DATES, NOTES, RECENT];
 
 const MAX_CHARS: usize = 24_000;
 
@@ -34,7 +30,13 @@ const MAX_CHARS: usize = 24_000;
 pub fn ensure(store: &LearnerStore, username: &str, data: &LearnerData) -> String {
     let existing = store.read_memory(username).unwrap_or_default();
     if !existing.trim().is_empty() {
-        return clamp(existing);
+        // Calendar items are not memory: they move, get completed, or are deleted. Scrub any
+        // stale copies that an older build or a hand edit left behind.
+        let cleaned = scrub_calendar_lines(&existing);
+        if cleaned != existing {
+            let _ = store.write_memory(username, &clamp(cleaned.clone()));
+        }
+        return clamp(cleaned);
     }
     let seeded = bootstrap(data);
     let _ = store.write_memory(username, &seeded);
@@ -61,7 +63,10 @@ pub fn bootstrap(data: &LearnerData) -> String {
         s.push_str(&format!("- {}\n", data.profile.grade_level.trim()));
     }
     if !data.profile.motivation.trim().is_empty() {
-        s.push_str(&format!("- Motivated by: {}\n", data.profile.motivation.trim()));
+        s.push_str(&format!(
+            "- Motivated by: {}\n",
+            data.profile.motivation.trim()
+        ));
     }
     if !data.profile.biggest_challenge.trim().is_empty() {
         s.push_str(&format!(
@@ -96,7 +101,12 @@ pub fn bootstrap(data: &LearnerData) -> String {
             _ => "short and conversational",
         }
     ));
-    for memory in data.memories.core.iter().filter(|m| m.category == "preference") {
+    for memory in data
+        .memories
+        .core
+        .iter()
+        .filter(|m| m.category == "preference" && !is_calendar_like(&m.text))
+    {
         s.push_str(&format!("- {}\n", memory.text.trim()));
     }
     s.push('\n');
@@ -107,12 +117,21 @@ pub fn bootstrap(data: &LearnerData) -> String {
 
     s.push_str(GOALS);
     s.push('\n');
-    for goal in data.profile.goals.iter().filter(|g| g.status == "active") {
+    for goal in data
+        .profile
+        .goals
+        .iter()
+        .filter(|g| g.status == "active" && !is_calendar_like(&g.text))
+    {
         s.push_str(&format!("- {}\n", goal.text.trim()));
     }
-    for memory in data.memories.core.iter().filter(|m| {
-        matches!(m.category.as_str(), "goal" | "commitment")
-    }) {
+    for memory in data
+        .memories
+        .core
+        .iter()
+        .filter(|m| matches!(m.category.as_str(), "goal" | "commitment"))
+        .filter(|m| !is_calendar_like(&m.text))
+    {
         let line = format!("- {}", memory.text.trim());
         if !s.to_lowercase().contains(&memory.text.to_lowercase()) {
             s.push_str(&line);
@@ -133,6 +152,7 @@ pub fn bootstrap(data: &LearnerData) -> String {
         .iter()
         .chain(data.memories.episodic.iter())
         .filter(|m| !matches!(m.category.as_str(), "goal" | "commitment" | "preference"))
+        .filter(|m| !is_calendar_like(&m.text))
         .take(12)
     {
         s.push_str(&format!("- {}\n", memory.text.trim()));
@@ -174,6 +194,8 @@ pub fn append(
     fact: &str,
 ) -> std::io::Result<()> {
     let fact = fact.trim().trim_start_matches(['-', '*', '•']).trim();
+    let fact = drop_calendar_sentences(fact);
+    let fact = fact.trim();
     if fact.is_empty() {
         return Ok(());
     }
@@ -182,13 +204,15 @@ pub fn append(
     if text.trim().is_empty() {
         text = format!("# Memory\n\n{header}\n\n");
     }
-    let normalized_fact = normalize(fact);
+    let normalized_fact = normalize(strip_date_prefix(fact));
     let duplicate = text.lines().any(|line| {
         let raw = line.trim_start();
         if !raw.starts_with('-') {
             return false;
         }
-        let existing = normalize(raw.trim_start_matches(['-', '*', '•', ' ']));
+        let existing = normalize(strip_date_prefix(
+            raw.trim_start_matches(['-', '*', '•', ' ']),
+        ));
         if existing.is_empty() {
             return false;
         }
@@ -257,6 +281,239 @@ fn normalize(s: &str) -> String {
         .join(" ")
 }
 
+/// Memory bullets may start with a capture date, e.g. `(2026-12-05) ...`. Ignore it when
+/// checking for duplicates, otherwise the same fact reappears every day it is reviewed.
+fn strip_date_prefix(s: &str) -> &str {
+    let s = s.trim();
+    if let Some(rest) = s.strip_prefix('(')
+        && let Some(end) = rest.find(')')
+    {
+        let inside = &rest[..end];
+        if inside.chars().all(|c| c.is_ascii_digit() || c == '-')
+            && inside.chars().filter(|c| c.is_ascii_digit()).count() >= 6
+        {
+            return rest[end + 1..].trim_start();
+        }
+    }
+    s
+}
+
+fn has_clock_time(raw: &str) -> bool {
+    if raw.contains("noon") || raw.contains("midnight") {
+        return true;
+    }
+    let tokens: Vec<&str> = raw
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ',' | ';' | '(' | ')' | '[' | ']' | '“' | '”' | '‘' | '’' | '—' | '–' | '-'
+                )
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (i, token) in tokens.iter().enumerate() {
+        let token = token.trim_matches(|c: char| !c.is_alphanumeric() && c != ':');
+        if token.is_empty() {
+            continue;
+        }
+        if let Some((hour, minute)) = token.split_once(':') {
+            let minute_head: String = minute.chars().take(2).collect();
+            if !hour.is_empty()
+                && hour.chars().all(|c| c.is_ascii_digit())
+                && minute_head.chars().count() == 2
+                && minute_head.chars().all(|c| c.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+        let lower = token.to_ascii_lowercase();
+        if let Some(num) = lower
+            .strip_suffix("am")
+            .or_else(|| lower.strip_suffix("pm"))
+        {
+            if num.chars().any(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+        if matches!(lower.as_str(), "am" | "pm")
+            && i > 0
+            && tokens[i - 1].chars().any(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+        if lower == "at"
+            && let Some(next) = tokens.get(i + 1)
+        {
+            let digits: String = next.chars().filter(char::is_ascii_digit).collect();
+            if !digits.is_empty() && digits.chars().count() <= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_date_reference(raw: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "today",
+        "tomorrow",
+        "tonight",
+        "tmrw",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+        "mon",
+        "tue",
+        "tues",
+        "wed",
+        "thu",
+        "thur",
+        "thurs",
+        "fri",
+        "sat",
+        "sun",
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+        "jan",
+        "feb",
+        "mar",
+        "apr",
+        "jun",
+        "jul",
+        "aug",
+        "sep",
+        "sept",
+        "oct",
+        "nov",
+        "dec",
+    ];
+    let low = normalize(raw);
+    if low.split_whitespace().any(|w| WORDS.contains(&w)) {
+        return true;
+    }
+    for phrase in [
+        "this morning",
+        "this afternoon",
+        "this evening",
+        "next week",
+        "next month",
+        "day after tomorrow",
+    ] {
+        if low.contains(phrase) {
+            return true;
+        }
+    }
+    // A numeric date such as 2026-12-05 or 12/5. A bare year (a 2023 car) is not a date.
+    raw.split_whitespace().any(|token| {
+        let token = token.trim_matches(|c: char| !c.is_ascii_digit() && c != '-' && c != '/');
+        if !(token.contains('-') || token.contains('/')) {
+            return false;
+        }
+        let groups: Vec<&str> = token
+            .split(['-', '/'])
+            .filter(|group| !group.is_empty())
+            .collect();
+        groups.len() >= 2
+            && groups
+                .iter()
+                .all(|group| group.chars().all(|c| c.is_ascii_digit()))
+    })
+}
+
+/// True when text looks like a calendar item rather than a durable fact. Memory must not
+/// duplicate the calendar: scheduled things move, get completed, or disappear, while memory.md
+/// persists. Birthdays and anniversaries are the exception (unless they carry a clock time).
+pub fn is_calendar_like(text: &str) -> bool {
+    let raw = text.to_lowercase();
+    let low = normalize(text);
+    if low.is_empty() {
+        return false;
+    }
+    let words: Vec<&str> = low.split_whitespace().collect();
+    let has = |w: &str| words.iter().any(|x| *x == w);
+    let birthday = has("birthday") || has("anniversary");
+    let clock = has_clock_time(&raw);
+    if birthday && !clock {
+        return false;
+    }
+    let date = has_date_reference(&raw);
+    let hard = has("scheduled")
+        || has("rescheduled")
+        || has("reschedule")
+        || has("appointment")
+        || has("deadline")
+        || has("booking")
+        || has("reservation")
+        || low.contains("calendar event")
+        || low.contains("calendar item")
+        || low.contains("on my calendar")
+        || low.contains("to my calendar")
+        || low.contains("in my calendar");
+    let soft = has("meeting")
+        || has("reminder")
+        || has("event")
+        || has("flight")
+        || has("train")
+        || has("due");
+    hard || (soft && (clock || date)) || (clock && date)
+}
+
+/// Remove calendar-like sentences from a chunk of prose while keeping the durable facts
+/// around them. Used when a rolling summary is folded into memory.
+pub fn drop_calendar_sentences(text: &str) -> String {
+    let mut kept = String::new();
+    for part in text.split_inclusive(['.', '!', '?', '\n', ';']) {
+        let part = part.trim();
+        if part.is_empty() || is_calendar_like(part) {
+            continue;
+        }
+        if !kept.is_empty() {
+            kept.push(' ');
+        }
+        kept.push_str(part);
+    }
+    kept.trim().to_string()
+}
+
+/// Strip stale calendar bullets and calendar-like sentences from an existing memory file.
+fn scrub_calendar_lines(text: &str) -> String {
+    let mut out = String::new();
+    for raw in text.lines() {
+        let trimmed = raw.trim_start();
+        if !trimmed.starts_with('-') {
+            out.push_str(raw);
+            out.push('\n');
+            continue;
+        }
+        let indent = &raw[..raw.len() - trimmed.len()];
+        let body = trimmed.trim_start_matches('-').trim();
+        let kept = drop_calendar_sentences(body);
+        if kept.is_empty() {
+            continue;
+        }
+        out.push_str(indent);
+        out.push_str("- ");
+        out.push_str(&kept);
+        out.push('\n');
+    }
+    out
+}
+
 fn strip_ci_prefix<'a>(s: &'a str, prefixes: &[&str]) -> &'a str {
     for prefix in prefixes {
         if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
@@ -310,22 +567,23 @@ pub fn search(text: &str, query: &str, limit: usize) -> Vec<String> {
         if score == 0 && !words.is_empty() {
             continue;
         }
-        hits.push((score, line.trim_start_matches(['-', '*', '•', ' ']).to_string()));
+        hits.push((
+            score,
+            line.trim_start_matches(['-', '*', '•', ' ']).to_string(),
+        ));
     }
     hits.sort_by(|a, b| b.0.cmp(&a.0));
-    hits.into_iter()
-        .take(limit)
-        .map(|(_, line)| line)
-        .collect()
+    hits.into_iter().take(limit).map(|(_, line)| line).collect()
 }
 
 /// Fold a rolling conversation summary into memory.md while a context is still active.
 pub fn fold_summary(store: &LearnerStore, username: &str, summary: &str) {
+    let summary = drop_calendar_sentences(summary);
     let summary = summary.trim();
     if summary.is_empty() {
         return;
     }
-    let text = store.read_memory(username).unwrap_or_default();
+    let text = scrub_calendar_lines(&store.read_memory(username).unwrap_or_default());
     let date = today_local();
     let line = format!("- ({date}) {summary}");
     let mut out = String::new();
@@ -368,8 +626,41 @@ pub fn fold_session(store: &LearnerStore, username: &str, summary: &str) {
     if summary.is_empty() {
         return;
     }
-    let line = format!("Earlier session: {}", summary.chars().take(1200).collect::<String>());
+    let line = format!(
+        "Earlier session: {}",
+        summary.chars().take(1200).collect::<String>()
+    );
     let _ = append(store, username, "notes", &line);
+}
+
+/// One-off instructions (“move my dinner”, “cancel that”, “remind me…”) are not durable facts.
+fn is_one_off_request(low: &str) -> bool {
+    let starts = low.trim_start();
+    if starts.starts_with("can you")
+        || starts.starts_with("could you")
+        || starts.starts_with("would you")
+        || starts.starts_with("please ")
+        || starts.starts_with("i need you to")
+        || starts.starts_with("i want you to")
+    {
+        return true;
+    }
+    [
+        "remind me",
+        "move my",
+        "move the",
+        "reschedule",
+        "cancel my",
+        "cancel the",
+        "delete my",
+        "delete the",
+        "add it to my calendar",
+        "put it on my calendar",
+        "book ",
+        "schedule ",
+    ]
+    .iter()
+    .any(|t| low.contains(t))
 }
 
 /// Cheap, deterministic capture for clearly durable first-person statements. The model can
@@ -406,6 +697,21 @@ pub fn capture_user_message(store: &LearnerStore, username: &str, message: &str)
         "i have a ",
         "i drive",
         "i take",
+        "i'm in the market",
+        "i am in the market",
+        "i'm looking for",
+        "i am looking for",
+        "i'm shopping",
+        "i am shopping",
+        "i'm considering",
+        "i am considering",
+        "i've been looking",
+        "i have been looking",
+        "i decided",
+        "i've decided",
+        "we're getting",
+        "we are getting",
+        "my budget",
     ];
     if !triggers.iter().any(|t| lower.contains(t)) {
         return;
@@ -422,11 +728,12 @@ pub fn capture_user_message(store: &LearnerStore, username: &str, message: &str)
         if !triggers.iter().any(|t| low.contains(t)) {
             continue;
         }
-        let section = if low.contains("birthday")
-            || low.contains("anniversary")
-            || low.contains("appointment")
-            || low.contains("due on")
-        {
+        // A request to do something now is not a durable fact. Calendar-like text is excluded
+        // entirely: the calendar tools are the source of truth for anything scheduled.
+        if is_calendar_like(sentence) || is_one_off_request(&low) {
+            continue;
+        }
+        let section = if low.contains("birthday") || low.contains("anniversary") {
             "dates"
         } else if low.contains("i prefer")
             || low.contains("i like")
@@ -468,3 +775,111 @@ pub fn capture_user_message(store: &LearnerStore, username: &str, message: &str)
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calendar_items_are_recognised() {
+        for text in [
+            "Scheduled “Family Dinner” — Today 14:00–17:00",
+            "Updated “Family Dinner” — Tomorrow 14:00–17:00",
+            "Family dinner moved to tomorrow at 2pm.",
+            "Family dinner tomorrow 2 pm.",
+            "Family dinner today at 14:00–17:00",
+            "Dentist appointment on Friday",
+            "I have a meeting tomorrow",
+            "Project deadline is Friday",
+            "Lunch with Sam tomorrow at noon",
+        ] {
+            assert!(is_calendar_like(text), "should be calendar-like: {text}");
+        }
+    }
+
+    #[test]
+    fn durable_facts_are_not_calendar_items() {
+        for text in [
+            "User wants to buy a $15k hybrid with adaptive cruise.",
+            "I am in the market for a car.",
+            "My birthday is March 3.",
+            "My anniversary is June 12.",
+            "I moved to Chicago.",
+            "My goal is to finish the course.",
+            "I prefer short answers.",
+            "Top priority is a 2023 Hyundai Elantra Hybrid.",
+            "I use Google Calendar.",
+        ] {
+            assert!(!is_calendar_like(text), "should be durable: {text}");
+        }
+    }
+
+    #[test]
+    fn scrubbing_keeps_facts_next_to_calendar_sentences() {
+        let text = "## Recent context\n- (2026-12-05) **Commitments:** Family dinner moved to tomorrow at 2pm. **Goals:** Car search with a $15k budget and adaptive cruise. **Date:** Pending.\n";
+        let cleaned = scrub_calendar_lines(text);
+        assert!(!cleaned.contains("Family dinner"));
+        assert!(!cleaned.contains("2pm"));
+        assert!(cleaned.contains("Car search with a $15k budget"));
+        assert!(cleaned.contains("Pending"));
+    }
+
+    #[test]
+    fn capture_keeps_significant_facts_but_not_appointments() {
+        let dir = std::env::temp_dir().join(format!("chalk-capture-test-{}", std::process::id()));
+        let store = LearnerStore::open(&dir).unwrap();
+        capture_user_message(
+            &store,
+            "tester",
+            "I'm in the market for a car. I have a dentist appointment tomorrow at 2pm.",
+        );
+        let saved = store.read_memory("tester").unwrap();
+        assert!(saved.contains("market for a car"));
+        assert!(!saved.contains("dentist"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_reviewed_fact_is_not_duplicated_on_a_new_day() {
+        let dir = std::env::temp_dir().join(format!("chalk-dedupe-test-{}", std::process::id()));
+        let store = LearnerStore::open(&dir).unwrap();
+        append(
+            &store,
+            "tester",
+            "notes",
+            "(2026-12-05) User is shopping for a used hybrid around $15k.",
+        )
+        .unwrap();
+        append(
+            &store,
+            "tester",
+            "notes",
+            "(2026-12-06) User is shopping for a used hybrid around $15k.",
+        )
+        .unwrap();
+        let saved = store.read_memory("tester").unwrap();
+        assert_eq!(saved.matches("shopping for a used hybrid").count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn folding_never_adds_calendar_items() {
+        let dir = std::env::temp_dir().join(format!("chalk-memory-test-{}", std::process::id()));
+        let store = LearnerStore::open(&dir).unwrap();
+        store
+            .write_memory(
+                "tester",
+                "# Memory\n\n## Notes\n- Scheduled “Family Dinner” — Today 14:00–17:00\n",
+            )
+            .unwrap();
+        fold_summary(
+            &store,
+            "tester",
+            "Family dinner moved to tomorrow at 2pm. User is shopping for a hybrid around $15k.",
+        );
+        let saved = store.read_memory("tester").unwrap();
+        assert!(!saved.contains("Family dinner"));
+        assert!(!saved.contains("2pm"));
+        assert!(saved.contains("hybrid around $15k"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

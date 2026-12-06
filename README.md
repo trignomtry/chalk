@@ -13,9 +13,10 @@ One-time requirements: [Rust](https://rustup.rs) 1.94 or newer (the repo pins th
 ## What it does now
 
 **One long chat, with a real memory.**
-- Everything important lives in `data/learners/memory/<username>.md`. It is plain Markdown, readable and editable in the app, and it is fed into every new model context window.
-- The assistant writes durable facts there through its `remember` tool; a small deterministic capture also catches obvious first-person facts so they are not lost if a small model forgets to call the tool.
-- The **visible** conversation is never broken up. Under the hood, the model's context is cleared after **two hours without a user message**. Long conversations are selectively compressed: recent turns stay verbatim, a few older turns relevant to the current question are pulled back in, and the rest is summarized and folded into `memory.md`.
+- Everything important lives in `data/learners/memory/<username>.md`. It is plain Markdown, readable and editable in the app, and it is fed into every new model context window automatically — there is nothing to search for first.
+- The assistant writes durable facts there through its `remember` tool; a small deterministic capture also catches obvious first-person facts so they are not lost if a small model forgets to call the tool. The heartbeat reviews new conversation every wake and saves significant details it missed.
+- `memory.md` never stores calendar events, appointments, reminders, deadlines or one-off commands. Those live in the calendar, which stays authoritative when an item moves or is deleted. Stale calendar copies are scrubbed on load.
+- The **visible** conversation is never broken up. Under the hood, the model's context is cleared after **two hours without a user message**. Long conversations are selectively compressed: recent turns stay verbatim, a few older turns relevant to the current question are pulled back in, and the rest is summarized and folded into `memory.md` without calendar items.
 - When a context window is about to be cleared, its summary is preserved under Notes so a later rolling summary cannot overwrite it.
 
 **A calendar that actually gets updated.**
@@ -24,8 +25,8 @@ One-time requirements: [Rust](https://rustup.rs) 1.94 or newer (the repo pins th
 - Calendar writes detect time conflicts, respect the calendar-permission switch, and can fall back to approval proposals.
 
 **A heartbeat that stays out of the way.**
-- Every 15 minutes (configurable, 5–120) the model wakes in the background, looks at memory, today's calendar, open loops and its own scheduled follow-ups, decides whether anything genuinely needs doing, acts through tools if so, and goes back to sleep.
-- A heartbeat is internal. If nothing needs doing, it replies `NOOP`, stores no message, and the person never knows it ran. There is no check-in card or status in the UI.
+- Every 15 minutes (configurable, 5–120) the model wakes in the background, reads new conversation plus memory, today's calendar, open loops and its own scheduled follow-ups, saves durable details it learned, acts through tools if something genuinely needs doing, and goes back to sleep.
+- A heartbeat never replies in the chat. Its final text is a short internal summary stashed in the activity log. If the person genuinely needs to know something, the model must call `notify_user`; otherwise it stays silent. There is no check-in card or “nothing to do” message.
 - Heartbeats keep running when the browser is closed. They start after the person's first message, respect quiet hours and can be paused in conversation.
 
 **Follow-ups, reminders and repeating tasks.**
@@ -41,7 +42,7 @@ One-time requirements: [Rust](https://rustup.rs) 1.94 or newer (the repo pins th
 - A compact icon rail, one quiet abstract Chalk mark in the header, and a focused chat column. No avatar crowd, no per-message labels or timestamps. The mark is deliberately abstract (a chalk stroke, not a face): simple silhouettes and limited colors read at small sizes, while humanoid faces tend to feel uncanny or overpromise.
 - Messages are compact cards; select across several messages and the “You”/“Chalk” authors appear so a copied block still makes sense.
 - The chat starts at the bottom with no scroll animation. While a reply is running, the header and activity row show the server-owned phase (“Thinking”, “Searching the web”, “Writing”).
-- Inline activity cards show what Chalk is doing (“Searching the web for…”, “Adding to your calendar…”), and result cards open the calendar, memory file or source page.
+- While a reply is running, concise inline steps show what Chalk is doing (“Searching the web for…”, “Adding to your calendar…”). They disappear when the reply finishes; stored messages show only the final text and result cards.
 - The side panel keeps the mini calendar, the next seven days and a memory preview.
 
 ## Server-owned chat

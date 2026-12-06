@@ -2,9 +2,9 @@
 //!
 //! Every few minutes the server checks whether it is time for a person's assistant to wake. When
 //! it is, the model gets a compact prompt with memory.md, the current calendar and recent context,
-//! decides whether anything genuinely needs doing, acts through the life tools if so, and goes
-//! back to sleep. Nothing is invented to fill silence: a quiet heartbeat records NOOP and
-//! produces no user-facing message.
+//! saves new durable facts, decides whether anything genuinely needs doing, acts through the life
+//! tools if so, and goes back to sleep. The model's prose is an internal activity-log summary,
+//! never a chat message; a note reaches the person only through the `notify_user` tool.
 //!
 //! The same loop also runs due follow-ups the model scheduled for itself (reminders, checks and
 //! repeating tasks). Both live in the server process, not in a browser tab, so they keep working
@@ -128,11 +128,6 @@ async fn wake_user_inner(st: Arc<AppState>, username: &str, force: bool) -> Resu
         model,
         model_note: None,
     };
-    let result = agent::run_heartbeat(&ctx).await;
-    let (outcome, error) = match result {
-        Ok(v) => (v, None),
-        Err(e) => (None, Some(e)),
-    };
     let quiet = st
         .learners
         .read(username, |d| quiet_now(d))
@@ -143,12 +138,25 @@ async fn wake_user_inner(st: Arc<AppState>, username: &str, force: bool) -> Resu
             d.settings.proactive_enabled && d.life.pause_until <= now() && !quiet
         })
         .unwrap_or(true);
+    // If proactive notes are off (or it is quiet), do not even offer the notify tool.
+    let result = agent::run_heartbeat(&ctx, can_deliver || force).await;
+    let (outcome, error) = match result {
+        Ok(v) => (v, None),
+        Err(e) => (None, Some(e)),
+    };
     let mut last_action = String::new();
     let mut delivered = false;
     if let Some(wake) = &outcome {
+        // The wake's text is an internal summary. It is only ever stashed in the activity log;
+        // the person sees a note only when the model explicitly called `notify_user`.
         last_action = wake.message.chars().take(300).collect();
-        if can_deliver || force {
-            delivered = deliver_proactive(&st, username, &wake.message, wake.actions.clone()).await;
+        if let Some(note) = &wake.notify
+            && (can_deliver || force)
+        {
+            delivered = deliver_proactive(&st, username, note, note_actions(&wake.actions)).await;
+        }
+        if delivered {
+            last_action.push_str(" · note delivered");
         }
     }
     let acted = outcome.as_ref().is_some_and(|w| w.acted);
@@ -157,19 +165,14 @@ async fn wake_user_inner(st: Arc<AppState>, username: &str, force: bool) -> Resu
     let result_line = if let Some(e) = &error {
         format!("error: {}", e.chars().take(160).collect::<String>())
     } else if let Some(wake) = &outcome {
-        if wake.acted {
-            format!(
-                "acted: {}",
-                wake.message.chars().take(160).collect::<String>()
-            )
+        let summary = wake.message.chars().take(160).collect::<String>();
+        if summary.trim().is_empty() {
+            "did some background work".to_string()
         } else {
-            format!(
-                "checked in: {}",
-                wake.message.chars().take(120).collect::<String>()
-            )
+            format!("internal: {}", summary.trim())
         }
     } else {
-        "nothing needed".to_string()
+        "quiet".to_string()
     };
     let _ = st.learners.update(username, move |d| {
         d.life.heartbeat_last_at = now_ts;
@@ -196,6 +199,20 @@ async fn wake_user_inner(st: Arc<AppState>, username: &str, force: bool) -> Resu
         "lastAt": last_at,
         "previousNextAt": next_at,
     }))
+}
+
+/// A proactive note shows only artifacts that help the person act on it. Background memory
+/// updates are internal bookkeeping, not part of the note.
+fn note_actions(actions: &[Value]) -> Vec<Value> {
+    actions
+        .iter()
+        .filter(|action| match action["type"].as_str() {
+            Some("sources") => true,
+            Some("artifact") => action["kind"].as_str() != Some("memory"),
+            _ => false,
+        })
+        .cloned()
+        .collect()
 }
 
 async fn deliver_proactive(
@@ -386,11 +403,6 @@ async fn wake_followup(
         model,
         model_note: None,
     };
-    let result = agent::run_followup(&ctx, &task.prompt).await;
-    let (outcome, error) = match result {
-        Ok(v) => (v, None),
-        Err(e) => (None, Some(e)),
-    };
     let quiet = st
         .learners
         .read(username, |d| quiet_now(d))
@@ -401,11 +413,16 @@ async fn wake_followup(
             d.settings.proactive_enabled && d.life.pause_until <= now() && !quiet
         })
         .unwrap_or(true);
-    if task.notify
-        && can_deliver
+    let result = agent::run_followup(&ctx, &task.prompt, task.notify && can_deliver).await;
+    let (outcome, error) = match result {
+        Ok(v) => (v, None),
+        Err(e) => (None, Some(e)),
+    };
+    if can_deliver
         && let Some(wake) = &outcome
+        && let Some(note) = &wake.notify
     {
-        let _ = deliver_proactive(&st, username, &wake.message, wake.actions.clone()).await;
+        let _ = deliver_proactive(&st, username, note, note_actions(&wake.actions)).await;
     }
     let now_ts = now();
     let id = task.id.clone();

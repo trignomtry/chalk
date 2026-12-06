@@ -28,6 +28,10 @@ pub struct ToolCtx {
     /// The person's latest message, used to catch obvious relative-date mistakes without
     /// asking a small model to do weekday math. Empty during background runs.
     pub user_text: String,
+    /// True during a heartbeat or follow-up. Internal runs get the notify tool and no ask tool.
+    pub internal: bool,
+    /// Whether this internal run is allowed to send the person a proactive note.
+    pub notify_allowed: bool,
 }
 
 pub struct Outcome {
@@ -101,8 +105,8 @@ pub fn tool(name: &str, description: &str, parameters: Value) -> Value {
 }
 
 /// Only life tools. Keep this list small enough for a 2B local model.
-pub fn definitions(_ctx: &ToolCtx) -> Vec<Value> {
-    vec![
+pub fn definitions(ctx: &ToolCtx) -> Vec<Value> {
+    let mut defs = vec![
         tool(
             "list_calendar",
             "Read calendar events, tasks and reminders in a date range. Use this before answering questions about the schedule.",
@@ -173,7 +177,7 @@ pub fn definitions(_ctx: &ToolCtx) -> Vec<Value> {
         ),
         tool(
             "remember",
-            "Save a durable fact about the person in memory.md: a preference, relationship, goal, date, commitment or useful detail. Do not save small talk.",
+            "Save a durable fact about the person in memory.md: a preference, relationship, goal, decision, research finding or useful detail. Never save calendar events, appointments, meetings, reminders, deadlines or one-off requests; those belong in the calendar.",
             json!({
                 "type": "object",
                 "properties": {
@@ -282,7 +286,21 @@ pub fn definitions(_ctx: &ToolCtx) -> Vec<Value> {
             "Undo a pause and let background heartbeats and follow-ups resume.",
             json!({ "type": "object", "properties": {} }),
         ),
-    ]
+    ];
+    if ctx.internal && ctx.notify_allowed {
+        defs.push(tool(
+            "notify_user",
+            "Send the person one short proactive note during a heartbeat or follow-up. Use only when they genuinely need to know something right now. This is the only way to message them from background work.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "One short, warm message under 45 words." }
+                },
+                "required": ["text"]
+            }),
+        ));
+    }
+    defs
 }
 
 pub async fn execute(ctx: &ToolCtx, name: &str, args: &Value) -> Outcome {
@@ -304,6 +322,7 @@ pub async fn execute(ctx: &ToolCtx, name: &str, args: &Value) -> Outcome {
         "cancel_followup" => cancel_followup(ctx, args),
         "pause_assistant" => pause(ctx, args),
         "resume_assistant" => resume(ctx),
+        "notify_user" => notify_user(ctx, args),
         other => Outcome::err(format!("Unknown tool: {other}")),
     }
 }
@@ -1348,6 +1367,11 @@ fn remember(ctx: &ToolCtx, args: &Value) -> Outcome {
     if text.is_empty() {
         return Outcome::err("There's nothing to remember.");
     }
+    if memory::is_calendar_like(text) {
+        return Outcome::err(
+            "Don't store scheduled events, appointments, meetings, reminders or deadlines in memory.md. The calendar is the source of truth; use the calendar tools instead.",
+        );
+    }
     let section = match str_arg(args, "section") {
         "about" => "about",
         "preferences" => "preferences",
@@ -1364,6 +1388,22 @@ fn remember(ctx: &ToolCtx, args: &Value) -> Outcome {
         .memory_card(text),
         Err(e) => Outcome::err(format!("Couldn't update memory.md: {e}")),
     }
+}
+
+fn notify_user(ctx: &ToolCtx, args: &Value) -> Outcome {
+    if !ctx.internal || !ctx.notify_allowed {
+        return Outcome::err("A note can only be sent from background work.");
+    }
+    let text = str_arg(args, "text");
+    if text.is_empty() {
+        return Outcome::err("A note needs something to say.");
+    }
+    let text: String = text.chars().take(320).collect();
+    Outcome::ok(
+        "Prepared a short note",
+        "The note will be delivered to the person automatically. Do not repeat it in your final text; that text is only an internal summary.",
+    )
+    .ui(json!({ "type": "notify", "text": text }))
 }
 
 fn forget(ctx: &ToolCtx, args: &Value) -> Outcome {

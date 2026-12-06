@@ -413,7 +413,8 @@
     row.querySelector('.act-ic').innerHTML = state === 'running' ? '<span class="spin"></span>' : actIcon(ev.name, state);
     row.querySelector('.act-label').textContent = ev.label || titleCase(ev.name || 'Working');
     const detail = row.querySelector('.act-detail');
-    detail.textContent = state === 'running' ? '' : (ev.detail || '');
+    // Keep live steps to one concise line; details only matter when something failed.
+    detail.textContent = state === 'error' ? (ev.detail || '') : '';
     detail.hidden = !detail.textContent;
     if (state === 'running') {
       setActivity(ev.label || 'Working', 'working');
@@ -518,9 +519,13 @@
     if (ctx.row) {
       const hasContent = !!ctx.raw.trim()
         || ctx.artifacts?.children.length
-        || ctx.activity?.children.length
         || ctx.askEl?.children.length
         || !ctx.errorEl?.hidden;
+      // Steps are a live view of the work, not part of the finished message.
+      if (ctx.activity) {
+        ctx.activity.innerHTML = '';
+        ctx.activity.classList.remove('has-steps');
+      }
       if (!hasContent) ctx.row.remove();
     }
     S.streamTurnId = null;
@@ -650,20 +655,13 @@
     const row = el(`<div class="msg-row assistant"><span class="msg-author">Chalk</span><div class="bubble"><div class="activity"></div><div class="bubble-text"></div><div class="artifacts"></div><div class="sources"></div><div class="ask-slot"></div></div></div>`);
     const bubble = row.querySelector('.bubble');
     if (m.proactive) bubble.classList.add('proactive');
-    const activity = row.querySelector('.activity');
     const artifacts = row.querySelector('.artifacts');
     const sources = row.querySelector('.sources');
     const askSlot = row.querySelector('.ask-slot');
     let lastAsk = null;
     for (const a of m.actions || []) {
-      if (a.type === 'tool' && a.state !== 'running') {
-        const state = a.state === 'error' ? 'error' : 'done';
-        const act = el(`<div class="act-row ${state}"><span class="act-ic">${actIcon(a.name, state)}</span><span class="act-main"><span class="act-label"></span><span class="act-detail" ${a.detail ? '' : 'hidden'}></span></span></div>`);
-        act.querySelector('.act-label').textContent = a.label || titleCase(a.name || 'Step');
-        act.querySelector('.act-detail').textContent = a.detail || '';
-        activity.appendChild(act);
-        activity.classList.add('has-steps');
-      } else if (a.type === 'artifact') {
+      // Stored messages show the finished result, never the intermediate tool steps.
+      if (a.type === 'artifact') {
         addArtifact(artifacts, a);
       } else if (a.type === 'sources') {
         addSources(sources, a.items || []);
@@ -676,7 +674,6 @@
     row.querySelector('.bubble-text').innerHTML = renderMarkdown(text);
     if (lastAsk) renderAsk({ askEl: askSlot }, lastAsk, false);
     const hasContent = text.trim()
-      || activity.children.length
       || artifacts.children.length
       || sources.children.length
       || askSlot.children.length;
