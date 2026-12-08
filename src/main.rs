@@ -201,7 +201,7 @@ fn main() {
 }
 
 async fn run(models_dir: PathBuf) {
-    let port = env::var("PORT").unwrap_or_else(|_| "8087".into());
+    let port = env::var("PORT").unwrap_or_else(|_| "32786".into());
     let bind = env::var("BIND").unwrap_or_else(|_| "127.0.0.1".into());
     let data_path = env::var("CHALK_DATA").unwrap_or_else(|_| "data/chalk.json".into());
     let learners_path = env::var("CHALK_LEARNERS").unwrap_or_else(|_| {
@@ -754,7 +754,7 @@ fn suggested_server_url() -> String {
             return url.to_string();
         }
     }
-    let port = env::var("PORT").unwrap_or_else(|_| "8087".into());
+    let port = env::var("PORT").unwrap_or_else(|_| "32786".into());
     let ip = std::net::UdpSocket::bind("0.0.0.0:0")
         .ok()
         .and_then(|socket| {

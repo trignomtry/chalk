@@ -6,7 +6,7 @@ Chalk is a local-first **life assistant**. It remembers what matters, keeps your
 ./run-local.sh
 ```
 
-Then open <http://127.0.0.1:8087> (or the `PUBLIC_URL` you configure below).
+Then open <http://127.0.0.1:32786> (or the `PUBLIC_URL` you configure below).
 
 One-time requirements: [Rust](https://rustup.rs) 1.94 or newer (the repo pins the toolchain in `rust-toolchain.toml`) and a [Vortice](https://vortice.app) account. By default Chalk runs its model **inside the app** with mistral.rs; you can switch to [Ollama](https://ollama.com/download) or an OpenAI-compatible model server in Settings. The first embedded build takes several minutes and is cached afterwards.
 
@@ -50,8 +50,8 @@ The first Vortice sign-in links the existing local account with the same usernam
 1. Sign in at <https://vortice.app> with a full (non-guest) account whose email is verified.
 2. Open <https://vortice.app/dash/developers/> and create an app:
    - **Name:** Chalk
-   - **Homepage:** `http://127.0.0.1:8087` (or leave it blank)
-   - **Redirect URI:** `http://127.0.0.1:8087/auth/vortice/callback` — exact, including scheme and port
+   - **Homepage:** `http://127.0.0.1:32786` (or leave it blank)
+   - **Redirect URI:** `http://127.0.0.1:32786/auth/vortice/callback` — exact, including scheme and port
    - **Scopes:** `profile` and `email`
 3. Copy the `client_id` (`vc_…`) and the `client_secret` (`vcs_…`). The secret is shown only once.
 4. Put them in `.env` next to this README:
@@ -59,11 +59,11 @@ The first Vortice sign-in links the existing local account with the same usernam
    VORTICE_CLIENT_ID=vc_...
    VORTICE_CLIENT_SECRET=vcs_...
    VORTICE_ISSUER=https://vortice.app
-   PUBLIC_URL=http://127.0.0.1:8087
+   PUBLIC_URL=http://127.0.0.1:32786
    ```
 5. Restart Chalk and open the exact `PUBLIC_URL`. Click **Sign in with Vortice**.
 
-If you open Chalk at `http://localhost:8087` instead, set `PUBLIC_URL=http://localhost:8087` and register `http://localhost:8087/auth/vortice/callback` on the Vortice app. `localhost` and `127.0.0.1` are different redirect URIs to Vortice. For a public HTTPS deployment, use that origin in both places.
+If you open Chalk at `http://localhost:32786` instead, set `PUBLIC_URL=http://localhost:32786` and register `http://localhost:32786/auth/vortice/callback` on the Vortice app. `localhost` and `127.0.0.1` are different redirect URIs to Vortice. For a public HTTPS deployment, use that origin in both places.
 
 ## What it does now
 
@@ -143,7 +143,7 @@ Chalk starts the bridge automatically (`browser/bridge.py`). If Python or Playwr
 
 1. Open the native app (Xcode project `ios/Chalk.xcodeproj`) or build it for your phone.
 2. Choose **Sign in with Vortice**. The app opens the system sign-in sheet at `https://chalk.vortice.app/auth/vortice?app=ios`; after approval it returns through the `chalk://` callback and stores its own 30-day session in the Keychain.
-3. For a local server, open the small server field on the sign-in screen and enter its address (for example `http://192.168.1.5:8087`). Set `BIND=0.0.0.0` in `.env` and restart Chalk so the phone can reach it; the default `127.0.0.1` only accepts local browser connections. The Vortice app's redirect URI must match that server origin.
+3. For a local server, open the small server field on the sign-in screen and enter its address (for example `http://192.168.1.5:32786`). Set `BIND=0.0.0.0` in `.env` and restart Chalk so the phone can reach it; the default `127.0.0.1` only accepts local browser connections. The Vortice app's redirect URI must match that server origin.
 
 There is no pairing code. Revoke the phone's session from the web app's **Settings → Data** like any other browser session.
 
@@ -192,12 +192,12 @@ Useful environment variables:
 
 | Variable | Meaning |
 |---|---|
-| `PORT` / `BIND` | Server address (default `8087`, `127.0.0.1`) |
+| `PORT` / `BIND` | Server address (default `32786`, `127.0.0.1`) |
 | `CHALK_DATA` | Account file (default `data/chalk.json`) |
 | `CHALK_LEARNERS` | Per-person data directory |
 | `VORTICE_CLIENT_ID` / `VORTICE_CLIENT_SECRET` | OAuth client from <https://vortice.app/dash/developers/> (required to sign in) |
 | `VORTICE_ISSUER` | Vortice origin (default `https://vortice.app`) |
-| `PUBLIC_URL` | Exact origin Chalk is opened at; its `/auth/vortice/callback` must be registered on the Vortice app (production `https://chalk.vortice.app`; local dev `http://127.0.0.1:8087`) |
+| `PUBLIC_URL` | Exact origin Chalk is opened at; its `/auth/vortice/callback` must be registered on the Vortice app (production `https://chalk.vortice.app`; local dev `http://127.0.0.1:32786`) |
 | `CHALK_DEV_STATIC` | Read `index.html`, `app.js`, `style.css` from disk on every request |
 | `MODEL_PROVIDER`, `MODEL_URL`, `MODEL` | Model engine and endpoint |
 | `OPENCODE_API_KEY` | OpenCode Go API key; enables the **OpenCode Go** engine in the Model dialog |

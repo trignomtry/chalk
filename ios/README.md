@@ -42,8 +42,8 @@ your Vortice account:
    on every request.
 
 The default server is `https://chalk.vortice.app`. For local development, open **Server**
-under the sign-in button and enter your own address, for example `http://127.0.0.1:8087`
-in the simulator or `http://192.168.1.5:8087` on a phone on the same network. The server
+under the sign-in button and enter your own address, for example `http://127.0.0.1:32786`
+in the simulator or `http://192.168.1.5:32786` on a phone on the same network. The server
 field is optional; production users never need to touch it.
 
 The web app can revoke the session like any other browser session. Signing out in Settings

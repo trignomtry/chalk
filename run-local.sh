@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Pull the latest code, make sure the selected model engine is ready, then run Chalk.
 #
-#   ./run-local.sh                      # http://127.0.0.1:8087 (engine saved in the app wins)
+#   ./run-local.sh                      # http://127.0.0.1:32786 (engine saved in the app wins)
 #   BIND=0.0.0.0 ./run-local.sh         # reachable from other machines on your network
 #   SKIP_PULL=1 ./run-local.sh          # don't `git pull`
 #   MODEL_PROVIDER=mistralrs ./run-local.sh   # run the model inside Chalk (no Ollama)
@@ -34,7 +34,7 @@ saved_provider() {
 
 MODEL_PROVIDER="${MODEL_PROVIDER:-$(saved_provider || true)}"
 export MODEL_PROVIDER="${MODEL_PROVIDER:-mistralrs}"
-export PORT="${PORT:-8087}"
+export PORT="${PORT:-32786}"
 # The embedded mistral.rs engine is a large dependency; two jobs keeps release builds within
 # 8 GB of RAM. Override with CARGO_BUILD_JOBS on a bigger machine.
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"

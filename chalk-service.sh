@@ -66,7 +66,7 @@ load_env() {
     . ./.env
     set +a
   fi
-  PORT="${PORT:-8087}"
+  PORT="${PORT:-32786}"
   MODEL_PROVIDER="${MODEL_PROVIDER:-$(saved_provider || true)}"
   MODEL_PROVIDER="${MODEL_PROVIDER:-mistralrs}"
   if [ "$MODEL_PROVIDER" = "ollama" ]; then

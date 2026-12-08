@@ -29,7 +29,7 @@ enum ServerConfiguration {
         UserDefaults.standard.removeObject(forKey: defaultsKey)
     }
 
-    /// Accepts `chalk.example.com`, `http://127.0.0.1:8087`, or a server under a
+    /// Accepts `chalk.example.com`, `http://127.0.0.1:32786`, or a server under a
     /// subpath. Bare local hosts default to http; everything else defaults to https.
     static func normalize(_ raw: String) -> URL? {
         var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -133,7 +133,7 @@ enum ServerConfigurationError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidURL:
-            return "Enter a valid http(s) server URL, such as https://chalk.vortice.app or http://127.0.0.1:8087."
+            return "Enter a valid http(s) server URL, such as https://chalk.vortice.app or http://127.0.0.1:32786."
         }
     }
 }
