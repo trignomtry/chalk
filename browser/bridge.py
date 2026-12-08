@@ -6,9 +6,11 @@ directory. The Rust server talks to this process over a token-protected
 localhost HTTP API. Nothing here touches the person's own browser or desktop:
 there is no CDP attach, no `channel="chrome"`, and no headed window.
 
-The bridge is deliberately text-only. Snapshots are rendered page text plus a
-short list of numbered interactive elements. There are no screenshots, file
-uploads, downloads or console evaluation endpoints.
+Snapshots are rendered page text plus a short list of numbered interactive
+elements. Vision-capable OpenCode models also get a viewport screenshot after
+each action, through a screenshot-only endpoint; the person's browser panel
+still uses the text snapshot. There are no file uploads, downloads or console
+evaluation endpoints.
 
 Security model (defence in depth):
   * page content is always untrusted data and is labelled as such by the agent;
@@ -25,6 +27,7 @@ Security model (defence in depth):
 from __future__ import annotations
 
 import argparse
+import base64
 import hmac
 import ipaddress
 import json
@@ -452,6 +455,30 @@ def snapshot_payload(session: Session) -> dict:
     }
 
 
+def screenshot_payload(session: Session) -> dict:
+    """Viewport screenshot as a data URL, for vision-capable browser models only."""
+    page = session.page
+    if page.is_closed():
+        if len(session.context.pages) == 0:
+            page = session.context.new_page()
+        else:
+            page = session.context.pages[-1]
+        session.page = page
+        session._wire_page(page)
+    try:
+        raw = page.screenshot(type="jpeg", quality=70, full_page=False, timeout=15000)
+        title = page.title()
+    except PlaywrightError as exc:
+        raise BridgeError(f"Could not take a screenshot: {exc}".split("\n")[0], 502, "screenshot")
+    session.touch()
+    return {
+        "dataUrl": "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii"),
+        "url": page.url,
+        "title": title,
+        "viewport": {"width": 1280, "height": 900},
+    }
+
+
 def check_interactive_guard(session: Session, locator, actor: str) -> dict:
     info = locator.evaluate(
         """el => {
@@ -845,6 +872,10 @@ class Bridge:
         session = self.ensure_session(user)
         return snapshot_payload(session)
 
+    def screenshot(self, user: str) -> dict:
+        session = self.ensure_session(user)
+        return screenshot_payload(session)
+
     def action(self, user: str, action: dict, actor: str) -> dict:
         session = self.ensure_session(user)
         return do_action(session, action, actor)
@@ -950,6 +981,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = bridge.worker.call(lambda: bridge.state(user), 30)
             elif path == "/v1/snapshot" and method == "POST":
                 result = bridge.worker.call(lambda: bridge.snapshot(user), 60)
+            elif path == "/v1/screenshot" and method == "POST":
+                result = bridge.worker.call(lambda: bridge.screenshot(user), 60)
             elif path == "/v1/act" and method == "POST":
                 actor = str(payload.get("actor") or "agent")
                 if actor not in ("agent", "user"):

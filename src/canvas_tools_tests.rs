@@ -26,6 +26,8 @@ fn test_state(tag: &str) -> Arc<AppState> {
         logins: crate::auth::PendingLogins::default(),
         turns: crate::turn::Turns::default(),
         browsers: crate::browser::BrowserHub::detached(dir.join("browser")),
+        push: crate::push::Push::open(dir.join("push.json")),
+        pairing: crate::pair::Pairing::default(),
     })
 }
 

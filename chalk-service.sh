@@ -66,6 +66,10 @@ load_env() {
     MODEL="${MODEL:-qwen3.5:2b}"
     MISTRALRS_MODELS="${MISTRALRS_MODELS:-$ROOT/models}"
     export MISTRALRS_MODELS
+  elif [ "$MODEL_PROVIDER" = "opencode" ] || [ "$MODEL_PROVIDER" = "opencode-go" ] || [ "$MODEL_PROVIDER" = "opencodego" ]; then
+    OPENCODE_URL="${OPENCODE_URL:-https://opencode.ai/inference/go/openai/v1}"
+    OPENCODE_MODEL="${OPENCODE_MODEL:-deepseek-v4.1-flash}"
+    export OPENCODE_URL OPENCODE_MODEL
   else
     MODEL="${MODEL:-local-model}"
     MODEL_URL="${MODEL_URL:-http://127.0.0.1:1234/v1}"
@@ -75,6 +79,105 @@ load_env() {
   # The embedded mistral.rs engine is large; keep release builds within 8 GB of RAM.
   CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
   export PORT MODEL MODEL_PROVIDER OLLAMA_URL CARGO_BUILD_JOBS
+}
+
+# ---- Chalk.app wrapper ---------------------------------------------------------------------
+# macOS grants Full Disk Access to a process tree through the nearest app bundle above it.
+# launchd starts this bundle's stable launcher, which runs the supervisor below it, so the
+# Chalk server inherits the grant given to Chalk.app (Terminal is irrelevant once installed
+# as a service). The launcher is deliberately tiny and never rebuilt by updates.
+APP_BUNDLE="$ROOT/Chalk.app"
+APP_LAUNCHER="$APP_BUNDLE/Contents/MacOS/Chalk"
+APP_SERVER="$APP_BUNDLE/Contents/MacOS/chalk-server"
+
+# Run the server from inside the bundle too, so its path and its responsible process both
+# point at the app the person granted Full Disk Access to.
+sync_app_binary() {
+  [ -x "$APP_BUNDLE/Contents/MacOS/Chalk" ] || return 0
+  [ -x "$STATE/chalk" ] || return 0
+  if [ ! -x "$APP_SERVER" ] || ! cmp -s "$STATE/chalk" "$APP_SERVER"; then
+    cp "$STATE/chalk" "$APP_SERVER" && chmod 755 "$APP_SERVER"
+  fi
+}
+
+server_bin() {
+  if [ -x "$APP_SERVER" ]; then printf '%s' "$APP_SERVER"; else printf '%s' "$STATE/chalk"; fi
+}
+
+install_app_bundle() {
+  mkdir -p "$APP_BUNDLE/Contents/MacOS"
+  cat >"$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleExecutable</key><string>Chalk</string>
+  <key>CFBundleIdentifier</key><string>app.chalk.desktop</string>
+  <key>CFBundleName</key><string>Chalk</string>
+  <key>CFBundleDisplayName</key><string>Chalk</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+  # Compile the launcher every time. It is tiny, and this also repairs the file if an
+  # earlier layout copied a server binary over it (macOS file systems are case-insensitive).
+  local src="$STATE/ChalkLauncher.c"
+  mkdir -p "$STATE"
+  cat >"$src" <<'LAUNCHER'
+#include <mach-o/dyld.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static pid_t child = -1;
+static void forward(int sig) { if (child > 0) kill(child, sig); }
+
+int main(void) {
+    char exe[PATH_MAX];
+    uint32_t size = sizeof(exe);
+    if (_NSGetExecutablePath(exe, &size) != 0) return 1;
+    /* .../Chalk.app/Contents/MacOS/Chalk -> repository root */
+    char *p;
+    for (int i = 0; i < 4; i++) {
+        p = strrchr(exe, '/');
+        if (!p) return 1;
+        *p = '\0';
+    }
+    char script[PATH_MAX];
+    if (snprintf(script, sizeof(script), "%s/chalk-service.sh", exe) >= (int)sizeof(script)) return 1;
+    if (chdir(exe) != 0) return 1;
+    signal(SIGTERM, forward);
+    signal(SIGINT, forward);
+    signal(SIGHUP, forward);
+    child = fork();
+    if (child == 0) {
+        execl("/bin/bash", "bash", script, "run", (char *)NULL);
+        _exit(127);
+    }
+    if (child < 0) return 1;
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0) {}
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 0;
+}
+LAUNCHER
+  if command -v cc >/dev/null 2>&1; then
+    cc -O2 -Wall -o "$APP_LAUNCHER" "$src" || return 1
+    chmod 755 "$APP_LAUNCHER"
+  else
+    return 1
+  fi
+  touch "$APP_BUNDLE"
+  return 0
 }
 
 # ---- install / uninstall / status ----------------------------------------------------------
@@ -108,11 +211,14 @@ then open a new terminal and re-run this."
 repo, or HTTPS credentials saved in the keychain (git credential-osxkeychain), or an SSH key with no passphrase."
 
   mkdir -p "$STATE" "$(dirname "$PLIST")"
+  install_app_bundle || die "Couldn't build the Chalk.app wrapper (cc/clang is required; install Xcode Command Line Tools)."
+  sync_app_binary || true
 
   # The service gets the PATH you installed from, so cargo/ollama are found wherever they live.
-  local label script_ root_ state_ path_
+  local label script_ root_ state_ path_ app_
   label="$(xml_escape "$LABEL")"; script_="$(xml_escape "$SCRIPT")"
   root_="$(xml_escape "$ROOT")"; state_="$(xml_escape "$STATE")"; path_="$(xml_escape "$PATH")"
+  app_="$(xml_escape "$APP_LAUNCHER")"
   cat >"$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -121,9 +227,7 @@ repo, or HTTPS credentials saved in the keychain (git credential-osxkeychain), o
   <key>Label</key><string>$label</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/bash</string>
-    <string>$script_</string>
-    <string>run</string>
+    <string>$app_</string>
   </array>
   <key>WorkingDirectory</key><string>$root_</string>
   <key>EnvironmentVariables</key>
@@ -160,6 +264,13 @@ in System Settings → Users & Groups so it also comes back after a reboot), the
 Chalk will now keep itself running and up to date from $(git rev-parse --abbrev-ref '@{u}').
 The first build compiles the embedded inference engine and takes several minutes; Chalk comes up at http://127.0.0.1:$PORT when it's done.
 
+For Messages access, add this app once in System Settings → Privacy & Security →
+Full Disk Access, then turn it on and restart Chalk:
+
+  $APP_BUNDLE
+
+(Granting Terminal is not enough while Chalk runs as a service.)
+
   ./chalk-service.sh status      check on it
   ./chalk-service.sh logs        watch it build and run
 EOF
@@ -187,6 +298,7 @@ cmd_status() {
     printf 'service:   %s is NOT installed (run ./chalk-service.sh install)\n' "$LABEL"
   fi
   printf 'running:   %s\n' "$(short "$(slurp "$STATE/chalk.sha")")"
+  printf 'app:       %s\n' "$APP_BUNDLE"
   printf 'checkout:  %s  %s\n' "$(git rev-parse --short=7 HEAD 2>/dev/null)" "$(git log -1 --format=%s 2>/dev/null)"
   printf 'chalk:     '
   curl -fsS -m 3 "http://127.0.0.1:$PORT/api/status" 2>/dev/null || printf 'not answering on port %s' "$PORT"
@@ -267,12 +379,13 @@ ensure_model() {
 }
 
 start_child() {
-  local sha
+  local sha bin
   sha="$(slurp "$STATE/chalk.sha")"
-  CHALK_VERSION="$(short "$sha")" "$STATE/chalk" &
+  bin="$(server_bin)"
+  CHALK_VERSION="$(short "$sha")" CHALK_APP_BUNDLE="$APP_BUNDLE" CHALK_LAUNCHD_LABEL="$LABEL" "$bin" &
   CHILD_PID=$!
   CHILD_STARTED=$(date +%s)
-  log "Started chalk $(short "$sha") (pid $CHILD_PID, port $PORT)"
+  log "Started chalk $(short "$sha") from $bin (pid $CHILD_PID, port $PORT)"
 }
 
 stop_child() {
@@ -287,7 +400,7 @@ stop_child() {
 
 ensure_child() {
   [ -z "$CHILD_PID" ] || return 0
-  [ -x "$STATE/chalk" ] || return 0
+  [ -x "$(server_bin)" ] || return 0
   [ "$(date +%s)" -ge "$NEXT_START" ] || return 0
   start_child
 }
@@ -299,6 +412,7 @@ rollback() {
   log "chalk $(short "$bad") crashed right after starting; rolling back to $(short "$(slurp "$STATE/chalk.prev.sha")")"
   mv -f "$STATE/chalk.prev" "$STATE/chalk"
   mv -f "$STATE/chalk.prev.sha" "$STATE/chalk.sha"
+  sync_app_binary || true
   FAIL_SHA="$bad"; FAIL_COUNT=99   # never retry this commit; the next commit will be tried
   NEXT_START=0
 }
@@ -345,6 +459,8 @@ build_and_install() {
   fi
   mv -f "$STATE/chalk.new" "$STATE/chalk"
   printf '%s\n' "$sha" >"$STATE/chalk.sha"
+  install_app_bundle >/dev/null 2>&1 || true
+  sync_app_binary || log "Couldn't refresh the binary inside Chalk.app; the next start will retry"
   log "Built $(short "$sha") in $(( $(date +%s) - t0 ))s"
 
   # A new supervisor script only takes effect in a new process. Exiting makes launchd start it, and
@@ -397,6 +513,8 @@ cmd_run() {
   mkdir -p "$STATE"
   setup_path
   load_env
+  install_app_bundle >/dev/null 2>&1 || true
+  sync_app_binary >/dev/null 2>&1 || true
   rotate_log
   exec >>"$LOG" 2>&1
   trap 'exit 143' TERM INT HUP
@@ -442,5 +560,6 @@ case "${1:-}" in
   restart)   cmd_restart ;;
   status)    cmd_status ;;
   logs)      cmd_logs ;;
-  *) echo "usage: $0 {install|status|logs|restart|uninstall|run}" >&2; exit 2 ;;
+  app)       install_app_bundle && sync_app_binary || true; printf 'Chalk.app is at %s\nAdd it in System Settings → Privacy & Security → Full Disk Access.\n' "$APP_BUNDLE" ;;
+  *) echo "usage: $0 {install|status|logs|restart|uninstall|app|run}" >&2; exit 2 ;;
 esac; exit $?

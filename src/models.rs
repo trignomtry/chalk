@@ -10,13 +10,13 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
 
-use crate::model::{ModelClient, Provider};
+use crate::model::{ModelClient, OPENCODE_DEFAULT_MODEL, Provider};
 
 /// The model new accounts use and the one the server installs at startup.
 pub const DEFAULT_MODEL: &str = "qwen3.5:2b";
@@ -92,6 +92,15 @@ pub fn catalog_label(id: &str) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
+/// A friendly name for a model served by OpenCode Go when the API sends none.
+pub fn opencode_label(id: &str) -> String {
+    if id == OPENCODE_DEFAULT_MODEL {
+        "DeepSeek V4.1 Flash 1017".into()
+    } else {
+        id.to_string()
+    }
+}
+
 /// Lets `qwen3.5:2b` and `qwen3.5:2b:latest`-style spellings compare equal.
 pub fn same_model(a: &str, b: &str) -> bool {
     let norm = |s: &str| {
@@ -99,6 +108,51 @@ pub fn same_model(a: &str, b: &str) -> bool {
         s.strip_suffix(":latest").map(str::to_string).unwrap_or(s)
     };
     norm(a) == norm(b)
+}
+
+/// A model row from `GET /models` declares which input media it accepts. OpenCode Go puts
+/// that under `modalities.input`; any `image/*` entry means the model can see pictures.
+pub fn input_has_image(item: &Value) -> bool {
+    item["modalities"]["input"].as_array().is_some_and(|input| {
+        input.iter().any(|m| {
+            m.as_str()
+                .is_some_and(|s| s.trim().to_ascii_lowercase().starts_with("image/"))
+        })
+    })
+}
+
+/// Whether the currently selected model can accept images. Only OpenCode Go advertises
+/// media input the same way; local engines use a separate projector path that is not wired
+/// into the chat protocol yet, so they stay text-only.
+///
+/// The answer is cached for a few minutes because `/api/bootstrap` asks on every page load
+/// and the model catalogue is a remote call.
+pub async fn active_vision(client: &ModelClient) -> bool {
+    static CACHE: OnceLock<Mutex<Option<(String, bool, Instant)>>> = OnceLock::new();
+    if client.provider != Provider::OpenCode {
+        return false;
+    }
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let cached = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((model, value, at)) = cached.as_ref() {
+            if *model == client.model && at.elapsed() < Duration::from_secs(300) {
+                return *value;
+            }
+        }
+    }
+    let value = match client.remote_models().await {
+        Ok(items) => items.iter().any(|item| {
+            item["id"]
+                .as_str()
+                .is_some_and(|id| same_model(id, &client.model))
+                && input_has_image(item)
+        }),
+        Err(_) => false,
+    };
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((client.model.clone(), value, Instant::now()));
+    value
 }
 
 /// Only characters Ollama model names use. Keeps a pulled name from being anything odd.
@@ -320,6 +374,7 @@ pub async fn listing(
 ) -> Value {
     let provider_is_ollama = client.provider == Provider::Ollama;
     let provider_is_mistral = client.provider == Provider::MistralRs;
+    let provider_is_opencode = client.provider == Provider::OpenCode;
     let engine = inference.status();
     let mut reachable = true;
     let mut error: Option<String> = None;
@@ -340,6 +395,8 @@ pub async fn listing(
             inference.local_model(id).is_some()
                 || inference.cached_in_hub(id)
                 || (engine.ready && same_model(&client.model, id))
+        } else if provider_is_opencode {
+            true
         } else {
             installed_models.iter().any(|(n, _)| same_model(n, id))
         }
@@ -433,6 +490,76 @@ pub async fn listing(
                 installer.state(name),
             ));
         }
+    } else if provider_is_opencode {
+        if crate::model::opencode_configured() {
+            // Ask OpenCode Go which models this key can use. Chat models with tool support are
+            // the ones that can drive Chalk; embedding, decision and free-tier models (which
+            // other harnesses get a 403 for) are left out.
+            match client.remote_models().await {
+                Ok(items) => {
+                    for item in &items {
+                        let id = item["id"].as_str().unwrap_or("").trim();
+                        if id.is_empty() {
+                            continue;
+                        }
+                        if item["type"].as_str().is_some_and(|kind| kind != "chat") {
+                            continue;
+                        }
+                        if item["capabilities"]["tools"]["supported"].as_bool() == Some(false) {
+                            continue;
+                        }
+                        if item["go"].is_object() && item["go"]["monthly_usage"].is_null() {
+                            continue;
+                        }
+                        let name = item["name"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| opencode_label(id));
+                        let note = item["description"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Served by OpenCode Go.");
+                        let mut row = model_row(
+                            id,
+                            &name,
+                            None,
+                            note,
+                            true,
+                            id == OPENCODE_DEFAULT_MODEL,
+                            None,
+                        );
+                        row["active"] = json!(same_model(id, &client.model));
+                        row["vision"] = json!(input_has_image(item));
+                        models.push(row);
+                    }
+                }
+                Err(e) => {
+                    reachable = false;
+                    error = Some(e);
+                }
+            }
+        } else {
+            reachable = false;
+            error = Some("OpenCode Go needs an API key. Add it in Settings → OpenCode Go.".into());
+        }
+        if !models.iter().any(|m| {
+            m["id"]
+                .as_str()
+                .is_some_and(|id| same_model(id, &client.model))
+        }) {
+            let mut row = model_row(
+                &client.model,
+                &opencode_label(&client.model),
+                None,
+                "Configured OpenCode Go model.",
+                reachable,
+                true,
+                None,
+            );
+            row["active"] = json!(true);
+            models.push(row);
+        }
     } else {
         models.push(model_row(
             &client.model,
@@ -459,6 +586,12 @@ pub async fn listing(
             "available": true,
             "modelsDir": engine.models_dir.clone(),
         }),
+        json!({
+            "id": Provider::OpenCode.id(),
+            "label": Provider::OpenCode.label(),
+            "current": provider_is_opencode,
+            "available": crate::model::opencode_configured(),
+        }),
     ];
     if client.provider == Provider::OpenAi {
         providers.push(json!({
@@ -469,16 +602,39 @@ pub async fn listing(
         }));
     }
 
+    let active_vision = models
+        .iter()
+        .find(|m| {
+            m["id"]
+                .as_str()
+                .is_some_and(|id| same_model(id, &client.model))
+        })
+        .and_then(|m| m["vision"].as_bool())
+        .unwrap_or(false);
     json!({
         "active": active,
-        "default": if provider_is_mistral { runtime_default() } else { default_model },
+        "default": if provider_is_mistral {
+            runtime_default()
+        } else if provider_is_opencode {
+            OPENCODE_DEFAULT_MODEL
+        } else {
+            default_model
+        },
         "provider": client.provider.label(),
         "providerLabel": client.provider.label(),
         "providerId": client.provider.id(),
         "providers": providers,
         "reachable": reachable,
         "error": error,
+        "hint": if provider_is_opencode {
+            "Requests go to OpenCode Go and count toward your OpenCode plan."
+        } else if client.provider == Provider::OpenAi {
+            "Requests go to your configured OpenAI-compatible server."
+        } else {
+            "Local models keep your data on this machine. Downloads can take a while the first time."
+        },
         "thinking": client.think.label(),
+        "vision": active_vision,
         "canInstall": provider_is_ollama && reachable
             || provider_is_mistral && CATALOG.iter().any(|c| c.download_repo.is_some()),
         "starting": provider_is_mistral && engine.busy,
@@ -547,6 +703,7 @@ fn model_row(
         "note": note,
         "installed": installed,
         "recommended": recommended,
+        "vision": false,
         "installing": installing,
         "installError": failed,
     })

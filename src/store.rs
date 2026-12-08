@@ -74,6 +74,9 @@ struct Db {
     /// The model the in-process mistral.rs engine should load.
     #[serde(default)]
     mistral_model: Option<String>,
+    /// The model the OpenCode Go engine should use.
+    #[serde(default)]
+    opencode_model: Option<String>,
     /// Bumped when the sign-in scheme changes. Version 2 means "Vortice only".
     #[serde(default)]
     auth_version: u32,
@@ -329,17 +332,25 @@ impl Store {
         self.persist(&db)
     }
 
-    /// The engine and mistral.rs model saved from the UI, if any.
-    pub fn model_prefs(&self) -> (Option<String>, Option<String>) {
+    /// The engine and the per-engine model saved from the UI, if any.
+    pub fn model_prefs(&self) -> (Option<String>, Option<String>, Option<String>) {
         let db = self.lock();
-        (db.model_provider.clone(), db.mistral_model.clone())
+        (
+            db.model_provider.clone(),
+            db.mistral_model.clone(),
+            db.opencode_model.clone(),
+        )
     }
 
-    pub fn set_model_prefs(&self, provider: &str, mistral_model: Option<&str>) -> io::Result<()> {
+    /// Save the engine choice and (for server-wide engines) its model.
+    pub fn set_model_prefs(&self, provider: &str, model: Option<&str>) -> io::Result<()> {
         let mut db = self.lock();
         db.model_provider = Some(provider.to_string());
-        if let Some(model) = mistral_model.filter(|m| !m.trim().is_empty()) {
-            db.mistral_model = Some(model.to_string());
+        if let Some(model) = model.filter(|m| !m.trim().is_empty()) {
+            match provider {
+                "opencode" => db.opencode_model = Some(model.to_string()),
+                _ => db.mistral_model = Some(model.to_string()),
+            }
         }
         self.persist(&db)
     }

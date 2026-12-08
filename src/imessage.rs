@@ -78,7 +78,7 @@ impl DbError {
     /// Safe to show the person. Never contains message content.
     pub fn user_message(&self) -> String {
         match self {
-            Self::NeedsFullDiskAccess => "Chalk needs Full Disk Access to read Messages. Open System Settings → Privacy & Security → Full Disk Access, turn on the app that starts Chalk (usually Terminal or iTerm), then restart Chalk.".into(),
+            Self::NeedsFullDiskAccess => "Chalk needs Full Disk Access to read Messages. Add the app that actually runs Chalk (Chalk.app when it runs in the background, otherwise Terminal or iTerm) in System Settings → Privacy & Security → Full Disk Access, then restart Chalk.".into(),
             Self::Missing => "The Messages database was not found. Open Messages once on this Mac, then try again.".into(),
             Self::Failed(_) => "Chalk couldn't read the Messages database. Check the server log for details.".into(),
         }
@@ -315,6 +315,7 @@ impl Imessage {
                     "state": "restricted",
                     "detail": format!("Messages is restricted to the “{ALLOWED_USER}” account on this Mac.")
                 },
+                "access": Self::access_info(),
                 "limits": {
                     "maxMessages": MAX_MESSAGES,
                     "maxDrafts": MAX_PENDING_DRAFTS,
@@ -350,6 +351,7 @@ impl Imessage {
                     "detail": "Open the Messages panel to check access."
                 })
             },
+            "access": Self::access_info(),
             "limits": {
                 "maxMessages": MAX_MESSAGES,
                 "maxDrafts": MAX_PENDING_DRAFTS,
@@ -369,7 +371,56 @@ impl Imessage {
                 eprintln!("chalk: Messages database error: {e}");
                 json!({ "state": "error", "detail": DbError::Failed(e).user_message() })
             }
+            Err(DbError::NeedsFullDiskAccess) => json!({
+                "state": "needs_full_disk_access",
+                "detail": Self::access_guidance(),
+            }),
             Err(other) => json!({ "state": other.kind(), "detail": other.user_message() }),
+        }
+    }
+
+    /// Where Chalk is actually running from. Terminals and background services are granted
+    /// Full Disk Access separately on macOS, so "I allowed Terminal" is not enough once Chalk
+    /// runs from launchd. This lets the UI point at the exact thing to add.
+    pub fn access_info() -> Value {
+        let exe = env::current_exe().ok();
+        let bundle = app_bundle();
+        let launchd = running_under_launchd();
+        let recommended = bundle
+            .clone()
+            .or_else(|| exe.clone())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        json!({
+            "executable": exe.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+            "appBundle": bundle.map(|p| p.to_string_lossy().into_owned()),
+            "launchd": launchd,
+            "recommendedPath": recommended,
+            "guidance": Self::access_guidance(),
+        })
+    }
+
+    fn access_guidance() -> String {
+        let exe = env::current_exe().ok();
+        let bundle = app_bundle();
+        let launchd = running_under_launchd();
+        let target = bundle
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .or_else(|| exe.as_ref().map(|p| p.display().to_string()))
+            .unwrap_or_else(|| "the Chalk binary".into());
+        if bundle.is_some() {
+            format!(
+                "Chalk needs Full Disk Access for Chalk itself, not Terminal. Open System Settings → Privacy & Security → Full Disk Access, click +, choose “{target}”, turn it on, then restart Chalk."
+            )
+        } else if launchd {
+            format!(
+                "Chalk is running as a background service, so Terminal's Full Disk Access does not apply. Add this exact file in System Settings → Privacy & Security → Full Disk Access: {target} — then restart Chalk."
+            )
+        } else {
+            format!(
+                "Add the app that launched Chalk (Terminal or iTerm) to System Settings → Privacy & Security → Full Disk Access, then restart Chalk. Current executable: {target}."
+            )
         }
     }
 
@@ -952,6 +1003,35 @@ fn default_db_path() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
         .join("Library/Messages/chat.db")
+}
+
+/// The app bundle that owns this process, if any. The background supervisor exports it
+/// because the server binary itself lives in `.service/`, not inside `Chalk.app`.
+fn app_bundle() -> Option<PathBuf> {
+    if let Some(path) = env::var_os("CHALK_APP_BUNDLE") {
+        let path = PathBuf::from(path);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    env::current_exe().ok().and_then(|path| {
+        path.ancestors()
+            .find(|p| p.extension().is_some_and(|ext| ext == "app"))
+            .map(Path::to_path_buf)
+    })
+}
+
+fn running_under_launchd() -> bool {
+    if env::var_os("CHALK_LAUNCHD_LABEL").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    if let Some(name) = env::var_os("XPC_SERVICE_NAME") {
+        let name = name.to_string_lossy();
+        if !name.is_empty() && name != "0" {
+            return true;
+        }
+    }
+    env::var_os("LAUNCH_JOB_NAME").is_some_and(|v| !v.is_empty())
 }
 
 fn connect(path: &Path) -> Result<Connection, DbError> {

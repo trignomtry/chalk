@@ -1,0 +1,1011 @@
+import Foundation
+import UIKit
+import UserNotifications
+
+enum APIError: LocalizedError {
+    case message(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .message(let text): return text
+        }
+    }
+}
+
+enum ChalkTab: Hashable {
+    case today, chat, feed, settings
+}
+
+struct ThreadChatState {
+    var loaded = false
+    var messages: [ChatMessage] = []
+    var busy = false
+    var activeTurnId: String?
+    var activity: String?
+    var error: String?
+    var pendingUser: ChatMessage?
+}
+
+/// Owns the session, every conversation, Today and the feed. Work lives on the server, so
+/// switching tabs or threads never cancels a reply: the store keeps following each turn.
+@MainActor
+final class AppStore: ObservableObject {
+    static let defaultServer = "https://chalk.vortice.app"
+
+    @Published var serverURL: String
+    @Published var session: String?
+    @Published var user: ChalkUser?
+    @Published var profile: ChalkProfile?
+    @Published var settings: ChalkSettings?
+    @Published var model: ChalkModel?
+
+    @Published var selectedTab: ChalkTab = .today
+    @Published var threads: [ChalkThread] = []
+    @Published var activeThreadID = "general"
+    @Published var chats: [String: ThreadChatState] = [:]
+    @Published var liveReplies: [String: LiveReply] = [:]
+    @Published var liveRevision = 0
+
+    @Published var today: TodayPayload?
+    @Published var todayLoading = false
+    @Published var todayRefreshing = false
+    @Published var todayError: String?
+
+    @Published var feed: FeedPayload?
+    @Published var feedLoading = false
+    @Published var feedRefreshing = false
+    @Published var feedError: String?
+
+    @Published var calendarFeedURL = ""
+    @Published var calendarFeedStatus = ""
+    @Published var calendarFeedLastSync: Int?
+
+    @Published var pushConfigured = false
+    @Published var pushDevices = 0
+    @Published var notificationsAuthorized = false
+
+    @Published var starting = false
+    @Published var authNotice: String?
+    @Published var toast: String?
+    @Published var settingsSection: String?
+
+    private let defaults = UserDefaults.standard
+    private let decoder = JSONDecoder()
+    private var followTasks: [String: Task<Void, Never>] = [:]
+    private var todayPollTask: Task<Void, Never>?
+    private var feedPollTask: Task<Void, Never>?
+    private var toastTask: Task<Void, Never>?
+
+    init() {
+        let storedServer = defaults.string(forKey: "serverURL")?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        serverURL = (storedServer?.isEmpty == false ? storedServer! : Self.defaultServer)
+        session = Keychain.read("session")
+        starting = session != nil
+        #if DEBUG
+        // UI development only: lets simctl point the app at a local test server.
+        let env = ProcessInfo.processInfo.environment
+        if let devServer = env["CHALK_DEV_SERVER"], !devServer.isEmpty {
+            serverURL = devServer
+            if let devSession = env["CHALK_DEV_SESSION"], !devSession.isEmpty {
+                session = devSession
+            }
+            defaults.set(devServer, forKey: "serverURL")
+            print("Chalk debug: server=\(devServer)")
+        }
+        if let tab = env["CHALK_START_TAB"] {
+            switch tab {
+            case "chat": selectedTab = .chat
+            case "feed": selectedTab = .feed
+            case "settings": selectedTab = .settings
+            default: selectedTab = .today
+            }
+        }
+        if let thread = env["CHALK_START_THREAD"], !thread.isEmpty {
+            activeThreadID = thread
+        }
+        if let section = env["CHALK_SETTINGS_SECTION"], !section.isEmpty {
+            settingsSection = section
+        }
+        #endif
+    }
+
+    var isSignedIn: Bool { session != nil && user != nil }
+    var vision: Bool { model?.vision ?? false }
+    var activeThread: ChalkThread? { threads.first { $0.id == activeThreadID } }
+    var activeThreadTitle: String { activeThread?.displayTitle ?? "Chalk" }
+
+    func chat(_ id: String? = nil) -> ThreadChatState {
+        chats[id ?? activeThreadID] ?? ThreadChatState()
+    }
+
+    func threadTitle(_ id: String) -> String {
+        if id == "general" { return "Chalk" }
+        return threads.first { $0.id == id }?.displayTitle ?? "Thread"
+    }
+
+    // MARK: - Session
+
+    func start() async {
+        guard session != nil else { return }
+        starting = true
+        defer { starting = false }
+        do {
+            try await bootstrap()
+            await loadThreads()
+            await ensureThreadLoaded(activeThreadID)
+            await refreshPushStatus()
+            async let todayLoad: Void = loadToday(quiet: true)
+            async let feedLoad: Void = loadFeed(quiet: true)
+            _ = await (todayLoad, feedLoad)
+        } catch {
+            if session != nil {
+                authNotice = error.localizedDescription
+            }
+            #if DEBUG
+            print("Chalk debug: start failed: \(error.localizedDescription)")
+            #endif
+        }
+    }
+
+    func resume() async {
+        guard isSignedIn else { return }
+        await loadThreads()
+        await loadThread(activeThreadID, quiet: true)
+        if today == nil { await loadToday(quiet: true) }
+        if feed == nil { await loadFeed(quiet: true) }
+        await refreshPushStatus()
+    }
+
+    static func normalizedServer(_ raw: String) throws -> String {
+        var clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { throw APIError.message("Enter the address of your Chalk server.") }
+        if !clean.contains("://") {
+            let local = clean.hasPrefix("127.") || clean.hasPrefix("localhost") || clean.hasPrefix("192.168.")
+                || clean.hasPrefix("10.") || clean.hasPrefix("172.")
+            clean = (local ? "http://" : "https://") + clean
+        }
+        while clean.hasSuffix("/") { clean.removeLast() }
+        guard let components = URLComponents(string: clean),
+              let scheme = components.scheme,
+              ["http", "https"].contains(scheme),
+              components.host?.isEmpty == false
+        else {
+            throw APIError.message("That server address doesn't look like a web address.")
+        }
+        return clean
+    }
+
+    func authURL(server: String) throws -> URL {
+        let clean = try Self.normalizedServer(server)
+        guard let url = URL(string: clean + "/auth/vortice?app=ios") else {
+            throw APIError.message("That server address doesn't look like a web address.")
+        }
+        return url
+    }
+
+    func completeSignIn(callback: URL, server: String) async throws {
+        let clean = try Self.normalizedServer(server)
+        guard let components = URLComponents(url: callback, resolvingAgainstBaseURL: false) else {
+            throw APIError.message("Sign-in came back in a form Chalk didn't understand. Try once more.")
+        }
+        let items = components.queryItems ?? []
+        if let error = items.first(where: { $0.name == "error" })?.value {
+            switch error {
+            case "denied":
+                throw APIError.message("Sign-in was cancelled. You can try again whenever you're ready.")
+            case "expired":
+                throw APIError.message("That sign-in link expired. Try again and it will work.")
+            default:
+                throw APIError.message("Vortice couldn't finish the sign-in. Try once more.")
+            }
+        }
+        guard let code = items.first(where: { $0.name == "code" })?.value, !code.isEmpty else {
+            throw APIError.message("Sign-in didn't come back with a code. Try once more.")
+        }
+
+        serverURL = clean
+        let data: Data
+        do {
+            data = try await request(
+                "/api/auth/app/claim",
+                method: "POST",
+                body: ["code": code, "deviceName": UIDevice.current.name],
+                auth: false
+            )
+        } catch {
+            throw APIError.message("Couldn't finish signing in. \(error.localizedDescription)")
+        }
+        let claim = try decoder.decode(AuthClaim.self, from: data)
+        session = claim.session
+        Keychain.save(claim.session, for: "session")
+        defaults.set(clean, forKey: "serverURL")
+        authNotice = nil
+        starting = true
+        defer { starting = false }
+        try await bootstrap()
+        await loadThreads()
+        await ensureThreadLoaded(activeThreadID)
+        await refreshPushStatus()
+        await loadToday(quiet: true)
+        await loadFeed(quiet: true)
+        Haptics.success()
+    }
+
+    func bootstrap() async throws {
+        let data = try await request("/api/bootstrap")
+        let value = try decoder.decode(Bootstrap.self, from: data)
+        user = value.user
+        profile = value.profile
+        settings = value.settings
+        model = value.model
+        if let life = value.life {
+            calendarFeedURL = life.calendarFeed ?? ""
+            calendarFeedStatus = life.calendarFeedStatus ?? ""
+            calendarFeedLastSync = life.calendarFeedLastSync
+        }
+    }
+
+    func signOutLocal(notice: String? = nil) {
+        session = nil
+        user = nil
+        profile = nil
+        settings = nil
+        model = nil
+        threads = []
+        chats = [:]
+        liveReplies = [:]
+        activeThreadID = "general"
+        today = nil
+        feed = nil
+        selectedTab = .today
+        todayPollTask?.cancel()
+        feedPollTask?.cancel()
+        todayPollTask = nil
+        feedPollTask = nil
+        for task in followTasks.values { task.cancel() }
+        followTasks = [:]
+        Keychain.delete("session")
+        authNotice = notice
+    }
+
+    func logout() async {
+        _ = try? await request("/api/logout", method: "POST", body: [:])
+        signOutLocal()
+    }
+
+    // MARK: - Threads
+
+    func loadThreads() async {
+        do {
+            let data = try await request("/api/threads")
+            let value = try decoder.decode(ThreadsResponse.self, from: data)
+            threads = value.threads
+            if !threads.contains(where: { $0.id == activeThreadID }) {
+                activeThreadID = "general"
+            }
+        } catch {
+            #if DEBUG
+            print("Chalk debug: threads failed: \(error.localizedDescription)")
+            #endif
+        }
+    }
+
+    func selectThread(_ id: String) async {
+        guard id != activeThreadID else { return }
+        activeThreadID = id
+        await ensureThreadLoaded(id)
+        Haptics.tap()
+    }
+
+    func ensureThreadLoaded(_ id: String) async {
+        if !chat(id).loaded {
+            await loadThread(id, quiet: false)
+        }
+    }
+
+    @discardableResult
+    func loadThread(_ id: String, quiet: Bool = false) async -> Bool {
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? id
+        do {
+            let data = try await request("/api/thread?thread=\(encoded)&limit=160")
+            let value = try decoder.decode(ThreadResponse.self, from: data)
+            var state = chat(id)
+            state.messages = value.messages
+            state.loaded = true
+            state.error = nil
+            state.pendingUser = nil
+            if let turn = value.activeTurn {
+                state.busy = true
+                state.activeTurnId = turn.id
+                state.activity = turn.status?.label ?? "Thinking"
+            } else {
+                state.busy = false
+                state.activeTurnId = nil
+                state.activity = nil
+            }
+            chats[id] = state
+            if let turn = value.activeTurn, followTasks[id] == nil {
+                liveReplies[id] = nil
+                follow(id: id, turnId: turn.id)
+            }
+            return true
+        } catch {
+            if !quiet {
+                var state = chat(id)
+                state.loaded = true
+                state.error = error.localizedDescription
+                chats[id] = state
+            }
+            return false
+        }
+    }
+
+    func createThread(title: String, purpose: String, color: String) async throws {
+        let data = try await request(
+            "/api/threads",
+            method: "POST",
+            body: ["title": title, "purpose": purpose, "emoji": "", "color": color]
+        )
+        let value = try decoder.decode(ThreadSaveResponse.self, from: data)
+        await loadThreads()
+        activeThreadID = value.thread.id
+        await loadThread(value.thread.id)
+        Haptics.success()
+    }
+
+    func updateThread(id: String, title: String, purpose: String, color: String) async throws {
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        let data = try await request(
+            "/api/threads/\(encoded)",
+            method: "PATCH",
+            body: ["title": title, "purpose": purpose, "emoji": "", "color": color]
+        )
+        _ = try decoder.decode(ThreadSaveResponse.self, from: data)
+        await loadThreads()
+        Haptics.success()
+    }
+
+    func archiveThread(_ id: String) async {
+        guard id != "general" else { return }
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        do {
+            _ = try await request("/api/threads/\(encoded)", method: "DELETE")
+            if activeThreadID == id {
+                activeThreadID = "general"
+                await ensureThreadLoaded("general")
+            }
+            await loadThreads()
+            showToast("Thread archived")
+            Haptics.tap()
+        } catch {
+            showToast(error.localizedDescription)
+            Haptics.warning()
+        }
+    }
+
+    func startNewTopic(thread id: String? = nil) async {
+        let target = id ?? activeThreadID
+        do {
+            _ = try await request(
+                "/api/thread/context",
+                method: "POST",
+                body: ["thread": target, "title": "New topic"]
+            )
+            await loadThread(target, quiet: true)
+            showToast("Fresh context started")
+            Haptics.success()
+        } catch {
+            showToast(error.localizedDescription)
+            Haptics.warning()
+        }
+    }
+
+    // MARK: - Chat
+
+    func send(text: String, images: [StoredImage], thread threadID: String? = nil) async {
+        let target = threadID ?? activeThreadID
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty || !images.isEmpty else { return }
+        guard !chat(target).busy else {
+            showToast("Chalk is still working on the last message.")
+            return
+        }
+
+        lastErrorClear(target)
+        let turnId = "turn_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let pending = ChatMessage(
+            id: "local_" + turnId,
+            role: "user",
+            content: clean,
+            at: Int(Date().timeIntervalSince1970),
+            images: images.isEmpty ? nil : images,
+            proactive: nil,
+            stopped: nil,
+            segments: nil,
+            thinking: nil
+        )
+
+        var state = chat(target)
+        state.busy = true
+        state.activity = "Thinking"
+        state.activeTurnId = turnId
+        state.pendingUser = pending
+        chats[target] = state
+        liveReplies[target] = nil
+        Haptics.tap()
+
+        do {
+            let data = try await request(
+                "/api/chat",
+                method: "POST",
+                body: [
+                    "message": clean,
+                    "thread": target,
+                    "images": images.map {
+                        ["mime": $0.mime, "data": $0.data, "name": $0.name ?? "Image"]
+                    },
+                    "turnId": turnId,
+                ]
+            )
+            let start = try decoder.decode(ChatStart.self, from: data)
+            state = chat(target)
+            state.activeTurnId = start.turnId
+            chats[target] = state
+            await loadThread(target, quiet: true)
+            follow(id: target, turnId: start.turnId)
+        } catch {
+            state = chat(target)
+            state.busy = false
+            state.activity = nil
+            state.activeTurnId = nil
+            state.error = error.localizedDescription
+            chats[target] = state
+            liveReplies[target] = nil
+            showToast(error.localizedDescription)
+            Haptics.warning()
+        }
+    }
+
+    func stop(thread threadID: String? = nil) async {
+        let target = threadID ?? activeThreadID
+        var state = chat(target)
+        guard let turn = state.activeTurnId else {
+            await loadThread(target, quiet: true)
+            return
+        }
+        state.activity = "Stopping"
+        chats[target] = state
+        _ = try? await request("/api/chat/stop", method: "POST", body: ["turn": turn])
+        try? await Task.sleep(nanoseconds: 550_000_000)
+        await loadThread(target, quiet: true)
+        Haptics.tap()
+    }
+
+    func askInChat(_ prompt: String, thread target: String? = nil) {
+        let clean = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        let thread = target ?? "general"
+        Task {
+            selectedTab = .chat
+            if activeThreadID != thread {
+                await selectThread(thread)
+            } else {
+                await ensureThreadLoaded(thread)
+            }
+            await send(text: clean, images: [], thread: thread)
+        }
+    }
+
+    func clearChatError(_ id: String? = nil) {
+        let target = id ?? activeThreadID
+        var state = chat(target)
+        state.error = nil
+        chats[target] = state
+    }
+
+    private func lastErrorClear(_ id: String) {
+        var state = chat(id)
+        state.error = nil
+        chats[id] = state
+    }
+
+    private func follow(id: String, turnId: String) {
+        if followTasks[id] != nil { return }
+        followTasks[id] = Task { [weak self] in
+            guard let self else { return }
+            await self.streamTurn(id: id, turnId: turnId)
+            guard !Task.isCancelled else { return }
+            await self.settleTurn(id: id)
+            guard !Task.isCancelled else { return }
+            self.followTasks[id] = nil
+        }
+    }
+
+    private func streamTurn(id: String, turnId: String) async {
+        let encoded = turnId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? turnId
+        guard let url = URL(string: serverBase + "/api/chat/turn/\(encoded)?offset=0") else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 60 * 60
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let session {
+            request.setValue("Bearer \(session)", forHTTPHeaderField: "Authorization")
+        }
+
+        var finished = false
+        do {
+            let (bytes, response) = try await URLSession.shared.bytes(for: request)
+            guard let http = response as? HTTPURLResponse else { throw APIError.message("Chalk didn't answer.") }
+            if http.statusCode == 401 {
+                signOutLocal(notice: "Your session needs a fresh sign-in. Nothing was lost.")
+                return
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                throw APIError.message("Chalk couldn't attach to that reply.")
+            }
+            for try await line in bytes.lines {
+                if Task.isCancelled { return }
+                guard !line.isEmpty, let data = line.data(using: .utf8),
+                      let event = try? decoder.decode(StreamEvent.self, from: data)
+                else { continue }
+                apply(event, thread: id)
+                if event.type == "done" {
+                    finished = true
+                    break
+                }
+            }
+        } catch {
+            if Task.isCancelled { return }
+            #if DEBUG
+            print("Chalk debug: stream fell back to polling: \(error.localizedDescription)")
+            #endif
+        }
+
+        if !finished {
+            await pollUntilFinished(id: id)
+        }
+    }
+
+    private func apply(_ event: StreamEvent, thread id: String) {
+        switch event.type {
+        case "start":
+            setActivity(id, event.note ?? "Thinking")
+            if let note = event.note, !note.isEmpty {
+                var live = liveReplies[id] ?? LiveReply()
+                live.modelNote = note
+                liveReplies[id] = live
+            }
+        case "notice":
+            if let text = event.text, !text.isEmpty { setActivity(id, text) }
+        case "thinking":
+            setActivity(id, "Thinking")
+        case "tool", "phase":
+            if let label = event.label, !label.isEmpty {
+                setActivity(id, label)
+            }
+        case "content":
+            if let text = event.text, !text.isEmpty {
+                appendLiveText(text, thread: id)
+                setActivity(id, "Writing")
+            }
+        case "panel":
+            if let panel = event.panel {
+                var live = liveReplies[id] ?? LiveReply()
+                live.segments.append(.panel(id: UUID(), panel: panel))
+                liveReplies[id] = live
+                liveRevision += 1
+                setActivity(id, "Thinking")
+            }
+        case "divider", "ui", "sources", "artifact", "ask":
+            break
+        case "error":
+            if let text = event.error, !text.isEmpty {
+                var live = liveReplies[id] ?? LiveReply()
+                live.error = text
+                liveReplies[id] = live
+                liveRevision += 1
+                setActivity(id, "Something went wrong")
+            }
+        case "done":
+            setActivity(id, nil)
+            if var live = liveReplies[id] {
+                live.finished = true
+                liveReplies[id] = live
+            }
+        default:
+            break
+        }
+    }
+
+    private func appendLiveText(_ text: String, thread id: String) {
+        var live = liveReplies[id] ?? LiveReply()
+        if let last = live.segments.indices.last,
+           case .text(let segmentID, let existing) = live.segments[last] {
+            live.segments[last] = .text(id: segmentID, text: existing + text)
+        } else {
+            live.segments.append(.text(id: UUID(), text: text))
+        }
+        liveReplies[id] = live
+        liveRevision += 1
+    }
+
+    private func setActivity(_ id: String, _ label: String?) {
+        var state = chat(id)
+        state.activity = label
+        if state.busy == false, label != nil { state.busy = true }
+        chats[id] = state
+    }
+
+    private func pollUntilFinished(id: String) async {
+        for _ in 0..<240 {
+            if Task.isCancelled { return }
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            let loaded = await loadThread(id, quiet: true)
+            if loaded, !chat(id).busy { return }
+        }
+    }
+
+    private func settleTurn(id: String) async {
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        var loaded = await loadThread(id, quiet: true)
+        var state = chat(id)
+        if loaded, state.busy {
+            // The final event and the turn bookkeeping can land a beat apart. Wait for the
+            // server to call the turn finished before clearing the live reply.
+            await pollUntilFinished(id: id)
+            loaded = await loadThread(id, quiet: true)
+            state = chat(id)
+        }
+        if loaded {
+            state.busy = state.activeTurnId != nil
+            if !state.busy {
+                state.activity = nil
+                liveReplies[id] = nil
+                liveRevision += 1
+                Haptics.success()
+            }
+            chats[id] = state
+        } else {
+            state.busy = false
+            state.activity = nil
+            chats[id] = state
+            if var live = liveReplies[id] {
+                live.finished = true
+                liveReplies[id] = live
+            }
+        }
+    }
+
+    // MARK: - Today
+
+    func loadToday(quiet: Bool = false) async {
+        if !quiet { todayLoading = today == nil }
+        do {
+            let data = try await request("/api/today")
+            today = try decoder.decode(TodayPayload.self, from: data)
+            todayError = nil
+            if today?.view?.status == "generating" {
+                startTodayPoll()
+            }
+        } catch {
+            if !quiet { todayError = error.localizedDescription }
+        }
+        todayLoading = false
+    }
+
+    func refreshToday() async {
+        guard !todayRefreshing else { return }
+        todayRefreshing = true
+        do {
+            _ = try await request("/api/today/refresh", method: "POST", body: [:])
+            await loadToday(quiet: true)
+            startTodayPoll()
+            showToast("Chalk is preparing a fresh briefing")
+        } catch {
+            todayRefreshing = false
+            todayError = error.localizedDescription
+            showToast(error.localizedDescription)
+            Haptics.warning()
+        }
+    }
+
+    private func startTodayPoll() {
+        if todayPollTask != nil { return }
+        todayPollTask = Task { [weak self] in
+            guard let self else { return }
+            for _ in 0..<36 {
+                if Task.isCancelled { break }
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                if Task.isCancelled { break }
+                await self.loadToday(quiet: true)
+                let status = self.today?.view?.status
+                if self.today?.ready == true || status == "ready" || status == "failed" {
+                    break
+                }
+            }
+            self.todayRefreshing = false
+            self.todayPollTask = nil
+        }
+    }
+
+    // MARK: - Feed
+
+    func loadFeed(quiet: Bool = false) async {
+        if !quiet { feedLoading = feed == nil }
+        do {
+            let data = try await request("/api/feed")
+            feed = try decoder.decode(FeedPayload.self, from: data)
+            feedError = nil
+            if feed?.feed.status == "refreshing" {
+                feedRefreshing = true
+                startFeedPoll()
+            }
+        } catch {
+            if !quiet { feedError = error.localizedDescription }
+        }
+        feedLoading = false
+    }
+
+    func refreshFeed() async {
+        guard !feedRefreshing else { return }
+        feedRefreshing = true
+        do {
+            _ = try await request("/api/feed/refresh", method: "POST", body: [:])
+            startFeedPoll()
+            showToast("Gathering a fresh feed")
+        } catch {
+            feedRefreshing = false
+            feedError = error.localizedDescription
+            showToast(error.localizedDescription)
+            Haptics.warning()
+        }
+    }
+
+    private func startFeedPoll() {
+        if feedPollTask != nil { return }
+        feedPollTask = Task { [weak self] in
+            guard let self else { return }
+            for _ in 0..<36 {
+                if Task.isCancelled { break }
+                try? await Task.sleep(nanoseconds: 4_500_000_000)
+                if Task.isCancelled { break }
+                await self.loadFeed(quiet: true)
+                let status = self.feed?.feed.status
+                if status == "ready" || status == "failed" {
+                    break
+                }
+            }
+            self.feedRefreshing = false
+            self.feedPollTask = nil
+        }
+    }
+
+    // MARK: - Settings
+
+    func saveSettings(_ values: [String: Any]) async throws -> ChalkSettings {
+        let data = try await request("/api/settings", method: "PATCH", body: values)
+        let value = try decoder.decode(SettingsResponse.self, from: data)
+        settings = value.settings
+        Task {
+            await loadToday(quiet: true)
+            await loadFeed(quiet: true)
+        }
+        Haptics.success()
+        return value.settings
+    }
+
+    @discardableResult
+    func saveCalendarFeed(_ raw: String) async throws -> Int {
+        let url = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let data = try await request("/api/calendar/feed", method: "POST", body: ["url": url, "sync": true])
+        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let synced = object?["synced"] as? Int ?? 0
+        calendarFeedURL = url
+        calendarFeedStatus = url.isEmpty ? "Off" : "Synced"
+        calendarFeedLastSync = Int(Date().timeIntervalSince1970)
+        await loadToday(quiet: true)
+        Haptics.success()
+        return synced
+    }
+
+    // MARK: - Memory
+
+    func loadMemory(thread id: String) async throws -> MemoryFile {
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? id
+        let data = try await request("/api/memory-file?thread=\(encoded)")
+        return try decoder.decode(MemoryFile.self, from: data)
+    }
+
+    @discardableResult
+    func saveMemory(thread id: String, content: String) async throws -> MemoryFile {
+        let data = try await request(
+            "/api/memory-file",
+            method: "POST",
+            body: ["content": content, "thread": id]
+        )
+        Haptics.success()
+        return try decoder.decode(MemoryFile.self, from: data)
+    }
+
+    // MARK: - Models
+
+    func loadModels() async throws -> ModelListing {
+        let data = try await request("/api/models")
+        let listing = try decoder.decode(ModelListing.self, from: data)
+        applyModel(listing)
+        return listing
+    }
+
+    func selectProvider(_ id: String) async throws -> ModelListing {
+        let data = try await request("/api/models/provider", method: "POST", body: ["provider": id])
+        let listing = try decoder.decode(ModelListing.self, from: data)
+        applyModel(listing)
+        Haptics.success()
+        return listing
+    }
+
+    func selectModel(_ id: String) async throws -> ModelListing {
+        let data = try await request("/api/models/select", method: "POST", body: ["model": id])
+        let listing = try decoder.decode(ModelListing.self, from: data)
+        applyModel(listing)
+        Haptics.success()
+        return listing
+    }
+
+    func installModel(_ id: String) async throws -> ModelListing {
+        let data = try await request("/api/models/install", method: "POST", body: ["model": id])
+        let listing = try decoder.decode(ModelListing.self, from: data)
+        applyModel(listing)
+        Haptics.tap()
+        return listing
+    }
+
+    private func applyModel(_ listing: ModelListing) {
+        model = ChalkModel(
+            provider: listing.provider,
+            providerId: listing.providerId,
+            model: listing.active,
+            thinking: listing.thinking,
+            vision: listing.vision
+        )
+    }
+
+    // MARK: - Notifications
+
+    func enableNotifications() async {
+        let center = UNUserNotificationCenter.current()
+        let granted = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+        notificationsAuthorized = granted
+        if granted {
+            UIApplication.shared.registerForRemoteNotifications()
+        }
+    }
+
+    func refreshPushStatus() async {
+        let center = UNUserNotificationCenter.current()
+        let notificationSettings = await center.notificationSettings()
+        notificationsAuthorized = notificationSettings.authorizationStatus == .authorized
+            || notificationSettings.authorizationStatus == .provisional
+        guard session != nil else { return }
+        if let data = try? await request("/api/push/status"),
+           let value = try? decoder.decode(PushStatus.self, from: data) {
+            pushConfigured = value.configured
+            pushDevices = value.count
+        }
+    }
+
+    func registerPush(token: String) async {
+        guard session != nil else { return }
+        let environment: String
+        #if DEBUG
+        environment = "sandbox"
+        #else
+        environment = "production"
+        #endif
+        _ = try? await request(
+            "/api/push/register",
+            method: "POST",
+            body: [
+                "token": token,
+                "environment": environment,
+                "bundleId": Bundle.main.bundleIdentifier ?? "app.chalk.ios",
+                "deviceName": UIDevice.current.name,
+            ]
+        )
+        await refreshPushStatus()
+    }
+
+    // MARK: - Toast
+
+    func showToast(_ text: String) {
+        toast = text
+        toastTask?.cancel()
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_200_000_000)
+            guard !Task.isCancelled else { return }
+            self?.toast = nil
+        }
+    }
+
+    func openSettings(section: String? = nil) {
+        settingsSection = section
+        selectedTab = .settings
+    }
+
+    // MARK: - Networking
+
+    private var serverBase: String {
+        var base = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") { base.removeLast() }
+        return base
+    }
+
+    private func makeRequest(
+        _ path: String,
+        method: String = "GET",
+        body: Any? = nil,
+        auth: Bool = true,
+        timeout: TimeInterval = 40
+    ) throws -> URLRequest {
+        guard let url = URL(string: serverBase + path) else {
+            throw APIError.message("The Chalk server address is not valid.")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = timeout
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body {
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        if auth, let session {
+            request.setValue("Bearer \(session)", forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
+    private func request(
+        _ path: String,
+        method: String = "GET",
+        body: Any? = nil,
+        auth: Bool = true
+    ) async throws -> Data {
+        let request = try makeRequest(path, method: method, body: body, auth: auth)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch let error as URLError {
+            if error.code == .cancelled { throw APIError.message("That request was interrupted.") }
+            if error.code == .timedOut {
+                throw APIError.message("Chalk is taking longer than usual. Try again in a moment.")
+            }
+            throw APIError.message("Can't reach Chalk right now. Check your connection and try again.")
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw APIError.message("Chalk didn't answer.")
+        }
+        if http.statusCode == 401 {
+            if auth {
+                signOutLocal(notice: "Your session needs a fresh sign-in. Nothing was lost.")
+                throw APIError.message("Your session expired. Sign in again to pick up where you left off.")
+            }
+            throw APIError.message("Chalk couldn't verify that sign-in. Try again.")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let message = object["error"] as? String, !message.isEmpty {
+                throw APIError.message(message)
+            }
+            let text = String(data: data, encoding: .utf8) ?? ""
+            throw APIError.message(text.isEmpty ? "Chalk returned HTTP \(http.statusCode)." : text)
+        }
+        return data
+    }
+}
+
+extension Notification.Name {
+    static let chalkPushToken = Notification.Name("chalk.pushToken")
+    static let chalkPushFailed = Notification.Name("chalk.pushFailed")
+}

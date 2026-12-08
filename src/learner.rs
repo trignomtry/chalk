@@ -366,6 +366,18 @@ pub struct WorkingMemory {
     pub updated_at: i64,
 }
 
+/// One picture attached to a user message. `data` is bare base64 (no `data:` prefix), so
+/// the browser and the vision model can both rebuild the same URL from the stored message.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredImage {
+    pub mime: String,
+    pub data: String,
+    /// Optional original file name, shown in the UI only.
+    #[serde(default)]
+    pub name: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredMessage {
@@ -374,6 +386,9 @@ pub struct StoredMessage {
     pub role: String,
     pub content: String,
     pub at: i64,
+    /// Pictures the person attached to this message. Only user messages carry these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<StoredImage>,
     #[serde(default)]
     pub stopped: bool,
     #[serde(default)]
@@ -387,6 +402,10 @@ pub struct StoredMessage {
     /// Stored so a reloaded timeline looks like the live one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<serde_json::Value>,
+    /// Ordered text + optional small-card segments. Old messages omit this and display
+    /// `content` as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<serde_json::Value>,
     /// The model's reasoning for this reply (capped), shown collapsed.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub thinking: String,
@@ -404,8 +423,155 @@ pub struct Thread {
     pub summary: String,
     #[serde(default)]
     pub summary_upto: usize,
+    /// Start of this thread's current model context window. The visible messages stay, but
+    /// older turns are not sent. A topic switch moves this forward without touching the chat.
+    #[serde(default)]
+    pub context_started_at: i64,
+    #[serde(default)]
+    pub context_epoch: u32,
+    /// Last user message in this thread, used for the two-hour idle reset.
+    #[serde(default)]
+    pub last_user_at: i64,
     #[serde(default)]
     pub updated_at: i64,
+}
+
+/// A named conversation alongside the main Chalk chat. Sub-threads keep their own visible
+/// history, context window and memory file; the main thread stays one continuous story.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatThread {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    /// What this thread is for, e.g. "Calculus tutoring, step by step".
+    #[serde(default)]
+    pub purpose: String,
+    #[serde(default)]
+    pub emoji: String,
+    /// mint, coral, lilac or sun.
+    #[serde(default)]
+    pub color: String,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+/// One line inside a Today widget. The row vocabulary is deliberately tiny and declarative
+/// so every client can render the same thing without executing generated code.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TodayWidgetRow {
+    /// check, bullet, agenda, stat, link, progress, note, heading, action, divider
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default)]
+    pub progress: f32,
+    /// Prompt sent to Chalk when the row is tapped.
+    #[serde(default)]
+    pub action: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TodayWidget {
+    pub id: String,
+    /// agenda, focus, tasks, note, stat, links, idea, routine
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    /// mint, coral, lilac or sun.
+    #[serde(default)]
+    pub accent: String,
+    /// wide, tall or small. Clients may adapt this to the screen.
+    #[serde(default)]
+    pub size: String,
+    #[serde(default)]
+    pub rows: Vec<TodayWidgetRow>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TodayView {
+    /// The local day this view is for (YYYY-MM-DD).
+    #[serde(default)]
+    pub date: String,
+    #[serde(default)]
+    pub generated_at: i64,
+    #[serde(default)]
+    pub ready_at: i64,
+    #[serde(default)]
+    pub notified_at: i64,
+    #[serde(default)]
+    pub attempted_at: i64,
+    /// generating, ready, failed
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub widgets: Vec<TodayWidget>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedItem {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub topic: String,
+    /// article, read, idea, memory, calendar
+    #[serde(default)]
+    pub kind: String,
+    /// mint, coral, lilac or sun.
+    #[serde(default)]
+    pub accent: String,
+    /// Why Chalk picked it, in one short line.
+    #[serde(default)]
+    pub why: String,
+    /// Optional prompt sent to Chalk when the card is about the person's own data.
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedState {
+    #[serde(default)]
+    pub date: String,
+    #[serde(default)]
+    pub generated_at: i64,
+    /// ready, refreshing, failed
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub topics: Vec<String>,
+    #[serde(default)]
+    pub items: Vec<FeedItem>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -690,7 +856,7 @@ pub struct ScheduledTask {
     pub allowed_domains: Vec<String>,
 }
 
-/// A completed or failed browser sub-agent run, shown in the browser panel and export.
+/// A completed or failed browser sub-agent run, kept for history and export.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserRun {
@@ -875,6 +1041,21 @@ pub struct Settings {
     /// Minutes between automatic checks (5–120).
     #[serde(default = "default_heartbeat_minutes")]
     pub heartbeat_minutes: i64,
+    /// Topics the person wants in their feed. Empty means Chalk uses a calm general mix.
+    #[serde(default)]
+    pub interests: Vec<String>,
+    /// Prepare a Today view during quiet hours and show it as the app's home.
+    #[serde(default = "crate::workspace::default_true")]
+    pub today_enabled: bool,
+    /// Include an interest feed in every client.
+    #[serde(default = "crate::workspace::default_true")]
+    pub feed_enabled: bool,
+    /// Let Chalk add small, token-cheap visual cards to replies.
+    #[serde(default = "crate::workspace::default_true")]
+    pub adaptive_ui: bool,
+    /// Send one phone notification when the Today view is ready.
+    #[serde(default = "crate::workspace::default_true")]
+    pub today_notify: bool,
 }
 
 impl Default for Settings {
@@ -891,6 +1072,11 @@ impl Default for Settings {
             model: String::new(),
             heartbeat_enabled: true,
             heartbeat_minutes: default_heartbeat_minutes(),
+            interests: Vec::new(),
+            today_enabled: true,
+            feed_enabled: true,
+            adaptive_ui: true,
+            today_notify: true,
         }
     }
 }
@@ -914,6 +1100,19 @@ pub struct LearnerData {
     pub subjects: Vec<Subject>,
     #[serde(default)]
     pub threads: HashMap<String, Thread>,
+    /// Named sub-threads beside the main conversation. The main thread is implicit.
+    #[serde(default)]
+    pub chat_threads: Vec<ChatThread>,
+    /// Chalk-made briefing for today, prepared during quiet hours.
+    #[serde(default)]
+    pub today: TodayView,
+    /// The next day's briefing, prepared during quiet hours without hiding today's view.
+    /// It is promoted into `today` when the local date turns over.
+    #[serde(default)]
+    pub today_next: TodayView,
+    /// Personalised interest feed.
+    #[serde(default)]
+    pub feed: FeedState,
     #[serde(default)]
     pub memories: Memories,
     #[serde(default)]
@@ -981,14 +1180,16 @@ fn default_version() -> u32 {
 impl LearnerData {
     pub fn fresh(username: &str) -> Self {
         let t = now();
-        Self {
+        let mut data = Self {
             version: DATA_VERSION,
             username: username.to_string(),
             settings: Settings::default(),
             created_at: t,
             updated_at: t,
             ..Default::default()
-        }
+        };
+        data.ensure_main_thread();
+        data
     }
 
     pub fn subject(&self, id: &str) -> Option<&Subject> {
@@ -1025,6 +1226,122 @@ impl LearnerData {
 
     pub fn thread(&self, subject_id: Option<&str>) -> Option<&Thread> {
         self.threads.get(&Self::thread_key(subject_id))
+    }
+
+    /// The storage key for a chat thread id (`general`, `th_…`). Empty or `general`
+    /// always means the main conversation; this is the only thread selector the life UI uses.
+    pub fn chat_thread_key(thread_id: &str) -> String {
+        let id = thread_id.trim();
+        if id.is_empty() || id == GENERAL_THREAD {
+            GENERAL_THREAD.to_string()
+        } else {
+            format!("thread:{id}")
+        }
+    }
+
+    /// Pull a plain thread id out of a storage key. Main is always `general`.
+    pub fn chat_thread_id(key: &str) -> String {
+        if key == GENERAL_THREAD {
+            GENERAL_THREAD.to_string()
+        } else {
+            key.strip_prefix("thread:").unwrap_or(key).to_string()
+        }
+    }
+
+    pub fn chat_thread(&self, id: &str) -> Option<&ChatThread> {
+        let id = Self::chat_thread_id(id.trim());
+        if id.is_empty() || id == GENERAL_THREAD {
+            return None;
+        }
+        self.chat_threads.iter().find(|t| t.id == id)
+    }
+
+    pub fn chat_thread_mut(&mut self, id: &str) -> Option<&mut ChatThread> {
+        let id = Self::chat_thread_id(id.trim());
+        self.chat_threads.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn thread_for_chat(&self, id: &str) -> Option<&Thread> {
+        self.threads.get(&Self::chat_thread_key(id))
+    }
+
+    pub fn thread_for_chat_mut(&mut self, id: &str) -> &mut Thread {
+        let key = Self::chat_thread_key(id);
+        let t = now();
+        self.threads.entry(key.clone()).or_insert_with(|| Thread {
+            key,
+            context_started_at: t,
+            updated_at: t,
+            ..Default::default()
+        })
+    }
+
+    /// The main thread always exists on first use and keeps the context clock in
+    /// `life.context_started_at` for backwards compatibility.
+    pub fn ensure_main_thread(&mut self) {
+        let t = now();
+        if self.life.context_started_at == 0 {
+            self.life.context_started_at = t;
+        }
+        let started = self.life.context_started_at;
+        self.threads
+            .entry(GENERAL_THREAD.to_string())
+            .or_insert_with(|| Thread {
+                key: GENERAL_THREAD.to_string(),
+                context_started_at: started,
+                updated_at: t,
+                ..Default::default()
+            });
+    }
+
+    /// Resolve a requested thread id, rejecting unknown sub-threads instead of silently
+    /// dumping their message into the main chat.
+    pub fn resolve_chat_thread(&self, requested: Option<&str>) -> Result<String, String> {
+        let id = requested.unwrap_or("").trim();
+        if id.is_empty() || id == GENERAL_THREAD {
+            return Ok(GENERAL_THREAD.to_string());
+        }
+        let id = Self::chat_thread_id(id);
+        if self.chat_thread(&id).is_some_and(|t| !t.archived) {
+            Ok(id)
+        } else {
+            Err("That thread no longer exists. Choose another one.".to_string())
+        }
+    }
+
+    pub fn add_chat_thread(
+        &mut self,
+        title: &str,
+        purpose: &str,
+        emoji: &str,
+        color: &str,
+    ) -> ChatThread {
+        let t = now();
+        let thread = ChatThread {
+            id: new_id("th"),
+            title: title.trim().chars().take(60).collect(),
+            purpose: purpose.trim().chars().take(500).collect(),
+            emoji: emoji.trim().chars().take(4).collect(),
+            color: match color.trim() {
+                "coral" | "lilac" | "sun" | "mint" => color.trim().to_string(),
+                _ => "mint".to_string(),
+            },
+            archived: false,
+            created_at: t,
+            updated_at: t,
+        };
+        self.chat_threads.push(thread.clone());
+        let key = Self::chat_thread_key(&thread.id);
+        self.threads.insert(
+            key.clone(),
+            Thread {
+                key,
+                context_started_at: t,
+                updated_at: t,
+                ..Default::default()
+            },
+        );
+        thread
     }
 
     pub fn add_subject(&mut self, name: &str, description: &str) -> Subject {
@@ -1876,6 +2193,65 @@ impl LearnerStore {
         }
     }
 
+    /// Memory for a sub-thread. Kept beside the main file, never merged into it, so a
+    /// focused thread can remember its own facts without leaking into the main context.
+    pub fn scoped_memory_path(&self, username: &str, scope: &str) -> PathBuf {
+        let base = self.memory_path(username);
+        let scope: String = scope
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(80)
+            .collect();
+        if scope.is_empty() || scope == GENERAL_THREAD {
+            return base;
+        }
+        base.with_file_name(format!(
+            "{}.{}.md",
+            base.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("memory"),
+            scope
+        ))
+    }
+
+    pub fn read_scoped_memory(&self, username: &str, scope: &str) -> io::Result<String> {
+        match fs::read_to_string(self.scoped_memory_path(username, scope)) {
+            Ok(text) => Ok(text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn write_scoped_memory(
+        &self,
+        username: &str,
+        scope: &str,
+        content: &str,
+    ) -> io::Result<()> {
+        let path = self.scoped_memory_path(username, scope);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+        }
+        let tmp = path.with_extension("md.tmp");
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&tmp, &path)
+    }
+
     pub fn write_memory(&self, username: &str, content: &str) -> io::Result<()> {
         let path = self.memory_path(username);
         if let Some(parent) = path.parent() {
@@ -1930,6 +2306,7 @@ impl LearnerStore {
                 // also keeps imported/renamed learner files from writing back
                 // into another student's file.
                 data.username = username.to_string();
+                data.ensure_main_thread();
                 Ok(data)
             }
             Ok(_) => Ok(LearnerData::fresh(username)),

@@ -1,4 +1,6 @@
-//! HTTP endpoints for the browser panel and human takeover.
+//! Optional HTTP endpoints for inspecting and driving a person's isolated browser.
+//! The app UI no longer has a browser panel; these stay for headless debugging and
+//! integrations. Browser sub-agents use `src/browser.rs` directly.
 //!
 //! The Rust server is the only trusted caller of the Playwright bridge. These handlers always
 //! derive the profile and the task list from the signed-in user, so one person can never open or

@@ -44,6 +44,9 @@ if [ "$MODEL_PROVIDER" = "ollama" ]; then
 elif [ "$MODEL_PROVIDER" = "mistralrs" ] || [ "$MODEL_PROVIDER" = "mistral.rs" ]; then
   export MODEL="${MODEL:-qwen3.5:2b}"
   export MISTRALRS_MODELS="${MISTRALRS_MODELS:-$PWD/models}"
+elif [ "$MODEL_PROVIDER" = "opencode" ] || [ "$MODEL_PROVIDER" = "opencode-go" ] || [ "$MODEL_PROVIDER" = "opencodego" ]; then
+  export OPENCODE_URL="${OPENCODE_URL:-https://opencode.ai/inference/go/openai/v1}"
+  export OPENCODE_MODEL="${OPENCODE_MODEL:-deepseek-v4.1-flash}"
 else
   export MODEL="${MODEL:-local-model}"
   export MODEL_URL="${MODEL_URL:-http://127.0.0.1:1234/v1}"
@@ -111,6 +114,11 @@ elif [ "$MODEL_PROVIDER" = "mistralrs" ] || [ "$MODEL_PROVIDER" = "mistral.rs" ]
   mkdir -p "$MISTRALRS_MODELS"
   say "mistral.rs runs inside Chalk; models are kept in $MISTRALRS_MODELS"
   say "Existing Ollama models are reused automatically. Missing catalog models download from Hugging Face in the background."
+elif [ "$MODEL_PROVIDER" = "opencode" ] || [ "$MODEL_PROVIDER" = "opencode-go" ] || [ "$MODEL_PROVIDER" = "opencodego" ]; then
+  if [ -z "${OPENCODE_API_KEY:-}" ] && [ -z "${OPENCODE_GO_API_KEY:-}" ]; then
+    say "No OPENCODE_API_KEY is set. Add it in Settings → OpenCode Go in the app, or in .env."
+  fi
+  say "Using OpenCode Go at ${OPENCODE_URL} (model: $OPENCODE_MODEL). Ollama is not required."
 else
   say "Using an OpenAI-compatible model server at ${MODEL_URL} (model: $MODEL). Ollama is not required."
 fi

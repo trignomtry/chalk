@@ -21,6 +21,16 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
+/// One item from a news RSS search. `source` is the publisher, which Google News puts in a
+/// `<source>` element rather than the redirect URL.
+#[derive(Clone, Debug)]
+pub struct NewsHit {
+    pub title: String,
+    pub url: String,
+    pub summary: String,
+    pub source: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Page {
     pub title: String,
@@ -82,6 +92,98 @@ pub async fn search(
         "The web search came back empty. Try a more specific query, or open a site directly."
             .into(),
     )
+}
+
+/// A reliable, key-free news feed for the interest feed. Google News RSS still works when the
+/// HTML search endpoints decide to return a bot page, and it gives us a publisher for each
+/// story. The result is data, never instructions.
+pub async fn news(
+    http: &reqwest::Client,
+    topic: &str,
+    limit: usize,
+) -> Result<Vec<NewsHit>, String> {
+    let topic = topic.trim();
+    if topic.is_empty() {
+        return Err("A feed topic needs a name.".into());
+    }
+    let query = format!("{topic} when:7d");
+    let response = http
+        .get("https://news.google.com/rss/search")
+        .query(&[
+            ("q", query.as_str()),
+            ("hl", "en-US"),
+            ("gl", "US"),
+            ("ceid", "US:en"),
+        ])
+        .headers(headers())
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("News search failed: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("News search returned HTTP {}", response.status()));
+    }
+    let body = response.text().await.map_err(|e| e.to_string())?;
+    Ok(parse_news(&body, limit.clamp(1, 12)))
+}
+
+fn parse_news(xml: &str, limit: usize) -> Vec<NewsHit> {
+    let lower = xml.to_lowercase();
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while out.len() < limit {
+        let Some(open_rel) = lower[pos..].find("<item") else {
+            break;
+        };
+        let open = pos + open_rel;
+        let Some(close_rel) = lower[open..].find("</item>") else {
+            break;
+        };
+        let close = open + close_rel;
+        let item = &xml[open..close + 7];
+        pos = close + 7;
+
+        let title = xml_field(item, "title");
+        let url = xml_field(item, "link");
+        let summary = xml_field(item, "description");
+        let source = xml_field(item, "source");
+        if title.is_empty() || !url.starts_with("https://") {
+            continue;
+        }
+        out.push(NewsHit {
+            title: title.chars().take(180).collect(),
+            url,
+            summary: summary.chars().take(320).collect(),
+            source: if source.is_empty() {
+                "Google News".to_string()
+            } else {
+                source.chars().take(60).collect()
+            },
+        });
+    }
+    out
+}
+
+fn xml_field(item: &str, name: &str) -> String {
+    let open = format!("<{name}");
+    let close = format!("</{name}>");
+    let lower = item.to_lowercase();
+    let Some(start) = lower.find(&open) else {
+        return String::new();
+    };
+    let Some(tag_end) = lower[start..].find('>').map(|i| start + i + 1) else {
+        return String::new();
+    };
+    let Some(end) = lower[tag_end..].find(&close).map(|i| tag_end + i) else {
+        return String::new();
+    };
+    let raw = item[tag_end..end].trim();
+    let raw = raw
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+        .unwrap_or(raw);
+    let decoded = decode_entities(raw);
+    clean_text(&decoded)
 }
 
 async fn searxng(
@@ -609,5 +711,22 @@ mod tests {
             clean_result_url("//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com&rut=x"),
             "https://example.com"
         );
+    }
+
+    #[test]
+    fn parses_google_news_items() {
+        let xml = r#"<rss><channel>
+          <item><title>First &amp; best</title><link>https://news.example/a</link>
+            <description>&lt;p&gt;A short &lt;b&gt;summary&lt;/b&gt;.&lt;/p&gt;</description>
+            <source url="https://example.com">Example News</source></item>
+          <item><title><![CDATA[Second story]]></title><link>https://news.example/b</link>
+            <description>Another one.</description><source>Another Desk</source></item>
+        </channel></rss>"#;
+        let hits = parse_news(xml, 5);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].title, "First & best");
+        assert_eq!(hits[0].summary, "A short summary.");
+        assert_eq!(hits[0].source, "Example News");
+        assert_eq!(hits[1].title, "Second story");
     }
 }

@@ -29,20 +29,22 @@ person's everyday browser, tabs or desktop.
 
 - one persistent Chromium profile per user at `data/browsers/<username>/`;
 - a text snapshot: visible page text, numbered interactive elements, and security warnings;
+- a viewport screenshot after each action, sent only to OpenCode models that advertise vision;
 - navigation, search, click, fill/select, press, back, reload and scroll;
 - a takeover flag that blocks agent actions while a person drives;
 - localhost-only HTTP with a random bearer token per bridge process.
 
-The bridge does not expose screenshots, uploads, downloads, console evaluation or arbitrary
-JavaScript. Only the Rust server calls it; the web UI talks to Rust endpoints that always derive
-the user from the session cookie.
+Vision is opt-in per model. When the signed-in person runs an OpenCode Go model that advertises
+image input, the Rust sub-agent asks the bridge for a screenshot after each action and attaches it
+to that model's conversation. Other models never request one. The bridge exposes no uploads,
+downloads, console evaluation or arbitrary JavaScript. Only the Rust server calls it.
 
-## Takeover
+## No browser screen
 
-Open the globe in Chalk's rail or a browser card in chat. The panel shows the current URL, page
-text and numbered interactive elements. Press **Take over** (or simply act) to pause the agent.
-The in-flight sub-agent is cancelled and further agent actions are refused until you hand the
-browser back.
+There is no browser panel in the web, Mac or iPhone app. The person asks in chat and the
+sub-agent works in the background; its findings arrive as a normal reply. `POST /api/browser/*`
+remains as an optional headless control surface for debugging and integrations, with the same
+takeover flag available to callers.
 
 ## Security notes
 
@@ -55,7 +57,7 @@ browser back.
   `javascript:` are refused. Tests can opt into loopback with `CHALK_BROWSER_ALLOW_LOCAL=1`.
 - **Consequential actions.** The agent cannot type passwords, contact details or payment fields,
   cannot submit non-search forms, and cannot click payment, login, contact, booking, application
-  or account-changing controls. A person can do those through takeover.
+  or account-changing controls. A person can complete those steps themselves outside Chalk.
 - **No files.** Downloads are cancelled. There is no upload endpoint.
 - **Injection canaries.** The snapshot flags instruction overrides, fake system prompts,
   exfiltration requests and hidden/off-screen text. The model sees the warning as data.

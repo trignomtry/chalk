@@ -134,6 +134,7 @@ async fn wake_user_inner(st: Arc<AppState>, username: &str, force: bool) -> Resu
         st: st.clone(),
         username: username.to_string(),
         display_name: name,
+        thread_id: learner::GENERAL_THREAD.to_string(),
         model,
         model_note: None,
     };
@@ -277,6 +278,16 @@ pub(crate) async fn deliver_proactive(
             Ok(())
         })
         .is_ok();
+    if delivered {
+        // The phone does no background work of its own: this one APNs alert is the entire
+        // wake-up path. If push isn't configured or no phone is registered, it is a no-op.
+        let st = st.clone();
+        let username = username.to_string();
+        let note = message.to_string();
+        tokio::spawn(async move {
+            st.push.send(&st.http, &username, "Chalk", &note).await;
+        });
+    }
     delivered
 }
 
@@ -415,6 +426,7 @@ async fn wake_followup(
         st: st.clone(),
         username: username.to_string(),
         display_name: name,
+        thread_id: learner::GENERAL_THREAD.to_string(),
         model,
         model_note: None,
     };

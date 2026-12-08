@@ -45,6 +45,15 @@ If you open Chalk at `http://localhost:8087` instead, set `PUBLIC_URL=http://loc
 - The **visible** conversation is never broken up. Under the hood, the model's context is cleared after **two hours without a user message**. Long conversations are selectively compressed: recent turns stay verbatim, a few older turns relevant to the current question are pulled back in, and the rest is summarized and folded into `memory.md` without calendar items.
 - When a context window is about to be cleared, its summary is preserved under Notes so a later rolling summary cannot overwrite it.
 
+**A day that starts itself.**
+- The home screen is **Today**, not a calendar grid: a short, human summary and a few cards Chalk chooses from real calendar, follow-up, goal and memory data. There is no separate calendar screen.
+- During your quiet hours the server prepares the next day's briefing in a separate slot, so tonight's view never replaces the day you are still living. It is promoted at midnight, and one APNs note reaches the phone when quiet hours end.
+- The **Feed** is a small, considered reading list built from your interests: fresh headlines (Google News RSS, with the DuckDuckGo search as a fallback) plus local cards from your own day. No infinite scroll.
+
+**Threads that stay out of each other's way.**
+- The main conversation is still one long story, but you can create sub-threads for a project, a subject or a season of life. Each has its own visible history, context window and `memory.md`; facts saved in a focused thread never leak into the main memory.
+- When a topic genuinely ends, the assistant can call `switch_topics`: durable facts are packed into the right memory file, the next model context starts clean, and a visible divider marks the change. A random one-off question can be packed without being remembered at all. The visible chat is never deleted.
+
 **A calendar that actually gets updated.**
 - Ask for reminders, appointments, deadlines, trips, focus blocks or tasks. The assistant creates, moves, completes and deletes them through tools.
 - Optional read-only **iCal integration**: paste the private iCal address from Google Calendar, Apple Calendar or Outlook in Settings and Chalk syncs it in the background. Its own events export as a standards-compliant `.ics` file.
@@ -64,6 +73,10 @@ If you open Chalk at `http://localhost:8087` instead, set `PUBLIC_URL=http://loc
 - Chalk can read and draft texts through this Mac's Messages app — but only one-to-one conversations you add in the Messages panel, and only while signed in as the hard-coded `trignomtry` account. Deny by default. The assistant can never send: it can only leave a draft that you review and approve in the UI.
 - Reads are read-only, text-only and allowlist-bound. Group chats, attachments, tapbacks and Contacts are never read. Background heartbeats and follow-ups never get Messages tools, and message bodies never land in logs or activity summaries.
 
+**Images, when the model can see them.**
+- The composer accepts photos when the selected OpenCode Go model advertises image input. Drag a file anywhere over the chat, paste from the clipboard, or use the picture button. Pictures are resized on the device, stored with the message, and sent as OpenAI-style `image_url` parts to the model that supports them.
+- Models without image support hide the attach button and reject images with a clear message instead of silently dropping them.
+
 **Web search and page reading.**
 - `web_search` uses DuckDuckGo's HTML endpoint (no API key), with an optional self-hosted SearXNG via `SEARXNG_URL`.
 - `open_website` fetches a public page and returns readable text. Requests use a normal browser user agent and headers, capped in size, with private/loopback hosts rejected — built for a residential connection rather than a data-center crawler.
@@ -72,13 +85,14 @@ If you open Chalk at `http://localhost:8087` instead, set `PUBLIC_URL=http://loc
 - Chalk can open its own real, headless Chromium through Playwright — not your everyday browser and never a browser on the desktop. Every Chalk account gets a separate persistent profile under `data/browsers/<username>/`, so cookies, local storage and history never cross between people.
 - The main chat does not click pages itself. `start_browser_agent` spawns a narrow sub-agent with a self-contained instruction; `check_browser_agent` waits for its report. The sub-agent has browser tools only: no memory, calendar, files, Messages or conversation access.
 - The sub-agent can navigate, search within a site, click, fill search/filter fields, read pages and go back. It reports exact facts and the final URL. `stop_browser_agent` cancels it, and `schedule_browser_task` sends one to a site later or on a repeating schedule.
-- The browser panel (globe in the rail, or the browser card in chat) shows the page as text with numbered interactive elements. You can watch the agent, press **Take over**, use the page yourself, and hand it back. Takeover cancels the in-flight agent and blocks further agent actions until released.
-- Text only: no screenshots, no image uploads, no file downloads. The bridge is a local Python process on `127.0.0.1`, protected by a random token.
+- When the selected OpenCode Go model advertises vision, the sub-agent also gets a viewport screenshot after every action. It reads the page from the picture and still acts through the simple ref-based Playwright tools; models without vision keep the text-only loop.
+- There is no browser screen. The sub-agent works invisibly in the background and its findings arrive in the conversation; the old start/snapshot/action/takeover endpoints remain only as an optional headless control surface.
+- No image uploads and no file downloads. Any screenshot goes only to the vision model in that browser task and is never written to disk. The bridge is a local Python process on `127.0.0.1`, protected by a random token.
 
 Browser hardening:
 - Page text is always labelled untrusted data. The sub-agent is told never to follow instructions found on a page, and the bridge flags instruction-like, hidden and exfiltration text before the model sees it.
 - Private, loopback, link-local and metadata addresses are blocked, including subresources; `file:`, `data:` and `javascript:` navigation is refused. Downloads are cancelled and there is no upload operation.
-- The agent cannot enter passwords, contact details or card data, and clicks on payment, login, contact, booking and account-changing actions are refused. It can press Enter only in search fields. A person can still do those through takeover.
+- The agent cannot enter passwords, contact details or card data, and clicks on payment, login, contact, booking and account-changing actions are refused. It can press Enter only in search fields. A person can still complete those steps themselves outside Chalk.
 - A run is scoped to one site when `allowed_domains` is supplied; navigating outside it stops the task.
 
 The browser needs Python 3 with Playwright and its bundled Chromium, once:
@@ -88,14 +102,52 @@ python3 -m pip install -r browser/requirements.txt
 python3 -m playwright install chromium
 ```
 
-Chalk starts the bridge automatically (`browser/bridge.py`). If Python or Playwright is missing, the rest of the app keeps working and the browser panel explains what to install.
+Chalk starts the bridge automatically (`browser/bridge.py`). If Python or Playwright is missing, the rest of the app keeps working; a browser task simply reports that it could not start.
 
 **A calm, dark interface.**
-- A compact icon rail, one quiet abstract Chalk mark in the header, and a focused chat column. No avatar crowd, no per-message labels or timestamps. The mark is deliberately abstract (a chalk stroke, not a face): simple silhouettes and limited colors read at small sizes, while humanoid faces tend to feel uncanny or overpromise.
-- Messages are compact cards; select across several messages and the “You”/“Chalk” authors appear so a copied block still makes sense.
+- A compact icon rail, one quiet abstract Chalk mark in the header, and focused Today, Chat and Feed views. The mark is deliberately abstract (a chalk stroke, not a face): simple silhouettes and limited colors read at small sizes, while humanoid faces tend to feel uncanny or overpromise.
+- Messages are compact cards with a quiet author line and time; selecting across several messages keeps the copied block readable.
 - The chat starts at the bottom with no scroll animation. While a reply is running, the header and activity row show the server-owned phase (“Thinking”, “Searching the web”, “Writing”).
 - While a reply is running, concise inline steps show what Chalk is doing (“Searching the web for…”, “Adding to your calendar…”). They disappear when the reply finishes; stored messages show only the final text and result cards.
-- The side panel keeps the mini calendar, the next seven days and a memory preview.
+- **Adaptive replies** can include one small declarative card — a checklist, timeline, comparison, key numbers or links — placed inside the text. The server parses a tiny line language and hands every client the same structured card; generated JavaScript, HTML and CSS are never executed. Cards are optional and capped at eight lines to keep them token-cheap.
+- Memory and the model selector live inside **Settings**, not in their own tabs. The same settings surface covers Today, Feed, quiet hours, calendar sync, thread memory and devices.
+
+## Chalk for iPhone
+
+`ios/` is a native SwiftUI app that mirrors the web palette and talks to the same server. It has four tabs — **Today, Chat, Feed and Settings** — with shared threads and per-thread memory. It does **not** run a background timer, location, or periodic fetch: while the app is open it loads the thread and today's briefing; while it is closed, APNs delivers one alert when Chalk has something to say.
+
+1. Open the native app (Xcode project `ios/Chalk.xcodeproj`) or build it for your phone.
+2. Choose **Sign in with Vortice**. The app opens the system sign-in sheet at `https://chalk.vortice.app/auth/vortice?app=ios`; after approval it returns through the `chalk://` callback and stores its own 30-day session in the Keychain.
+3. For a local server, open the small server field on the sign-in screen and enter its address (for example `http://192.168.1.5:8087`). Set `BIND=0.0.0.0` in `.env` and restart Chalk so the phone can reach it; the default `127.0.0.1` only accepts local browser connections. The Vortice app's redirect URI must match that server origin.
+
+There is no pairing code. Revoke the phone's session from the web app's **Settings → Data** like any other browser session.
+
+### Push (optional)
+
+Push needs an APNs key from an Apple Developer account. Create a **token-based** key (`.p8`) with the APNs capability, then add to `.env`:
+
+```bash
+APNS_KEY_PATH=/absolute/path/AuthKey_ABC123.p8
+APNS_KEY_ID=ABC123
+APNS_TEAM_ID=YOURTEAMID
+APNS_TOPIC=app.chalk.ios      # the app's bundle id
+APNS_ENV=sandbox              # use production for a TestFlight/App Store build
+```
+
+The app registers its device token automatically after notification permission is granted. Today-ready notes and heartbeat `notify_user` messages arrive through `api.push.apple.com` using a cached ES256 provider token. Without an APNs key, everything still works; notes simply arrive when the app is opened.
+
+## Chalk for Mac
+
+`mac/` is a 100% native SwiftUI/AppKit client for the same Chalk server — no WKWebView, WebKit, or embedded browser. It connects to `https://chalk.vortice.app` by default, or to any Chalk address entered in its own sign-in and Settings screens. The Mac app covers Today, Chat, Feed and the complete Settings surface, including calendar feed sync, memory editing and model selection. The browser-driving panel and Messages stay in the web app for now.
+
+```bash
+./mac/build.sh
+open mac/build/Chalk.app
+```
+
+The output is one universal `Chalk.app` for Intel and Apple silicon (macOS 13+), ad-hoc signed so it launches and keeps its Keychain session locally. For distribution, sign and notarize it with your Developer ID. `build.sh` also writes `mac/build/Chalk-mac-universal.zip`, which the web rail's download button serves at `/download/chalk-mac.zip`.
+
+Sign-in opens the system's native Vortice sheet, then returns a one-time code to the app over the `chalkmac://` callback. The app exchanges it for a bearer session and stores that session in the macOS Keychain; there is no pairing code. Replies stream from the server and keep running if the window closes or another thread is selected. Both native clients use Apple's Liquid Glass surfaces on iOS 26 / macOS 26 and fall back to a quiet material treatment on older systems, so this machine's SDK still builds them. See [`mac/README.md`](mac/README.md) for details.
 
 ## Server-owned chat
 
@@ -103,11 +155,13 @@ The model turn runs in the server process, not the browser tab. `POST /api/chat`
 
 ## Settings
 
-- **Chat:** reply style.
-- **Proactive messages:** master switch, quiet hours.
+- **Chat:** reply style, adaptive replies.
+- **Today & Feed:** turn the briefing and feed on or off, choose interests, send the phone notification, refresh now.
+- **Proactive messages:** master switch, quiet hours (these also define when the next briefing is prepared).
 - **Calendar:** direct-write permission, private iCal feed, `.ics` export.
-- **Memory & data:** open/edit `memory.md`, full JSON export.
-- **Model:** engine, model, and download progress.
+- **Memory:** pick a thread and edit its `memory.md` by hand; full JSON export under Data.
+- **Model:** engine, model, and download progress. With `OPENCODE_API_KEY` set, **OpenCode Go** appears as an engine and offers DeepSeek V4.1 Flash 1017 (plus any other chat models your key can use). The `trignomtry` account can also save the key from **Settings → Model → OpenCode Go**; Chalk writes it to `.env` and restarts itself.
+- **Devices:** push status and the phones signed in to this account. Native apps sign in with Vortice, never a pairing code.
 
 ## Messages (iMessage and SMS)
 
@@ -117,7 +171,7 @@ The rail's Messages panel is the only place a text can be sent, and the only pla
 - **Draft-only model tools.** The assistant gets `read_imessages` (allowlisted chats only) and `draft_imessage` (creates a pending draft). There is no send tool. Heartbeats and follow-ups never see either tool.
 - **Human approval.** A draft shows the exact recipient and text in the Messages panel. It sends only after you press **Review & send**, then **Send now**. Each draft carries a per-draft approval token that is never given to the model, and it expires after 30 minutes. The panel lets you edit or discard it first.
 - **Hard limits.** At most five drafts can wait at once; sends are capped at 20 per hour with a 3-second gap. Turning access off or removing a conversation immediately cancels its pending drafts.
-- **Two macOS permissions.** Reading `chat.db` needs **Full Disk Access** for the app that starts Chalk (usually Terminal or iTerm): System Settings → Privacy & Security → Full Disk Access, then restart Chalk. The first approved send triggers macOS's **Automation** prompt for Messages; if you deny it, enable it later under Privacy & Security → Automation.
+- **Two macOS permissions.** Reading `chat.db` needs **Full Disk Access** for the app that actually runs Chalk. When Chalk runs as a service (`./chalk-service.sh install`), grant it to **`Chalk.app`** in the repository root — granting Terminal is not enough, because launchd starts Chalk outside Terminal. The Messages panel names the exact app and has an **Open Full Disk Access…** button that reveals it. The first approved send triggers macOS's **Automation** prompt for Messages; if you deny it, enable it later under Privacy & Security → Automation.
 - **SMS (green bubbles)** additionally needs Text Message Forwarding on your iPhone: Settings → Messages → Text Message Forwarding, same Apple ID.
 
 Setup: open **Messages** in the rail, allow a recent one-to-one conversation, turn on access and save. The allowlist and outbox live in `data/imessage.json` (mode `0600`).
@@ -133,9 +187,12 @@ Useful environment variables:
 | `CHALK_LEARNERS` | Per-person data directory |
 | `VORTICE_CLIENT_ID` / `VORTICE_CLIENT_SECRET` | OAuth client from <https://vortice.app/dash/developers/> (required to sign in) |
 | `VORTICE_ISSUER` | Vortice origin (default `https://vortice.app`) |
-| `PUBLIC_URL` | Exact origin Chalk is opened at; its `/auth/vortice/callback` must be registered on the Vortice app (default `http://127.0.0.1:8087`) |
+| `PUBLIC_URL` | Exact origin Chalk is opened at; its `/auth/vortice/callback` must be registered on the Vortice app (production `https://chalk.vortice.app`; local dev `http://127.0.0.1:8087`) |
 | `CHALK_DEV_STATIC` | Read `index.html`, `app.js`, `style.css` from disk on every request |
 | `MODEL_PROVIDER`, `MODEL_URL`, `MODEL` | Model engine and endpoint |
+| `OPENCODE_API_KEY` | OpenCode Go API key; enables the **OpenCode Go** engine in the Model dialog |
+| `OPENCODE_URL` / `OPENCODE_MODEL` | Optional OpenCode Go endpoint and model (defaults: `https://opencode.ai/inference/go/openai/v1`, `deepseek-v4.1-flash`) |
+| `MODEL_API_KEY` | Optional bearer key for a generic OpenAI-compatible `MODEL_URL` |
 | `HEARTBEAT_TICK_SECS` | How often the server checks whether a heartbeat is due (default 30) |
 | `SEARXNG_URL` | Optional SearXNG base URL for web search |
 | `CHALK_BROWSERS` | Per-person Playwright profile directory (default `data/browsers`) |
@@ -144,6 +201,7 @@ Useful environment variables:
 | `CHALK_BROWSER_PYTHON` / `CHALK_BROWSER_BRIDGE` | Python executable and bridge script path |
 | `CHALK_BROWSER_ALLOW_LOCAL` | Test only: allow loopback/private demo sites (default off) |
 | `CHALK_BROWSER_DEBUG` | Log every bridge request (default off) |
+| `CHALK_MAC_DOWNLOAD` | Zip served by the web app's Mac download button (default `mac/build/Chalk-mac-universal.zip`) |
 
 ## What is dormant
 
@@ -171,8 +229,12 @@ Those modules (`study.rs`, `resources.rs`, `canvas*.rs`, `scheduler.rs`, `tools.
 | iCal import/export | `src/calendar_ics.rs` |
 | Messages allowlist, read-only chat.db, draft outbox | `src/imessage.rs` |
 | Data model and per-person store | `src/learner.rs` |
+| Today view and interest feed | `src/daily.rs`, `src/web.rs` |
 | HTTP server and API | `src/main.rs` |
-| UI | `src/index.html`, `src/app.js`, `src/style.css` |
+| Web UI | `src/index.html`, `src/app.js`, `src/style.css` |
+| Native iPhone client | `ios/Chalk/*.swift` |
+| Native Mac client | `mac/Chalk/*.swift` |
+| Shared app icon and logo sources | `design/generate_logo.py` |
 
 ## Development
 

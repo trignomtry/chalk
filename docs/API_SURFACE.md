@@ -1,0 +1,149 @@
+# Chalk client API surface (2026-12)
+
+All endpoints are JSON and require the Chalk session (browser cookie or
+`Authorization: Bearer <session>`). The permanent public origin is
+`https://chalk.vortice.app`.
+
+## Shell and identity
+
+- `GET /api/me` → `{ logged_in, user, sign_in }`
+- `GET /api/bootstrap` → `{ user, profile, settings, life, memory, model, publicUrl, chatThreads, today, feed, ... }`
+- `GET /api/status`, `GET /api/models`, `POST /api/models/select`,
+  `POST /api/models/provider`, `POST /api/models/install`
+- `PATCH /api/settings` fields:
+  `{ proactiveEnabled, quietStart, quietEnd, aiCalendarWrite, tutorStyle,
+     interests: string[], todayEnabled, feedEnabled, adaptiveUi, todayNotify,
+     heartbeatEnabled, heartbeatMinutes, calendarFeedUrl }`
+
+## Threads
+
+- `GET /api/threads` →
+  `{ threads: [{ id, title, purpose, emoji, color, main, archived,
+                 createdAt, updatedAt, messageCount, preview }] }`
+  Main thread id is always `general`.
+- `POST /api/threads` `{ title, purpose, emoji, color }` → `{ thread }`
+- `PATCH /api/threads/{id}` same body (empty title leaves it unchanged) → `{ thread }`
+- `DELETE /api/threads/{id}` archives it (204)
+- `POST /api/thread/context` `{ thread, title }` starts a fresh model context and
+  appends a visible divider. No memory is written.
+- `GET /api/thread?thread=general&limit=120&before=…` →
+  `{ thread, messages, summary, total, start, hasMore, activeTurn, memory: {chars, scope} }`
+- `POST /api/chat` `{ message, thread, images: [{mime,data,name}], turnId }`
+  → `{ turnId, startedAt }`
+- `GET /api/chat/turn/{id}?offset=0` → NDJSON events (see below)
+- `POST /api/chat/stop` `{ turn }`
+- `GET /api/activity?thread=…` → `{ activeTurn, lastMessage, thread, serverNow }`
+- `GET /api/memory-file?thread=…` → `{ content, path, thread, facts, chars }`
+- `POST /api/memory-file` `{ content, thread }` → `{ ok, thread, facts, chars }`
+
+A stored message has:
+`{ id, role: "user"|"assistant"|"divider", content, at, images?, proactive?,
+   actions?: [...], segments?: [...], thinking? }`.
+`segments` is ordered `{type:"text", text}` and
+`{type:"panel", panel:{type:"card", title, accent, kind, rows:[...]}}`.
+If `segments` is absent, render `content` as Markdown. `role:"divider"` is a
+topic divider, not a chat message.
+
+### Chat stream events
+
+```
+{"type":"start","model":"…","note":null}
+{"type":"notice","text":"…"}
+{"type":"thinking","text":"…"}                  // do not render
+{"type":"tool","id":"…","name":"…","label":"…","state":"running|done|error","detail":"…"}
+{"type":"panel","panel":{...}}                  // append a small UI card
+{"type":"artifact","kind":"event|memory|…","id":"…","title":"…","subtitle":"…","date":"YYYY-MM-DD"}
+{"type":"sources","items":[{"title":"…","url":"https://…"}]}
+{"type":"ask","question":"…","options":["…"]}
+{"type":"divider","title":"New topic · …"}
+{"type":"content","text":"…"}                   // streamed final reply text
+{"type":"ui","event":{...}}                     // refresh hints
+{"type":"error","error":"…"}
+{"type":"done","steps":1,"failed":0}
+```
+
+### Panel row DSL (rendered by every client)
+
+A panel is `{ type:"card", title, accent:"mint|coral|lilac|sun", kind, rows:[…] }`.
+Row kinds:
+
+- `check`: `{ text, done }`
+- `bullet`: `{ text }`
+- `agenda`: `{ value (time), text (title), detail }`
+- `stat`: `{ text (label), value }`
+- `progress`: `{ text (label), value, progress (0..1) }`
+- `link`: `{ text (label), url }` — http(s) only
+- `note`: `{ text }`
+- `heading`: `{ text }`
+- `action`: `{ text (button label), action (prompt to send) }`
+- `divider`: `{}`
+
+The model writes these as `<ui card="Title">…</ui>` blocks with a tiny line DSL;
+the server parses them. Clients never execute generated code.
+
+## Today
+
+- `GET /api/today` →
+  `{ greeting, name, dateLabel, date, ready, view: TodayView,
+     agenda: [{id,title,date,startTime,endTime,kind,location,completed}],
+     pendingProposals, memoryFacts, feedEnabled, serverNow }`
+- `POST /api/today/refresh` → `{ ok, status:"generating" }`
+
+`TodayView`:
+`{ date, generatedAt, readyAt, notifiedAt, status:"generating|preparing|ready|failed",
+   summary, widgets:[TodayWidget] }`
+
+`TodayWidget`:
+`{ id, kind:"agenda|focus|tasks|note|stat|links|idea|routine",
+   title, subtitle, accent, size:"wide|tall|small|",
+   rows:[same row shape as panels] }`
+
+Chalk generates the view during quiet hours for the upcoming day, keeping it in an
+internal `todayNext` slot until local midnight so the current day is never replaced
+early. After quiet hours end it sends one phone notification when the view is ready.
+
+## Feed
+
+- `GET /api/feed` → `{ feed: FeedState, enabled, interests, serverNow }`
+- `POST /api/feed/refresh` → `{ ok, status:"refreshing" }`
+
+`FeedState`:
+`{ date, generatedAt, status:"ready|refreshing|failed", topics:[string],
+   items:[FeedItem] }`
+
+`FeedItem`:
+`{ id, title, summary, url, source, topic, kind:"article|read|idea|memory|calendar",
+   accent, why, action, createdAt }`
+Cards with an `action` are local Chalk cards: tapping sends that prompt in the
+main chat. Cards with `url` open the link externally.
+
+## Native sign-in (no pairing code)
+
+1. Open `GET /auth/vortice?app=ios` (or `app=mac`) in an
+   `ASWebAuthenticationSession` / system browser sheet with callback scheme
+   `chalk` (iOS) or `chalkmac` (macOS).
+2. After Vortice, the server redirects to `chalk://auth?code=…` (or
+   `chalkmac://auth?code=…`).
+3. `POST /api/auth/app/claim` `{ code, deviceName }` →
+   `{ ok, session, username, displayName, expiresAt }`.
+4. Store `session` in the Keychain and send
+   `Authorization: Bearer <session>` on every request.
+
+The web app keeps using the normal HttpOnly session cookie.
+
+## Push
+
+`POST /api/push/register` `{ token, environment, bundleId, deviceName }`.
+Today-ready and proactive notes use APNs. `GET /api/push/status` →
+`{ configured, count }`.
+
+## UI rules
+
+- Remove the old individual calendar view and browser view from every client.
+  Calendar data appears through Today and chat artifacts; browser work stays a
+  background tool whose result arrives in chat.
+- Memory and the model selector live inside Settings, not in their own tabs or
+  dialogs.
+- The web app is the visual source of truth. iOS follows the same dark palette,
+  type scale and card rhythm; use Liquid Glass where the SDK supports it with a
+  material fallback.

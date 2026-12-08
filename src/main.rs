@@ -7,6 +7,7 @@ mod calendar_ics;
 mod canvas;
 #[allow(dead_code)]
 mod canvas_tools;
+mod daily;
 #[allow(dead_code)]
 mod docs;
 #[allow(dead_code)]
@@ -24,6 +25,8 @@ mod model;
 mod models;
 #[allow(dead_code)]
 mod organize;
+mod pair;
+mod push;
 #[allow(dead_code)]
 mod resources;
 mod runtime;
@@ -51,9 +54,9 @@ use std::{
 
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{delete, get, patch, post},
 };
@@ -65,8 +68,9 @@ use crate::{
     agent::AgentCtx,
     canvas::Canvas,
     learner::{
-        CalendarEvent, Goal, LearnerData, MemoryItem, Provenance, ReviewItem, StoredMessage,
-        StudySession, add_days, new_id, now, session_seconds, today_local,
+        CalendarEvent, ChatThread, FeedState, Goal, LearnerData, MemoryItem, Provenance,
+        ReviewItem, StoredMessage, StudySession, Thread, TodayView, add_days, new_id, now,
+        session_seconds, today_local,
     },
     model::ModelClient,
     workspace::Recommendation,
@@ -77,6 +81,11 @@ const APP_JS: &str = include_str!("app.js");
 const STYLE_CSS: &str = include_str!("style.css");
 const OVERLAYS_JS: &str = include_str!("overlays.js");
 const OVERLAYS_CSS: &str = include_str!("overlays.css");
+const FAVICON_SVG: &str = include_str!("favicon.svg");
+const LOGO_MARK_SVG: &str = include_str!("logo-mark.svg");
+const ICON_PNG: &[u8] = include_bytes!("icon.png");
+const ICON_192_PNG: &[u8] = include_bytes!("icon-192.png");
+const APPLE_TOUCH_PNG: &[u8] = include_bytes!("apple-touch-icon.png");
 
 /// Static UI assets. With `CHALK_DEV_STATIC=<dir>` they are read from disk on every request
 /// (edit-and-refresh without a rebuild); otherwise the copies compiled into the binary are served.
@@ -111,6 +120,10 @@ pub struct AppState {
     pub turns: turn::Turns,
     /// Per-user Playwright browsers and browser sub-agents.
     pub browsers: Arc<browser::BrowserHub>,
+    /// APNs device tokens for the native apps.
+    pub push: push::Push,
+    /// Short-lived one-time codes that finish native app sign-in.
+    pub pairing: pair::Pairing,
 }
 
 impl AppState {
@@ -131,14 +144,18 @@ impl AppState {
     }
 
     /// Switch engines at runtime. The model is loaded (or downloaded) in the background.
-    pub fn set_provider(&self, provider: model::Provider, mistral_model: Option<&str>) {
+    pub fn set_provider(&self, provider: model::Provider, model_id: Option<&str>) {
         {
             let mut guard = self.model.write().unwrap_or_else(|e| e.into_inner());
             let mut next = guard.for_provider(provider);
+            if matches!(
+                provider,
+                model::Provider::MistralRs | model::Provider::OpenCode
+            ) && let Some(id) = model_id.filter(|m| !m.trim().is_empty())
+            {
+                next.model = id.trim().to_string();
+            }
             if provider == model::Provider::MistralRs {
-                if let Some(id) = mistral_model.filter(|m| !m.trim().is_empty()) {
-                    next.model = id.trim().to_string();
-                }
                 next = next.with_engine(self.inference.clone());
             }
             *guard = next;
@@ -151,16 +168,9 @@ impl AppState {
         }
     }
 
-    /// Change the model used by the in-process engine without switching away from it.
-    pub fn select_mistral_model(&self, id: &str) {
-        {
-            let mut guard = self.model.write().unwrap_or_else(|e| e.into_inner());
-            let mut next = guard.for_provider(model::Provider::MistralRs);
-            next.model = id.trim().to_string();
-            next = next.with_engine(self.inference.clone());
-            *guard = next;
-        }
-        self.inference.ensure_loaded(id);
+    /// Change the model used by a server-wide engine (mistral.rs or OpenCode Go).
+    pub fn select_server_model(&self, provider: model::Provider, id: &str) {
+        self.set_provider(provider, Some(id));
     }
 }
 
@@ -223,6 +233,12 @@ async fn run(models_dir: PathBuf) {
         .unwrap_or_else(|| Path::new("data"))
         .join("imessage.json");
     let imessage = imessage::Imessage::open(imessage_path);
+    let push_path = Path::new(&data_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("data"))
+        .join("push.json");
+    let push = push::Push::open(push_path);
 
     // Chat responses are long-lived streams, so there is no overall request timeout.
     let http = reqwest::Client::builder()
@@ -236,7 +252,7 @@ async fn run(models_dir: PathBuf) {
     // A provider chosen in the UI is used when MODEL_PROVIDER isn't explicitly set; an
     // explicit environment value wins. The run scripts export the saved choice so restarts
     // stay on the engine you picked.
-    let (saved_provider, saved_mistral_model) = store.model_prefs();
+    let (saved_provider, saved_mistral_model, saved_opencode_model) = store.model_prefs();
     let env_provider = env::var("MODEL_PROVIDER")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -253,6 +269,10 @@ async fn run(models_dir: PathBuf) {
             model.model = id;
         }
         model = model.with_engine(inference.clone());
+    } else if model.provider == model::Provider::OpenCode {
+        if let Some(id) = saved_opencode_model.filter(|m| !m.trim().is_empty()) {
+            model.model = id;
+        }
     }
 
     let installer = models::Installer::default();
@@ -292,11 +312,23 @@ async fn run(models_dir: PathBuf) {
         logins: auth::PendingLogins::default(),
         turns: turn::Turns::default(),
         browsers,
+        push,
+        pairing: pair::Pairing::default(),
     });
+
+    // Warm the image-capability cache so the first page load doesn't wait on the catalogue.
+    {
+        let warm = state.clone();
+        tokio::spawn(async move {
+            let _ = models::active_vision(&warm.current_model()).await;
+        });
+    }
 
     // The life assistant's own 15-minute clock. The old study/canvas worker is intentionally
     // dormant: its code is still here, but it no longer runs or speaks in the conversation.
     heartbeat::spawn(state.clone());
+    // Today briefings and the personal feed are prepared during quiet hours.
+    daily::spawn(state.clone());
 
     let app = Router::new()
         .route(
@@ -324,13 +356,41 @@ async fn run(models_dir: PathBuf) {
             "/overlays.css",
             get(|| asset_response("overlays.css", OVERLAYS_CSS, "text/css; charset=utf-8")),
         )
+        .route(
+            "/favicon.svg",
+            get(|| asset_response("favicon.svg", FAVICON_SVG, "image/svg+xml")),
+        )
+        .route(
+            "/logo-mark.svg",
+            get(|| asset_response("logo-mark.svg", LOGO_MARK_SVG, "image/svg+xml")),
+        )
+        .route(
+            "/icon.png",
+            get(|| binary_asset("icon.png", ICON_PNG, "image/png")),
+        )
+        .route(
+            "/icon-192.png",
+            get(|| binary_asset("icon-192.png", ICON_192_PNG, "image/png")),
+        )
+        .route(
+            "/apple-touch-icon.png",
+            get(|| binary_asset("apple-touch-icon.png", APPLE_TOUCH_PNG, "image/png")),
+        )
+        .route("/download/chalk-mac.zip", get(download_mac_app))
         .route("/api/status", get(status))
         .route("/api/models", get(models_get))
         .route("/api/models/select", post(models_select))
         .route("/api/models/provider", post(models_provider))
         .route("/api/models/install", post(models_install))
+        .route("/api/opencode", get(opencode_get).post(opencode_save))
         .route("/api/me", get(me))
         .route("/api/bootstrap", get(bootstrap))
+        .route("/api/pair/start", post(pair_start))
+        .route("/api/pair/claim", post(pair_claim))
+        .route("/api/auth/app/claim", post(pair_claim))
+        .route("/api/push/register", post(push_register))
+        .route("/api/push/unregister", post(push_unregister))
+        .route("/api/push/status", get(push_status))
         .route("/api/onboarding", post(onboarding))
         .route("/api/profile", get(profile_get).patch(profile_patch))
         .route(
@@ -353,6 +413,12 @@ async fn run(models_dir: PathBuf) {
         )
         .route("/api/working", patch(working_patch))
         .route("/api/thread", get(thread_get))
+        .route("/api/threads", get(threads_list).post(thread_create))
+        .route(
+            "/api/threads/{id}",
+            patch(thread_patch).delete(thread_delete),
+        )
+        .route("/api/thread/context", post(thread_context_reset))
         .route("/api/thread/summary", patch(thread_summary_patch))
         .route("/api/chat", post(chat))
         .route("/api/chat/turn/{id}", get(chat_turn))
@@ -364,6 +430,11 @@ async fn run(models_dir: PathBuf) {
         .route("/api/calendar/sync", post(calendar_sync_now))
         .route("/api/calendar/export.ics", get(calendar_export))
         .route("/api/imessage/status", get(imessage_status))
+        .route("/api/imessage/access-help", post(imessage_access_help))
+        .route(
+            "/api/imessage/access-restart",
+            post(imessage_access_restart),
+        )
         .route("/api/imessage/conversations", get(imessage_conversations))
         .route("/api/imessage/messages", get(imessage_messages))
         .route("/api/imessage/allowlist", post(imessage_allowlist_save))
@@ -412,7 +483,10 @@ async fn run(models_dir: PathBuf) {
         .route("/api/reviews/{id}/grade", post(review_grade))
         .route("/api/study-science", get(study_science))
         .route("/api/progress", get(progress))
-        .route("/api/today", get(today))
+        .route("/api/today", get(today_view))
+        .route("/api/today/refresh", post(today_refresh))
+        .route("/api/feed", get(feed_get))
+        .route("/api/feed/refresh", post(feed_refresh))
         .route("/api/week", get(week))
         .route("/api/agent", get(agent_status))
         .route("/api/agent/run", post(agent_run))
@@ -591,6 +665,67 @@ async fn asset_response(
     )
 }
 
+async fn binary_asset(
+    name: &'static str,
+    embedded: &'static [u8],
+    content_type: &'static str,
+) -> impl IntoResponse {
+    let bytes = match env::var("CHALK_DEV_STATIC") {
+        Ok(dir) => tokio::fs::read(Path::new(&dir).join(name))
+            .await
+            .unwrap_or_else(|_| embedded.to_vec()),
+        Err(_) => embedded.to_vec(),
+    };
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        bytes,
+    )
+}
+
+// ---- downloads -----------------------------------------------------------------------
+
+/// The rail's Mac button. The universal app is built by `mac/build.sh`, which writes the
+/// zip next to the app bundle; set `CHALK_MAC_DOWNLOAD` to serve it from another path.
+async fn download_mac_app() -> Response {
+    let path = env::var_os("CHALK_MAC_DOWNLOAD")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("mac/build/Chalk-mac-universal.zip"));
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(bytes) if !bytes.is_empty() => bytes,
+        _ => {
+            eprintln!(
+                "chalk: Mac download not found at {} (run ./mac/build.sh)",
+                path.display()
+            );
+            return (
+                StatusCode::NOT_FOUND,
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                "Chalk for Mac hasn't been built on this server yet.\nRun ./mac/build.sh on the Mac that runs Chalk, then try again.\n",
+            )
+                .into_response();
+        }
+    };
+    let length = bytes.len();
+    let mut resp = Response::new(Body::from(bytes));
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"Chalk-mac-universal.zip\""),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(value) = HeaderValue::from_str(&length.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, value);
+    }
+    resp
+}
+
 // ---- status / session ----------------------------------------------------------------
 
 async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
@@ -634,6 +769,156 @@ async fn me(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     resp
+}
+
+// ---- native app sign-in / push ---------------------------------------------------------
+
+/// The address the phone should type. A loopback PUBLIC_URL is useless to another device,
+/// so fall back to this Mac's LAN address and let the UI warn when Chalk is bound to 127.0.0.1.
+fn suggested_server_url() -> String {
+    if let Ok(url) = env::var("PUBLIC_URL") {
+        let url = url.trim().trim_end_matches('/');
+        if !url.is_empty() && !url.contains("127.0.0.1") && !url.contains("localhost") {
+            return url.to_string();
+        }
+    }
+    let port = env::var("PORT").unwrap_or_else(|_| "8087".into());
+    let ip = std::net::UdpSocket::bind("0.0.0.0:0")
+        .ok()
+        .and_then(|socket| {
+            socket.connect("8.8.8.8:80").ok()?;
+            socket.local_addr().ok()
+        })
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|| "127.0.0.1".into());
+    format!("http://{ip}:{port}")
+}
+
+async fn pair_start(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let (code, expires_at) = st.pairing.start(&user.username);
+    let bind = env::var("BIND").unwrap_or_else(|_| "127.0.0.1".into());
+    Json(json!({
+        "code": code,
+        "displayCode": pair::display_code(&code),
+        "expiresAt": expires_at,
+        "serverUrl": suggested_server_url(),
+        "bind": bind,
+        "lanReachable": bind != "127.0.0.1" && bind != "localhost",
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PairClaim {
+    code: String,
+    #[serde(default)]
+    device_name: String,
+}
+
+async fn pair_claim(State(st): State<Arc<AppState>>, Json(body): Json<PairClaim>) -> Response {
+    let Some(username) = st.pairing.claim(&body.code) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "That sign-in code is wrong, expired, or was already used. Sign in again.",
+        );
+    };
+    let Some(user) = st.store.user(&username) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "That Chalk account no longer exists.",
+        );
+    };
+    let session = match st.store.start_session(&username) {
+        Ok(session) => session,
+        Err(e) => {
+            eprintln!("chalk: could not start a native app session: {e}");
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Couldn't finish signing in.",
+            );
+        }
+    };
+    eprintln!(
+        "chalk: signed in a native app{} for {username}",
+        if body.device_name.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                " ({})",
+                body.device_name.trim().chars().take(60).collect::<String>()
+            )
+        }
+    );
+    Json(json!({
+        "ok": true,
+        "session": session,
+        "username": user.username,
+        "displayName": user.display_name,
+        "expiresAt": now() + store::SESSION_TTL_SECS,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushRegister {
+    token: String,
+    #[serde(default)]
+    environment: Option<String>,
+    #[serde(default)]
+    bundle_id: Option<String>,
+    #[serde(default)]
+    device_name: Option<String>,
+}
+
+async fn push_register(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<PushRegister>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    match st.push.register(
+        &user.username,
+        &body.token,
+        body.environment.as_deref(),
+        body.bundle_id.as_deref(),
+        body.device_name.as_deref(),
+    ) {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PushUnregister {
+    token: String,
+}
+
+async fn push_unregister(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<PushUnregister>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    match st.push.unregister(&user.username, &body.token) {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn push_status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    Json(st.push.status(&user.username)).into_response()
 }
 
 fn overall_stats(data: &LearnerData) -> Value {
@@ -784,6 +1069,8 @@ async fn bootstrap(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         .map(|s| subject_summary(&data, s))
         .collect();
     let mut out = me_json(&user);
+    let vision_model = st.model_for(&data.settings.model);
+    let vision = models::active_vision(&vision_model).await;
     let obj = out.as_object_mut().unwrap();
     obj.insert(
         "onboardingCompleted".into(),
@@ -802,6 +1089,27 @@ async fn bootstrap(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     obj.insert("stats".into(), overall_stats(&data));
     obj.insert("life".into(), heartbeat::status_json(&data));
     obj.insert(
+        "chatThreads".into(),
+        serde_json::to_value(&data.chat_threads).unwrap_or(Value::Array(Vec::new())),
+    );
+    obj.insert(
+        "today".into(),
+        serde_json::to_value(&data.today).unwrap_or(Value::Null),
+    );
+    obj.insert(
+        "feed".into(),
+        serde_json::to_value(&data.feed).unwrap_or(Value::Null),
+    );
+    obj.insert(
+        "publicUrl".into(),
+        json!(
+            env::var("PUBLIC_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| "https://chalk.vortice.app".into())
+        ),
+    );
+    obj.insert(
         "memory".into(),
         json!({
             "chars": memory_md.chars().count(),
@@ -819,6 +1127,7 @@ async fn bootstrap(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             "default": st.current_model().model,
             "endpoint": st.current_model().base_url,
             "thinking": st.current_model().think.label(),
+            "vision": vision,
             "engine": st.inference.status(),
         }),
     );
@@ -2094,6 +2403,242 @@ fn resolve_tutor(data: &LearnerData, tutor: Option<&str>) -> Result<Option<Strin
 struct ThreadQuery {
     before: Option<usize>,
     limit: Option<usize>,
+    #[serde(default)]
+    thread: Option<String>,
+}
+
+fn thread_preview(thread: Option<&Thread>) -> String {
+    thread
+        .and_then(|t| {
+            t.messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "user" || m.role == "assistant")
+        })
+        .map(|m| m.content.chars().take(120).collect())
+        .unwrap_or_default()
+}
+
+fn thread_meta_json(data: &LearnerData, meta: &ChatThread) -> Value {
+    let thread = data.thread_for_chat(&meta.id);
+    json!({
+        "id": meta.id,
+        "title": meta.title,
+        "purpose": meta.purpose,
+        "emoji": meta.emoji,
+        "color": meta.color,
+        "main": false,
+        "archived": meta.archived,
+        "createdAt": meta.created_at,
+        "updatedAt": thread.map(|t| t.updated_at).unwrap_or(meta.updated_at),
+        "messageCount": thread.map(|t| t.messages.iter().filter(|m| m.role != "divider").count()).unwrap_or(0),
+        "preview": thread_preview(thread),
+    })
+}
+
+fn main_thread_json(data: &LearnerData) -> Value {
+    let thread = data.thread_for_chat(learner::GENERAL_THREAD);
+    json!({
+        "id": learner::GENERAL_THREAD,
+        "title": "Chalk",
+        "purpose": "Your main conversation",
+        "emoji": "",
+        "color": "mint",
+        "main": true,
+        "archived": false,
+        "createdAt": data.created_at,
+        "updatedAt": thread.map(|t| t.updated_at).unwrap_or(data.updated_at),
+        "messageCount": thread.map(|t| t.messages.iter().filter(|m| m.role != "divider").count()).unwrap_or(0),
+        "preview": thread_preview(thread),
+    })
+}
+
+fn threads_json(data: &LearnerData) -> Vec<Value> {
+    let mut sub: Vec<&ChatThread> = data.chat_threads.iter().filter(|t| !t.archived).collect();
+    sub.sort_by(|a, b| {
+        let au = data
+            .thread_for_chat(&a.id)
+            .map(|t| t.updated_at)
+            .unwrap_or(0);
+        let bu = data
+            .thread_for_chat(&b.id)
+            .map(|t| t.updated_at)
+            .unwrap_or(0);
+        bu.cmp(&au)
+    });
+    let mut out = vec![main_thread_json(data)];
+    out.extend(sub.into_iter().map(|m| thread_meta_json(data, m)));
+    out
+}
+
+async fn threads_list(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    Json(json!({ "threads": threads_json(&data) })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ThreadInput {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    purpose: String,
+    #[serde(default)]
+    emoji: String,
+    #[serde(default)]
+    color: String,
+}
+
+async fn thread_create(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<ThreadInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let title = body.title.trim().to_string();
+    if title.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Give the thread a name.");
+    }
+    if title.chars().count() > 60 {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Keep the thread name under 60 characters.",
+        );
+    }
+    let result = st.learners.update(&user.username, move |d| {
+        if d.chat_threads.iter().filter(|t| !t.archived).count() >= 24 {
+            return Err("You can have up to 24 sub-threads. Archive one first.".to_string());
+        }
+        let thread = d.add_chat_thread(&title, &body.purpose, &body.emoji, &body.color);
+        Ok(thread_meta_json(d, &thread))
+    });
+    match result {
+        Ok(v) => Json(json!({ "thread": v })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::BAD_REQUEST, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn thread_patch(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<ThreadInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let result = st.learners.update(&user.username, move |d| {
+        let Some(meta) = d.chat_thread_mut(&id) else {
+            return Err("No thread with that id.".to_string());
+        };
+        if !body.title.trim().is_empty() {
+            meta.title = body.title.trim().chars().take(60).collect();
+        }
+        meta.purpose = body.purpose.trim().chars().take(500).collect();
+        meta.emoji = body.emoji.trim().chars().take(4).collect();
+        if matches!(body.color.as_str(), "mint" | "coral" | "lilac" | "sun") {
+            meta.color = body.color.clone();
+        }
+        meta.updated_at = now();
+        let meta = meta.clone();
+        Ok(thread_meta_json(d, &meta))
+    });
+    match result {
+        Ok(v) => Json(json!({ "thread": v })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+async fn thread_delete(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let result = st.learners.update(&user.username, move |d| {
+        let Some(meta) = d.chat_thread_mut(&id) else {
+            return Err("No thread with that id.".to_string());
+        };
+        meta.archived = true;
+        meta.updated_at = now();
+        Ok(())
+    });
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
+        Err(e) => learner_error(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ContextResetInput {
+    #[serde(default)]
+    thread: String,
+    #[serde(default)]
+    title: String,
+}
+
+async fn thread_context_reset(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<ContextResetInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let requested = body.thread.clone();
+    let title = if body.title.trim().is_empty() {
+        "New topic".to_string()
+    } else {
+        body.title.trim().chars().take(90).collect::<String>()
+    };
+    let title_for_db = title.clone();
+    let result = st.learners.update(&user.username, move |d| {
+        let thread_id = d.resolve_chat_thread(Some(&requested))?;
+        let t = now();
+        let main = thread_id == learner::GENERAL_THREAD;
+        {
+            let thread = d.thread_for_chat_mut(&thread_id);
+            thread.context_started_at = t;
+            thread.context_epoch = thread.context_epoch.saturating_add(1);
+            thread.summary.clear();
+            thread.summary_upto = thread.messages.len();
+            thread.messages.push(StoredMessage {
+                id: new_id("msg"),
+                role: "divider".into(),
+                content: title_for_db.clone(),
+                at: t,
+                ..Default::default()
+            });
+            thread.updated_at = t;
+        }
+        if main {
+            d.life.context_started_at = t;
+            d.life.context_epoch = d.life.context_epoch.saturating_add(1);
+        }
+        d.updated_at = t;
+        Ok(thread_id)
+    });
+    match result {
+        Ok(thread_id) => {
+            Json(json!({ "ok": true, "thread": thread_id, "title": title })).into_response()
+        }
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
+        Err(e) => learner_error(e),
+    }
 }
 
 async fn thread_get(
@@ -2108,17 +2653,25 @@ async fn thread_get(
         Ok(d) => d,
         Err(r) => return r,
     };
-    // One visible conversation for the whole assistant. Old class/tutor links still resolve here.
-    let subject_id: Option<String> = None;
+    let thread_id = match data.resolve_chat_thread(q.thread.as_deref()) {
+        Ok(id) => id,
+        Err(e) => return json_error(StatusCode::NOT_FOUND, e),
+    };
     let limit = q.limit.unwrap_or(120).clamp(1, 300);
-    let thread = data.thread(subject_id.as_deref());
+    let thread = data.thread_for_chat(&thread_id);
     let total = thread.map(|t| t.messages.len()).unwrap_or(0);
     let end = q.before.unwrap_or(total).min(total);
     let start = end.saturating_sub(limit);
     let messages: Vec<StoredMessage> = thread
         .map(|t| t.messages[start..end].to_vec())
-        .unwrap_or_default();
-    let thread_key = LearnerData::thread_key(subject_id.as_deref());
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut message| {
+            agent::repair_stored_segments(&mut message);
+            message
+        })
+        .collect();
+    let thread_key = LearnerData::chat_thread_key(&thread_id);
     let active_turn = st.turns.active(&user.username, &thread_key).map(|t| {
         json!({
             "id": t.id,
@@ -2126,9 +2679,28 @@ async fn thread_get(
             "status": t.activity_json(),
         })
     });
+    let meta = if thread_id == learner::GENERAL_THREAD {
+        main_thread_json(&data)
+    } else {
+        data.chat_thread(&thread_id)
+            .map(|m| thread_meta_json(&data, m))
+            .unwrap_or_else(|| json!({ "id": thread_id, "main": false }))
+    };
+    let memory_chars = if thread_id == learner::GENERAL_THREAD {
+        st.learners
+            .read_memory(&user.username)
+            .unwrap_or_default()
+            .chars()
+            .count()
+    } else {
+        st.learners
+            .read_scoped_memory(&user.username, &thread_id)
+            .unwrap_or_default()
+            .chars()
+            .count()
+    };
     Json(json!({
-        "tutor": "general",
-        "subject": null,
+        "thread": meta,
         "messages": messages,
         "summary": thread.map(|t| t.summary.clone()).unwrap_or_default(),
         "total": total,
@@ -2136,6 +2708,7 @@ async fn thread_get(
         "hasMore": start > 0,
         "activeTurn": active_turn,
         "heartbeat": heartbeat::status_json(&data),
+        "memory": { "chars": memory_chars, "scope": thread_id },
     }))
     .into_response()
 }
@@ -2172,9 +2745,78 @@ async fn thread_summary_patch(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ChatRequest {
+    #[serde(default)]
     message: String,
+    /// `general` or a `th_…` sub-thread id.
+    #[serde(default)]
+    thread: String,
     /// Client-generated id so Stop works even before the response headers arrive.
     turn_id: Option<String>,
+    /// Pictures to send with this message. Only used when the selected model can see them.
+    #[serde(default)]
+    images: Vec<ImageInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageInput {
+    mime: String,
+    /// Bare base64 (no `data:` prefix).
+    data: String,
+    #[serde(default)]
+    name: String,
+}
+
+const MAX_IMAGES: usize = 4;
+const MAX_IMAGE_BASE64: usize = 4 * 1024 * 1024;
+const MAX_IMAGE_TOTAL: usize = 8 * 1024 * 1024;
+
+fn clean_images(input: Vec<ImageInput>) -> Result<Vec<learner::StoredImage>, String> {
+    if input.len() > MAX_IMAGES {
+        return Err(format!("Attach up to {MAX_IMAGES} images at a time."));
+    }
+    let mut out = Vec::with_capacity(input.len());
+    let mut total = 0usize;
+    for image in input {
+        let mime = image.mime.trim().to_ascii_lowercase();
+        if !matches!(
+            mime.as_str(),
+            "image/jpeg"
+                | "image/png"
+                | "image/webp"
+                | "image/gif"
+                | "image/heic"
+                | "image/heif"
+                | "image/bmp"
+        ) {
+            return Err(
+                "That file type isn't supported. Use a JPEG, PNG, WebP, GIF or HEIC image.".into(),
+            );
+        }
+        let data: String = image.data.chars().filter(|c| !c.is_whitespace()).collect();
+        if data.is_empty() {
+            return Err("One of those images was empty.".into());
+        }
+        if !data
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'))
+        {
+            return Err("That image wasn't valid base64.".into());
+        }
+        if data.len() > MAX_IMAGE_BASE64 {
+            return Err("That image is too large. Keep each one under about 3 MB.".into());
+        }
+        total += data.len();
+        if total > MAX_IMAGE_TOTAL {
+            return Err("Those images add up to too much. Attach fewer or smaller images.".into());
+        }
+        out.push(learner::StoredImage {
+            mime,
+            data,
+            name: image.name.chars().take(80).collect(),
+        });
+    }
+    Ok(out)
 }
 
 async fn chat(
@@ -2185,8 +2827,12 @@ async fn chat(
     let Some((_, user)) = auth::current_user(&st, &headers) else {
         return unauthorized();
     };
-    let message = req.message.trim();
-    if message.is_empty() {
+    let message = req.message.trim().to_string();
+    let images = match clean_images(req.images) {
+        Ok(images) => images,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
+    if message.is_empty() && images.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "Type a message first.");
     }
     if message.chars().count() > 8000 {
@@ -2196,7 +2842,11 @@ async fn chat(
         Ok(d) => d,
         Err(r) => return r,
     };
-    let thread_key = learner::GENERAL_THREAD.to_string();
+    let thread_id = match data.resolve_chat_thread(Some(req.thread.as_str())) {
+        Ok(id) => id,
+        Err(e) => return json_error(StatusCode::NOT_FOUND, e),
+    };
+    let thread_key = LearnerData::chat_thread_key(&thread_id);
     if let Some(active) = st.turns.active(&user.username, &thread_key) {
         return (
             StatusCode::CONFLICT,
@@ -2211,6 +2861,12 @@ async fn chat(
         Ok(m) => m,
         Err(e) => return json_error(StatusCode::SERVICE_UNAVAILABLE, e),
     };
+    if !images.is_empty() && !models::active_vision(&model).await {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "The selected model can't see images. Choose an OpenCode model with image support in Model settings.",
+        );
+    }
     let turn = match st
         .turns
         .start(&user.username, &thread_key, req.turn_id.as_deref())
@@ -2231,6 +2887,7 @@ async fn chat(
         st: st.clone(),
         username: user.username.clone(),
         display_name: user.display_name.clone(),
+        thread_id,
         model,
         model_note,
     };
@@ -2238,7 +2895,7 @@ async fn chat(
     let started_at = turn.started;
     // The run belongs to the server. The browser only attaches to the event stream, so a
     // reload, a network drop or a second tab never stops or owns the model work.
-    agent::spawn_chat(ctx, message.to_string(), turn);
+    agent::spawn_chat(ctx, message, images, turn);
     Json(json!({ "turnId": turn_id, "startedAt": started_at })).into_response()
 }
 
@@ -2291,7 +2948,17 @@ async fn chat_stop(
 
 /// Lightweight server-owned status for the chat header and activity row. The browser only
 /// reads this; it never decides whether a turn is running.
-async fn activity_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+#[derive(Deserialize, Default)]
+struct ActivityQuery {
+    #[serde(default)]
+    thread: Option<String>,
+}
+
+async fn activity_get(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<ActivityQuery>,
+) -> Response {
     let Some((_, user)) = auth::current_user(&st, &headers) else {
         return unauthorized();
     };
@@ -2299,7 +2966,10 @@ async fn activity_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Re
         Ok(d) => d,
         Err(r) => return r,
     };
-    let thread_key = learner::GENERAL_THREAD.to_string();
+    let thread_id = data
+        .resolve_chat_thread(q.thread.as_deref())
+        .unwrap_or_else(|_| learner::GENERAL_THREAD.to_string());
+    let thread_key = LearnerData::chat_thread_key(&thread_id);
     let active = st.turns.active(&user.username, &thread_key).map(|t| {
         json!({
             "id": t.id,
@@ -2308,12 +2978,13 @@ async fn activity_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Re
         })
     });
     let last = data
-        .thread(None)
+        .thread_for_chat(&thread_id)
         .and_then(|t| t.messages.last())
         .map(|m| json!({ "id": m.id, "role": m.role, "at": m.at, "proactive": m.proactive }));
     Json(json!({
         "activeTurn": active,
         "lastMessage": last,
+        "thread": thread_id,
         "serverNow": now(),
     }))
     .into_response()
@@ -2442,6 +3113,12 @@ async fn models_provider(
             "That model engine is configured on the server, not in the app.",
         );
     }
+    if provider == model::Provider::OpenCode && !model::opencode_configured() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "OpenCode Go needs an API key. Add it in Settings → OpenCode Go.",
+        );
+    }
     let current = st.current_model();
     if provider == current.provider {
         if provider == model::Provider::MistralRs {
@@ -2455,7 +3132,7 @@ async fn models_provider(
         if let Err(e) = st.inference.import_ollama().await {
             eprintln!("chalk: {e}");
         }
-        let (_, saved) = st.store.model_prefs();
+        let (_, saved, _) = st.store.model_prefs();
         let id = saved
             .filter(|id| {
                 models::catalog_entry(id).is_some() || st.inference.local_model(id).is_some()
@@ -2463,6 +3140,18 @@ async fn models_provider(
             .unwrap_or_else(|| models::DEFAULT_MODEL.to_string());
         st.set_provider(provider, Some(&id));
         st.inference.prefetch_missing();
+        if let Err(e) = st.store.set_model_prefs(provider.id(), Some(&id)) {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Couldn't save the engine choice: {e}"),
+            );
+        }
+    } else if provider == model::Provider::OpenCode {
+        let (_, _, saved) = st.store.model_prefs();
+        let id = saved
+            .filter(|id| models::valid_model_name(id))
+            .unwrap_or_else(|| model::OPENCODE_DEFAULT_MODEL.to_string());
+        st.set_provider(provider, Some(&id));
         if let Err(e) = st.store.set_model_prefs(provider.id(), Some(&id)) {
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2502,7 +3191,7 @@ async fn models_select(
                     "That model isn't available. Pick one from the list.",
                 );
             }
-            st.select_mistral_model(&id);
+            st.select_server_model(model::Provider::MistralRs, &id);
             if let Err(e) = st.store.set_model_prefs("mistralrs", Some(&id)) {
                 return json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -2516,6 +3205,26 @@ async fn models_select(
             let mut listing = current_listing(&st, &data.settings.model).await;
             listing["ready"] = json!(false);
             Json(listing).into_response()
+        }
+        model::Provider::OpenCode => {
+            if !model::opencode_configured() {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "OpenCode Go needs an API key. Add it in Settings → OpenCode Go.",
+                );
+            }
+            st.select_server_model(model::Provider::OpenCode, &id);
+            if let Err(e) = st.store.set_model_prefs("opencode", Some(&id)) {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Couldn't save the model choice: {e}"),
+                );
+            }
+            let data = match load_data(&st, &user.username) {
+                Ok(d) => d,
+                Err(r) => return r,
+            };
+            Json(current_listing(&st, &data.settings.model).await).into_response()
         }
         model::Provider::Ollama => {
             // Starts the download when the model isn't installed yet.
@@ -2559,7 +3268,7 @@ async fn models_install(
             if models::catalog_entry(&id).is_none() && st.inference.local_model(&id).is_none() {
                 return json_error(StatusCode::BAD_REQUEST, "That model isn't available.");
             }
-            st.select_mistral_model(&id);
+            st.select_server_model(model::Provider::MistralRs, &id);
             if let Err(e) = st.store.set_model_prefs("mistralrs", Some(&id)) {
                 return json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -2572,7 +3281,7 @@ async fn models_install(
                 return json_error(StatusCode::BAD_GATEWAY, e);
             }
         }
-        model::Provider::OpenAi => {
+        model::Provider::OpenAi | model::Provider::OpenCode => {
             return json_error(
                 StatusCode::BAD_REQUEST,
                 "Models can only be installed through Ollama or mistral.rs.",
@@ -2584,6 +3293,187 @@ async fn models_install(
         Err(r) => return r,
     };
     Json(current_listing(&st, &data.settings.model).await).into_response()
+}
+
+// ---- OpenCode Go (owner only) ---------------------------------------------------------
+
+/// Only this account can write the API key or restart the server from the UI.
+const OWNER_USERNAME: &str = "trignomtry";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpencodeKeyInput {
+    api_key: String,
+}
+
+fn owner_only(st: &Arc<AppState>, headers: &HeaderMap) -> Result<(), Response> {
+    let Some((_, user)) = auth::current_user(st, headers) else {
+        return Err(unauthorized());
+    };
+    if user.username != OWNER_USERNAME {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            "Only the Chalk owner can change the OpenCode Go key.",
+        ));
+    }
+    Ok(())
+}
+
+async fn opencode_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = owner_only(&st, &headers) {
+        return r;
+    }
+    let key = model::opencode_key();
+    let current = st.current_model();
+    Json(json!({
+        "configured": key.is_some(),
+        "hint": key.as_deref().map(token_hint).unwrap_or_default(),
+        "endpoint": model::opencode_url(),
+        "model": model::opencode_model(),
+        "provider": current.provider.label(),
+        "providerId": current.provider.id(),
+        "selected": current.provider == model::Provider::OpenCode,
+    }))
+    .into_response()
+}
+
+async fn opencode_save(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<OpencodeKeyInput>,
+) -> Response {
+    if let Err(r) = owner_only(&st, &headers) {
+        return r;
+    }
+    let key = body.api_key.trim();
+    if !valid_opencode_key(key) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "That doesn't look like an OpenCode Go API key. Paste the whole key without spaces or quotes.",
+        );
+    }
+    if let Err(e) = write_env_value(Path::new(".env"), "OPENCODE_API_KEY", key) {
+        eprintln!("chalk: couldn't save OPENCODE_API_KEY: {e}");
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Couldn't write .env. Check the server log.",
+        );
+    }
+    schedule_restart();
+    Json(json!({ "saved": true, "restarting": true })).into_response()
+}
+
+fn valid_opencode_key(key: &str) -> bool {
+    (8..=512).contains(&key.len())
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// Replace (or append) one KEY=value line in `.env` without touching anything else.
+fn write_env_value(path: &Path, key: &str, value: &str) -> std::io::Result<()> {
+    let current = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut out = String::with_capacity(current.len() + key.len() + value.len() + 2);
+    let mut replaced = false;
+    for line in current.lines() {
+        let trimmed = line.trim_start();
+        let candidate = trimmed.strip_prefix("export ").unwrap_or(trimmed);
+        let name = candidate.split('=').next().unwrap_or("").trim();
+        if name == key {
+            if replaced {
+                continue;
+            }
+            out.push_str(key);
+            out.push('=');
+            out.push_str(value);
+            out.push('\n');
+            replaced = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !replaced {
+        out.push_str(key);
+        out.push('=');
+        out.push_str(value);
+        out.push('\n');
+    }
+
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(".env.chalk-{}-{stamp}.tmp", std::process::id()));
+    std::fs::write(&tmp, out)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Restart after the response has been written: kick the launchd service when it exists,
+/// otherwise re-exec the current binary with `.env` reloaded.
+fn schedule_restart() {
+    let label = env::var("CHALK_LABEL").unwrap_or_else(|_| "com.chalk.server".into());
+    let under_service = env::var("HOME")
+        .ok()
+        .map(|home| {
+            Path::new(&home)
+                .join("Library/LaunchAgents")
+                .join(format!("{label}.plist"))
+                .exists()
+        })
+        .unwrap_or(false);
+
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if under_service {
+        cmd.arg("-c")
+            .arg("sleep 3; launchctl kickstart -k \"gui/$(id -u)/$CHALK_LABEL\"")
+            .env("CHALK_LABEL", &label);
+    } else {
+        let Ok(exe) = env::current_exe() else {
+            eprintln!("chalk: couldn't find the server binary to restart");
+            return;
+        };
+        let Ok(cwd) = env::current_dir() else {
+            eprintln!("chalk: couldn't find the server directory to restart");
+            return;
+        };
+        cmd.arg("-c")
+            .arg("sleep 3; cd \"$CHALK_RESTART_DIR\" || exit 1; set -a; [ -f .env ] && . ./.env; set +a; exec \"$CHALK_RESTART_EXE\"")
+            .env("CHALK_RESTART_EXE", exe)
+            .env("CHALK_RESTART_DIR", cwd);
+    }
+    match cmd.spawn() {
+        Ok(_) if !under_service => {
+            // Let the HTTP response flush before the old process exits; the shell above
+            // starts the replacement a moment later.
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                std::process::exit(0);
+            });
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("chalk: couldn't schedule a restart: {e}"),
+    }
 }
 
 // ---- calendar ------------------------------------------------------------------------
@@ -3408,7 +4298,17 @@ async fn heartbeat_wake(State(st): State<Arc<AppState>>, headers: HeaderMap) -> 
     }
 }
 
-async fn memory_file_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+#[derive(Deserialize, Default)]
+struct MemoryQuery {
+    #[serde(default)]
+    thread: Option<String>,
+}
+
+async fn memory_file_get(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<MemoryQuery>,
+) -> Response {
     let Some((_, user)) = auth::current_user(&st, &headers) else {
         return unauthorized();
     };
@@ -3416,10 +4316,25 @@ async fn memory_file_get(State(st): State<Arc<AppState>>, headers: HeaderMap) ->
         Ok(d) => d,
         Err(r) => return r,
     };
-    let content = memory::ensure(&st.learners, &user.username, &data);
+    let thread_id = match data.resolve_chat_thread(q.thread.as_deref()) {
+        Ok(id) => id,
+        Err(e) => return json_error(StatusCode::NOT_FOUND, e),
+    };
+    let scope = if thread_id == learner::GENERAL_THREAD {
+        ""
+    } else {
+        thread_id.as_str()
+    };
+    let content = memory::ensure_scoped(&st.learners, &user.username, &data, scope);
+    let path = if scope.is_empty() {
+        format!("data/learners/memory/{}.md", user.username)
+    } else {
+        format!("data/learners/memory/{}.{}.md", user.username, scope)
+    };
     Json(json!({
         "content": content,
-        "path": format!("data/learners/memory/{}.md", user.username),
+        "path": path,
+        "thread": thread_id,
         "facts": content.lines().filter(|l: &&str| l.trim_start().starts_with('-')).count(),
         "chars": content.chars().count(),
     }))
@@ -3427,8 +4342,11 @@ async fn memory_file_get(State(st): State<Arc<AppState>>, headers: HeaderMap) ->
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct MemoryFileInput {
     content: String,
+    #[serde(default)]
+    thread: String,
 }
 
 async fn memory_file_save(
@@ -3439,10 +4357,30 @@ async fn memory_file_save(
     let Some((_, user)) = auth::current_user(&st, &headers) else {
         return unauthorized();
     };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let thread_id = match data.resolve_chat_thread(Some(body.thread.as_str())) {
+        Ok(id) => id,
+        Err(e) => return json_error(StatusCode::NOT_FOUND, e),
+    };
+    let scope = if thread_id == learner::GENERAL_THREAD {
+        ""
+    } else {
+        thread_id.as_str()
+    };
     let content: String = body.content.chars().take(60_000).collect();
-    match st.learners.write_memory(&user.username, &content) {
+    let saved = if scope.is_empty() {
+        st.learners.write_memory(&user.username, &content)
+    } else {
+        st.learners
+            .write_scoped_memory(&user.username, scope, &content)
+    };
+    match saved {
         Ok(()) => Json(json!({
             "ok": true,
+            "thread": thread_id,
             "facts": content.lines().filter(|l: &&str| l.trim_start().starts_with('-')).count(),
             "chars": content.chars().count(),
         }))
@@ -3598,6 +4536,90 @@ async fn imessage_status(
         return unauthorized();
     };
     Json(st.imessage.status(&user.username, query.db != Some(0))).into_response()
+}
+
+/// Opens the exact Full Disk Access pane and reveals the app Chalk is actually running
+/// from. macOS has no supported API to add a TCC grant, so the person still flips the
+/// switch, but they no longer have to guess whether Terminal or Chalk needs it.
+async fn imessage_access_help(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    if user.username != imessage::ALLOWED_USER {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "Messages is restricted to the Chalk account on this Mac.",
+        );
+    }
+    let info = imessage::Imessage::access_info();
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(path) = info["recommendedPath"].as_str().filter(|p| !p.is_empty()) {
+            let _ = std::process::Command::new("/usr/bin/open")
+                .args(["-R", path])
+                .spawn();
+        }
+        let _ = std::process::Command::new("/usr/bin/open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+            .spawn();
+    }
+    Json(json!({ "ok": true, "access": info })).into_response()
+}
+
+/// Restarts the launchd job that runs Chalk so a freshly granted Full Disk Access applies.
+/// It is only useful for the owner account; a terminal run gets a clear manual instruction.
+async fn imessage_access_restart(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    if user.username != imessage::ALLOWED_USER {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "Messages is restricted to the Chalk account on this Mac.",
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let label = env::var("CHALK_LAUNCHD_LABEL")
+            .ok()
+            .or_else(|| {
+                env::var("XPC_SERVICE_NAME")
+                    .ok()
+                    .filter(|v| !v.is_empty() && v != "0")
+            })
+            .or_else(|| env::var("LAUNCH_JOB_NAME").ok())
+            .filter(|v| v.starts_with("com.") || v.starts_with("org."));
+        if let Some(label) = label {
+            let label: String = label
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                .collect();
+            let uid = std::process::Command::new("/usr/bin/id")
+                .arg("-u")
+                .output()
+                .ok()
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| "501".into());
+            // Let this response reach the browser before launchd stops the job.
+            let _ = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!(
+                    "sleep 0.8; /bin/launchctl kickstart -k gui/{uid}/{label}"
+                ))
+                .spawn();
+            return Json(json!({
+                "ok": true,
+                "restarting": true,
+                "label": label,
+            }))
+            .into_response();
+        }
+    }
+    json_error(
+        StatusCode::BAD_REQUEST,
+        "Chalk isn't running as a background service. Restart it from the terminal you started it in.",
+    )
 }
 
 async fn imessage_conversations(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -4818,7 +5840,7 @@ fn reminder_items(data: &LearnerData) -> Vec<Value> {
     out
 }
 
-async fn today(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+async fn today_view(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let Some((_, user)) = auth::current_user(&st, &headers) else {
         return unauthorized();
     };
@@ -4826,7 +5848,8 @@ async fn today(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response 
         Ok(d) => d,
         Err(r) => return r,
     };
-    let (date_label, _) = study::local_today();
+    let today = today_local();
+    let date_label = Local::now().format("%A, %B %-d").to_string();
     let hour = Local::now().hour();
     let greeting = if hour < 12 {
         "Good morning"
@@ -4835,72 +5858,123 @@ async fn today(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response 
     } else {
         "Good evening"
     };
-    let name = if data.profile.preferred_name.trim().is_empty() {
-        user.display_name.clone()
+    let name = data.display_name();
+    // The view for the local day is either today's slot or, right after midnight, the one
+    // prepared for this date during quiet hours. Never show tomorrow's briefing early.
+    let live = if data.today.date == today {
+        data.today.clone()
+    } else if data.today_next.date == today {
+        data.today_next.clone()
     } else {
-        data.profile.preferred_name.clone()
+        TodayView::default()
     };
-    let due_reviews: Vec<Value> = data
-        .due_reviews(None)
-        .iter()
-        .take(8)
-        .map(|r| {
-            json!({
-                "id": r.id,
-                "subjectId": r.subject_id,
-                "subjectName": data.subject(&r.subject_id).map(|s| s.name.clone()),
-                "topic": r.topic,
-                "question": r.question,
-                "due": r.due,
-                "intervalDays": r.interval_days,
-            })
-        })
-        .collect();
-    let active = data
-        .sessions
-        .iter()
-        .find(|s| matches!(s.status.as_str(), "active" | "paused"))
-        .cloned();
-    let pending: Vec<Value> = data
+    let ready = live.date == today && live.status == "ready" && !live.widgets.is_empty();
+    let view = if ready {
+        live.clone()
+    } else {
+        let mut fallback = daily::fallback_for(&data, &today);
+        fallback.status = if live.status == "generating" {
+            "generating".to_string()
+        } else {
+            "preparing".to_string()
+        };
+        if !live.summary.trim().is_empty() {
+            fallback.summary = live.summary.clone();
+        }
+        fallback
+    };
+    let mut agenda: Vec<Value> = Vec::new();
+    for event in &data.events {
+        if !learner::expand_dates(event, &today, &today).contains(&today) {
+            continue;
+        }
+        agenda.push(json!({
+            "id": event.id,
+            "title": event.title,
+            "date": event.date,
+            "startTime": event.start_time,
+            "endTime": event.end_time,
+            "kind": event.kind,
+            "location": event.location,
+            "completed": event.completed,
+            "recurrence": event.recurrence,
+        }));
+    }
+    agenda.sort_by(|a, b| {
+        a["startTime"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["startTime"].as_str().unwrap_or(""))
+    });
+    let pending_proposals = data
         .proposals
         .iter()
         .filter(|p| p.status == "pending")
-        .map(|p| {
-            json!({
-                "id": p.id,
-                "action": p.action,
-                "reason": p.reason,
-                "summary": tools::proposal_summary(&data, p),
-                "createdAt": p.created_at,
-            })
-        })
-        .collect();
-    let mut milestones = data.milestones.clone();
-    milestones.sort_by(|a, b| b.earned_at.cmp(&a.earned_at));
-    let goals: Vec<&Goal> = data
-        .profile
-        .goals
-        .iter()
-        .filter(|g| g.status == "active")
-        .collect();
+        .count();
+    let facts = st
+        .learners
+        .read_memory(&user.username)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.trim_start().starts_with('-'))
+        .count();
     Json(json!({
         "greeting": greeting,
         "name": name,
         "dateLabel": date_label,
-        "onboardingCompleted": data.onboarding_completed,
-        "stats": overall_stats(&data),
-        "suggestion": study::suggested_session(&data),
-        "dueReviews": due_reviews,
-        "upcoming": upcoming_items(&data),
-        "activeSession": active,
-        "goals": goals,
-        "milestones": milestones.into_iter().take(5).collect::<Vec<_>>(),
-        "proposals": pending,
-        "reminders": if data.settings.reminders_enabled { reminder_items(&data) } else { Vec::new() },
-        "encouragement": study::contextual_encouragement(&data),
-        "canvasConnected": user.canvas.is_some(),
-        "reviewStats": now_review_stats(&data),
-    })).into_response()
+        "date": today,
+        "view": view,
+        "ready": ready,
+        "agenda": agenda,
+        "pendingProposals": pending_proposals,
+        "memoryFacts": facts,
+        "feedEnabled": data.settings.feed_enabled,
+        "serverNow": now(),
+    }))
+    .into_response()
+}
+
+async fn today_refresh(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let _ = st.learners.update(&user.username, |d| {
+        d.today.attempted_at = 0;
+        Ok(())
+    });
+    daily::refresh_today(&st, &user.username);
+    Json(json!({ "ok": true, "status": "generating" })).into_response()
+}
+
+async fn feed_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let feed: FeedState = data.feed.clone();
+    Json(json!({
+        "feed": feed,
+        "enabled": data.settings.feed_enabled,
+        "interests": data.settings.interests,
+        "serverNow": now(),
+    }))
+    .into_response()
+}
+
+async fn feed_refresh(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let _ = st.learners.update(&user.username, |d| {
+        d.feed.date.clear();
+        d.feed.status = "refreshing".into();
+        Ok(())
+    });
+    daily::refresh_feed(&st, &user.username);
+    Json(json!({ "ok": true, "status": "refreshing" })).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -4917,6 +5991,11 @@ struct SettingsPatch {
     heartbeat_enabled: Option<bool>,
     heartbeat_minutes: Option<i64>,
     calendar_feed_url: Option<String>,
+    interests: Option<Vec<String>>,
+    today_enabled: Option<bool>,
+    feed_enabled: Option<bool>,
+    adaptive_ui: Option<bool>,
+    today_notify: Option<bool>,
 }
 
 // ---- proactive workspace --------------------------------------------------------------
@@ -5788,10 +6867,56 @@ async fn settings_patch(
                 "Saved, waiting to sync".to_string()
             };
         }
+        if let Some(interests) = &body.interests {
+            let mut clean: Vec<String> = Vec::new();
+            for raw in interests.iter().take(12) {
+                let topic: String = raw
+                    .trim()
+                    .chars()
+                    .filter(|c| {
+                        c.is_alphanumeric() || c.is_whitespace() || matches!(c, '-' | '&' | '\'')
+                    })
+                    .take(40)
+                    .collect();
+                let topic = topic.trim().to_string();
+                if !topic.is_empty() && !clean.iter().any(|t| t.eq_ignore_ascii_case(&topic)) {
+                    clean.push(topic);
+                }
+            }
+            data.settings.interests = clean;
+            data.feed.generated_at = 0;
+            data.feed.date.clear();
+        }
+        if let Some(v) = body.today_enabled {
+            data.settings.today_enabled = v;
+            if v {
+                data.today.attempted_at = 0;
+            }
+        }
+        if let Some(v) = body.feed_enabled {
+            data.settings.feed_enabled = v;
+            if v {
+                data.feed.generated_at = 0;
+            }
+        }
+        if let Some(v) = body.adaptive_ui {
+            data.settings.adaptive_ui = v;
+        }
+        if let Some(v) = body.today_notify {
+            data.settings.today_notify = v;
+        }
         Ok(data.settings.clone())
     });
+    let refresh_daily = body.interests.is_some()
+        || body.today_enabled == Some(true)
+        || body.feed_enabled == Some(true);
     match result {
-        Ok(s) => Json(json!({ "settings": s })).into_response(),
+        Ok(s) => {
+            if refresh_daily {
+                daily::trigger(&st, &user.username);
+            }
+            Json(json!({ "settings": s })).into_response()
+        }
         Err(e) if !e.starts_with("storage:") => json_error(StatusCode::BAD_REQUEST, e),
         Err(e) => learner_error(e),
     }
@@ -5821,6 +6946,9 @@ async fn export(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response
         "settings": data.settings,
         "subjects": data.subjects,
         "threads": data.threads,
+        "chatThreads": data.chat_threads,
+        "today": data.today,
+        "feed": data.feed,
         "memories": data.memories,
         "documents": data.documents,
         "working": data.working,
@@ -5958,5 +7086,54 @@ async fn canvas_assignments(
             Json(json!({ "month": format!("{year}-{month:02}"), "items": items })).into_response()
         }
         Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_plain_opencode_keys() {
+        assert!(valid_opencode_key("oc_sk_1a2b3c4d5e6f"));
+        assert!(!valid_opencode_key(""));
+        assert!(!valid_opencode_key("short"));
+        assert!(!valid_opencode_key("oc_sk_key\nPORT=9999"));
+        assert!(!valid_opencode_key("oc_sk_key with spaces"));
+        assert!(!valid_opencode_key("'oc_sk_quoted'"));
+    }
+
+    #[test]
+    fn env_writer_replaces_key_and_keeps_other_settings() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path =
+            env::temp_dir().join(format!("chalk-env-test-{}-{stamp}.env", std::process::id()));
+        std::fs::write(
+            &path,
+            "FOO=bar\nOPENCODE_API_KEY=old\n# keep me\nexport OPENCODE_API_KEY=older\nBAZ=qux\n",
+        )
+        .unwrap();
+
+        write_env_value(&path, "OPENCODE_API_KEY", "oc_sk_new").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("FOO=bar"));
+        assert!(text.contains("# keep me"));
+        assert!(text.contains("BAZ=qux"));
+        assert!(text.contains("OPENCODE_API_KEY=oc_sk_new"));
+        assert!(!text.contains("old"));
+        assert_eq!(text.matches("OPENCODE_API_KEY=").count(), 1);
+
+        // A missing file/trailing entry is appended.
+        let other = path.with_extension("append.env");
+        write_env_value(&other, "OPENCODE_API_KEY", "oc_sk_second").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&other).unwrap(),
+            "OPENCODE_API_KEY=oc_sk_second\n"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&other);
     }
 }

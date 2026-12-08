@@ -717,6 +717,7 @@ name = "chalk"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.13.1",
  "chrono",
  "hf-hub",
  "imessage-core",
@@ -724,6 +725,7 @@ dependencies = [
  "pdf-extract",
  "rand 0.9.5",
  "reqwest 0.13.5",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

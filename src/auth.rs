@@ -102,12 +102,11 @@ impl Vortice {
             return None;
         }
 
-        let port = env::var("PORT").unwrap_or_else(|_| "8087".into());
         let public_url = env::var("PUBLIC_URL")
             .ok()
             .map(|v| v.trim().trim_end_matches('/').to_string())
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
+            .unwrap_or_else(|| "https://chalk.vortice.app".to_string());
         if !is_origin(&public_url) {
             eprintln!(
                 "chalk: PUBLIC_URL must be an http(s) origin with no path (Vortice sign-in disabled)"
@@ -280,6 +279,9 @@ pub struct PendingLogins {
 struct PendingLogin {
     verifier: String,
     redirect_uri: String,
+    /// `ios` or `mac` when the sign-in came from a native client. The callback then hands
+    /// back a one-time Chalk session code through the app's own URL scheme.
+    app: Option<String>,
     created: Instant,
 }
 
@@ -288,7 +290,7 @@ impl PendingLogins {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn insert(&self, verifier: String, redirect_uri: String) -> String {
+    fn insert(&self, verifier: String, redirect_uri: String, app: Option<String>) -> String {
         let state = store::random_token();
         let mut map = self.lock();
         map.retain(|_, pending| pending.created.elapsed() < PENDING_TTL);
@@ -306,18 +308,27 @@ impl PendingLogins {
             PendingLogin {
                 verifier,
                 redirect_uri,
+                app,
                 created: Instant::now(),
             },
         );
         state
     }
 
-    fn take(&self, state: &str) -> Option<(String, String)> {
+    fn take(&self, state: &str) -> Option<(String, String, Option<String>)> {
         let mut map = self.lock();
         let pending = map.remove(state)?;
-        (pending.created.elapsed() < PENDING_TTL)
-            .then_some((pending.verifier, pending.redirect_uri))
+        (pending.created.elapsed() < PENDING_TTL).then_some((
+            pending.verifier,
+            pending.redirect_uri,
+            pending.app,
+        ))
     }
+}
+
+fn app_callback(app: &str, query: &str) -> String {
+    let scheme = if app == "mac" { "chalkmac" } else { "chalk" };
+    format!("{scheme}://auth?{query}")
 }
 
 // ---- rate limiting ----------------------------------------------------------------------
@@ -426,9 +437,18 @@ fn session_cookie(value: &str, max_age: i64, secure: bool) -> HeaderValue {
     HeaderValue::from_str(&c).expect("cookie is ASCII")
 }
 
-/// The logged-in user for this request, if any.
+/// The logged-in user for this request, if any. Browsers use the session cookie; native
+/// clients send the same server-side session id as `Authorization: Bearer …`.
 pub fn current_user(st: &AppState, headers: &HeaderMap) -> Option<(String, store::User)> {
-    let sid = cookie_value(headers, SESSION_COOKIE)?;
+    let sid = cookie_value(headers, SESSION_COOKIE).or_else(|| {
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    })?;
     let user = st.store.session_user(&sid)?;
     Some((sid, user))
 }
@@ -475,11 +495,18 @@ fn signed_in(st: &AppState, headers: &HeaderMap, username: &str) -> Response {
 
 // ---- handlers ---------------------------------------------------------------------------
 
+#[derive(Deserialize, Default)]
+pub struct StartQuery {
+    #[serde(default)]
+    app: Option<String>,
+}
+
 /// GET /auth/vortice: create state + PKCE and bounce to Vortice.
 pub async fn start(
     State(st): State<std::sync::Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    Query(query): Query<StartQuery>,
 ) -> Response {
     let Some(vortice) = &st.auth.vortice else {
         return auth_error_page(
@@ -496,7 +523,13 @@ pub async fn start(
 
     let verifier = store::random_token();
     let challenge = pkce_challenge(&verifier);
-    let state = st.logins.insert(verifier, vortice.redirect_uri());
+    let app = query
+        .app
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| matches!(*a, "ios" | "mac"))
+        .map(str::to_string);
+    let state = st.logins.insert(verifier, vortice.redirect_uri(), app);
     Redirect::to(&vortice.authorize_url(&state, &challenge)).into_response()
 }
 
@@ -537,6 +570,11 @@ pub async fn callback(
             eprintln!("vortice authorize returned error={error}");
             "failed"
         };
+        if let Some(state) = query.state.as_deref()
+            && let Some((_, _, Some(app))) = st.logins.take(state)
+        {
+            return Redirect::to(&app_callback(&app, &format!("error={reason}"))).into_response();
+        }
         return Redirect::to(&format!("/?login_error={reason}")).into_response();
     }
 
@@ -549,7 +587,7 @@ pub async fn callback(
             "Vortice didn't send an authorization code. Try again.",
         );
     };
-    let Some((verifier, redirect_uri)) = st.logins.take(state) else {
+    let Some((verifier, redirect_uri, app)) = st.logins.take(state) else {
         return Redirect::to("/?login_error=expired").into_response();
     };
 
@@ -576,6 +614,12 @@ pub async fn callback(
     {
         Ok(user) => {
             println!("vortice sign-in: {}", user.username);
+            if let Some(app) = app {
+                // Native clients never type a code. The browser sheet finishes the
+                // Vortice flow, then hands the app a one-time code through its own scheme.
+                let (code, _) = st.pairing.start(&user.username);
+                return Redirect::to(&app_callback(&app, &format!("code={code}"))).into_response();
+            }
             signed_in(&st, &headers, &user.username)
         }
         Err(store::LinkError::UsernameLinked) => auth_error_page(
@@ -721,6 +765,12 @@ fn auth_error_page(status: StatusCode, title: &str, message: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_app_callbacks_use_their_own_scheme() {
+        assert_eq!(app_callback("mac", "code=abc"), "chalkmac://auth?code=abc");
+        assert_eq!(app_callback("ios", "code=abc"), "chalk://auth?code=abc");
+    }
 
     #[test]
     fn authorize_url_has_exact_redirect_and_pkce() {
@@ -962,12 +1012,17 @@ mod tests {
     #[test]
     fn pending_logins_are_single_use() {
         let pending = PendingLogins::default();
-        let state = pending.insert("verifier".into(), "http://127.0.0.1:8087/cb".into());
+        let state = pending.insert(
+            "verifier".into(),
+            "http://127.0.0.1:8087/cb".into(),
+            Some("ios".into()),
+        );
         assert_eq!(
             pending.take(&state),
             Some((
                 "verifier".to_string(),
-                "http://127.0.0.1:8087/cb".to_string()
+                "http://127.0.0.1:8087/cb".to_string(),
+                Some("ios".to_string())
             ))
         );
         assert!(pending.take(&state).is_none());

@@ -131,6 +131,20 @@ becomes an approval proposal. Relative dates are resolved on the server (`tomorr
 ISO timestamps and natural times), and an update whose id no longer exists falls back to the
 supplied title so a stale id does not dead-end the person.
 
+## Today and Feed
+
+`src/daily.rs`:
+
+- the server prepares tomorrow's Today view during the person's quiet hours, in a `todayNext`
+  slot so tonight's briefing never replaces the day the person is still living;
+- at local midnight the ready view is promoted into `today`; after quiet hours end the person
+  gets one APNs notification when the briefing is ready;
+- a briefing is a short summary plus 3–5 declarative widgets whose rows use the same tiny DSL as
+  adaptive chat cards. Only real calendar, follow-up, goal and memory data is used;
+- the interest feed searches Google News RSS for fresh headlines (`when:7d`) and falls back to
+  DuckDuckGo HTML search. Local cards from the calendar and goals sit alongside the links;
+- manual refresh always rebuilds the requested view; a background lock prevents duplicate work.
+
 ## Web
 
 `src/web.rs`:
@@ -154,13 +168,16 @@ fleet. Results are cited in the chat with source chips.
 - the main model spawns a separate browser sub-agent with browser-only tools. The sub-agent cannot
   see memory, calendar, files or the main conversation, and reports exact findings through
   `check_browser_agent` or a proactive completion note;
-- snapshots are text-only: visible text, numbered interactive elements and injection warnings.
-  No screenshots, uploads or downloads;
+- snapshots are text: visible text, numbered interactive elements and injection warnings. When the
+  selected OpenCode Go model advertises image input, the sub-agent also receives a viewport
+  screenshot after each action and still acts through the ref-based browser tools. No uploads or
+  downloads;
 - agent actions are refused for passwords, payment fields, login/contact/booking/account-changing
   controls, private/local/metadata hosts and file/data/javascript navigation;
-- `POST /api/browser/*` exposes start, snapshot, action, takeover, close and stop to the signed-in
-  person's browser panel only. User actions enable takeover, cancel an in-flight agent and block
-  further agent actions until released;
+- `POST /api/browser/*` is an optional headless control surface for debugging and integrations.
+  There is no browser screen in any client: the person asks in chat, the sub-agent works in the
+  background, and the result arrives in the conversation. User takeover remains available through
+  the API but is not part of the product UI;
 - `schedule_browser_task` stores a `ScheduledTask` with `kind: "browser"` and its own first URL and
   domain scope; the follow-up loop starts it without waiting for a heartbeat model wake.
 
@@ -179,6 +196,18 @@ fleet. Results are cited in the chat with source chips.
 `study.rs`, `resources.rs`, `canvas.rs`, `canvas_tools.rs`, `scheduler.rs`, `tools.rs` and
 `worker.rs` still compile but are not offered to the model, not linked from the UI, and the old
 worker is not spawned. See `README.md` for the full list.
+
+## Clients
+
+- `src/index.html`, `src/app.js`, `src/style.css`: the responsive web client, compiled into the
+  server binary (or read from disk with `CHALK_DEV_STATIC`). It is the visual source of truth.
+- `ios/`: a native SwiftUI iPhone client with Today, Chat, Feed and Settings. Vortice sign-in uses
+  `ASWebAuthenticationSession` and the `chalk://` callback; the session lives in the Keychain.
+- `mac/`: a native SwiftUI/AppKit Mac client with the same four surfaces and no WebKit. It uses the
+  `chalkmac://` callback, a Keychain bearer session and AppKit windows; Liquid Glass is used on
+  macOS 26+ with a visual-effect fallback on older systems.
+- Clients never execute model-generated code. Adaptive cards are the declarative row DSL in
+  `docs/API_SURFACE.md`, parsed on the server.
 
 ## Data
 

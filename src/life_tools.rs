@@ -25,6 +25,9 @@ use crate::{
 pub struct ToolCtx {
     pub st: Arc<AppState>,
     pub username: String,
+    /// `general` for the main chat, or a `th_…` sub-thread id. Memory and conversation
+    /// search stay inside this scope.
+    pub thread_id: String,
     /// The person's latest message, used to catch obvious relative-date mistakes without
     /// asking a small model to do weekday math. Empty during background runs.
     pub user_text: String,
@@ -335,6 +338,21 @@ pub fn definitions(ctx: &ToolCtx) -> Vec<Value> {
             json!({ "type": "object", "properties": {} }),
         ),
     ];
+    if !ctx.internal {
+        defs.push(tool(
+            "switch_topics",
+            "Close the current topic and start a fresh context window in this chat. Call it once at the end of a reply when the person genuinely changes subject after a substantial thread. First save any durable facts with `remember`. Use remember=false for a random one-off question that should not be stored. Do not call it for a quick follow-up in the same topic.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "topic": { "type": "string", "description": "A short name for the topic that just finished, e.g. 'Car shopping'." },
+                    "summary": { "type": "string", "description": "One or two sentences capturing only durable decisions or facts worth keeping. Empty when nothing is worth keeping." },
+                    "remember": { "type": "boolean", "description": "True to pack the summary into memory. False for a random question that should leave no trace." }
+                },
+                "required": ["topic"]
+            }),
+        ));
+    }
     if ctx.internal && ctx.notify_allowed {
         defs.push(tool(
             "notify_user",
@@ -408,6 +426,7 @@ pub async fn execute(ctx: &ToolCtx, name: &str, args: &Value) -> Outcome {
         "cancel_followup" => cancel_followup(ctx, args),
         "pause_assistant" => pause(ctx, args),
         "resume_assistant" => resume(ctx),
+        "switch_topics" => switch_topics(ctx, args),
         "notify_user" => notify_user(ctx, args),
         "read_imessages" => read_imessages(ctx, args),
         "draft_imessage" => draft_imessage(ctx, args),
@@ -447,6 +466,16 @@ fn draft_imessage(ctx: &ToolCtx, args: &Value) -> Outcome {
             Outcome::ok(summary, model).ui(json!({ "type": "refresh", "target": "imessage" }))
         }
         Err(e) => Outcome::err(e),
+    }
+}
+
+/// Memory scope for the current chat. The main thread uses the original memory.md; a
+/// sub-thread uses its own sibling file and never writes into the main one.
+fn memory_scope(ctx: &ToolCtx) -> &str {
+    if ctx.thread_id.is_empty() || ctx.thread_id == learner::GENERAL_THREAD {
+        ""
+    } else {
+        ctx.thread_id.as_str()
     }
 }
 
@@ -1485,6 +1514,65 @@ fn get_today(ctx: &ToolCtx) -> Outcome {
     )
 }
 
+/// Pack the finished topic and move the model's context window forward. The visible chat is
+/// untouched: the person keeps their history, but the next turn starts from a clean window
+/// with only memory carrying what mattered.
+fn switch_topics(ctx: &ToolCtx, args: &Value) -> Outcome {
+    if ctx.internal {
+        return Outcome::err("Topic switching only happens in a live chat.");
+    }
+    let topic = str_arg(args, "topic");
+    if topic.is_empty() {
+        return Outcome::err("Give the finished topic a short name.");
+    }
+    let summary = str_arg(args, "summary");
+    let remember = bool_arg(args, "remember").unwrap_or(!summary.is_empty());
+    if remember && !summary.is_empty() && !memory::is_calendar_like(summary) {
+        let line = format!(
+            "Topic — {}: {}",
+            topic.chars().take(80).collect::<String>(),
+            summary.chars().take(600).collect::<String>()
+        );
+        let _ = memory::append_scoped(
+            &ctx.st.learners,
+            &ctx.username,
+            memory_scope(ctx),
+            "notes",
+            &line,
+        );
+    }
+    let thread_id = ctx.thread_id.clone();
+    let title = topic.chars().take(90).collect::<String>();
+    let result = ctx.st.learners.update(&ctx.username, move |data| {
+        let t = now();
+        let main = thread_id.is_empty() || thread_id == learner::GENERAL_THREAD;
+        {
+            let thread = data.thread_for_chat_mut(&thread_id);
+            thread.context_started_at = t;
+            thread.context_epoch = thread.context_epoch.saturating_add(1);
+            thread.summary.clear();
+            thread.summary_upto = thread.messages.len();
+            thread.updated_at = t;
+        }
+        if main {
+            data.life.context_started_at = t;
+            data.life.context_epoch = data.life.context_epoch.saturating_add(1);
+        }
+        data.updated_at = t;
+        Ok(())
+    });
+    match result {
+        Ok(()) => Outcome::ok(
+            format!("Packed “{title}” and started fresh"),
+            format!(
+                "The current topic has been packed and the model context is now empty. A divider labelled “{title}” will appear after this reply. Do not repeat the old topic unless the person brings it up."
+            ),
+        )
+        .ui(json!({ "type": "divider", "title": title })),
+        Err(e) => Outcome::err(format!("Couldn't start a new topic: {e}")),
+    }
+}
+
 fn remember(ctx: &ToolCtx, args: &Value) -> Outcome {
     let text = str_arg(args, "text");
     if text.is_empty() {
@@ -1503,12 +1591,15 @@ fn remember(ctx: &ToolCtx, args: &Value) -> Outcome {
         "dates" => "dates",
         _ => "notes",
     };
-    match memory::append(&ctx.st.learners, &ctx.username, section, text) {
-        Ok(()) => Outcome::ok(
-            "Saved to memory.md",
-            format!("Saved to memory.md under {section}: {text}"),
-        )
-        .memory_card(text),
+    match memory::append_scoped(
+        &ctx.st.learners,
+        &ctx.username,
+        memory_scope(ctx),
+        section,
+        text,
+    ) {
+        Ok(()) => Outcome::ok("Saved to memory", format!("Saved under {section}: {text}"))
+            .memory_card(text),
         Err(e) => Outcome::err(format!("Couldn't update memory.md: {e}")),
     }
 }
@@ -1534,7 +1625,7 @@ fn forget(ctx: &ToolCtx, args: &Value) -> Outcome {
     if needle.is_empty() {
         return Outcome::err("Tell me which memory to remove.");
     }
-    match memory::forget(&ctx.st.learners, &ctx.username, needle) {
+    match memory::forget_scoped(&ctx.st.learners, &ctx.username, memory_scope(ctx), needle) {
         Ok(0) => Outcome::err(format!("I couldn't find “{needle}” in memory.md.")),
         Ok(n) => Outcome::ok(
             format!("Removed {n} memory line(s)"),
@@ -1547,11 +1638,22 @@ fn forget(ctx: &ToolCtx, args: &Value) -> Outcome {
 
 fn search_memory(ctx: &ToolCtx, args: &Value) -> Outcome {
     let query = str_arg(args, "query");
-    let text = ctx
+    let mut text = ctx
         .st
         .learners
         .read_memory(&ctx.username)
         .unwrap_or_default();
+    if !memory_scope(ctx).is_empty() {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(
+            &ctx.st
+                .learners
+                .read_scoped_memory(&ctx.username, memory_scope(ctx))
+                .unwrap_or_default(),
+        );
+    }
     let hits = memory::search(&text, query, 12);
     if hits.is_empty() {
         return Outcome::ok(
@@ -1582,8 +1684,11 @@ fn search_conversation(ctx: &ToolCtx, args: &Value) -> Outcome {
         return Outcome::err("Could not search the conversation.");
     };
     let mut hits: Vec<(usize, i64, String)> = Vec::new();
-    if let Some(thread) = data.thread(None) {
+    if let Some(thread) = data.thread_for_chat(&ctx.thread_id) {
         for message in &thread.messages {
+            if message.role == "divider" {
+                continue;
+            }
             let low = message.content.to_lowercase();
             let score = words.iter().filter(|w| low.contains(**w)).count();
             if score == 0 {
@@ -1725,7 +1830,7 @@ fn start_browser_agent(ctx: &ToolCtx, args: &Value) -> Outcome {
             Outcome::ok(
                 "Sent a browser agent",
                 format!(
-                    "Browser task {id} is running in the person's isolated browser. It cannot see memory or this chat, so its instruction must be self-contained. Never say you cannot browse: the agent is active. Call check_browser_agent with this id to wait for the report. The person can watch or take over in the browser panel."
+                    "Browser task {id} is running in the person's isolated browser. It cannot see memory or this chat, so its instruction must be self-contained. Never say you cannot browse: the agent is active. Call check_browser_agent with this id to wait for the report. The browser runs quietly in the background; the person does not need to watch it."
                 ),
             )
             .ui(browser_task_card(&task))

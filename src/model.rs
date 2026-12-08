@@ -12,12 +12,18 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+/// OpenCode Go's OpenAI-compatible gateway. Override with `OPENCODE_URL`.
+pub const OPENCODE_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
+/// The model Chalk selects when OpenCode Go is first enabled. Override with `OPENCODE_MODEL`.
+pub const OPENCODE_DEFAULT_MODEL: &str = "deepseek-v4.1-flash";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     Ollama,
     MistralRs,
     OpenAi,
+    OpenCode,
 }
 
 impl Provider {
@@ -26,6 +32,7 @@ impl Provider {
             Provider::Ollama => "Ollama",
             Provider::MistralRs => "mistral.rs",
             Provider::OpenAi => "OpenAI-compatible",
+            Provider::OpenCode => "OpenCode Go",
         }
     }
 
@@ -35,6 +42,7 @@ impl Provider {
             Provider::Ollama => "ollama",
             Provider::MistralRs => "mistralrs",
             Provider::OpenAi => "openai",
+            Provider::OpenCode => "opencode",
         }
     }
 
@@ -48,14 +56,45 @@ impl Provider {
             "ollama" => Some(Provider::Ollama),
             "mistralrs" | "mistral" => Some(Provider::MistralRs),
             "openai" | "openaicompatible" | "compatible" => Some(Provider::OpenAi),
+            "opencode" | "opencodego" => Some(Provider::OpenCode),
             _ => None,
         }
     }
 
-    /// The two engines Chalk can start and switch between from the UI.
+    /// The engines Chalk can switch between from the Model dialog.
     pub fn switchable(self) -> bool {
-        matches!(self, Provider::Ollama | Provider::MistralRs)
+        matches!(
+            self,
+            Provider::Ollama | Provider::MistralRs | Provider::OpenCode
+        )
     }
+}
+
+fn env_text(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// OpenCode Go personal or service-account key. `OPENCODE_GO_API_KEY` is accepted as an alias.
+pub fn opencode_key() -> Option<String> {
+    env_text("OPENCODE_API_KEY").or_else(|| env_text("OPENCODE_GO_API_KEY"))
+}
+
+pub fn opencode_configured() -> bool {
+    opencode_key().is_some()
+}
+
+/// The OpenCode Go endpoint. Override with `OPENCODE_URL` or `OPENCODE_BASE_URL`.
+pub fn opencode_url() -> String {
+    env_text("OPENCODE_URL")
+        .or_else(|| env_text("OPENCODE_BASE_URL"))
+        .unwrap_or_else(|| OPENCODE_BASE_URL.into())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// The OpenCode Go model. Override with `OPENCODE_MODEL`.
+pub fn opencode_model() -> String {
+    env_text("OPENCODE_MODEL").unwrap_or_else(|| OPENCODE_DEFAULT_MODEL.into())
 }
 
 /// The default engine is mistral.rs (in-process); `MODEL_PROVIDER` or the app's engine picker overrides it.
@@ -78,6 +117,8 @@ pub struct ModelClient {
     /// by every clone of this client.
     pub engine: Option<Arc<crate::runtime::Inference>>,
     api_key: Option<String>,
+    /// Stable id for OpenCode Go's `x-opencode-session` header (routing and prompt caching).
+    session: String,
 }
 
 /// How much hidden reasoning to ask the model for.
@@ -154,27 +195,38 @@ impl ModelClient {
             // on its own: it is the default engine.
             .unwrap_or(Provider::MistralRs);
         let ollama_url = env::var("OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".into());
-        let base_url = env::var("MODEL_URL")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| match provider {
-                Provider::Ollama => ollama_url,
-                Provider::MistralRs => "in-process".into(),
-                Provider::OpenAi => "http://127.0.0.1:1234/v1".into(),
-            })
-            .trim_end_matches('/')
-            .to_string();
-        let model = env::var("MODEL")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| match provider {
-                Provider::Ollama => crate::models::DEFAULT_MODEL.into(),
-                Provider::MistralRs => crate::models::DEFAULT_MODEL.into(),
-                Provider::OpenAi => "local-model".into(),
-            });
-        let api_key = env::var("MODEL_API_KEY")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
+        let base_url = if provider == Provider::OpenCode {
+            opencode_url()
+        } else {
+            env::var("MODEL_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| match provider {
+                    Provider::Ollama => ollama_url,
+                    Provider::MistralRs => "in-process".into(),
+                    _ => "http://127.0.0.1:1234/v1".into(),
+                })
+                .trim_end_matches('/')
+                .to_string()
+        };
+        let model = if provider == Provider::OpenCode {
+            opencode_model()
+        } else {
+            env::var("MODEL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| match provider {
+                    Provider::Ollama | Provider::MistralRs => crate::models::DEFAULT_MODEL.into(),
+                    _ => "local-model".into(),
+                })
+        };
+        let api_key = if provider == Provider::OpenCode {
+            opencode_key()
+        } else {
+            env::var("MODEL_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        };
         let context = env::var("MODEL_CONTEXT")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
@@ -200,6 +252,7 @@ impl ModelClient {
             max_tokens,
             think,
             engine: None,
+            session: crate::learner::new_id("ses"),
         }
     }
 
@@ -236,6 +289,11 @@ impl ModelClient {
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or_else(|| crate::models::DEFAULT_MODEL.into());
             }
+            Provider::OpenCode => {
+                c.base_url = opencode_url();
+                c.model = opencode_model();
+                c.api_key = opencode_key();
+            }
             // The OpenAI-compatible endpoint is configured by the environment and is not
             // switchable from the UI, so this is only used for the initial setup.
             Provider::OpenAi => {}
@@ -268,9 +326,26 @@ impl ModelClient {
         match self.think {
             Think::Off => None,
             Think::Low => Some("low"),
+            // DeepSeek exposes low/high/max through OpenCode Go; "medium" maps to high remotely.
+            Think::Medium if self.provider == Provider::OpenCode => Some("high"),
             Think::Medium => Some("medium"),
+            Think::Max if self.provider == Provider::OpenCode => Some("max"),
             Think::Max => Some("high"),
         }
+    }
+
+    /// Attach the provider's auth (and OpenCode's routing headers) to a request.
+    fn authorize(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(k) = &self.api_key {
+            req = req.bearer_auth(k);
+        }
+        if self.provider == Provider::OpenCode {
+            req = req.header("x-opencode-session", &self.session).header(
+                reqwest::header::USER_AGENT,
+                concat!("chalk/", env!("CARGO_PKG_VERSION")),
+            );
+        }
+        req
     }
 
     fn openai_url(&self) -> String {
@@ -282,6 +357,55 @@ impl ModelClient {
         } else {
             format!("{b}/v1/chat/completions")
         }
+    }
+
+    fn models_url(&self) -> Result<String, String> {
+        let b = self.base_url.trim_end_matches('/');
+        if b.ends_with("/chat/completions") {
+            return Err(
+                "Status check isn't available for this exact endpoint; chat will verify it.".into(),
+            );
+        }
+        Ok(if b.ends_with("/v1") {
+            format!("{b}/models")
+        } else {
+            format!("{b}/v1/models")
+        })
+    }
+
+    /// The OpenAI-shaped model list from the configured server (used by the picker and status).
+    pub async fn remote_models(&self) -> Result<Vec<Value>, String> {
+        let url = self.models_url()?;
+        let req = self.authorize(self.http.get(url).timeout(Duration::from_secs(8)));
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Can't reach {}: {}", self.provider.label(), e.without_url()))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            let msg = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| {
+                    v["error"]["message"]
+                        .as_str()
+                        .or_else(|| v["error"].as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| {
+                    if text.trim().is_empty() {
+                        format!("{} returned HTTP {status}", self.provider.label())
+                    } else {
+                        text
+                    }
+                });
+            return Err(msg);
+        }
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Bad reply from {}: {e}", self.provider.label()))?;
+        Ok(v["data"].as_array().cloned().unwrap_or_default())
     }
 
     fn ollama_chat_url(&self) -> String {
@@ -321,7 +445,7 @@ impl ModelClient {
         tokio::spawn(async move {
             let result = match this.provider {
                 Provider::Ollama => this.ollama_stream(messages, tools, &tx).await,
-                Provider::MistralRs | Provider::OpenAi => {
+                Provider::MistralRs | Provider::OpenAi | Provider::OpenCode => {
                     this.openai_stream(messages, tools, require_tool, &tx).await
                 }
             };
@@ -341,7 +465,7 @@ impl ModelClient {
                     Some(engine) => engine.complete(&self.model, messages, 420).await,
                     None => Err("mistral.rs isn't attached to this server. Restart Chalk.".into()),
                 },
-                Provider::OpenAi => self.openai_complete(messages).await,
+                Provider::OpenAi | Provider::OpenCode => self.openai_complete(messages).await,
             }
         };
         // Background summaries and maintenance can be slow on a CPU-only machine. Wait long
@@ -420,48 +544,24 @@ impl ModelClient {
                     ));
                 }
             }
-            Provider::OpenAi => {
-                let url = if self.base_url.ends_with("/v1") {
-                    format!("{}/models", self.base_url)
-                } else if self.base_url.ends_with("/chat/completions") {
-                    // Not a model-list endpoint; a minimal successful completion is
-                    // too expensive just for a status dot. Report the configured URL.
-                    status.error = Some("Status check isn't available for this exact endpoint; chat will verify it.".into());
+            Provider::OpenAi | Provider::OpenCode => {
+                if self.provider == Provider::OpenCode && self.api_key.is_none() {
+                    status.error = Some(
+                        "OpenCode Go needs an API key. Add it in Settings → OpenCode Go.".into(),
+                    );
                     return status;
-                } else {
-                    format!("{}/v1/models", self.base_url)
-                };
-                let mut req = self.http.get(url);
-                if let Some(k) = &self.api_key {
-                    req = req.bearer_auth(k);
                 }
-                match req.send().await {
-                    Ok(resp) => {
-                        if resp.status().is_success() {
-                            status.reachable = true;
-                            status.model_installed = true;
-                            if let Ok(v) = resp.json::<Value>().await {
-                                if let Some(items) = v["data"].as_array() {
-                                    // mistral.rs lists the loaded model under its real id; we only
-                                    // need to know that a model is ready.
-                                    status.model_installed = self.provider == Provider::MistralRs
-                                        || items.is_empty()
-                                        || items.iter().any(|m| {
-                                            m["id"]
-                                                .as_str()
-                                                .is_some_and(|id| id.contains(&self.model))
-                                        });
-                                }
-                            }
-                        } else {
-                            status.error =
-                                Some(format!("The model server returned HTTP {}", resp.status()));
-                        }
+                match self.remote_models().await {
+                    Ok(items) => {
+                        status.reachable = true;
+                        status.model_installed = items.is_empty()
+                            || items.iter().any(|m| {
+                                m["id"]
+                                    .as_str()
+                                    .is_some_and(|id| id == self.model || id.contains(&self.model))
+                            });
                     }
-                    Err(e) => {
-                        status.error =
-                            Some(format!("Can't reach the model server: {}", e.without_url()))
-                    }
+                    Err(e) => status.error = Some(e),
                 }
             }
         }
@@ -639,9 +739,10 @@ impl ModelClient {
         require_tool: bool,
         tx: &mpsc::Sender<ModelEvent>,
     ) -> Result<(), String> {
+        let include_reasoning = self.provider == Provider::OpenCode;
         let mut body = json!({
             "model": self.model,
-            "messages": messages.iter().map(to_openai_message).collect::<Vec<_>>(),
+            "messages": messages.iter().map(|m| to_openai_message(m, include_reasoning)).collect::<Vec<_>>(),
             "stream": true,
         });
         if !tools.is_empty() {
@@ -654,17 +755,22 @@ impl ModelClient {
         let mut extras = serde_json::Map::new();
         if let Some(effort) = self.openai_effort() {
             extras.insert("reasoning_effort".into(), json!(effort));
-            extras.insert(
-                "chat_template_kwargs".into(),
-                json!({ "enable_thinking": true }),
-            );
+            if include_reasoning {
+                // DeepSeek's native thinking toggle, passed through OpenCode Go.
+                extras.insert("thinking".into(), json!({ "type": "enabled" }));
+            } else {
+                extras.insert(
+                    "chat_template_kwargs".into(),
+                    json!({ "enable_thinking": true }),
+                );
+            }
+        } else if include_reasoning {
+            // Background calls run with `Think::Off`; tell DeepSeek not to think.
+            extras.insert("thinking".into(), json!({ "type": "disabled" }));
         }
         let send = |body: &Value| {
-            let mut req = self.http.post(self.openai_url()).json(body);
-            if let Some(k) = &self.api_key {
-                req = req.bearer_auth(k);
-            }
-            req.send()
+            let req = self.http.post(self.openai_url()).json(body);
+            self.authorize(req).send()
         };
         let mut first_body = body.clone();
         for (k, v) in &extras {
@@ -792,20 +898,41 @@ impl ModelClient {
     }
 
     async fn openai_complete(&self, messages: Vec<Value>) -> Result<String, String> {
-        let body = json!({
+        let include_reasoning = self.provider == Provider::OpenCode;
+        let mut body = json!({
             "model": self.model,
-            "messages": messages.iter().map(to_openai_message).collect::<Vec<_>>(),
+            "messages": messages.iter().map(|m| to_openai_message(m, include_reasoning)).collect::<Vec<_>>(),
             "stream": false,
-            "max_tokens": 420,
+            "max_tokens": self.max_tokens.clamp(420, 4_000),
         });
-        let mut req = self.http.post(self.openai_url()).json(&body);
-        if let Some(k) = &self.api_key {
-            req = req.bearer_auth(k);
+        // Background calls pass the same reasoning preference as streaming calls. Without
+        // this, a thinking model can spend the whole budget on hidden reasoning and return
+        // an empty final message.
+        let mut extras = serde_json::Map::new();
+        if let Some(effort) = self.openai_effort() {
+            extras.insert("reasoning_effort".into(), json!(effort));
+            if include_reasoning {
+                extras.insert("thinking".into(), json!({ "type": "enabled" }));
+            }
+        } else if include_reasoning {
+            extras.insert("thinking".into(), json!({ "type": "disabled" }));
         }
-        let resp = req
-            .send()
+        let send = |body: &Value| {
+            let req = self.http.post(self.openai_url()).json(body);
+            self.authorize(req).send()
+        };
+        let mut first_body = body.clone();
+        for (k, v) in &extras {
+            first_body[k] = v.clone();
+        }
+        let mut resp = send(&first_body)
             .await
             .map_err(|e| format!("Can't reach the model server ({})", e.without_url()))?;
+        if resp.status() == reqwest::StatusCode::BAD_REQUEST && !extras.is_empty() {
+            resp = send(&body)
+                .await
+                .map_err(|e| format!("Can't reach the model server ({})", e.without_url()))?;
+        }
         if !resp.status().is_success() {
             return Err(format!("Model server returned HTTP {}", resp.status()));
         }
@@ -820,10 +947,34 @@ impl ModelClient {
     }
 }
 
+/// The text forms a model may use when its engine leaves tool calls in the content instead of
+/// filling `tool_calls`. Openers are paired with the marker that ends the block.
+const TEXT_CALL_OPENERS: [(&str, &str); 10] = [
+    ("<tool_call>", "</tool_call>"),
+    ("<function=", "</function>"),
+    // Longest DSML wrapper names first so a singular/plural pair matches the wrapper.
+    ("<｜DSML｜tool_calls>", "</｜DSML｜tool_calls>"),
+    ("<｜DSML｜tool_call>", "</｜DSML｜tool_call>"),
+    ("<｜DSML｜function_calls>", "</｜DSML｜function_calls>"),
+    ("<｜DSML｜invoke", "</｜DSML｜invoke>"),
+    ("<|DSML|tool_calls>", "</|DSML|tool_calls>"),
+    ("<|DSML|tool_call>", "</|DSML|tool_call>"),
+    ("<|DSML|function_calls>", "</|DSML|function_calls>"),
+    ("<|DSML|invoke", "</|DSML|invoke>"),
+];
+
+/// True when a reply carries a tool call as text rather than in `tool_calls`.
+pub fn has_text_tool_call(text: &str) -> bool {
+    TEXT_CALL_OPENERS
+        .iter()
+        .any(|(open, _)| text.contains(open))
+}
+
 /// Tool calls a small model wrote as plain text because the engine's parser didn't recognise
 /// them. Handles the Hermes/Qwen JSON form
-/// (`<tool_call>{"name":"x","arguments":{…}}</tool_call>`) and the Qwen 3.5 XML form
-/// (`<tool_call><function=x><parameter=k>v</parameter></function></tool_call>`).
+/// (`<tool_call>{"name":"x","arguments":{…}}</tool_call>`), the Qwen 3.5 XML form
+/// (`<tool_call><function=x><parameter=k>v</parameter></function></tool_call>`) and DeepSeek's
+/// DSML form (`<｜DSML｜invoke name="x"><｜DSML｜parameter name="k">v</…></…>`).
 pub fn parse_text_tool_calls(text: &str) -> Vec<Value> {
     let mut calls = Vec::new();
     let mut rest = text;
@@ -845,7 +996,210 @@ pub fn parse_text_tool_calls(text: &str) -> Vec<Value> {
             calls.push(call);
         }
     }
+    if calls.is_empty() {
+        calls = parse_dsml_calls(text);
+    }
     calls
+}
+
+/// DeepSeek DSML tool calls, with either the full-width `｜` bars it emits or plain `|`.
+fn parse_dsml_calls(text: &str) -> Vec<Value> {
+    // Only the marker uses full-width bars; keep any elsewhere in argument values.
+    let normalized = text.replace("｜DSML｜", "|DSML|");
+    let mut calls = Vec::new();
+    let mut rest = normalized.as_str();
+    while let Some(start) = rest.find("<|DSML|invoke") {
+        let after = &rest[start + "<|DSML|invoke".len()..];
+        let Some(header_end) = after.find('>') else {
+            break;
+        };
+        let name = attr_value(&after[..header_end], "name");
+        let body_all = &after[header_end + 1..];
+        let (body, next) = match body_all.find("</|DSML|invoke>") {
+            Some(end) => (&body_all[..end], &body_all[end + "</|DSML|invoke>".len()..]),
+            None => (body_all, ""),
+        };
+        if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
+            calls.push(normalize_tool_call(&json!({
+                "function": {
+                    "name": name,
+                    "arguments": Value::Object(parse_dsml_params(body))
+                }
+            })));
+        }
+        rest = next;
+    }
+    calls
+}
+
+fn attr_value(header: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=");
+    let start = header.find(&needle)? + needle.len();
+    let rest = header[start..].trim_start();
+    let quote = rest.chars().next()?;
+    if !matches!(quote, '"' | '\'') {
+        return None;
+    }
+    let rest = &rest[1..];
+    let end = rest.find(quote)?;
+    Some(rest[..end].to_string())
+}
+
+fn parse_dsml_params(body: &str) -> serde_json::Map<String, Value> {
+    let mut args = serde_json::Map::new();
+    let mut rest = body;
+    while let Some(pos) = rest.find("<|DSML|parameter") {
+        let after = &rest[pos + "<|DSML|parameter".len()..];
+        let Some(header_end) = after.find('>') else {
+            break;
+        };
+        let header = &after[..header_end];
+        let value_all = &after[header_end + 1..];
+        let (value, next) = match value_all.find("</|DSML|parameter>") {
+            Some(end) => (
+                &value_all[..end],
+                &value_all[end + "</|DSML|parameter>".len()..],
+            ),
+            None => (value_all, ""),
+        };
+        if let Some(name) = attr_value(header, "name").filter(|name| !name.trim().is_empty()) {
+            let raw = value.trim();
+            let is_string = attr_value(header, "string").as_deref() != Some("false");
+            let parsed = if is_string {
+                json!(raw)
+            } else {
+                serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!(raw))
+            };
+            args.insert(name, parsed);
+        }
+        rest = next;
+    }
+    args
+}
+
+/// Remove text-form tool-call blocks from a reply so no raw DSML/XML syntax reaches the person.
+pub fn strip_text_tool_calls(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    loop {
+        let next = TEXT_CALL_OPENERS
+            .iter()
+            .filter_map(|(open, end)| rest.find(open).map(|index| (index, *open, *end)))
+            .min_by_key(|(index, _, _)| *index);
+        let Some((index, open, end)) = next else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..index]);
+        let after = &rest[index + open.len()..];
+        match after.find(end) {
+            Some(close) => rest = &after[close + end.len()..],
+            None => break,
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Streaming companion to [`strip_text_tool_calls`]. Show text as it arrives, but hold back a
+/// suffix that could still become a tool-call opener, and suppress everything inside a call
+/// block. This keeps DeepSeek's raw DSML from flashing through the chat UI before the reply is
+/// parsed.
+pub struct TextCallFilter {
+    pending: String,
+    end: Option<&'static str>,
+}
+
+impl TextCallFilter {
+    pub fn new() -> Self {
+        Self {
+            pending: String::new(),
+            end: None,
+        }
+    }
+
+    /// Feed one content delta; returns only the text that is safe to show now.
+    pub fn push(&mut self, chunk: &str) -> String {
+        self.pending.push_str(chunk);
+        self.drain(false)
+    }
+
+    /// Flush at the end of the reply. An unterminated call block is discarded.
+    pub fn finish(&mut self) -> String {
+        self.drain(true)
+    }
+
+    fn drain(&mut self, at_end: bool) -> String {
+        let mut out = String::new();
+        loop {
+            if let Some(end) = self.end {
+                if let Some(close) = self.pending.find(end) {
+                    self.pending.drain(..close + end.len());
+                    self.end = None;
+                    continue;
+                }
+                if at_end {
+                    self.pending.clear();
+                    self.end = None;
+                }
+                return out;
+            }
+            let next = TEXT_CALL_OPENERS
+                .iter()
+                .filter_map(|(open, end)| self.pending.find(open).map(|index| (index, *open, *end)))
+                .min_by_key(|(index, _, _)| *index);
+            if let Some((index, _open, end)) = next {
+                out.push_str(&self.pending[..index]);
+                self.pending.drain(..index);
+                self.end = Some(end);
+                continue;
+            }
+            if at_end {
+                out.push_str(&self.pending);
+                self.pending.clear();
+                return out;
+            }
+            let held = held_suffix(&self.pending);
+            if held == 0 {
+                out.push_str(&self.pending);
+                self.pending.clear();
+            } else {
+                let keep = self.pending.len() - held;
+                out.push_str(&self.pending[..keep]);
+                self.pending.drain(..keep);
+            }
+            return out;
+        }
+    }
+}
+
+impl Default for TextCallFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Length in bytes of the longest suffix that is a prefix of a tool-call opener.
+fn held_suffix(text: &str) -> usize {
+    let max = TEXT_CALL_OPENERS
+        .iter()
+        .map(|(open, _)| open.len())
+        .max()
+        .unwrap_or(0)
+        .min(text.len());
+    for len in (1..=max).rev() {
+        let start = text.len() - len;
+        if !text.is_char_boundary(start) {
+            continue;
+        }
+        let suffix = &text[start..];
+        if TEXT_CALL_OPENERS
+            .iter()
+            .any(|(open, _)| open.starts_with(suffix))
+        {
+            return len;
+        }
+    }
+    0
 }
 
 fn parse_one_text_call(body: &str) -> Option<Value> {
@@ -958,11 +1312,37 @@ fn to_ollama_message(m: &Value) -> Value {
             "content": m["content"].as_str().unwrap_or(""),
             "tool_name": m["tool_name"].as_str().unwrap_or(""),
         }),
-        _ => json!({ "role": role, "content": m["content"].as_str().unwrap_or("") }),
+        _ => {
+            // Ollama takes images as bare base64 in an `images` array, so flatten the
+            // OpenAI-style parts if a picture message ever reaches this provider.
+            if let Some(parts) = m["content"].as_array() {
+                let mut text = String::new();
+                let mut images: Vec<Value> = Vec::new();
+                for part in parts {
+                    match part["type"].as_str() {
+                        Some("text") => text.push_str(part["text"].as_str().unwrap_or("")),
+                        Some("image_url") => {
+                            if let Some(url) = part["image_url"]["url"].as_str() {
+                                if let Some((_, data)) = url.split_once(";base64,") {
+                                    images.push(json!(data));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut out = json!({ "role": role, "content": text });
+                if !images.is_empty() {
+                    out["images"] = json!(images);
+                }
+                return out;
+            }
+            json!({ "role": role, "content": m["content"].as_str().unwrap_or("") })
+        }
     }
 }
 
-fn to_openai_message(m: &Value) -> Value {
+fn to_openai_message(m: &Value, include_reasoning: bool) -> Value {
     let role = m["role"].as_str().unwrap_or("user");
     match role {
         "assistant" if m["tool_calls"].is_array() => {
@@ -981,14 +1361,32 @@ fn to_openai_message(m: &Value) -> Value {
                     })
                 })
                 .collect();
-            json!({ "role": "assistant", "content": m["content"].as_str().unwrap_or(""), "tool_calls": calls })
+            let mut out = json!({ "role": "assistant", "content": m["content"].as_str().unwrap_or(""), "tool_calls": calls });
+            if include_reasoning {
+                // DeepSeek requires the reasoning from every tool-loop turn to be sent back.
+                out["reasoning_content"] = json!(m["thinking"].as_str().unwrap_or(""));
+            }
+            out
         }
         "tool" => json!({
             "role": "tool",
             "tool_call_id": m["tool_call_id"].as_str().unwrap_or(""),
             "content": m["content"].as_str().unwrap_or(""),
         }),
-        _ => json!({ "role": role, "content": m["content"].as_str().unwrap_or("") }),
+        _ => {
+            // Picture messages arrive as OpenAI content parts. Keep the array intact instead
+            // of flattening it to a string; the provider needs the `image_url` entries.
+            let content = if m["content"].is_array() {
+                m["content"].clone()
+            } else {
+                json!(m["content"].as_str().unwrap_or(""))
+            };
+            let mut out = json!({ "role": role, "content": content });
+            if include_reasoning && role == "assistant" {
+                out["reasoning_content"] = json!(m["thinking"].as_str().unwrap_or(""));
+            }
+            out
+        }
     }
 }
 
@@ -998,7 +1396,12 @@ mod tests {
 
     #[test]
     fn provider_ids_round_trip() {
-        for p in [Provider::Ollama, Provider::MistralRs, Provider::OpenAi] {
+        for p in [
+            Provider::Ollama,
+            Provider::MistralRs,
+            Provider::OpenAi,
+            Provider::OpenCode,
+        ] {
             assert_eq!(Provider::from_id(p.id()), Some(p));
         }
         assert_eq!(Provider::from_id("mistral.rs"), Some(Provider::MistralRs));
@@ -1006,6 +1409,7 @@ mod tests {
             Provider::from_id("openai_compatible"),
             Some(Provider::OpenAi)
         );
+        assert_eq!(Provider::from_id("opencode-go"), Some(Provider::OpenCode));
     }
 
     #[test]
@@ -1031,6 +1435,62 @@ mod tests {
     }
 
     #[test]
+    fn parses_deepseek_dsml_tool_calls() {
+        let text = "<｜DSML｜tool_calls>\n\
+            <｜DSML｜invoke name=\"open_website\">\n\
+            <｜DSML｜parameter name=\"url\" string=\"true\">https://www.clemson.edu/campus-life/parking/transit/community-routes/index.html</｜DSML｜parameter>\n\
+            </｜DSML｜invoke>\n\
+            </｜DSML｜tool_calls>";
+        assert!(has_text_tool_call(text));
+        let calls = parse_text_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "open_website");
+        let args: Value =
+            serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            args["url"],
+            "https://www.clemson.edu/campus-life/parking/transit/community-routes/index.html"
+        );
+        assert_eq!(strip_text_tool_calls(text), "");
+
+        // Plain pipe characters, non-string values and an unclosed block still parse.
+        let plain = "<|DSML|invoke name='set_reminder'><|DSML|parameter name='minutes' string='false'>15</|DSML|parameter></|DSML|invoke>";
+        let calls = parse_text_tool_calls(plain);
+        assert_eq!(calls.len(), 1);
+        let args: Value =
+            serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["minutes"], 15);
+        let open = "<｜DSML｜tool_calls><｜DSML｜invoke name=\"x\">";
+        assert_eq!(parse_text_tool_calls(open).len(), 1);
+        assert_eq!(strip_text_tool_calls(open), "");
+    }
+
+    #[test]
+    fn hides_streamed_dsml_instead_of_flashing_it() {
+        let mut filter = TextCallFilter::new();
+        let mut shown = String::new();
+        for chunk in [
+            "Let me look that up.\n",
+            "<｜DSML｜too",
+            "l_calls>\n<｜DSML｜invoke name=\"open_website\">\n",
+            "<｜DSML｜parameter name=\"url\" string=\"true\">https://example.com",
+            "</｜DSML｜parameter>\n</｜DSML｜invoke>\n",
+            "</｜DSML｜tool_calls>",
+        ] {
+            shown.push_str(&filter.push(chunk));
+        }
+        shown.push_str(&filter.finish());
+        assert_eq!(shown, "Let me look that up.\n");
+
+        let mut plain = TextCallFilter::new();
+        assert_eq!(
+            plain.push("A normal answer with a < b."),
+            "A normal answer with a < b."
+        );
+        assert_eq!(plain.finish(), "");
+    }
+
+    #[test]
     fn normalizes_ollama_tool_calls() {
         let c = json!({"function": {"name": "get_progress", "arguments": {"subject": "math"}}});
         let n = normalize_tool_call(&c);
@@ -1043,13 +1503,14 @@ mod tests {
     fn converts_tool_messages_for_both_protocols() {
         let m = json!({"role":"tool","content":"result","tool_name":"x","tool_call_id":"call_1"});
         assert_eq!(to_ollama_message(&m)["tool_name"], "x");
-        assert_eq!(to_openai_message(&m)["tool_call_id"], "call_1");
+        assert_eq!(to_openai_message(&m, false)["tool_call_id"], "call_1");
 
-        let a = json!({"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"x","arguments":"{\"a\":1}"}}]});
+        let a = json!({"role":"assistant","content":"","thinking":"reasoned","tool_calls":[{"id":"call_1","type":"function","function":{"name":"x","arguments":"{\"a\":1}"}}]});
         assert_eq!(
-            to_openai_message(&a)["tool_calls"][0]["function"]["arguments"],
+            to_openai_message(&a, false)["tool_calls"][0]["function"]["arguments"],
             "{\"a\":1}"
         );
+        assert_eq!(to_openai_message(&a, true)["reasoning_content"], "reasoned");
         assert_eq!(
             to_ollama_message(&a)["tool_calls"][0]["function"]["arguments"]["a"],
             1
@@ -1069,6 +1530,7 @@ mod tests {
             think: Think::Max,
             engine: None,
             api_key: None,
+            session: "ses_test".into(),
         };
         assert_eq!(
             mk("http://localhost:1234/v1").openai_url(),

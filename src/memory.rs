@@ -28,19 +28,96 @@ const MAX_CHARS: usize = 24_000;
 /// Read memory.md, seeding it from the existing profile the first time. The returned text is
 /// what the system prompt receives; a storage problem never blocks a conversation.
 pub fn ensure(store: &LearnerStore, username: &str, data: &LearnerData) -> String {
-    let existing = store.read_memory(username).unwrap_or_default();
+    ensure_scoped(store, username, data, "")
+}
+
+/// Read a thread's memory file, seeding it on first use. An empty scope is the main
+/// `memory.md`; a sub-thread scope gets its own small file and never touches the main one.
+pub fn ensure_scoped(
+    store: &LearnerStore,
+    username: &str,
+    data: &LearnerData,
+    scope: &str,
+) -> String {
+    let scope = if scope.trim() == crate::learner::GENERAL_THREAD {
+        ""
+    } else {
+        scope.trim()
+    };
+    if scope.is_empty() {
+        let existing = store.read_memory(username).unwrap_or_default();
+        if !existing.trim().is_empty() {
+            let cleaned = scrub_calendar_lines(&existing);
+            if cleaned != existing {
+                let _ = store.write_memory(username, &clamp(cleaned.clone()));
+            }
+            return clamp(cleaned);
+        }
+        let seeded = bootstrap(data);
+        let _ = store.write_memory(username, &seeded);
+        return seeded;
+    }
+    let existing = store
+        .read_scoped_memory(username, scope)
+        .unwrap_or_default();
     if !existing.trim().is_empty() {
-        // Calendar items are not memory: they move, get completed, or are deleted. Scrub any
-        // stale copies that an older build or a hand edit left behind.
         let cleaned = scrub_calendar_lines(&existing);
         if cleaned != existing {
-            let _ = store.write_memory(username, &clamp(cleaned.clone()));
+            let _ = store.write_scoped_memory(username, scope, &clamp(cleaned.clone()));
         }
         return clamp(cleaned);
     }
-    let seeded = bootstrap(data);
-    let _ = store.write_memory(username, &seeded);
+    let thread = data.chat_thread(scope);
+    let seeded = bootstrap_thread(data, thread);
+    let _ = store.write_scoped_memory(username, scope, &seeded);
     seeded
+}
+
+fn bootstrap_thread(data: &LearnerData, thread: Option<&crate::learner::ChatThread>) -> String {
+    let name = if data.profile.preferred_name.trim().is_empty() {
+        data.username.clone()
+    } else {
+        data.profile.preferred_name.trim().to_string()
+    };
+    let title = thread
+        .map(|t| t.title.trim())
+        .filter(|t| !t.is_empty())
+        .unwrap_or("Focused thread");
+    let purpose = thread.map(|t| t.purpose.trim()).unwrap_or("");
+    let mut s = String::new();
+    s.push_str(&format!("# {title} — memory\n\n"));
+    s.push_str(&format!(
+        "> What Chalk remembers in this thread with {name}. Kept separate from the main memory so focused work stays focused.\n\n"
+    ));
+    if !purpose.is_empty() {
+        s.push_str("## Purpose\n");
+        s.push_str(&format!("- {purpose}\n\n"));
+    }
+    s.push_str(ABOUT);
+    s.push('\n');
+    if !name.is_empty() {
+        s.push_str(&format!("- Preferred name: {name}\n"));
+    }
+    s.push('\n');
+    s.push_str(PREFERENCES);
+    s.push('\n');
+    s.push('\n');
+    s.push_str(PEOPLE);
+    s.push('\n');
+    s.push('\n');
+    s.push_str(GOALS);
+    s.push('\n');
+    s.push('\n');
+    s.push_str(DATES);
+    s.push('\n');
+    s.push('\n');
+    s.push_str(NOTES);
+    s.push('\n');
+    s.push('\n');
+    s.push_str(RECENT);
+    s.push('\n');
+    s.push('\n');
+    clamp(s)
 }
 
 pub fn bootstrap(data: &LearnerData) -> String {
@@ -193,6 +270,16 @@ pub fn append(
     section: &str,
     fact: &str,
 ) -> std::io::Result<()> {
+    append_scoped(store, username, "", section, fact)
+}
+
+pub fn append_scoped(
+    store: &LearnerStore,
+    username: &str,
+    scope: &str,
+    section: &str,
+    fact: &str,
+) -> std::io::Result<()> {
     let fact = fact.trim().trim_start_matches(['-', '*', '•']).trim();
     let fact = drop_calendar_sentences(fact);
     let fact = fact.trim();
@@ -200,7 +287,7 @@ pub fn append(
         return Ok(());
     }
     let header = section_header(section);
-    let mut text = store.read_memory(username)?;
+    let mut text = store.read_scoped_memory(username, scope)?;
     if text.trim().is_empty() {
         text = format!("# Memory\n\n{header}\n\n");
     }
@@ -256,7 +343,7 @@ pub fn append(
         }
         out.push_str(&line);
     }
-    store.write_memory(username, &clamp(out))
+    store.write_scoped_memory(username, scope, &clamp(out))
 }
 
 fn section_header(section: &str) -> &'static str {
@@ -525,11 +612,20 @@ fn strip_ci_prefix<'a>(s: &'a str, prefixes: &[&str]) -> &'a str {
 
 /// Remove every bullet that contains this phrase. Returns how many lines were removed.
 pub fn forget(store: &LearnerStore, username: &str, needle: &str) -> std::io::Result<usize> {
+    forget_scoped(store, username, "", needle)
+}
+
+pub fn forget_scoped(
+    store: &LearnerStore,
+    username: &str,
+    scope: &str,
+    needle: &str,
+) -> std::io::Result<usize> {
     let needle = normalize(needle);
     if needle.is_empty() {
         return Ok(0);
     }
-    let text = store.read_memory(username)?;
+    let text = store.read_scoped_memory(username, scope)?;
     let mut removed = 0;
     let mut kept = Vec::new();
     for line in text.lines() {
@@ -543,7 +639,7 @@ pub fn forget(store: &LearnerStore, username: &str, needle: &str) -> std::io::Re
     if removed > 0 {
         let mut out = kept.join("\n");
         out.push('\n');
-        store.write_memory(username, &clamp(out))?;
+        store.write_scoped_memory(username, scope, &clamp(out))?;
     }
     Ok(removed)
 }
@@ -578,12 +674,20 @@ pub fn search(text: &str, query: &str, limit: usize) -> Vec<String> {
 
 /// Fold a rolling conversation summary into memory.md while a context is still active.
 pub fn fold_summary(store: &LearnerStore, username: &str, summary: &str) {
+    fold_summary_scoped(store, username, "", summary);
+}
+
+pub fn fold_summary_scoped(store: &LearnerStore, username: &str, scope: &str, summary: &str) {
     let summary = drop_calendar_sentences(summary);
     let summary = summary.trim();
     if summary.is_empty() {
         return;
     }
-    let text = scrub_calendar_lines(&store.read_memory(username).unwrap_or_default());
+    let text = scrub_calendar_lines(
+        &store
+            .read_scoped_memory(username, scope)
+            .unwrap_or_default(),
+    );
     let date = today_local();
     let line = format!("- ({date}) {summary}");
     let mut out = String::new();
@@ -616,12 +720,16 @@ pub fn fold_summary(store: &LearnerStore, username: &str, summary: &str) {
         out.push_str(&line);
         out.push('\n');
     }
-    let _ = store.write_memory(username, &clamp(out));
+    let _ = store.write_scoped_memory(username, scope, &clamp(out));
 }
 
 /// Preserve a recap of a context window that is about to be cleared. These live in Notes so a
 /// later rolling summary cannot overwrite them.
 pub fn fold_session(store: &LearnerStore, username: &str, summary: &str) {
+    fold_session_scoped(store, username, "", summary);
+}
+
+pub fn fold_session_scoped(store: &LearnerStore, username: &str, scope: &str, summary: &str) {
     let summary = summary.trim();
     if summary.is_empty() {
         return;
@@ -630,7 +738,7 @@ pub fn fold_session(store: &LearnerStore, username: &str, summary: &str) {
         "Earlier session: {}",
         summary.chars().take(1200).collect::<String>()
     );
-    let _ = append(store, username, "notes", &line);
+    let _ = append_scoped(store, username, scope, "notes", &line);
 }
 
 /// One-off instructions (“move my dinner”, “cancel that”, “remind me…”) are not durable facts.
@@ -666,6 +774,15 @@ fn is_one_off_request(low: &str) -> bool {
 /// Cheap, deterministic capture for clearly durable first-person statements. The model can
 /// still call `remember`; this makes sure important personal facts are not lost if it doesn't.
 pub fn capture_user_message(store: &LearnerStore, username: &str, message: &str) {
+    capture_user_message_scoped(store, username, "", message);
+}
+
+pub fn capture_user_message_scoped(
+    store: &LearnerStore,
+    username: &str,
+    scope: &str,
+    message: &str,
+) {
     let lower = message.to_lowercase();
     let triggers = [
         "remember",
@@ -766,7 +883,7 @@ pub fn capture_user_message(store: &LearnerStore, username: &str, message: &str)
             ],
         );
         let fact = format!("({today}) {cleaned}");
-        if append(store, username, section, &fact).is_ok() {
+        if append_scoped(store, username, scope, section, &fact).is_ok() {
             added += 1;
         }
         if added >= 3 {
