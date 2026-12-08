@@ -709,6 +709,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.13.1",
+ "chalk-sandbox",
  "chrono",
  "hf-hub",
  "mistralrs",
@@ -722,6 +723,17 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "zip 4.6.1",
+]
+
+[[package]]
+name = "chalk-sandbox"
+version = "0.1.0"
+dependencies = [
+ "base64 0.13.1",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

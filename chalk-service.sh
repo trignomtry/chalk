@@ -19,6 +19,9 @@
 # dropped and the last working version keeps running. Nothing here needs SSH after the install.
 #
 # Settings go in .env next to this script (same file run-local.sh reads), plus:
+#   OPENCODE_API_KEY=...     OpenCode Go, the default engine (or save the key in Settings)
+#   MISTRALRS_ENABLED=1      allow the in-process mistral.rs engine (off by default; loads models)
+#   OLLAMA_ENABLED=1         allow Ollama (off by default; this script then also runs `ollama serve`)
 #   CHECK_INTERVAL=60        seconds between update checks
 #   CHALK_UNIT=chalk         systemd unit name, to run several checkouts on one machine
 #   CHALK_FEATURES=          extra cargo features, e.g. mistralrs/cuda for an NVIDIA GPU
@@ -44,11 +47,19 @@ short() { printf '%s' "${1:0:7}"; }
 slurp() { cat "$1" 2>/dev/null || true; }   # contents of a small state file, or nothing
 
 # The engine picked in the app is saved in the data file. Use it unless .env explicitly sets
-# MODEL_PROVIDER, so switching between Ollama and mistral.rs survives restarts.
+# MODEL_PROVIDER, so the engine you pick survives restarts.
 saved_provider() {
   local file="${CHALK_DATA:-data/chalk.json}"
   [ -f "$file" ] || return 1
   sed -n 's/.*"model_provider"[[:space:]]*:[[:space:]]*"\([a-zA-Z.]*\)".*/\1/p' "$file" | head -n 1
+}
+
+# 1, true, yes or on (any case) turn a switch on; the server reads these the same way.
+flag_on() {
+  case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
+    1|true|yes|on) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 # systemd starts services with a bare PATH, so add where cargo, pipx tools and Ollama usually live
@@ -68,7 +79,13 @@ load_env() {
   fi
   PORT="${PORT:-32786}"
   MODEL_PROVIDER="${MODEL_PROVIDER:-$(saved_provider || true)}"
-  MODEL_PROVIDER="${MODEL_PROVIDER:-mistralrs}"
+  # OpenCode Go is the default. mistral.rs and Ollama load models / start a server, so they are
+  # only used when MISTRALRS_ENABLED / OLLAMA_ENABLED is set; otherwise fall back to OpenCode Go.
+  case "$MODEL_PROVIDER" in
+    ollama) flag_on "${OLLAMA_ENABLED:-}" || MODEL_PROVIDER="opencode" ;;
+    mistralrs|mistral.rs|mistral) flag_on "${MISTRALRS_ENABLED:-}" || MODEL_PROVIDER="opencode" ;;
+  esac
+  MODEL_PROVIDER="${MODEL_PROVIDER:-opencode}"
   if [ "$MODEL_PROVIDER" = "ollama" ]; then
     MODEL="${MODEL:-qwen3.5:2b}"
     OLLAMA_URL="${OLLAMA_URL:-http://127.0.0.1:11434}"
@@ -92,7 +109,8 @@ load_env() {
   fi
   CHECK_INTERVAL="${CHECK_INTERVAL:-60}"
   CHALK_FEATURES="${CHALK_FEATURES:-}"
-  # The embedded mistral.rs engine is large; keep release builds within 8 GB of RAM.
+  # The mistral.rs engine is compiled in (it is large), even when MISTRALRS_ENABLED is off; keep
+  # release builds within 8 GB of RAM.
   CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
   export PORT MODEL MODEL_PROVIDER OLLAMA_URL CARGO_BUILD_JOBS
 }
@@ -289,7 +307,7 @@ Chromium and the build are better off without root. To really run as root: CHALK
   if [ "$MODEL_PROVIDER" = "ollama" ] && ! command -v ollama >/dev/null 2>&1; then
     die "Ollama isn't installed. Install it with:
   curl -fsSL https://ollama.com/install.sh | sh
-or choose another engine (MODEL_PROVIDER=mistralrs needs no extra install)."
+or drop OLLAMA_ENABLED from .env and use OpenCode Go (the default)."
   fi
 
   git rev-parse --verify -q '@{u}' >/dev/null 2>&1 \
@@ -428,7 +446,8 @@ local_ollama() {
 }
 ollama_up() { curl -fsS -m 3 -o /dev/null "$OLLAMA_URL/api/version" 2>/dev/null; }
 
-provider_is_ollama() { [ "${MODEL_PROVIDER:-mistralrs}" = "ollama" ]; }
+# Only true when Ollama was explicitly switched on; OpenCode Go is the default.
+provider_is_ollama() { [ "${MODEL_PROVIDER:-opencode}" = "ollama" ] && flag_on "${OLLAMA_ENABLED:-}"; }
 
 ensure_ollama() {
   provider_is_ollama || return 0
@@ -529,6 +548,15 @@ build_and_install() {
     return 1
   fi
   cp target/release/chalk "$STATE/chalk.new" || { log "Couldn't copy the new binary"; return 1; }
+
+  # Chalk Build's isolated helper (compiler driver, validator, Wasmtime runner). It is a separate
+  # crate with its own, current toolchain and target directory (crates/chalk-sandbox). Best effort:
+  # Chalk runs without it; apps simply can't be built or run until it exists.
+  if [ -d crates/chalk-sandbox ]; then
+    if ! (cd crates/chalk-sandbox && nice -n 10 cargo build --release --locked --quiet); then
+      log "Chalk Build's sandbox helper failed to build; apps will be unavailable (see above)"
+    fi
+  fi
 
   # Keep the old binary for a rollback until the new one proves itself.
   if [ -x "$STATE/chalk" ]; then

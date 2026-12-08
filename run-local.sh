@@ -4,8 +4,12 @@
 #   ./run-local.sh                      # http://127.0.0.1:32786 (engine saved in the app wins)
 #   BIND=0.0.0.0 ./run-local.sh         # reachable from other machines on your network
 #   SKIP_PULL=1 ./run-local.sh          # don't `git pull`
-#   MODEL_PROVIDER=mistralrs ./run-local.sh   # run the model inside Chalk (no Ollama)
-#   MODEL=qwen3.5:4b PORT=9000 ./run-local.sh
+#
+# Chalk uses OpenCode Go by default (set OPENCODE_API_KEY, or save it in Settings). The local
+# engines are off unless you turn them on:
+#   MISTRALRS_ENABLED=1 MODEL_PROVIDER=mistralrs ./run-local.sh   # run the model inside Chalk
+#   OLLAMA_ENABLED=1 MODEL_PROVIDER=ollama ./run-local.sh          # use (and start) Ollama
+#   MISTRALRS_ENABLED=1 MODEL=qwen3.5:4b PORT=9000 ./run-local.sh
 #
 # For a machine that should run Chalk all the time and update itself from git, use
 # ./chalk-service.sh install instead (see the README).
@@ -25,15 +29,29 @@ if [ -f .env ]; then
 fi
 
 # The engine picked in the app is saved in the data file. Use it unless .env explicitly sets
-# MODEL_PROVIDER, so switching between Ollama and mistral.rs survives restarts.
+# MODEL_PROVIDER, so the engine you pick survives restarts.
 saved_provider() {
   local file="${CHALK_DATA:-data/chalk.json}"
   [ -f "$file" ] || return 1
   sed -n 's/.*"model_provider"[[:space:]]*:[[:space:]]*"\([a-zA-Z.]*\)".*/\1/p' "$file" | head -n 1
 }
 
+# 1, true, yes or on (any case) turn a switch on; the server reads these the same way.
+flag_on() {
+  case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
+    1|true|yes|on) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 MODEL_PROVIDER="${MODEL_PROVIDER:-$(saved_provider || true)}"
-export MODEL_PROVIDER="${MODEL_PROVIDER:-mistralrs}"
+# OpenCode Go is the default. mistral.rs and Ollama load models / start a server, so they are only
+# used when MISTRALRS_ENABLED / OLLAMA_ENABLED is set; otherwise fall back to OpenCode Go.
+case "$MODEL_PROVIDER" in
+  ollama) flag_on "${OLLAMA_ENABLED:-}" || MODEL_PROVIDER="opencode" ;;
+  mistralrs|mistral.rs|mistral) flag_on "${MISTRALRS_ENABLED:-}" || MODEL_PROVIDER="opencode" ;;
+esac
+export MODEL_PROVIDER="${MODEL_PROVIDER:-opencode}"
 export PORT="${PORT:-32786}"
 # The embedded mistral.rs engine is a large dependency; two jobs keeps release builds within
 # 8 GB of RAM. Override with CARGO_BUILD_JOBS on a bigger machine.
@@ -80,7 +98,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 3-4. Local model engine (skipped for OpenAI-compatible providers) ---------------------
+# 3-4. Local model engine (only when MISTRALRS_ENABLED / OLLAMA_ENABLED turned one on) ----
 if [ "$MODEL_PROVIDER" = "ollama" ]; then
   command -v ollama >/dev/null 2>&1 || die "Ollama isn't installed. Get it from https://ollama.com/download
 (macOS: brew install ollama; Linux: curl -fsSL https://ollama.com/install.sh | sh), then re-run this script."
@@ -128,4 +146,12 @@ fi
 CHALK_VERSION="$(git rev-parse --short=7 HEAD 2>/dev/null || true)"
 export CHALK_VERSION
 say "Building and starting Chalk (first build compiles the embedded inference engine and takes several minutes)"
+
+# Chalk Build's isolated helper (compiler driver, validator, Wasmtime runner) is its own crate with
+# its own toolchain. Without it Chalk still runs; apps just can't be built or run.
+if [ -d crates/chalk-sandbox ]; then
+  say "Building the Chalk Build sandbox helper"
+  (cd crates/chalk-sandbox && cargo build --release) || say "The sandbox helper failed to build; Chalk Build will be unavailable."
+fi
+
 cargo run --release

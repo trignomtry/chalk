@@ -18,7 +18,7 @@ use chrono::{Local, Timelike};
 use serde_json::json;
 
 use crate::{
-    AppState, agent,
+    AppState,
     learner::{
         FeedItem, FeedState, LearnerData, TodayView, TodayWidget, TodayWidgetRow, add_days,
         expand_dates, new_id, now, today_local,
@@ -463,7 +463,7 @@ Kinds: agenda, focus, tasks, note, stat, links, idea, routine. Accents: mint, co
             memory_excerpt.as_str()
         }
     );
-    let mut model = st.model_for(&data.settings.model);
+    let mut model = st.model_for_user(&data.username, &data.settings.model);
     model.max_tokens = model.max_tokens.min(2_200).max(1_200);
     model.think = crate::model::Think::Off;
     let reply = model
@@ -581,7 +581,7 @@ fn parse_today(reply: &str) -> (String, Vec<TodayWidget>) {
                     escape_attr(&accent),
                     escape_attr(&size)
                 );
-                if let Some(panel) = agent::parse_panel(&attrs, &body.join("\n")) {
+                if let Some(panel) = crate::chalk_canvas::cards::parse_panel(&attrs, &body.join("\n")) {
                     let rows: Vec<TodayWidgetRow> = panel["rows"]
                         .as_array()
                         .map(|rows| {

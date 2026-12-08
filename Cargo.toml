@@ -13,6 +13,7 @@ mistralrs = { git = "https://github.com/EricLBuehler/mistral.rs", tag = "v0.9.5"
 pdf-extract = "0.12"
 rand = "0.9"
 reqwest = { version = "0.13.5", default-features = false, features = ["form", "json", "query", "rustls", "http2"] }
+chalk-sandbox = { path = "crates/chalk-sandbox", default-features = false }
 ring = "0.17"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

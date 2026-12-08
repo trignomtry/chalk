@@ -128,7 +128,15 @@ struct MainView: View {
                     Label("Feed", systemImage: "newspaper")
                 }
 
+            AppsView()
+                .environmentObject(store.build)
+                .tag(ChalkTab.apps)
+                .tabItem {
+                    Label("Apps", systemImage: "square.grid.2x2")
+                }
+
             SettingsView()
+                .environmentObject(store.build)
                 .tag(ChalkTab.settings)
                 .tabItem {
                     Label("Settings", systemImage: "gearshape")

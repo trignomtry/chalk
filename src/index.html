@@ -9,6 +9,7 @@
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/apps.css">
 </head>
 <body>
 
@@ -72,6 +73,10 @@
       <button type="button" class="rail-btn" data-go-view="feed" aria-label="Feed" title="Feed">
         <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16M4 5v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>
         <span>Feed</span>
+      </button>
+      <button type="button" class="rail-btn" data-go-view="apps" aria-label="Apps" title="Apps">
+        <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><path d="M16.5 13v7M13 16.5h7"/></svg>
+        <span>Apps</span>
       </button>
     </div>
 
@@ -181,6 +186,13 @@
           </div>
         </div>
       </section>
+
+      <!-- Apps (Chalk Build) -->
+      <section class="view view-apps" id="view-apps" data-view="apps" aria-label="Apps" hidden>
+        <div class="view-scroll" id="apps-scroll">
+          <div class="apps-wrap" id="apps-content"></div>
+        </div>
+      </section>
     </main>
   </div>
 </div>
@@ -202,6 +214,8 @@
 
 <div id="menu-root"></div>
 
+<script src="/canvas.js"></script>
+<script src="/apps.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

@@ -1,4 +1,8 @@
-//! Read-only Canvas LMS client.
+//! Read-only client for the Canvas LMS by Instructure (school courses and assignments).
+//!
+//! Not to be confused with **Chalk Canvas**, Chalk's own interface-generation system
+//! (`chalk_canvas/`). This module is dormant, and is named after its vendor so that the word
+//! "Canvas" inside Chalk means exactly one thing.
 //!
 //! This module can only ever *read* from Canvas: the private `get` function
 //! (JSON) and the private `fetch_hop` function (file downloads) are the only code
@@ -2914,7 +2918,7 @@ mod tests {
     #[test]
     fn there_is_no_write_path_to_canvas() {
         // The module doc promises GET only: no request method other than GET appears in the code.
-        let src = include_str!("canvas.rs");
+        let src = include_str!("instructure.rs");
         let code = src.split("#[cfg(test)]").next().unwrap();
         for forbidden in [
             ".post(",

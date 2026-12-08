@@ -608,6 +608,9 @@ private struct ChatMessageRow: View {
                     if let actions = message.actions, !actions.isEmpty {
                         MessageActionsView(actions: actions, canAnswer: canAnswer && isLast, onAnswer: onAsk)
                     }
+                    ForEach(Array((message.actions ?? []).compactMap { $0.kind == "app_proposal" ? $0.proposal : nil }.enumerated()), id: \.offset) { _, proposal in
+                        ProposalCardView(proposal: proposal, compact: true)
+                    }
                     if message.stopped == true {
                         Text("Stopped")
                             .font(.chalkSans(8.5, weight: .bold))

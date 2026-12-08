@@ -516,6 +516,9 @@ impl BrowserHub {
         if instruction.is_empty() {
             return Err("Tell the browser agent exactly what to do.".into());
         }
+        st.usage
+            .consume(username, crate::usage::Metric::BrowserTasks, 1)
+            .map_err(|hit| hit.message())?;
         if instruction.chars().count() > 1200 {
             return Err(
                 "That browser instruction is too long. Keep it under 1200 characters.".into(),
@@ -530,7 +533,7 @@ impl BrowserHub {
             .learners
             .read(username, |d| (d.settings.model.clone(), d.display_name()))
             .map_err(|e| format!("Could not read your settings: {e}"))?;
-        let model = st.model_for(&model_name);
+        let model = st.model_for_user(username, &model_name);
 
         let task = Arc::new(BrowserTask::new(
             username,

@@ -1,0 +1,87 @@
+// The Chalk Build application interface, version 1.0.0.
+//
+// This file is the single source of truth for what a generated application may import
+// (privileged, host-implemented capabilities) and what it must export (its logic entry point).
+// Every import is brokered by Chalk: the host checks the application's granted permissions on
+// every call and enforces size, count and rate limits before doing anything on its behalf.
+// There is deliberately no filesystem, no sockets, no clocks beyond `clock`, no process
+// control and no environment. A component that imports anything else is rejected before it is
+// ever instantiated.
+//
+// Versioning: a breaking change adds a new package version (chalk:build@2.0.0) that Chalk serves
+// alongside this one. Existing applications keep running against 1.x.
+package chalk:build@1.0.0;
+
+/// Diagnostics. Always available. The host truncates and rate-limits it.
+interface log {
+  /// 0 = debug, 1 = info, 2 = warn, 3 = error.
+  log: func(level: u8, message: string);
+}
+
+/// The person's clock. Always available.
+interface clock {
+  /// Milliseconds since the Unix epoch.
+  now-ms: func() -> u64;
+  /// The person's current UTC offset in minutes (e.g. -300 for UTC-5).
+  utc-offset-minutes: func() -> s32;
+}
+
+/// Randomness. Always available.
+interface random {
+  random-u64: func() -> u64;
+}
+
+/// Capability `storage`: this application's private key-value store.
+/// Keys are at most 128 bytes, values at most 256 KiB, and the whole store is size-capped.
+/// Writes are applied atomically when the call finishes without trapping.
+interface storage {
+  get: func(key: string) -> option<string>;
+  set: func(key: string, value: string) -> result<_, string>;
+  delete: func(key: string);
+  keys: func(prefix: string) -> list<string>;
+}
+
+/// Capability `ai`: Chalk's own model, through Chalk's accounting. The request is JSON:
+/// {"task": "...", "input": "...", "format": "text" | "json", "options": ["..."]?}.
+/// The reply is JSON: {"text": "..."} or {"json": <value>}. The result is untrusted data.
+interface ai {
+  complete: func(request: string) -> result<string, string>;
+}
+
+/// Capability `notify`: one short notification to the person who owns the application.
+interface notify {
+  send: func(title: string, body: string) -> result<_, string>;
+}
+
+/// Capability `schedule`: run this application's own `handle` later or repeatedly.
+/// `spec` is "hourly", "daily HH:MM", "weekly <mon..sun> HH:MM" or "in <N> minutes".
+interface schedule {
+  set: func(id: string, action: string, spec: string) -> result<_, string>;
+  cancel: func(id: string);
+}
+
+/// Capability `integrations`: a short, reviewed list of read-only Chalk data sources.
+/// Currently: "calendar.events" with {"from": "YYYY-MM-DD", "to": "YYYY-MM-DD"}.
+interface integrations {
+  call: func(name: string, args: string) -> result<string, string>;
+}
+
+/// What the application exports. `input` is a JSON event, the return value is a JSON result:
+///   input:  {"action": "...", "payload": {...}, "inputs": {...}, "trigger": "user"|"schedule"|"init"}
+///   result: {"ok": true, "model": {...}, "toast": "..."?} or {"ok": false, "error": "..."}
+/// The `model` is the application's view model. Chalk Canvas binds it to the application's UI.
+interface app {
+  handle: func(input: string) -> string;
+}
+
+world chalk-app {
+  import log;
+  import clock;
+  import random;
+  import storage;
+  import ai;
+  import notify;
+  import schedule;
+  import integrations;
+  export app;
+}

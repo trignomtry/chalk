@@ -45,6 +45,7 @@ struct SettingsView: View {
                     memorySection
                     modelSection
                     notificationSection
+                    usageSection
 
                     footer
                 }
@@ -220,7 +221,7 @@ struct SettingsView: View {
             settingsDivider
 
             toggleRow(
-                "Adaptive replies",
+                "Chalk Canvas cards",
                 "Let Chalk add small, quiet cards to answers when they genuinely help.",
                 isOn: $draft.adaptiveUi
             )
@@ -913,6 +914,12 @@ struct SettingsView: View {
     }
 
     // MARK: - Notifications
+
+    private var usageSection: some View {
+        section("usage", title: "Usage", subtitle: "What you've used today, the same on the web, iPhone and Mac.") {
+            UsageSection()
+        }
+    }
 
     private var notificationSection: some View {
         section("notifications", title: "Notifications", subtitle: "One quiet note when your day is ready, and occasional notes when something genuinely matters.") {

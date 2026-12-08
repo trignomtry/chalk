@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::{
     AppState,
-    canvas::{self, Canvas},
+    instructure::{self, Canvas},
     guides,
     learner::{
         self, CalendarEvent, CalendarProposal, LearnerData, MemoryItem, Provenance, add_days,
@@ -677,7 +677,7 @@ pub fn definitions(ctx: &ToolContext) -> Vec<Value> {
         ));
     }
     tools.extend(crate::resources::definitions(ctx));
-    tools.extend(crate::canvas_tools::definitions(ctx));
+    tools.extend(crate::instructure_tools::definitions(ctx));
     tools
 }
 
@@ -859,7 +859,7 @@ pub async fn execute(ctx: &ToolContext, name: &str, args: &Value) -> ToolOutcome
             if let Some(out) = crate::resources::execute(ctx, other, args).await {
                 return out;
             }
-            if let Some(out) = crate::canvas_tools::execute(ctx, other, args).await {
+            if let Some(out) = crate::instructure_tools::execute(ctx, other, args).await {
                 return out;
             }
             ToolOutcome::err(format!("Unknown tool “{other}”."))
@@ -4310,23 +4310,23 @@ async fn canvas_assignments(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         .filter(|d| *d > 0);
     if let Some(days) = days {
         let days = days.clamp(1, 60);
-        let (start, end) = canvas::days_window(days);
+        let (start, end) = instructure::days_window(days);
         return match canvas.assignments_between(start, end).await {
             Ok(items) => ToolOutcome::ok(
                 format!("{} due in the next {days} days", items.len()),
-                canvas::format_items_for_model(&items, &format!("the next {days} days")),
+                instructure::format_items_for_model(&items, &format!("the next {days} days")),
             ),
             Err(e) => ToolOutcome::err(format!("Canvas error: {e}")),
         };
     }
-    let (year, month) = match canvas::parse_month(Some(str_arg(args, "month"))) {
+    let (year, month) = match instructure::parse_month(Some(str_arg(args, "month"))) {
         Ok(ym) => ym,
         Err(e) => return ToolOutcome::err(e),
     };
     match canvas.assignments_in_month(year, month).await {
         Ok(items) => {
             let summary = format!("{} due", items.len());
-            ToolOutcome::ok(summary, canvas::format_for_model(&items, year, month))
+            ToolOutcome::ok(summary, instructure::format_for_model(&items, year, month))
         }
         Err(e) => ToolOutcome::err(format!("Canvas error: {e}")),
     }

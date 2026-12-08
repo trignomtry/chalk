@@ -31,6 +31,7 @@ struct SettingsView: View {
         case calendar
         case memory
         case model
+        case usage
         case devices
 
         var id: String { rawValue }
@@ -44,6 +45,7 @@ struct SettingsView: View {
             case .calendar: return "Calendar"
             case .memory: return "Memory"
             case .model: return "Model"
+            case .usage: return "Usage"
             case .devices: return "Notifications"
             }
         }
@@ -57,6 +59,7 @@ struct SettingsView: View {
             case .calendar: return "calendar"
             case .memory: return "book.closed"
             case .model: return "cpu"
+            case .usage: return "chart.bar"
             case .devices: return "bell.badge"
             }
         }
@@ -78,6 +81,7 @@ struct SettingsView: View {
                             calendarSection
                             memorySection
                             modelSection
+                            usageSection
                             devicesSection
                         }
                         .frame(maxWidth: 760, alignment: .leading)
@@ -372,7 +376,7 @@ struct SettingsView: View {
                 }
 
                 SettingToggleRow(
-                    title: "Adaptive replies",
+                    title: "Chalk Canvas cards",
                     description: "Let Chalk add small, quiet cards to answers when they genuinely help.",
                     isOn: $draft.adaptiveUi
                 )
@@ -866,6 +870,12 @@ struct SettingsView: View {
     }
 
     // MARK: - Devices
+
+    private var usageSection: some View {
+        sectionView(.usage, title: "Usage", description: "What you've used today, the same on the web, iPhone and Mac.") {
+            UsageSection()
+        }
+    }
 
     private var devicesSection: some View {
         sectionView(.devices, title: "Notifications & Devices", description: "The phone shares the same account and the same quiet briefing. There is no pairing code.") {

@@ -1,0 +1,336 @@
+/* Chalk Build — the Apps screen, app suggestions in chat, and usage meters.
+ *
+ * Everything an app shows is drawn by Chalk Canvas (canvas.js) from a tree the server resolved;
+ * this file only lists apps, starts builds a person asked for, and carries events back. */
+(() => {
+  'use strict';
+  const shell = () => window.ChalkShell;
+  const $ = (id) => document.getElementById(id);
+  const node = (tag, cls, text) => {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null && text !== '') n.textContent = String(text);
+    return n;
+  };
+  const api = (...a) => shell().api(...a);
+  const toast = (...a) => shell().toast(...a);
+
+  const A = { data: null, open: null, canvas: null, jobTimers: new Map(), loading: false };
+
+  async function load({ quiet = false } = {}) {
+    if (A.loading) return;
+    A.loading = true;
+    try {
+      A.data = await api('/api/apps');
+      render();
+      (A.data.jobs || []).filter((j) => !j.done).forEach((j) => watchJob(j.id));
+    } catch (e) {
+      if (!quiet) toast(e.message, 'error');
+    } finally {
+      A.loading = false;
+    }
+  }
+
+  function show() {
+    if (A.open) openApp(A.open, { keep: true });
+    else load();
+  }
+
+  // ───────────────────────── list ─────────────────────────
+  function capLabel(id) {
+    return (A.data?.capabilities || []).find((c) => c.id === id)?.label || id;
+  }
+
+  function permissionList(perms) {
+    const ul = node('ul', 'apps-perms');
+    (perms || []).forEach((p) => ul.appendChild(node('li', '', p.label || capLabel(p.id))));
+    if (!ul.children.length) ul.appendChild(node('li', '', 'Works on its own. Nothing extra.'));
+    return ul;
+  }
+
+  function proposalCard(p, { inChat = false } = {}) {
+    const card = node('article', `apps-proposal${inChat ? ' in-chat' : ''}`);
+    card.dataset.proposal = p.id;
+    const head = node('div', 'apps-proposal-head');
+    head.append(node('span', 'apps-kicker', p.kind === 'new' ? 'Chalk suggests an app' : 'Chalk suggests a change'), node('h3', '', p.name));
+    card.appendChild(head);
+    if (p.why) card.appendChild(node('p', 'apps-why', p.why));
+    card.appendChild(node('p', 'apps-desc', p.description));
+    const label = node('p', 'apps-small', 'It would be allowed to:');
+    card.append(label, permissionList(p.permissions));
+    const actions = node('div', 'apps-actions');
+    const status = node('span', 'apps-status');
+    if (p.status && p.status !== 'pending') {
+      status.textContent = { building: 'Building…', built: 'Built — find it in Apps', failed: p.error || 'Could not be built', dismissed: 'Dismissed' }[p.status] || p.status;
+    } else {
+      const build = node('button', 'btn primary small', 'Build it'); build.type = 'button';
+      const no = node('button', 'btn ghost small', 'Not now'); no.type = 'button';
+      build.onclick = async () => {
+        build.disabled = no.disabled = true;
+        try {
+          const r = await api(`/api/apps/proposals/${p.id}/approve`, { method: 'POST', body: {} });
+          status.textContent = 'Building…';
+          actions.replaceChildren(status);
+          if (r.job) watchJob(r.job.id);
+          toast('Chalk is building it. You can keep chatting.', 'success');
+          if (!inChat) load({ quiet: true });
+        } catch (e) { toast(e.message, 'error'); build.disabled = no.disabled = false; }
+      };
+      no.onclick = async () => {
+        build.disabled = no.disabled = true;
+        try {
+          await api(`/api/apps/proposals/${p.id}/dismiss`, { method: 'POST', body: {} });
+          actions.replaceChildren(node('span', 'apps-status', 'Dismissed'));
+          if (!inChat) load({ quiet: true });
+        } catch (e) { toast(e.message, 'error'); build.disabled = no.disabled = false; }
+      };
+      actions.append(build, no);
+    }
+    if (actions.children.length === 0) actions.appendChild(status);
+    card.appendChild(actions);
+    return card;
+  }
+
+  /** The card shown inside a chat reply for `artifact.kind === 'app_proposal'`. */
+  function chatCard(artifact) {
+    const wrap = node('div', 'apps-chat-card');
+    const p = artifact.proposal || { id: artifact.id, name: artifact.title, description: artifact.subtitle, permissions: [], kind: 'new', status: 'pending' };
+    wrap.appendChild(proposalCard(p, { inChat: true }));
+    // The saved message may predate the person's decision; ask the server what became of it.
+    api('/api/apps').then((d) => {
+      const mine = (d.proposals || []).find((x) => x.id === p.id);
+      if (!mine && p.status === 'pending') wrap.replaceChildren(proposalCard({ ...p, status: 'built' }, { inChat: true }));
+    }).catch(() => {});
+    return wrap;
+  }
+
+  function appCard(app) {
+    const card = node('button', `apps-card accent-${app.accent || 'mint'}`); card.type = 'button';
+    const top = node('div', 'apps-card-top');
+    top.append(node('span', 'apps-icon', app.icon || '✨'), node('span', `apps-badge st-${app.status}`, app.status === 'ready' ? '' : app.status === 'building' ? 'Building…' : 'Failed'));
+    card.append(top, node('h3', '', app.name), node('p', 'apps-desc', app.description || ''));
+    if (app.status === 'failed' && app.lastError) card.appendChild(node('p', 'apps-error', app.lastError));
+    card.onclick = () => (app.status === 'ready' ? openApp(app.id) : app.status === 'failed' ? openDetails(app) : toast('Still building…', 'info'));
+    return card;
+  }
+
+  function jobCard(job) {
+    const c = node('div', `apps-job${job.done ? (job.ok ? ' ok' : ' bad') : ''}`);
+    c.dataset.job = job.id;
+    c.append(node('strong', '', job.done ? (job.ok ? 'Finished' : 'Could not finish') : 'Building…'), node('span', '', job.message || ''));
+    if (job.attempts > 1 && !job.done) c.appendChild(node('span', 'apps-small', `Attempt ${job.attempt} of ${job.attempts}`));
+    return c;
+  }
+
+  function render() {
+    const host = $('apps-content');
+    if (!host || !A.data) return;
+    A.canvas?.destroy(); A.canvas = null;
+    const d = A.data;
+    host.replaceChildren();
+    const head = node('header', 'apps-head');
+    const titles = node('div', '');
+    titles.append(node('p', 'eyebrow', 'Chalk Build'), node('h2', '', 'Apps'), node('p', 'apps-sub', 'Small tools Chalk builds for you. Each runs in a locked-down sandbox and keeps its own data.'));
+    const add = node('button', 'btn primary', 'New app'); add.type = 'button';
+    add.onclick = () => newAppSheet();
+    head.append(titles, add);
+    host.appendChild(head);
+    if (!d.build.available) {
+      host.appendChild(node('div', 'apps-note', d.build.reason || 'Chalk Build is not available on this server.'));
+      add.disabled = true;
+    }
+    const jobs = (d.jobs || []);
+    if (jobs.length) {
+      const sec = node('section', 'apps-section');
+      jobs.forEach((j) => sec.appendChild(jobCard(j)));
+      host.appendChild(sec);
+    }
+    if ((d.proposals || []).length) {
+      const sec = node('section', 'apps-section');
+      sec.appendChild(node('h3', 'apps-section-title', 'Suggested for you'));
+      (d.proposals).forEach((p) => sec.appendChild(proposalCard(p)));
+      host.appendChild(sec);
+    }
+    const sec = node('section', 'apps-section');
+    if ((d.apps || []).length) {
+      const grid = node('div', 'apps-grid');
+      d.apps.forEach((a) => grid.appendChild(appCard(a)));
+      sec.appendChild(grid);
+    } else {
+      sec.appendChild(node('div', 'apps-empty', 'No apps yet. Ask Chalk for a calculator or tracker in chat, or tap New app.'));
+    }
+    host.appendChild(sec);
+  }
+
+  // ───────────────────────── jobs ─────────────────────────
+  function watchJob(id) {
+    if (A.jobTimers.has(id)) return;
+    const tick = async () => {
+      try {
+        const j = await api(`/api/apps/jobs/${id}`);
+        document.querySelectorAll(`[data-job="${id}"]`).forEach((n) => n.replaceWith(jobCard(j)));
+        if (j.done) {
+          A.jobTimers.delete(id);
+          toast(j.ok ? j.message : `Couldn't build it: ${j.message}`, j.ok ? 'success' : 'error', 6000);
+          load({ quiet: true });
+          return;
+        }
+      } catch { A.jobTimers.delete(id); return; }
+      A.jobTimers.set(id, setTimeout(tick, 1800));
+    };
+    A.jobTimers.set(id, setTimeout(tick, 600));
+  }
+
+  // ───────────────────────── new app ─────────────────────────
+  function newAppSheet(prefill = {}) {
+    const dlg = document.createElement('dialog');
+    dlg.className = 'apps-dialog';
+    const form = node('form', 'apps-form'); form.method = 'dialog';
+    form.appendChild(node('h2', '', 'New app'));
+    form.appendChild(node('p', 'apps-sub', 'Describe what it should do. Chalk writes it, checks it and tests it in a sandbox before you ever see it.'));
+    const name = document.createElement('input'); name.placeholder = 'Name (optional)'; name.maxLength = 60; name.value = prefill.name || '';
+    const desc = document.createElement('textarea'); desc.rows = 5; desc.placeholder = 'e.g. A mortgage calculator: price, down payment, rate and term → monthly payment and a chart of interest over time.'; desc.required = true;
+    form.append(name, desc);
+    form.appendChild(node('p', 'apps-small', 'What may it do?'));
+    const perms = node('div', 'apps-permpick');
+    (A.data?.capabilities || []).forEach((c) => {
+      const l = node('label', 'apps-perm'); const cb = document.createElement('input'); cb.type = 'checkbox'; cb.value = c.id; cb.checked = c.id === 'storage';
+      l.append(cb, node('span', '', c.label)); perms.appendChild(l);
+    });
+    form.appendChild(perms);
+    const row = node('div', 'apps-actions');
+    const cancel = node('button', 'btn ghost', 'Cancel'); cancel.type = 'button'; cancel.onclick = () => dlg.close();
+    const go = node('button', 'btn primary', 'Build it'); go.type = 'submit';
+    row.append(cancel, go); form.appendChild(row);
+    form.onsubmit = async (e) => {
+      e.preventDefault(); go.disabled = true;
+      try {
+        const r = await api('/api/apps', { method: 'POST', body: { description: desc.value, name: name.value, permissions: [...perms.querySelectorAll('input:checked')].map((i) => i.value) } });
+        dlg.close();
+        toast('Chalk is building it.', 'success');
+        if (r.job) watchJob(r.job.id);
+        load({ quiet: true });
+      } catch (err) { toast(err.message, 'error'); go.disabled = false; }
+    };
+    dlg.appendChild(form); document.body.appendChild(dlg);
+    dlg.addEventListener('close', () => dlg.remove());
+    dlg.showModal(); desc.focus();
+  }
+
+  // ───────────────────────── one app ─────────────────────────
+  async function openApp(id, { keep = false } = {}) {
+    A.open = id;
+    const host = $('apps-content');
+    host.replaceChildren(node('p', 'apps-sub', 'Opening…'));
+    try {
+      const r = await api(`/api/apps/${id}/canvas`);
+      const app = r.app;
+      host.replaceChildren();
+      const bar = node('header', 'apps-bar');
+      const back = node('button', 'btn ghost small', '← Apps'); back.type = 'button'; back.onclick = () => { A.open = null; A.canvas?.destroy(); A.canvas = null; load(); };
+      const title = node('div', 'apps-bar-title'); title.append(node('span', 'apps-icon', app.icon), node('h2', '', app.name));
+      const change = node('button', 'btn small', 'Change…'); change.type = 'button'; change.onclick = () => changeSheet(app);
+      const more = node('button', 'btn ghost small', 'Details'); more.type = 'button'; more.onclick = () => openDetails(app);
+      const tools = node('div', 'apps-bar-tools'); tools.append(change, more);
+      bar.append(back, title, tools);
+      const stage = node('div', 'apps-stage');
+      host.append(bar, stage);
+      A.canvas = window.ChalkCanvas.mount(stage, r.canvas, {
+        onEvent: async (ev) => {
+          try {
+            const reply = await api(`/api/apps/${id}/event`, { method: 'POST', body: ev });
+            if (!reply.ok) { toast(reply.error || 'The app reported a problem.', 'error', 5000); return reply; }
+            if (reply.toast) toast(reply.toast, 'success', 2200);
+            return reply;
+          } catch (e) { toast(e.message, 'error'); return null; }
+        },
+      });
+    } catch (e) {
+      A.open = null;
+      toast(e.message, 'error');
+      load();
+    }
+  }
+
+  function changeSheet(app) {
+    const dlg = document.createElement('dialog'); dlg.className = 'apps-dialog';
+    const form = node('form', 'apps-form'); form.method = 'dialog';
+    form.append(node('h2', '', `Change ${app.name}`), node('p', 'apps-sub', 'Say what should be different. If the app breaks while changing, the version you have now keeps working.'));
+    const text = document.createElement('textarea'); text.rows = 4; text.required = true; text.placeholder = 'e.g. Add a monthly chart, or make the layout simpler.';
+    const scope = document.createElement('select');
+    [['both', 'Behavior and layout'], ['ui', 'Layout only (instant, no rebuild)']].forEach(([v, l]) => { const o = document.createElement('option'); o.value = v; o.textContent = l; scope.appendChild(o); });
+    const row = node('div', 'apps-actions'); const cancel = node('button', 'btn ghost', 'Cancel'); cancel.type = 'button'; cancel.onclick = () => dlg.close();
+    const go = node('button', 'btn primary', 'Build the change'); go.type = 'submit'; row.append(cancel, go);
+    form.append(text, scope, row);
+    form.onsubmit = async (e) => {
+      e.preventDefault(); go.disabled = true;
+      try {
+        const r = await api(`/api/apps/${app.id}/change`, { method: 'POST', body: { instruction: text.value, scope: scope.value } });
+        dlg.close(); toast('Working on the change.', 'success');
+        A.open = null; A.canvas?.destroy(); A.canvas = null;
+        if (r.job) watchJob(r.job.id);
+        load({ quiet: true });
+      } catch (err) { toast(err.message, 'error'); go.disabled = false; }
+    };
+    dlg.appendChild(form); document.body.appendChild(dlg); dlg.addEventListener('close', () => dlg.remove()); dlg.showModal(); text.focus();
+  }
+
+  async function openDetails(app) {
+    const dlg = document.createElement('dialog'); dlg.className = 'apps-dialog wide';
+    const box = node('div', 'apps-form');
+    box.append(node('h2', '', app.name), node('p', 'apps-sub', app.description || ''));
+    box.append(node('p', 'apps-small', 'Permissions'), permissionList(app.permissions));
+    const meta = node('p', 'apps-small', `Logic v${app.logicVersion} · interface v${app.uiVersion} · SDK ${app.sdkVersion || '—'} · using ${Math.round((app.storageBytes || 0) / 1024)} KB of storage`);
+    box.appendChild(meta);
+    if (app.schedules?.length) {
+      box.appendChild(node('p', 'apps-small', 'Scheduled'));
+      const ul = node('ul', 'apps-perms'); app.schedules.forEach((s) => ul.appendChild(node('li', '', `${s.spec} → ${s.action}${s.lastError ? ` (last run failed: ${s.lastError})` : ''}`))); box.appendChild(ul);
+    }
+    if (app.lastError) box.appendChild(node('p', 'apps-error', app.lastError));
+    const code = node('pre', 'apps-code', 'Loading source…'); box.appendChild(code);
+    api(`/api/apps/${app.id}/source`).then((s) => { code.textContent = s.source || '(no source yet)'; }).catch(() => { code.textContent = ''; });
+    const row = node('div', 'apps-actions');
+    const del = node('button', 'btn danger', 'Delete app'); del.type = 'button';
+    del.onclick = async () => {
+      if (!window.confirm(`Delete “${app.name}” and everything it stored? This can't be undone.`)) return;
+      try { await api(`/api/apps/${app.id}`, { method: 'DELETE' }); dlg.close(); A.open = null; toast('Deleted.', 'success'); load(); } catch (e) { toast(e.message, 'error'); }
+    };
+    const close = node('button', 'btn primary', 'Done'); close.type = 'button'; close.onclick = () => dlg.close();
+    row.append(del, close); box.appendChild(row);
+    dlg.appendChild(box); document.body.appendChild(dlg); dlg.addEventListener('close', () => dlg.remove()); dlg.showModal();
+  }
+
+  // ───────────────────────── usage ─────────────────────────
+  function fmtCount(n) {
+    if (n >= 1e6) return `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M`;
+    if (n >= 1e3) return `${(n / 1e3).toFixed(n >= 1e4 ? 0 : 1)}k`;
+    return String(n);
+  }
+
+  async function mountUsage(host) {
+    if (!host) return;
+    host.textContent = 'Loading…';
+    try {
+      const u = await api('/api/usage');
+      host.replaceChildren();
+      if (u.unlimited) host.appendChild(node('p', 'apps-sub', 'This account has no usage limits.'));
+      const list = node('div', 'usage-list');
+      (u.meters || []).filter((m) => m.used > 0 || m.limit).forEach((m) => {
+        const row = node('div', 'usage-row');
+        const top = node('div', 'usage-top');
+        top.append(node('span', '', m.label), node('span', 'usage-num', m.limit ? `${fmtCount(m.used)} of ${fmtCount(m.limit)}` : fmtCount(m.used)));
+        const track = node('div', 'usage-track'); const fill = node('i');
+        const pct = m.limit ? Math.min(100, (m.used / m.limit) * 100) : 0;
+        fill.style.width = `${pct}%`; if (pct >= 90) fill.className = 'hot';
+        track.appendChild(fill);
+        row.append(top, track);
+        if (m.limit) row.appendChild(node('span', 'apps-small', `Resets ${new Date(m.resetsAt * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`));
+        list.appendChild(row);
+      });
+      host.appendChild(list);
+      host.appendChild(node('p', 'apps-small', 'AI usage is estimated from text length. These limits are generous and exist to prevent runaway use, not to ration it.'));
+    } catch (e) { host.textContent = e.message; }
+  }
+
+  window.ChalkApps = { show, load, chatCard, mountUsage };
+})();

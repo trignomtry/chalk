@@ -18,6 +18,7 @@ enum AppSection: String, CaseIterable, Identifiable {
     case today
     case chat
     case feed
+    case apps
     case settings
 
     var id: String { rawValue }
@@ -27,6 +28,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .today: return "Today"
         case .chat: return "Chat"
         case .feed: return "Feed"
+        case .apps: return "Apps"
         case .settings: return "Settings"
         }
     }
@@ -36,6 +38,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .today: return "sun.max"
         case .chat: return "bubble.left"
         case .feed: return "newspaper"
+        case .apps: return "square.grid.2x2"
         case .settings: return "slider.horizontal.3"
         }
     }
@@ -427,6 +430,15 @@ final class AppStore: ObservableObject {
         URL(string: baseURLString + path)
     }
 
+    /// Chalk Build: apps, suggestions and usage. Shares this store's session and server.
+    private(set) lazy var build: BuildStore = {
+        let store = BuildStore { [unowned self] path, method, body in
+            try await self.requestData(path, method: method, body: body)
+        }
+        store.notify = { [unowned self] text in self.showToast(text) }
+        return store
+    }()
+
     private func requestData(
         _ path: String,
         method: String = "GET",
@@ -518,6 +530,8 @@ final class AppStore: ObservableObject {
                 await ensureThreadLoaded(selectedThread)
                 await refreshActivity(thread: selectedThread)
             }
+        case .apps:
+            Task { await build.load(quiet: true) }
         case .settings:
             Task {
                 if modelListing == nil { await loadModels() }
@@ -542,6 +556,8 @@ final class AppStore: ObservableObject {
                 await loadThread(selectedThread, quiet: false, force: true)
                 await refreshActivity(thread: selectedThread)
             }
+        case .apps:
+            Task { await build.load(quiet: true) }
         case .settings:
             Task {
                 await loadModels()

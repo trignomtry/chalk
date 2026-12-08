@@ -184,6 +184,13 @@
   };
   // Small debug hatch for local troubleshooting; harmless in a single-user local app.
   window.__chalk = S;
+  // The small surface other scripts (canvas.js, apps.js) are allowed to use.
+  window.ChalkShell = {
+    api: (...a) => api(...a),
+    toast: (...a) => toast(...a),
+    switchView: (...a) => switchView(...a),
+    askChalk: (...a) => askChalkMain(...a),
+  };
 
   // ───────────────────────── markdown ─────────────────────────
   function renderMarkdown(text) {
@@ -565,7 +572,7 @@
 
   // ───────────────────────── views ─────────────────────────
   function switchView(view, { focus = false } = {}) {
-    if (!['today', 'chat', 'feed'].includes(view)) return;
+    if (!['today', 'chat', 'feed', 'apps'].includes(view)) return;
     S.view = view;
     $$('.view').forEach((node) => { node.hidden = node.dataset.view !== view; });
     $$('.rail-btn[data-go-view]').forEach((btn) => {
@@ -578,6 +585,9 @@
       if (S.today) renderToday();
       else loadToday().catch(() => {});
       if (S.todayLoadedAt && Date.now() - S.todayLoadedAt > 120000) loadToday({ quiet: true }).catch(() => {});
+      if (!S.busy) setStatus('Ready', 'idle');
+    } else if (view === 'apps') {
+      window.ChalkApps?.show();
       if (!S.busy) setStatus('Ready', 'idle');
     } else if (view === 'feed') {
       if (S.feed) renderFeedView();
@@ -886,6 +896,11 @@
   function addArtifact(container, a) {
     if (!a || !a.kind) return;
     const kind = a.kind;
+    if (kind === 'app_proposal' && window.ChalkApps) {
+      container.appendChild(window.ChalkApps.chatCard(a));
+      scrollFeed();
+      return;
+    }
     const iconName = kind === 'event' ? 'calendar' : kind === 'memory' ? 'memory' : kind === 'browser' ? 'globe' : 'spark';
     const btn = el(`<button type="button" class="artifact kind-${esc(kind)}"><span class="artifact-ic">${icon(iconName, 14)}</span><span class="artifact-main"><span class="artifact-title"></span><span class="artifact-sub"></span></span><span class="artifact-arrow">${icon('arrow', 13)}</span></button>`);
     btn.querySelector('.artifact-title').textContent = a.title || titleCase(kind);
@@ -1734,6 +1749,7 @@
     ['calendar', 'Calendar'],
     ['memory', 'Memory'],
     ['model', 'Model'],
+    ['usage', 'Usage'],
     ['devices', 'Devices'],
     ['data', 'Data'],
   ];
@@ -1770,7 +1786,7 @@
           <section class="settings-section" id="settings-chat">
             <div class="section-head"><h2>Chat</h2><p>How Chalk sounds, and how much it shows.</p></div>
             <label class="field compact-field"><span>Reply style</span><select name="tutorStyle">${[['concise', 'Short and direct'], ['balanced', 'Balanced'], ['detailed', 'More detail']].map(([v, l]) => `<option value="${v}" ${(settings.tutorStyle || 'concise') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
-            ${switchMarkup('adaptiveUi', settings.adaptiveUi !== false, 'Adaptive replies', 'Let Chalk add small, quiet cards to answers when they genuinely help.')}
+            ${switchMarkup('adaptiveUi', settings.adaptiveUi !== false, 'Chalk Canvas cards', 'Let Chalk add small, quiet cards to answers when they genuinely help.')}
           </section>
 
           <section class="settings-section" id="settings-today">
@@ -1828,6 +1844,11 @@
           <section class="settings-section" id="settings-model">
             <div class="section-head"><h2>Model</h2><p>The engine behind Chalk. Switch providers and choose the model without leaving settings.</p></div>
             <div class="model-panel" id="model-panel"><div class="loading-block" style="height:80px"></div></div>
+          </section>
+
+          <section class="settings-section" id="settings-usage">
+            <div class="section-head"><h2>Usage</h2><p>What you've used today, across the web, iPhone and Mac apps.</p></div>
+            <div id="usage-meters"></div>
           </section>
 
           <section class="settings-section" id="settings-devices">
@@ -1916,6 +1937,7 @@
     loadMemoryEditor(S.memoryThread);
     loadModelSection();
     loadDevices();
+    window.ChalkApps?.mountUsage($('usage-meters'));
     requestAnimationFrame(() => scrollSettingsTo(section));
   }
 

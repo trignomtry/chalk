@@ -1,7 +1,7 @@
-//! Canvas course-material tools for the agent, the course import pipeline and its REST helpers.
+//! Instructure Canvas LMS course-material tools for the agent, the course import pipeline and its REST helpers.
 //!
 //! Everything here is read-only against Canvas: it only calls the GET-only client in
-//! `canvas.rs`. What it *writes* is Chalk's own data: subjects and library documents.
+//! `instructure.rs`. What it *writes* is Chalk's own data: subjects and library documents.
 //!
 //! The agent model is small, so there are few tools with short descriptions and flat
 //! parameters; course names are matched loosely ("bio", "gov 101"); outcomes say plainly
@@ -27,7 +27,7 @@ use tokio::task::JoinSet;
 
 use crate::{
     AppState,
-    canvas::{
+    instructure::{
         self, Announcement, Canvas, CanvasFile, Course, CourseAssignment, CourseMatch, DATA_LABEL,
         Module, PageInfo, clean_inline, human_size,
     },
@@ -148,7 +148,7 @@ fn canvas_of(ctx: &ToolContext) -> Result<&Canvas, ToolOutcome> {
         .ok_or_else(|| ToolOutcome::err("Canvas isn't connected for this student."))
 }
 
-fn canvas_err(e: canvas::CanvasError) -> ToolOutcome {
+fn canvas_err(e: instructure::CanvasError) -> ToolOutcome {
     ToolOutcome::err(format!("Canvas error: {e}"))
 }
 
@@ -206,13 +206,13 @@ fn course_choices<'a>(courses: impl IntoIterator<Item = &'a Course>) -> String {
 /// The digits that follow `/<keyword>/` in a Canvas link, or the whole text when it is a number.
 fn numeric_ref(q: &str, keyword: &str) -> Option<String> {
     let q = q.trim();
-    if canvas::is_valid_id(q) {
+    if instructure::is_valid_id(q) {
         return Some(q.to_string());
     }
     let marker = format!("/{keyword}/");
     let at = q.find(&marker)? + marker.len();
     let digits: String = q[at..].chars().take_while(char::is_ascii_digit).collect();
-    canvas::is_valid_id(&digits).then_some(digits)
+    instructure::is_valid_id(&digits).then_some(digits)
 }
 
 /// How many of a course's documents came from Canvas, when the last one changed, and its subject.
@@ -284,7 +284,7 @@ async fn resolve_course(
             course_choices(&courses)
         )));
     }
-    match canvas::match_course(&courses, &q) {
+    match instructure::match_course(&courses, &q) {
         CourseMatch::One(c) => Ok(c.clone()),
         CourseMatch::Many(list) => Err(ToolOutcome::err(format!(
             "“{}” fits several courses; pass the id of one.\n{}",
@@ -367,7 +367,7 @@ struct OverviewData<'a> {
 
 /// Maps a Canvas error to a short phrase; "forbidden/not found" on a course section
 /// almost always means the teacher hid that tab from students.
-fn section_error(e: canvas::CanvasError) -> String {
+fn section_error(e: instructure::CanvasError) -> String {
     if e.is_unavailable() {
         "hidden from students in this course".to_string()
     } else {
@@ -689,7 +689,7 @@ fn pick_item<'a, T>(
     }
     let mut scored: Vec<(u32, &T)> = items
         .iter()
-        .map(|i| (canvas::name_match_score(query, title(i), "", ""), i))
+        .map(|i| (instructure::name_match_score(query, title(i), "", ""), i))
         .filter(|(s, _)| *s >= 50)
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0));
@@ -988,7 +988,7 @@ async fn fetch_read_item(
     id: &str,
 ) -> Result<ReadItem, String> {
     let cid = course.id.as_str();
-    let err = |e: canvas::CanvasError| format!("Canvas error: {e}");
+    let err = |e: instructure::CanvasError| format!("Canvas error: {e}");
     match kind {
         "syllabus" => {
             let text = canvas.syllabus(cid).await.map_err(err)?;
@@ -1478,12 +1478,12 @@ async fn pump(st: Arc<AppState>, username: String) {
 
 /// How well an existing subject's name fits a Canvas course: 100 exact, 70+ a good match.
 fn subject_score(subject: &str, course: &Course) -> u32 {
-    let s = canvas::compact_text(subject);
+    let s = instructure::compact_text(subject);
     if s.is_empty() {
         return 0;
     }
-    let n = canvas::compact_text(&course.name);
-    let c = canvas::compact_text(&course.code);
+    let n = instructure::compact_text(&course.name);
+    let c = instructure::compact_text(&course.code);
     if s == n || (!c.is_empty() && s == c) {
         return 100;
     }
@@ -1493,7 +1493,7 @@ fn subject_score(subject: &str, course: &Course) -> u32 {
     if n.chars().count() >= 4 && s.contains(&n) {
         return 80;
     }
-    canvas::name_match_score(subject, &course.name, &course.code, "")
+    instructure::name_match_score(subject, &course.name, &course.code, "")
 }
 
 /// The subject this course's material belongs to: the one it was imported into before,
@@ -1733,7 +1733,7 @@ async fn plan_course(canvas: &Canvas, course: &Course) -> CoursePlan {
     let mut errors = Vec::new();
     let mut notes = Vec::new();
     fn take<T: Default>(
-        r: Result<T, canvas::CanvasError>,
+        r: Result<T, instructure::CanvasError>,
         what: &str,
         errors: &mut Vec<String>,
         notes: &mut Vec<String>,
@@ -1898,11 +1898,11 @@ fn build_work(
             *out.skipped.entry(reason.to_string()).or_default() += 1;
             continue;
         }
-        if f.size > canvas::MAX_DOWNLOAD_BYTES {
+        if f.size > instructure::MAX_DOWNLOAD_BYTES {
             *out.skipped
                 .entry(format!(
                     "files over {}",
-                    human_size(canvas::MAX_DOWNLOAD_BYTES)
+                    human_size(instructure::MAX_DOWNLOAD_BYTES)
                 ))
                 .or_default() += 1;
             continue;
@@ -2606,7 +2606,7 @@ pub async fn api_import_start(st: Arc<AppState>, user: store::User, body: &[u8])
     let selected: Vec<Course> = match &requested {
         Some(q) => match courses.iter().find(|c| &c.id == q) {
             Some(c) => vec![c.clone()],
-            None => match canvas::match_course(&courses, q) {
+            None => match instructure::match_course(&courses, q) {
                 CourseMatch::One(c) => vec![c.clone()],
                 _ => {
                     progress_update(&user.username, |p| {
@@ -2647,5 +2647,5 @@ pub fn api_import_status(username: &str) -> Response {
 }
 
 #[cfg(test)]
-#[path = "canvas_tools_tests.rs"]
+#[path = "instructure_tools_tests.rs"]
 mod tests;

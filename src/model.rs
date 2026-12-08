@@ -1,8 +1,10 @@
 //! Model provider abstraction.
 //!
-//! Chalk talks to a model through one streamed interface. Ollama uses its native `/api/chat`,
-//! OpenAI-compatible servers use `/v1/chat/completions`, and mistral.rs runs in-process through
-//! `runtime.rs`. Persistent student data lives in `learner.rs` and never moves through this
+//! Chalk talks to a model through one streamed interface. OpenCode Go (the default) and other
+//! OpenAI-compatible servers use `/v1/chat/completions`, Ollama uses its native `/api/chat`, and
+//! mistral.rs runs in-process through `runtime.rs`. The last two are off unless
+//! `OLLAMA_ENABLED=1` / `MISTRALRS_ENABLED=1` is set. Persistent student data lives in
+//! `learner.rs` and never moves through this
 //! module, so changing the engine or model cannot lose conversations, memory, calendar events
 //! or study progress.
 
@@ -61,17 +63,60 @@ impl Provider {
         }
     }
 
-    /// The engines Chalk can switch between from the Model dialog.
+    /// The engines Chalk can switch between from the Model dialog. Local engines only appear
+    /// once their environment variable turns them on (see `enabled`).
     pub fn switchable(self) -> bool {
         matches!(
             self,
             Provider::Ollama | Provider::MistralRs | Provider::OpenCode
-        )
+        ) && self.enabled()
+    }
+
+    /// Whether this engine may be used at all. OpenCode Go (and an OpenAI-compatible server
+    /// the operator configured explicitly) are always on. mistral.rs and Ollama load models
+    /// and use memory on this machine, so each needs `MISTRALRS_ENABLED=1` / `OLLAMA_ENABLED=1`.
+    pub fn enabled(self) -> bool {
+        match self {
+            Provider::OpenCode | Provider::OpenAi => true,
+            Provider::MistralRs => mistralrs_enabled(),
+            Provider::Ollama => ollama_enabled(),
+        }
+    }
+
+    /// The engine Chalk uses when nothing else is asked for, and the one it falls back to
+    /// whenever a requested engine is switched off.
+    pub const DEFAULT: Provider = Provider::OpenCode;
+
+    /// `requested` if it is allowed to run, otherwise the default engine.
+    pub fn resolve(requested: Option<Provider>) -> Provider {
+        requested.filter(|p| p.enabled()).unwrap_or(Self::DEFAULT)
     }
 }
 
 fn env_text(name: &str) -> Option<String> {
     env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// `1`, `true`, `yes` or `on` (any case) turn a switch on; anything else, or nothing, is off.
+fn truthy(value: &str) -> bool {
+    matches!(
+        value.trim().to_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn env_flag(name: &str) -> bool {
+    env::var(name).is_ok_and(|v| truthy(&v))
+}
+
+/// The in-process mistral.rs engine only loads models when `MISTRALRS_ENABLED` is set.
+pub fn mistralrs_enabled() -> bool {
+    env_flag("MISTRALRS_ENABLED")
+}
+
+/// Chalk only talks to (or pulls models through) Ollama when `OLLAMA_ENABLED` is set.
+pub fn ollama_enabled() -> bool {
+    env_flag("OLLAMA_ENABLED")
 }
 
 /// OpenCode Go personal or service-account key. `OPENCODE_GO_API_KEY` is accepted as an alias.
@@ -97,7 +142,8 @@ pub fn opencode_model() -> String {
     env_text("OPENCODE_MODEL").unwrap_or_else(|| OPENCODE_DEFAULT_MODEL.into())
 }
 
-/// The default engine is mistral.rs (in-process); `MODEL_PROVIDER` or the app's engine picker overrides it.
+/// The default engine is OpenCode Go. `MODEL_PROVIDER` or the app's engine picker can choose
+/// another one, but mistral.rs and Ollama are ignored unless their `*_ENABLED` variable is set.
 #[derive(Clone)]
 pub struct ModelClient {
     pub http: reqwest::Client,
@@ -116,6 +162,9 @@ pub struct ModelClient {
     /// When the provider is mistral.rs, Chalk runs the model in-process. The engine is shared
     /// by every clone of this client.
     pub engine: Option<Arc<crate::runtime::Inference>>,
+    /// When set, every call made through this client is counted against one person's usage
+    /// quota (see `usage.rs`). Clients made with `AppState::model_for_user` carry one.
+    pub meter: Option<crate::usage::Meter>,
     api_key: Option<String>,
     /// Stable id for OpenCode Go's `x-opencode-session` header (routing and prompt caching).
     session: String,
@@ -188,12 +237,13 @@ pub struct ModelStatus {
 
 impl ModelClient {
     pub fn from_env(http: reqwest::Client) -> Self {
-        let provider = env::var("MODEL_PROVIDER")
-            .ok()
-            .and_then(|p| Provider::from_id(&p))
-            // mistral.rs runs inside Chalk, so it needs no separate server and can't "stop working"
-            // on its own: it is the default engine.
-            .unwrap_or(Provider::MistralRs);
+        // OpenCode Go is the default, and it is also what a disabled engine falls back to: asking
+        // for `MODEL_PROVIDER=ollama` without `OLLAMA_ENABLED=1` must not start Ollama.
+        let provider = Provider::resolve(
+            env::var("MODEL_PROVIDER")
+                .ok()
+                .and_then(|p| Provider::from_id(&p)),
+        );
         let ollama_url = env::var("OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".into());
         let base_url = if provider == Provider::OpenCode {
             opencode_url()
@@ -252,12 +302,22 @@ impl ModelClient {
             max_tokens,
             think,
             engine: None,
+            meter: None,
             session: crate::learner::new_id("ses"),
         }
     }
 
     pub fn with_engine(mut self, engine: Arc<crate::runtime::Inference>) -> Self {
         self.engine = Some(engine);
+        self
+    }
+
+    /// The same client, counting everything it does against `user`.
+    pub fn with_meter(mut self, usage: Arc<crate::usage::UsageStore>, user: &str) -> Self {
+        self.meter = Some(crate::usage::Meter {
+            usage,
+            user: user.to_string(),
+        });
         self
     }
 
@@ -413,8 +473,53 @@ impl ModelClient {
     }
 
     /// Start a streamed completion. The returned receiver yields content deltas,
-    /// then exactly one `Done` or `Error`.
+    /// then exactly one `Done` or `Error`. When the client carries a usage meter, the prompt is
+    /// counted before the call (and refused with a friendly error once the quota is gone) and the
+    /// generated text is counted as it streams.
     pub fn stream(
+        &self,
+        messages: Vec<Value>,
+        tools: Vec<Value>,
+        require_tool: bool,
+        think_override: Option<Think>,
+    ) -> mpsc::Receiver<ModelEvent> {
+        let Some(meter) = self.meter.clone() else {
+            return self.stream_raw(messages, tools, require_tool, think_override);
+        };
+        let prompt_chars = messages.iter().chain(tools.iter()).map(json_chars).sum::<usize>();
+        if let Err(hit) = meter.begin(prompt_chars) {
+            let (tx, rx) = mpsc::channel(1);
+            tokio::spawn(async move {
+                let _ = tx.send(ModelEvent::Error(hit.message())).await;
+            });
+            return rx;
+        }
+        let mut inner = self.stream_raw(messages, tools, require_tool, think_override);
+        let (tx, rx) = mpsc::channel(128);
+        tokio::spawn(async move {
+            let mut produced = 0usize;
+            while let Some(event) = inner.recv().await {
+                match &event {
+                    ModelEvent::Content(t) | ModelEvent::Thinking(t) => produced += t.len(),
+                    ModelEvent::Done(reply) => {
+                        // Servers that do not stream deltas only report the total here.
+                        let total = reply.content.len()
+                            + reply.thinking.len()
+                            + reply.tool_calls.iter().map(json_chars).sum::<usize>();
+                        produced = produced.max(total);
+                    }
+                    _ => {}
+                }
+                if tx.send(event).await.is_err() {
+                    break;
+                }
+            }
+            meter.finish(produced);
+        });
+        rx
+    }
+
+    fn stream_raw(
         &self,
         messages: Vec<Value>,
         tools: Vec<Value>,
@@ -458,6 +563,54 @@ impl ModelClient {
 
     /// Non-streaming completion for summaries and background maintenance.
     pub async fn complete(&self, messages: Vec<Value>) -> Result<String, String> {
+        let Some(meter) = self.meter.clone() else {
+            return self.complete_raw(messages).await;
+        };
+        meter
+            .begin(messages.iter().map(json_chars).sum())
+            .map_err(|hit| hit.message())?;
+        let reply = self.complete_raw(messages).await;
+        if let Ok(text) = &reply {
+            meter.finish(text.len());
+        }
+        reply
+    }
+
+    /// A single answer with no tools, for generating longer text such as code. Streams under the
+    /// hood (so it is metered like everything else) and returns the visible text.
+    pub async fn generate(&self, messages: Vec<Value>, think: Think) -> Result<String, String> {
+        let mut client = self.clone();
+        client.max_tokens = client.max_tokens.clamp(12_000, 32_768);
+        let mut rx = client.stream(messages, Vec::new(), false, Some(think));
+        let mut text = String::new();
+        let overall = Duration::from_secs(45 * 60);
+        let started = std::time::Instant::now();
+        loop {
+            let left = overall.saturating_sub(started.elapsed());
+            let event = match tokio::time::timeout(left.min(Duration::from_secs(20 * 60)), rx.recv()).await {
+                Ok(Some(e)) => e,
+                Ok(None) => break,
+                Err(_) => return Err("The model took too long to answer.".into()),
+            };
+            match event {
+                ModelEvent::Content(t) => text.push_str(&t),
+                ModelEvent::Done(reply) => {
+                    if text.trim().is_empty() {
+                        text = reply.content;
+                    }
+                    break;
+                }
+                ModelEvent::Error(e) => return Err(e),
+                ModelEvent::Status(_) | ModelEvent::Thinking(_) => {}
+            }
+        }
+        if text.trim().is_empty() {
+            return Err("The model didn't produce an answer.".into());
+        }
+        Ok(text)
+    }
+
+    async fn complete_raw(&self, messages: Vec<Value>) -> Result<String, String> {
         let fut = async {
             match self.provider {
                 Provider::Ollama => self.ollama_complete(messages).await,
@@ -964,6 +1117,18 @@ const TEXT_CALL_OPENERS: [(&str, &str); 10] = [
 ];
 
 /// True when a reply carries a tool call as text rather than in `tool_calls`.
+/// Characters in a JSON value for token estimates. Inline images (`data:` URLs) count as a flat
+/// small amount rather than their base64 length.
+fn json_chars(v: &Value) -> usize {
+    match v {
+        Value::String(s) if s.starts_with("data:") => 1000,
+        Value::String(s) => s.len(),
+        Value::Array(a) => a.iter().map(json_chars).sum(),
+        Value::Object(o) => o.iter().map(|(k, v)| k.len() + json_chars(v)).sum(),
+        _ => 4,
+    }
+}
+
 pub fn has_text_tool_call(text: &str) -> bool {
     TEXT_CALL_OPENERS
         .iter()
@@ -1413,6 +1578,47 @@ mod tests {
     }
 
     #[test]
+    fn opencode_is_the_default_engine() {
+        assert_eq!(Provider::DEFAULT, Provider::OpenCode);
+        assert_eq!(Provider::resolve(None), Provider::OpenCode);
+        // Always-on engines are used as requested.
+        assert_eq!(
+            Provider::resolve(Some(Provider::OpenCode)),
+            Provider::OpenCode
+        );
+        assert_eq!(
+            Provider::resolve(Some(Provider::OpenAi)),
+            Provider::OpenAi
+        );
+        assert!(Provider::OpenCode.enabled());
+        assert!(Provider::OpenCode.switchable());
+    }
+
+    #[test]
+    fn local_engines_resolve_to_opencode_unless_enabled() {
+        // Mirrors the env switches without touching the (shared) process environment.
+        for p in [Provider::Ollama, Provider::MistralRs] {
+            let resolved = Provider::resolve(Some(p));
+            if p.enabled() {
+                assert_eq!(resolved, p);
+            } else {
+                assert_eq!(resolved, Provider::OpenCode);
+                assert!(!p.switchable());
+            }
+        }
+    }
+
+    #[test]
+    fn env_switches_need_an_explicit_yes() {
+        for on in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(truthy(on), "{on:?} should enable");
+        }
+        for off in ["", "0", "false", "no", "off", "enabled?", "2"] {
+            assert!(!truthy(off), "{off:?} should not enable");
+        }
+    }
+
+    #[test]
     fn parses_text_tool_calls_in_both_qwen_forms() {
         let json_form = "Let me do that.\n<tool_call>\n{\"name\": \"get_week_overview\", \"arguments\": {}}\n</tool_call>";
         let c = parse_text_tool_calls(json_form);
@@ -1517,6 +1723,48 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_metered_client_refuses_before_calling_the_model_once_the_quota_is_gone() {
+        let mut limits = crate::usage::Limits::default();
+        limits.daily.model_tokens = 10;
+        let usage = Arc::new(crate::usage::UsageStore::in_memory(limits));
+        // Pointed at a port nothing listens on: reaching the network would be a different error.
+        let client = ModelClient {
+            http: reqwest::Client::new(),
+            provider: Provider::OpenAi,
+            base_url: "http://127.0.0.1:9".into(),
+            model: "m".into(),
+            context: 8192,
+            max_tokens: 900,
+            think: Think::Off,
+            engine: None,
+            meter: None,
+            api_key: None,
+            session: "ses_test".into(),
+        }
+        .with_meter(usage.clone(), "ada");
+        let big = vec![json!({ "role": "user", "content": "x".repeat(4000) })];
+        let mut rx = client.stream(big.clone(), Vec::new(), false, None);
+        match rx.recv().await {
+            Some(ModelEvent::Error(e)) => assert!(e.contains("limit for AI usage"), "{e}"),
+            _ => panic!("expected a usage-limit error"),
+        }
+        let err = client.complete(big).await.unwrap_err();
+        assert!(err.contains("limit for AI usage"), "{err}");
+        // The owner is never refused: the call goes on to the (dead) network and fails there.
+        let owner = client.with_meter(usage, "trignomtry");
+        let mut rx = owner.stream(
+            vec![json!({ "role": "user", "content": "x".repeat(4000) })],
+            Vec::new(),
+            false,
+            None,
+        );
+        match rx.recv().await {
+            Some(ModelEvent::Error(e)) => assert!(!e.contains("limit for"), "{e}"),
+            _ => panic!("expected a connection error"),
+        }
+    }
+
     #[test]
     fn openai_urls_are_normalized() {
         let http = reqwest::Client::new();
@@ -1529,6 +1777,7 @@ mod tests {
             max_tokens: 900,
             think: Think::Max,
             engine: None,
+            meter: None,
             api_key: None,
             session: "ses_test".into(),
         };

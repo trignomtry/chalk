@@ -1,7 +1,7 @@
 //! The life-assistant toolbox.
 //!
-//! These are the only tools the model is offered. Study, Canvas and research tools still exist
-//! in the codebase (see `tools.rs`, `resources.rs`, `canvas_tools.rs`) but are intentionally not
+//! These are the only tools the model is offered. Study, Instructure and research tools still exist
+//! in the codebase (see `tools.rs`, `resources.rs`, `instructure_tools.rs`) but are intentionally not
 //! listed here: they are dormant, invisible to both the model and the person.
 //!
 //! Every write tool has a real effect on the person's own data. Calendar writes respect the
@@ -353,6 +353,7 @@ pub fn definitions(ctx: &ToolCtx) -> Vec<Value> {
             }),
         ));
     }
+    defs.extend(crate::build::tools::definitions(ctx));
     if ctx.internal && ctx.notify_allowed {
         defs.push(tool(
             "notify_user",
@@ -394,7 +395,10 @@ pub async fn execute(ctx: &ToolCtx, name: &str, args: &Value) -> Outcome {
         "resume_assistant" => resume(ctx),
         "switch_topics" => switch_topics(ctx, args),
         "notify_user" => notify_user(ctx, args),
-        other => Outcome::err(format!("Unknown tool: {other}")),
+        other => match crate::build::tools::execute(ctx, other, args).await {
+            Some(outcome) => outcome,
+            None => Outcome::err(format!("Unknown tool: {other}")),
+        },
     }
 }
 
@@ -1655,6 +1659,13 @@ async fn web_search(ctx: &ToolCtx, args: &Value) -> Outcome {
         return Outcome::err("A web search needs a query.");
     }
     let limit = int_arg(args, "limit").unwrap_or(5).clamp(1, 8) as usize;
+    if let Err(hit) = ctx
+        .st
+        .usage
+        .consume(&ctx.username, crate::usage::Metric::WebRequests, 1)
+    {
+        return Outcome::err(hit.message());
+    }
     match web::search(&ctx.st.http, query, limit).await {
         Ok(hits) if !hits.is_empty() => {
             let mut text = format!("Web results for “{query}”:\n");
@@ -1686,10 +1697,34 @@ async fn web_search(ctx: &ToolCtx, args: &Value) -> Outcome {
     }
 }
 
+/// A friendly refusal when the person already has as many waiting follow-ups as their limit
+/// allows (the limit lives in `limits.json`).
+fn followup_cap_message(ctx: &ToolCtx) -> Option<String> {
+    let cap = ctx.st.usage.limits().caps.active_followups;
+    if cap == 0 || ctx.st.usage.limits().is_unlimited(&ctx.username) {
+        return None;
+    }
+    let waiting = ctx
+        .st
+        .learners
+        .read(&ctx.username, |d| d.scheduled_tasks.len() as u64)
+        .unwrap_or(0);
+    (waiting >= cap).then(|| {
+        format!("There are already {waiting} scheduled follow-ups waiting. Cancel a few before adding more.")
+    })
+}
+
 async fn open_website(ctx: &ToolCtx, args: &Value) -> Outcome {
     let url = str_arg(args, "url");
     if url.is_empty() {
         return Outcome::err("Which page should I open?");
+    }
+    if let Err(hit) = ctx
+        .st
+        .usage
+        .consume(&ctx.username, crate::usage::Metric::WebRequests, 1)
+    {
+        return Outcome::err(hit.message());
     }
     match web::fetch_page(&ctx.st.http, url).await {
         Ok(page) => {
@@ -1875,6 +1910,10 @@ fn schedule_browser_task(ctx: &ToolCtx, args: &Value) -> Outcome {
     if when.is_empty() {
         return Outcome::err("Say when the browser task should first run.");
     }
+    if let Some(msg) = followup_cap_message(ctx) {
+        return Outcome::err(msg);
+    }
+
     let Some(at) = parse_at(when) else {
         return Outcome::err(
             "I couldn't read that time. Use “in 2 hours”, “tomorrow at 9am”, or “2026-12-06 09:00”.",
@@ -2033,6 +2072,10 @@ fn schedule_followup(ctx: &ToolCtx, args: &Value) -> Outcome {
     if when.is_empty() {
         return Outcome::err("Say when the follow-up should first run.");
     }
+    if let Some(msg) = followup_cap_message(ctx) {
+        return Outcome::err(msg);
+    }
+
     let Some(at) = parse_at(when) else {
         return Outcome::err(
             "I couldn't read that time. Use something like “in 2 hours”, “tomorrow at 9am”, or “2026-12-06 09:00”.",

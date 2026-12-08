@@ -156,9 +156,20 @@ struct ChatMessage: Decodable, Identifiable {
     let stopped: Bool?
     let segments: [ChatSegment]?
     let thinking: String?
+    let actions: [ChatAction]?
 
     var isDivider: Bool { role == "divider" }
     var isUser: Bool { role == "user" }
+}
+
+/// A saved tool result attached to a reply. Only app suggestions are shown by this client.
+struct ChatAction: Decodable {
+    let type: String?
+    let kind: String?
+    let id: String?
+    let title: String?
+    let subtitle: String?
+    let proposal: BuildProposal?
 }
 
 struct ChatSegment: Decodable {

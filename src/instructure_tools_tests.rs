@@ -2,7 +2,7 @@
 //! loopback port; nothing here touches the real network.
 
 use super::*;
-use crate::canvas::testutil::{Reply, Server, serve};
+use crate::instructure::testutil::{Reply, Server, serve};
 use crate::learner::{CalendarEvent, LearnerStore};
 
 fn test_state(tag: &str) -> Arc<AppState> {
@@ -27,6 +27,8 @@ fn test_state(tag: &str) -> Arc<AppState> {
         browsers: crate::browser::BrowserHub::detached(dir.join("browser")),
         push: crate::push::Push::open(dir.join("push.json")),
         pairing: crate::pair::Pairing::default(),
+        usage: Arc::new(crate::usage::UsageStore::in_memory(crate::usage::Limits::default())),
+        build: crate::build::BuildHub::for_tests(&dir),
     })
 }
 

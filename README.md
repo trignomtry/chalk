@@ -8,7 +8,7 @@ Chalk is a local-first **life assistant**. It remembers what matters, keeps your
 
 Then open <http://127.0.0.1:32786> (or the `PUBLIC_URL` you configure below).
 
-One-time requirements: [Rust](https://rustup.rs) 1.94 or newer (the repo pins the toolchain in `rust-toolchain.toml`) and a [Vortice](https://vortice.app) account. By default Chalk runs its model **inside the app** with mistral.rs; you can switch to [Ollama](https://ollama.com/download) or an OpenAI-compatible model server in Settings. The first embedded build takes several minutes and is cached afterwards.
+One-time requirements: [Rust](https://rustup.rs) 1.94 or newer (the repo pins the toolchain in `rust-toolchain.toml`) and a [Vortice](https://vortice.app) account. By default Chalk uses **OpenCode Go** as its model provider: set `OPENCODE_API_KEY` in `.env` (or save the key in Settings → Model) and nothing is downloaded or run locally. Running a model on this machine is opt-in: set `MISTRALRS_ENABLED=1` to allow the in-process mistral.rs engine, or `OLLAMA_ENABLED=1` to allow [Ollama](https://ollama.com/download); until then those engines are hidden from Settings and never load a model or start a server. The mistral.rs engine is always compiled in, so the first build takes several minutes and is cached afterwards.
 
 ## Run it as a Linux service
 
@@ -180,12 +180,13 @@ The model turn runs in the server process, not the browser tab. `POST /api/chat`
 
 ## Settings
 
-- **Chat:** reply style, adaptive replies.
+- **Chat:** reply style, Chalk Canvas cards.
+- **Usage:** today's and this month's usage against your limits, the same numbers in every client.
 - **Today & Feed:** turn the briefing and feed on or off, choose interests, send the phone notification, refresh now.
 - **Proactive messages:** master switch, quiet hours (these also define when the next briefing is prepared).
 - **Calendar:** direct-write permission, private iCal feed, `.ics` export.
 - **Memory:** pick a thread and edit its `memory.md` by hand; full JSON export under Data.
-- **Model:** engine, model, and download progress. With `OPENCODE_API_KEY` set, **OpenCode Go** appears as an engine and offers DeepSeek V4.1 Flash 1017 (plus any other chat models your key can use). The `trignomtry` account can also save the key from **Settings → Model → OpenCode Go**; Chalk writes it to `.env` and restarts itself.
+- **Model:** engine, model, and download progress. **OpenCode Go** is always the default engine and offers DeepSeek V4.1 Flash 1017 (plus any other chat models your key can use) once `OPENCODE_API_KEY` is set. **mistral.rs** and **Ollama** only appear here when `MISTRALRS_ENABLED=1` / `OLLAMA_ENABLED=1` is set on the server. The `trignomtry` account can also save the key from **Settings → Model → OpenCode Go**; Chalk writes it to `.env` and restarts itself.
 - **Devices:** push status and the phones signed in to this account. Native apps sign in with Vortice, never a pairing code.
 
 Useful environment variables:
@@ -199,8 +200,10 @@ Useful environment variables:
 | `VORTICE_ISSUER` | Vortice origin (default `https://vortice.app`) |
 | `PUBLIC_URL` | Exact origin Chalk is opened at; its `/auth/vortice/callback` must be registered on the Vortice app (production `https://chalk.vortice.app`; local dev `http://127.0.0.1:32786`) |
 | `CHALK_DEV_STATIC` | Read `index.html`, `app.js`, `style.css` from disk on every request |
-| `MODEL_PROVIDER`, `MODEL_URL`, `MODEL` | Model engine and endpoint |
-| `OPENCODE_API_KEY` | OpenCode Go API key; enables the **OpenCode Go** engine in the Model dialog |
+| `MODEL_PROVIDER`, `MODEL_URL`, `MODEL` | Model engine and endpoint (default engine: `opencode`). `mistralrs` and `ollama` are ignored, and Chalk falls back to OpenCode Go, unless the matching `*_ENABLED` variable below is on |
+| `MISTRALRS_ENABLED` | Set to `1` (or `true`, `yes`, `on`) to allow the in-process mistral.rs engine. Off by default: no model is imported, downloaded or loaded without it |
+| `OLLAMA_ENABLED` | Set to `1` (or `true`, `yes`, `on`) to allow Ollama. Off by default: Chalk never pulls a model, and `run-local.sh` / `chalk-service.sh` never run `ollama serve`, without it |
+| `OPENCODE_API_KEY` | OpenCode Go API key for the default engine; without it, chat asks for the key |
 | `OPENCODE_URL` / `OPENCODE_MODEL` | Optional OpenCode Go endpoint and model (defaults: `https://opencode.ai/inference/go/openai/v1`, `deepseek-v4.1-flash`) |
 | `MODEL_API_KEY` | Optional bearer key for a generic OpenAI-compatible `MODEL_URL` |
 | `HEARTBEAT_TICK_SECS` | How often the server checks whether a heartbeat is due (default 30) |
@@ -211,7 +214,21 @@ Useful environment variables:
 | `CHALK_BROWSER_PYTHON` / `CHALK_BROWSER_BRIDGE` | Python executable and bridge script path |
 | `CHALK_BROWSER_ALLOW_LOCAL` | Test only: allow loopback/private demo sites (default off) |
 | `CHALK_BROWSER_DEBUG` | Log every bridge request (default off) |
+| `CHALK_LIMITS` | Usage limits file (default `data/limits.json`; created with every default on first start, reloaded when edited) |
+| `CHALK_BUILD_MODE` | Chalk Build: `auto` (default: remote if `CHALK_BUILDER_URL` is set, local only when `PUBLIC_URL` is loopback, else off), `local`, `remote`, `off` |
+| `CHALK_BUILDER_URL` / `CHALK_BUILDER_TOKEN` | A builder on another machine (`chalk-sandbox serve`) |
+| `CHALK_SANDBOX_BIN` / `CHALK_BUILD_SYSROOT` | Sandbox helper binary / pinned Rust toolchain for compiling apps |
 | `CHALK_MAC_DOWNLOAD` | Zip served by the web app's Mac download button (default `mac/build/Chalk-mac-universal.zip`) |
+
+## Chalk Build, Chalk Canvas and usage limits
+
+**Chalk Build** makes small apps for you: a calculator, a tracker, a data tool that remembers things. Chalk can *suggest* one when it notices you repeating the same calculation or cleanup, and you can ask for one in chat or from the **Apps** tab; **nothing is built until you tap Build**. An app's logic is Rust compiled to WebAssembly and run in Wasmtime inside an isolated, OS-sandboxed process with explicit permissions (storage, AI, notifications, schedules, read-only calendar); its screen is a **Chalk Canvas** document drawn by native components in the web, iPhone and Mac apps. Apps can use Chalk's AI for what ordinary code can't do (understanding text, extracting fields) through a metered, brokered interface that never exposes credentials. Compilation happens in a sandbox with no secrets, and in production is off unless you point Chalk at a separate builder.
+
+**Chalk Canvas** is the name for everything Chalk shows interactively: the small `<ui card>` blocks in chat replies and the full app interfaces (layouts, forms, inputs, tables, charts, buttons).
+
+**Usage limits** apply to everyone except `trignomtry`, are generous, count the same across all three clients, and live in one editable file, `data/limits.json`. `GET /api/usage` and Settings → Usage show where you stand.
+
+Full architecture, security model, limits reference and operations: [`docs/CHALK_BUILD.md`](docs/CHALK_BUILD.md). Build the sandbox helper with `./build-sandbox.sh` (`run-local.sh` and `chalk-service.sh` do it for you).
 
 ## What is dormant
 
@@ -221,7 +238,7 @@ The previous school-assistant features are intentionally still in the codebase b
 - study guides, flashcards, quizzes, study sessions and the study-science library;
 - the old deterministic study/canvas background worker and scheduler.
 
-Those modules (`study.rs`, `resources.rs`, `canvas*.rs`, `scheduler.rs`, `tools.rs`, `worker.rs`) still compile so they can be revived deliberately. The life assistant uses `life_tools.rs` only, and the old worker is not spawned.
+Those modules (`study.rs`, `resources.rs`, `instructure*.rs` — the Canvas LMS client, renamed so "Canvas" inside Chalk means only Chalk Canvas — `scheduler.rs`, `tools.rs`, `worker.rs`) still compile so they can be revived deliberately. The life assistant uses `life_tools.rs` only, and the old worker is not spawned.
 
 ## Project map
 
@@ -241,6 +258,12 @@ Those modules (`study.rs`, `resources.rs`, `canvas*.rs`, `scheduler.rs`, `tools.
 | Today view and interest feed | `src/daily.rs`, `src/web.rs` |
 | HTTP server and API | `src/main.rs` |
 | Web UI | `src/index.html`, `src/app.js`, `src/style.css` |
+| Usage accounting and the central limits file | `src/usage.rs` |
+| Chalk Canvas (cards, document format, resolver) | `src/chalk_canvas/` |
+| Chalk Build (store, broker, generation, API, chat tools, schedules) | `src/build/` |
+| Chalk Build sandbox: builder, validator, Wasmtime runner, SDK, WIT interface | `crates/chalk-sandbox/` |
+| Web Canvas renderer and Apps screen | `src/canvas.js`, `src/apps.js`, `src/apps.css` |
+| Native Canvas renderer and Apps screen (identical in both) | `ios/Chalk/ChalkBuild.swift`, `mac/Chalk/ChalkBuild.swift` |
 | Linux service: install, auto-update, rollback | `chalk-service.sh` |
 | Native iPhone client | `ios/Chalk/*.swift` |
 | Native Mac client | `mac/Chalk/*.swift` |
@@ -251,6 +274,7 @@ Those modules (`study.rs`, `resources.rs`, `canvas*.rs`, `scheduler.rs`, `tools.
 ```bash
 cargo check
 cargo test
+./build-sandbox.sh --test   # Chalk Build's sandbox: real rustc, real OS sandbox, real Wasmtime
 python3 browser/smoke_test.py   # browser isolation, search, takeover and injection tests
 python3 browser/agent_e2e_test.py   # slow model-in-the-loop car-search test
 CHALK_DEV_STATIC=src ./run-local.sh

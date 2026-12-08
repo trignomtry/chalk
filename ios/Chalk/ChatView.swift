@@ -664,11 +664,20 @@ private struct MessageRow: View {
                 }
 
                 content
+                proposalCards
             }
             Spacer(minLength: 18)
         }
         .padding(.trailing, 6)
         .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder
+    private var proposalCards: some View {
+        let proposals = (message.actions ?? []).compactMap { $0.kind == "app_proposal" ? $0.proposal : nil }
+        ForEach(Array(proposals.enumerated()), id: \.offset) { _, proposal in
+            ProposalCardView(proposal: proposal, compact: true)
+        }
     }
 
     @ViewBuilder

@@ -155,6 +155,7 @@ struct ChatAction: Codable, Equatable {
     var question: String?
     var options: [String]?
     var items: [SourceItem]?
+    var proposal: BuildProposal?
 }
 
 struct ChatSegment: Codable, Equatable {

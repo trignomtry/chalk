@@ -2,11 +2,13 @@ mod agent;
 mod auth;
 mod browser;
 mod browser_api;
+mod build;
 mod calendar_ics;
+mod chalk_canvas;
 #[allow(dead_code)]
-mod canvas;
+mod instructure;
 #[allow(dead_code)]
-mod canvas_tools;
+mod instructure_tools;
 mod daily;
 #[allow(dead_code)]
 mod docs;
@@ -37,6 +39,7 @@ mod study;
 #[allow(dead_code)]
 mod tools;
 mod turn;
+mod usage;
 mod web;
 #[allow(dead_code)]
 mod worker;
@@ -65,7 +68,7 @@ use serde_json::{Value, json};
 
 use crate::{
     agent::AgentCtx,
-    canvas::Canvas,
+    instructure::Canvas,
     learner::{
         CalendarEvent, ChatThread, FeedState, Goal, LearnerData, MemoryItem, Provenance,
         ReviewItem, StoredMessage, StudySession, Thread, TodayView, add_days, new_id, now,
@@ -80,6 +83,9 @@ const APP_JS: &str = include_str!("app.js");
 const STYLE_CSS: &str = include_str!("style.css");
 const OVERLAYS_JS: &str = include_str!("overlays.js");
 const OVERLAYS_CSS: &str = include_str!("overlays.css");
+const CANVAS_JS: &str = include_str!("canvas.js");
+const APPS_JS: &str = include_str!("apps.js");
+const APPS_CSS: &str = include_str!("apps.css");
 const FAVICON_SVG: &str = include_str!("favicon.svg");
 const LOGO_MARK_SVG: &str = include_str!("logo-mark.svg");
 const ICON_PNG: &[u8] = include_bytes!("icon.png");
@@ -121,12 +127,23 @@ pub struct AppState {
     pub push: push::Push,
     /// Short-lived one-time codes that finish native app sign-in.
     pub pairing: pair::Pairing,
+    /// Per-person usage counters and the central limits (`data/limits.json`).
+    pub usage: Arc<usage::UsageStore>,
+    /// Chalk Build: small applications, compiled and run in isolation.
+    pub build: Arc<build::BuildHub>,
 }
 
 impl AppState {
     /// The current server-level model client (provider + default model).
     pub fn current_model(&self) -> ModelClient {
         self.model.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Like `model_for`, but every call made through the returned client is counted against
+    /// `username`'s usage quota. Use this for anything done on a person's behalf.
+    pub fn model_for_user(&self, username: &str, selected: &str) -> ModelClient {
+        self.model_for(selected)
+            .with_meter(self.usage.clone(), username)
     }
 
     /// The model a student chats with: their saved Ollama choice, else the server default.
@@ -142,6 +159,8 @@ impl AppState {
 
     /// Switch engines at runtime. The model is loaded (or downloaded) in the background.
     pub fn set_provider(&self, provider: model::Provider, model_id: Option<&str>) {
+        // A switched-off local engine never starts, whoever asks: fall back to OpenCode Go.
+        let provider = model::Provider::resolve(Some(provider));
         {
             let mut guard = self.model.write().unwrap_or_else(|e| e.into_inner());
             let mut next = guard.for_provider(provider);
@@ -228,6 +247,28 @@ async fn run(models_dir: PathBuf) {
         .unwrap_or_else(|| Path::new("data"))
         .join("push.json");
     let push = push::Push::open(push_path);
+    let usage_dir = Path::new(&data_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("data"))
+        .to_path_buf();
+    let limits_path = env::var("CHALK_LIMITS")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| usage_dir.join("limits.json"));
+    let usage = Arc::new(
+        usage::UsageStore::open(usage_dir.join("usage.json"), Some(limits_path.clone()))
+            .unwrap_or_else(|e| {
+                eprintln!("Could not open the usage data: {e}");
+                std::process::exit(1);
+            }),
+    );
+    usage.spawn_flusher();
+    let build = build::BuildHub::launch(
+        &usage_dir,
+        &env::var("PUBLIC_URL").unwrap_or_else(|_| format!("http://127.0.0.1:{port}")),
+    );
 
     // Chat responses are long-lived streams, so there is no overall request timeout.
     let http = reqwest::Client::builder()
@@ -235,12 +276,16 @@ async fn run(models_dir: PathBuf) {
         .build()
         .expect("failed to build HTTP client");
     let inference = Arc::new(runtime::Inference::new(models_dir));
-    // Keeps the model warm for 24 hours after its last use and retries failed loads by itself.
-    inference.start_upkeep();
+    // The in-process engine does nothing (and holds no model) unless MISTRALRS_ENABLED is set.
+    if model::mistralrs_enabled() {
+        // Keeps the model warm for 24 hours after its last use and retries failed loads by itself.
+        inference.start_upkeep();
+    }
 
-    // A provider chosen in the UI is used when MODEL_PROVIDER isn't explicitly set; an
-    // explicit environment value wins. The run scripts export the saved choice so restarts
-    // stay on the engine you picked.
+    // OpenCode Go is the default engine. A provider chosen in the UI is used when
+    // MODEL_PROVIDER isn't explicitly set; an explicit environment value wins. The run scripts
+    // export the saved choice so restarts stay on the engine you picked. mistral.rs and Ollama
+    // are skipped (and fall back to OpenCode Go) unless MISTRALRS_ENABLED / OLLAMA_ENABLED is set.
     let (saved_provider, saved_mistral_model, saved_opencode_model) = store.model_prefs();
     let env_provider = env::var("MODEL_PROVIDER")
         .ok()
@@ -248,6 +293,7 @@ async fn run(models_dir: PathBuf) {
         .and_then(|v| model::Provider::from_id(&v));
     let mut model = ModelClient::from_env(http.clone());
     if let Some(p) = env_provider
+        .filter(|p| p.enabled())
         .or_else(|| saved_provider.as_deref().and_then(model::Provider::from_id))
         .filter(|p| p.switchable())
     {
@@ -268,7 +314,9 @@ async fn run(models_dir: PathBuf) {
     // Reuse models already on the machine, then load/download the selected one. This runs in
     // the background because a first run may download several gigabytes.
     let startup_inference = inference.clone();
-    let startup_model = (model.provider == model::Provider::MistralRs).then(|| model.model.clone());
+    let startup_model = (model.provider == model::Provider::MistralRs
+        && model::mistralrs_enabled())
+    .then(|| model.model.clone());
     tokio::spawn(async move {
         if let Some(id) = startup_model {
             if let Err(e) = startup_inference.import_ollama().await {
@@ -278,8 +326,11 @@ async fn run(models_dir: PathBuf) {
             startup_inference.prefetch_missing();
         }
     });
-    // Install the default model in the background if Ollama doesn't have it yet.
-    models::spawn_default_install(model.clone(), installer.clone());
+    // Install the default model in the background if Ollama doesn't have it yet. Only when
+    // Ollama is switched on and selected; otherwise this never touches Ollama.
+    if model::ollama_enabled() {
+        models::spawn_default_install(model.clone(), installer.clone());
+    }
 
     let browsers_dir = env::var("CHALK_BROWSERS")
         .ok()
@@ -302,6 +353,8 @@ async fn run(models_dir: PathBuf) {
         browsers,
         push,
         pairing: pair::Pairing::default(),
+        usage,
+        build,
     });
 
     // Warm the image-capability cache so the first page load doesn't wait on the catalogue.
@@ -317,6 +370,8 @@ async fn run(models_dir: PathBuf) {
     heartbeat::spawn(state.clone());
     // Today briefings and the personal feed are prepared during quiet hours.
     daily::spawn(state.clone());
+    // Scheduled runs of Chalk Build apps.
+    build::schedule::spawn(state.clone());
 
     let app = Router::new()
         .route(
@@ -331,6 +386,18 @@ async fn run(models_dir: PathBuf) {
         .route(
             "/app.js",
             get(|| asset_response("app.js", APP_JS, "text/javascript; charset=utf-8")),
+        )
+        .route(
+            "/canvas.js",
+            get(|| asset_response("canvas.js", CANVAS_JS, "text/javascript; charset=utf-8")),
+        )
+        .route(
+            "/apps.js",
+            get(|| asset_response("apps.js", APPS_JS, "text/javascript; charset=utf-8")),
+        )
+        .route(
+            "/apps.css",
+            get(|| asset_response("apps.css", APPS_CSS, "text/css; charset=utf-8")),
         )
         .route(
             "/overlays.js",
@@ -372,6 +439,17 @@ async fn run(models_dir: PathBuf) {
         .route("/api/models/install", post(models_install))
         .route("/api/opencode", get(opencode_get).post(opencode_save))
         .route("/api/me", get(me))
+        .route("/api/usage", get(usage_get))
+        .route("/api/apps", get(build::api::apps_list).post(build::api::app_create))
+        .route("/api/apps/proposals/{id}/approve", post(build::api::proposal_approve))
+        .route("/api/apps/proposals/{id}/dismiss", post(build::api::proposal_dismiss))
+        .route("/api/apps/jobs/{id}", get(build::api::job_get))
+        .route("/api/apps/{id}", get(build::api::app_get).delete(build::api::app_delete))
+        .route("/api/apps/{id}/canvas", get(build::api::app_canvas))
+        .route("/api/apps/{id}/event", post(build::api::app_event))
+        .route("/api/apps/{id}/change", post(build::api::app_change))
+        .route("/api/apps/{id}/permissions", post(build::api::app_permissions))
+        .route("/api/apps/{id}/source", get(build::api::app_source))
         .route("/api/bootstrap", get(bootstrap))
         .route("/api/pair/start", post(pair_start))
         .route("/api/pair/claim", post(pair_claim))
@@ -548,6 +626,21 @@ fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
 
 fn unauthorized() -> Response {
     json_error(StatusCode::UNAUTHORIZED, "Please log in.")
+}
+
+/// The one response every client gets when a usage limit is reached: HTTP 429 with a readable
+/// `error` and machine-readable `metric`, `limit`, `used` and `resetsAt`.
+fn limit_response(hit: &usage::LimitHit) -> Response {
+    (StatusCode::TOO_MANY_REQUESTS, Json(hit.to_json())).into_response()
+}
+
+/// `GET /api/usage`: where the signed-in person stands against their limits. The same numbers
+/// back the usage meters in the web app, the iPhone app and the Mac app.
+async fn usage_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    Json(st.usage.snapshot(&user.username)).into_response()
 }
 
 fn learner_error(e: impl std::fmt::Display) -> Response {
@@ -2639,7 +2732,7 @@ async fn thread_get(
         .unwrap_or_default()
         .into_iter()
         .map(|mut message| {
-            agent::repair_stored_segments(&mut message);
+            chalk_canvas::cards::repair_stored_segments(&mut message);
             message
         })
         .collect();
@@ -2829,7 +2922,7 @@ async fn chat(
         )
             .into_response();
     }
-    let (model, model_note) = match runnable_model(&st, &data.settings.model).await {
+    let (model, model_note) = match runnable_model(&st, &user.username, &data.settings.model).await {
         Ok(m) => m,
         Err(e) => return json_error(StatusCode::SERVICE_UNAVAILABLE, e),
     };
@@ -2838,6 +2931,27 @@ async fn chat(
             StatusCode::BAD_REQUEST,
             "The selected model can't see images. Choose an OpenCode model with image support in Model settings.",
         );
+    }
+    // Usage limits: one place, shared by every client. Counting happens only once the message
+    // is certain to start a turn.
+    if let Err(hit) = st.usage.check(&user.username, usage::Metric::ModelTokens, 1) {
+        return limit_response(&hit);
+    }
+    if !images.is_empty() {
+        if let Err(hit) = st
+            .usage
+            .check(&user.username, usage::Metric::Images, images.len() as u64)
+        {
+            return limit_response(&hit);
+        }
+    }
+    if let Err(hit) = st.usage.consume(&user.username, usage::Metric::ChatMessages, 1) {
+        return limit_response(&hit);
+    }
+    if !images.is_empty() {
+        let _ = st
+            .usage
+            .consume(&user.username, usage::Metric::Images, images.len() as u64);
     }
     let turn = match st
         .turns
@@ -2968,9 +3082,10 @@ async fn activity_get(
 /// start installing it and use the default (or any installed model) in the meantime.
 async fn runnable_model(
     st: &Arc<AppState>,
+    username: &str,
     selected: &str,
 ) -> Result<(ModelClient, Option<String>), String> {
-    let wanted = st.model_for(selected);
+    let wanted = st.model_for_user(username, selected);
     if wanted.provider == model::Provider::MistralRs {
         let engine = st.inference.status();
         if engine.ready
@@ -3021,7 +3136,7 @@ async fn runnable_model(
     match fallback {
         Some(id) => {
             let note = format!("{label} is installing ({pct}%). Using {id} until it's ready.");
-            Ok((st.model_for(&id), Some(note)))
+            Ok((st.model_for_user(username, &id), Some(note)))
         }
         None => Err(format!(
             "{label} is still installing ({pct}%). Chalk will be ready as soon as the download finishes — this only happens once."
@@ -3079,6 +3194,19 @@ async fn models_provider(
     let Some(provider) = model::Provider::from_id(&body.provider) else {
         return json_error(StatusCode::BAD_REQUEST, "Unknown model engine.");
     };
+    if !provider.enabled() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "{} is turned off on this server. Set {} to turn it on.",
+                provider.label(),
+                match provider {
+                    model::Provider::MistralRs => "MISTRALRS_ENABLED=1",
+                    _ => "OLLAMA_ENABLED=1",
+                }
+            ),
+        );
+    }
     if !provider.switchable() {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -4080,7 +4208,7 @@ async fn canvas_courses(State(st): State<Arc<AppState>>, headers: HeaderMap) -> 
     let Some((_, user)) = auth::current_user(&st, &headers) else {
         return unauthorized();
     };
-    canvas_tools::api_courses(&st, &user).await
+    instructure_tools::api_courses(&st, &user).await
 }
 
 /// Starts importing class materials (all active courses, or `{courseId}`) in the background.
@@ -4092,7 +4220,7 @@ async fn canvas_import_start(
     let Some((_, user)) = auth::current_user(&st, &headers) else {
         return unauthorized();
     };
-    canvas_tools::api_import_start(st, user, &body).await
+    instructure_tools::api_import_start(st, user, &body).await
 }
 
 /// Progress of the student's Canvas import.
@@ -4100,7 +4228,7 @@ async fn canvas_import_status(State(st): State<Arc<AppState>>, headers: HeaderMa
     let Some((_, user)) = auth::current_user(&st, &headers) else {
         return unauthorized();
     };
-    canvas_tools::api_import_status(&user.username)
+    instructure_tools::api_import_status(&user.username)
 }
 
 #[derive(Deserialize)]
@@ -4119,7 +4247,7 @@ async fn calendar_sync_canvas(
     let Some(cfg) = &user.canvas else {
         return json_error(StatusCode::CONFLICT, "Canvas isn't connected yet.");
     };
-    let (year, month) = match canvas::parse_month(q.month.as_deref()) {
+    let (year, month) = match instructure::parse_month(q.month.as_deref()) {
         Ok(ym) => ym,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
     };
@@ -6729,7 +6857,7 @@ async fn canvas_save(
         return unauthorized();
     };
 
-    let base_url = match canvas::normalize_base_url(&body.base_url) {
+    let base_url = match instructure::normalize_base_url(&body.base_url) {
         Ok(u) => u,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
     };
@@ -6802,7 +6930,7 @@ async fn canvas_assignments(
     let Some(cfg) = &user.canvas else {
         return json_error(StatusCode::CONFLICT, "Canvas isn't connected yet.");
     };
-    let (year, month) = match canvas::parse_month(q.month.as_deref()) {
+    let (year, month) = match instructure::parse_month(q.month.as_deref()) {
         Ok(ym) => ym,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
     };

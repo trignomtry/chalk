@@ -12,7 +12,7 @@ All endpoints are JSON and require the Chalk session (browser cookie or
   `POST /api/models/provider`, `POST /api/models/install`
 - `PATCH /api/settings` fields:
   `{ proactiveEnabled, quietStart, quietEnd, aiCalendarWrite, tutorStyle,
-     interests: string[], todayEnabled, feedEnabled, adaptiveUi, todayNotify,
+     interests: string[], todayEnabled, feedEnabled, adaptiveUi (Chalk Canvas cards), todayNotify,
      heartbeatEnabled, heartbeatMinutes, calendarFeedUrl }`
 
 ## Threads
@@ -62,7 +62,7 @@ topic divider, not a chat message.
 {"type":"done","steps":1,"failed":0}
 ```
 
-### Panel row DSL (rendered by every client)
+### Chalk Canvas cards: the row DSL (rendered by every client)
 
 A panel is `{ type:"card", title, accent:"mint|coral|lilac|sun", kind, rows:[…] }`.
 Row kinds:
@@ -80,6 +80,57 @@ Row kinds:
 
 The model writes these as `<ui card="Title">…</ui>` blocks with a tiny line DSL;
 the server parses them. Clients never execute generated code.
+
+## Usage limits
+
+- `GET /api/usage` → `{ unlimited, meters: [{ id, label, window: "day"|"month", used, limit|null,
+  resetsAt }], serverNow }`. The same numbers back Settings → Usage in every client.
+- Any endpoint that does counted work answers a reached limit with **HTTP 429**
+  `{ error, code: "usage_limit", metric, window, limit, used, resetsAt }`. Inside a chat stream the
+  same sentence arrives as the `error` event.
+
+## Chalk Build and Chalk Canvas
+
+All routes need the signed-in person; ids of another account do not exist.
+
+- `GET /api/apps` → `{ build: {available, canRun, mode, reason}, apps: [App], proposals: [Proposal]
+  (pending), jobs: [Job], capabilities: [{id,label}], canvasVersion }`
+- `POST /api/apps` `{ description, name?, permissions? }` → 202 `{ appId, job }` (a person's own
+  request; counts as approval)
+- `GET /api/apps/{id}` · `DELETE /api/apps/{id}` · `GET /api/apps/{id}/source`
+- `POST /api/apps/{id}/change` `{ instruction, scope: "ui"|"both", permissions? }` → 202
+- `POST /api/apps/{id}/permissions` `{ permissions }` (only what the compiled app can use)
+- `GET /api/apps/{id}/canvas` → `{ ok, app, canvas }`
+- `POST /api/apps/{id}/event` `{ action, payload?, inputs? }` →
+  `{ ok:true, canvas, toast?, fuelUsed }` or `{ ok:false, error, crashed }`
+- `POST /api/apps/proposals/{id}/approve` `{ permissions? }` (fewer, never more) → 202 ·
+  `POST /api/apps/proposals/{id}/dismiss`
+- `GET /api/apps/jobs/{id}` → `{ stage, message, attempt, attempts, done, ok, error, log }`
+
+`App`: `{ id, name, description, icon, accent, status: "building"|"ready"|"failed", lastError,
+permissions: [{id,label}], packages, schedules, logicVersion, uiVersion, storageBytes, … }`.
+`Proposal`: `{ id, kind: "new"|"update"|"ui", appId, name, description, why, permissions, status,
+requestedBy }`.
+
+A chat reply that suggests an app carries an action
+`{ type:"artifact", kind:"app_proposal", id, title, subtitle, proposal: Proposal }` in
+`actions`. Clients show a card with **Build it** / **Not now**; nothing is built otherwise.
+
+### Chalk Canvas resolved tree (protocol 1)
+
+`{ canvas: 1, title, root: Node }`. `Node` is `{ type, …props, children? }` with all data already
+bound. Types: `column{gap,align,children}`, `row{gap,wrap,align,justify,children}`,
+`grid{min,gap,children}`, `card{title,subtitle,accent,children}`, `section{title,children}`,
+`tabs{tabs:[{label,children}]}`, `divider`, `spacer{size}`, `text{text,style,tone,align}`,
+`stat{label,value,hint,tone}`, `progress{label,value,caption}`, `badge{text,tone}`,
+`link{text,url}`, `list{items:[{title,subtitle,trailing,icon,tone,event?}],empty}`,
+`table{columns:[{label,align}],rows:[[string]],empty}`, `chart{kind,title,format,labels,series}`,
+`input{name,label,kind,placeholder,value,multiline,live,event?}`,
+`select{name,label,options,value,event?}`, `toggle{name,label,value,event?}`,
+`slider{name,label,min,max,step,value,event?}`, `button{label,style,confirm?,event}`,
+`form{children,submit:{label,event}}`. An `event` is `{ action, payload }`. Unknown types must draw
+nothing. A button sends every named input on the screen; a form sends its own; `live` inputs send
+on change. Values the person typed should survive a redraw unless the app changed them.
 
 ## Today
 

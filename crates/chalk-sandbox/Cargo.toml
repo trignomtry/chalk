@@ -1,0 +1,49 @@
+[package]
+name = "chalk-sandbox"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+description = "Isolated compile, validate and run tooling for Chalk Build applications"
+publish = false
+
+# A workspace of its own: the sandbox is built with its own, newer toolchain (see
+# rust-toolchain.toml) and its own lockfile, so Wasmtime can stay current while the server keeps
+# its pinned compiler. The server depends on this crate *without* the `engine` feature.
+[workspace]
+
+[lib]
+name = "chalk_sandbox"
+path = "src/lib.rs"
+
+[[bin]]
+name = "chalk-sandbox"
+path = "src/main.rs"
+required-features = ["engine"]
+
+[features]
+# `engine` carries everything heavy (Wasmtime, the component encoder, the build driver). The main
+# Chalk server depends on this crate *without* it: it only needs the wire protocol and policy.
+default = ["engine"]
+engine = [
+    "dep:wasmtime",
+    "dep:wasmparser",
+    "dep:wit-component",
+    "dep:wit-parser",
+    "dep:tiny_http",
+]
+
+[dependencies]
+base64 = "0.13"
+libc = "0.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10"
+
+wasmtime = { version = "51", default-features = false, features = ["component-model", "cranelift", "runtime", "std"], optional = true }
+wasmparser = { version = "0.264", optional = true }
+wit-component = { version = "0.264", optional = true }
+wit-parser = { version = "0.264", optional = true }
+tiny_http = { version = "0.12", optional = true }
+
+[dev-dependencies]
+wat = "1"

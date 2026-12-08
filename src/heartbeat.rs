@@ -129,7 +129,7 @@ async fn wake_user_inner(st: Arc<AppState>, username: &str, force: bool) -> Resu
             return Ok(json!({ "skipped": "chat active", "nextAt": now() + 60 }));
         }
     }
-    let model = st.model_for(&model_name);
+    let model = st.model_for_user(username, &model_name);
     let ctx = AgentCtx {
         st: st.clone(),
         username: username.to_string(),
@@ -421,7 +421,7 @@ async fn wake_followup(
         .learners
         .read(username, |d| (d.settings.model.clone(), d.display_name()))
         .map_err(|e| e.to_string())?;
-    let model = st.model_for(&model_name);
+    let model = st.model_for_user(username, &model_name);
     let ctx = AgentCtx {
         st: st.clone(),
         username: username.to_string(),

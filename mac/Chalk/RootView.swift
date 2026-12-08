@@ -381,8 +381,13 @@ private struct MainShellView: View {
             case .feed:
                 FeedView()
                     .transition(.opacity)
+            case .apps:
+                AppsView()
+                    .environmentObject(store.build)
+                    .transition(.opacity)
             case .settings:
                 SettingsView()
+                    .environmentObject(store.build)
                     .transition(.opacity)
             }
         }
@@ -413,6 +418,7 @@ private struct RailView: View {
                 RailButton(section: .today)
                 RailButton(section: .chat)
                 RailButton(section: .feed)
+                RailButton(section: .apps)
             }
 
             Spacer(minLength: 12)

@@ -13,7 +13,7 @@ enum APIError: LocalizedError {
 }
 
 enum ChalkTab: Hashable {
-    case today, chat, feed, settings
+    case today, chat, feed, apps, settings
 }
 
 struct ThreadChatState {
@@ -72,6 +72,15 @@ final class AppStore: ObservableObject {
     private let defaults = UserDefaults.standard
     private let decoder = JSONDecoder()
     private var followTasks: [String: Task<Void, Never>] = [:]
+    /// Chalk Build: apps, suggestions and usage. Shares this store's session and server.
+    private(set) lazy var build: BuildStore = {
+        let store = BuildStore { [unowned self] path, method, body in
+            try await self.request(path, method: method, body: body)
+        }
+        store.notify = { [unowned self] text in self.showToast(text) }
+        return store
+    }()
+
     private var todayPollTask: Task<Void, Never>?
     private var feedPollTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
@@ -423,7 +432,8 @@ final class AppStore: ObservableObject {
             proactive: nil,
             stopped: nil,
             segments: nil,
-            thinking: nil
+            thinking: nil,
+            actions: nil
         )
 
         var state = chat(target)

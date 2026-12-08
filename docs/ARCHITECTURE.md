@@ -191,23 +191,45 @@ fleet. Results are cited in the chat with source chips.
 - upserts events by `externalId = ics:<UID>` and keeps locally completed state;
 - exports Chalk’s events as `GET /api/calendar/export.ics`.
 
+## Usage limits
+
+`src/usage.rs` is the only place that decides how much a person may use and the only place that
+counts it. Limits come from `data/limits.json` (every default written on first start, reloaded
+when edited, `0` = off); counters persist in `data/usage.json`; `trignomtry` is counted but never
+limited. Model use is metered inside `ModelClient` (clients made by `AppState::model_for_user`), so
+chat, heartbeats, Today/Feed, the browser sub-agent and Chalk Build are all counted by
+construction. The server enforces everything, so the web, iPhone and Mac clients share one quota;
+`GET /api/usage` feeds all three Settings screens. See `docs/CHALK_BUILD.md`.
+
+## Chalk Canvas and Chalk Build
+
+Chalk Canvas is how Chalk shows interactive things: `src/chalk_canvas/cards.rs` (the `<ui card>`
+block in replies) and `src/chalk_canvas/doc.rs` (the full document format, protocol 1, validated
+and resolved on the server into a tree of concrete values that clients draw with native
+components). Chalk Build (`src/build/`) uses Canvas as the front end of small apps whose logic is
+Rust compiled to WebAssembly and run by Wasmtime in an isolated process (`crates/chalk-sandbox/`).
+Logic and interface are separate, versioned files joined by a view model. Nothing is built without
+a person tapping Build. Everything privileged goes through `src/build/broker.rs`. Details,
+security model and limitations: `docs/CHALK_BUILD.md`.
+
 ## Dormant school modules
 
-`study.rs`, `resources.rs`, `canvas.rs`, `canvas_tools.rs`, `scheduler.rs`, `tools.rs` and
+`study.rs`, `resources.rs`, `instructure.rs` (the Canvas LMS client), `instructure_tools.rs`, `scheduler.rs`, `tools.rs` and
 `worker.rs` still compile but are not offered to the model, not linked from the UI, and the old
 worker is not spawned. See `README.md` for the full list.
 
 ## Clients
 
-- `src/index.html`, `src/app.js`, `src/style.css`: the responsive web client, compiled into the
+- `src/index.html`, `src/app.js`, `src/canvas.js`, `src/apps.js`, `src/style.css`, `src/apps.css`: the responsive web client, compiled into the
   server binary (or read from disk with `CHALK_DEV_STATIC`). It is the visual source of truth.
 - `ios/`: a native SwiftUI iPhone client with Today, Chat, Feed and Settings. Vortice sign-in uses
   `ASWebAuthenticationSession` and the `chalk://` callback; the session lives in the Keychain.
 - `mac/`: a native SwiftUI/AppKit Mac client with the same four surfaces and no WebKit. It uses the
   `chalkmac://` callback, a Keychain bearer session and AppKit windows; Liquid Glass is used on
   macOS 26+ with a visual-effect fallback on older systems.
-- Clients never execute model-generated code. Adaptive cards are the declarative row DSL in
-  `docs/API_SURFACE.md`, parsed on the server.
+- Clients never execute model-generated code. Chalk Canvas cards are the declarative row DSL in
+  `docs/API_SURFACE.md`, parsed on the server; Chalk Build screens are resolved Canvas trees of
+  concrete values drawn by trusted native components (`ChalkBuild.swift` on iPhone and Mac).
 
 ## Data
 

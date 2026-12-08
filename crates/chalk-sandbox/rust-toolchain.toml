@@ -1,0 +1,6 @@
+# The sandbox (Wasmtime, the component encoder) tracks current stable for security fixes.
+# This is also the compiler Chalk Build uses to compile applications.
+[toolchain]
+channel = "stable"
+profile = "minimal"
+targets = ["wasm32-unknown-unknown"]

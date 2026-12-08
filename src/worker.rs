@@ -16,7 +16,7 @@ use tokio::time::sleep;
 
 use crate::{
     AppState,
-    canvas::Canvas,
+    instructure::Canvas,
     docs,
     learner::{
         self, CalendarEvent, CalendarProposal, LearnerData, add_days, days_between, new_id, now,

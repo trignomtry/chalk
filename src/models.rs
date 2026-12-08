@@ -1,6 +1,8 @@
 //! Model registry and installer.
 //!
-//! Chalk's default model is **Qwen 3.5 2B**. With Ollama, the server pulls missing models and
+//! Chalk's default engine is OpenCode Go, which serves the models. The local engines below are
+//! off unless `OLLAMA_ENABLED=1` / `MISTRALRS_ENABLED=1` is set; the local default model is
+//! **Qwen 3.5 2B**. With Ollama, the server pulls missing models and
 //! tracks progress, so nobody has to open a terminal. With the in-process mistral.rs engine the
 //! same ids map to local Ollama GGUFs or to pre-quantized Hugging Face downloads (see
 //! `runtime.rs`). Each student picks their own Ollama model; the mistral.rs model is server-wide.
@@ -203,7 +205,10 @@ impl Installer {
     /// Starts a background `ollama pull` unless one is already running for this model.
     /// Returns false if nothing was started.
     pub fn start(&self, client: &ModelClient, model: &str) -> bool {
-        if client.provider != Provider::Ollama || !valid_model_name(model) {
+        if client.provider != Provider::Ollama
+            || !crate::model::ollama_enabled()
+            || !valid_model_name(model)
+        {
             return false;
         }
         if self.is_installing(model) {
@@ -572,27 +577,31 @@ pub async fn listing(
         ));
     }
 
-    let mut providers = vec![
-        json!({
+    // OpenCode Go is always offered (and first: it is the default). The local engines only
+    // appear once `OLLAMA_ENABLED` / `MISTRALRS_ENABLED` turn them on.
+    let mut providers = vec![json!({
+        "id": Provider::OpenCode.id(),
+        "label": Provider::OpenCode.label(),
+        "current": provider_is_opencode,
+        "available": crate::model::opencode_configured(),
+    })];
+    if Provider::Ollama.enabled() || provider_is_ollama {
+        providers.push(json!({
             "id": "ollama",
             "label": Provider::Ollama.label(),
             "current": provider_is_ollama,
             "available": true,
-        }),
-        json!({
+        }));
+    }
+    if Provider::MistralRs.enabled() || provider_is_mistral {
+        providers.push(json!({
             "id": "mistralrs",
             "label": Provider::MistralRs.label(),
             "current": provider_is_mistral,
             "available": true,
             "modelsDir": engine.models_dir.clone(),
-        }),
-        json!({
-            "id": Provider::OpenCode.id(),
-            "label": Provider::OpenCode.label(),
-            "current": provider_is_opencode,
-            "available": crate::model::opencode_configured(),
-        }),
-    ];
+        }));
+    }
     if client.provider == Provider::OpenAi {
         providers.push(json!({
             "id": "openai",
@@ -717,7 +726,7 @@ pub async fn ensure_installed(
     installer: &Installer,
     model: &str,
 ) -> Result<bool, String> {
-    if client.provider != Provider::Ollama {
+    if client.provider != Provider::Ollama || !crate::model::ollama_enabled() {
         return Ok(true);
     }
     let have = installed(client).await?;
@@ -730,7 +739,7 @@ pub async fn ensure_installed(
 
 /// At startup: wait (patiently) for Ollama, then install the default model if it's missing.
 pub fn spawn_default_install(client: ModelClient, installer: Installer) {
-    if client.provider != Provider::Ollama {
+    if client.provider != Provider::Ollama || !crate::model::ollama_enabled() {
         return;
     }
     tokio::spawn(async move {

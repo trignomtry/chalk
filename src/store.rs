@@ -67,8 +67,9 @@ struct Db {
     users: HashMap<String, User>,
     #[serde(default)]
     sessions: HashMap<String, Session>,
-    /// Engine selection made in the UI (`ollama` or `mistralrs`). Overrides `MODEL_PROVIDER`
-    /// on the next start so a switch survives restarts.
+    /// Engine selection made in the UI (`opencode`, or `ollama` / `mistralrs` when those are
+    /// enabled). Overrides `MODEL_PROVIDER` on the next start so a switch survives restarts. A
+    /// saved local engine is ignored while its `*_ENABLED` variable is unset.
     #[serde(default)]
     model_provider: Option<String>,
     /// The model the in-process mistral.rs engine should load.
