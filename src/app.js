@@ -177,10 +177,6 @@
     attachments: [],
 
     notifications: [], unread: 0,
-    imessage: {
-      status: null, outbox: null, conversations: [], allowed: [], enabled: false,
-      confirmId: null, editId: null, previews: {}, sending: false,
-    },
 
     interestDraft: [], settingsSection: 'chat', memoryThread: 'general', memoryLoadToken: 0,
     modelListing: null, modelLoading: false, modelTimer: null,
@@ -1730,355 +1726,6 @@
     if (!$('notifications-dialog').open) $('notifications-dialog').showModal();
   }
 
-  // ───────────────────────── Messages ─────────────────────────
-  function fmtMsgTime(ts) {
-    if (!ts) return '';
-    return new Date(Number(ts) * 1000).toLocaleString(undefined, {
-      month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
-    });
-  }
-
-  async function loadImessageStatus() {
-    try {
-      const status = await api('/api/imessage/status?db=0');
-      if (!$('messages-dialog')?.open) S.imessage.status = status;
-      const badge = $('imessage-count');
-      if (badge) {
-        badge.hidden = !status.pending;
-        badge.textContent = status.pending > 9 ? '9+' : String(status.pending);
-      }
-      const rail = $('rail-messages');
-      if (rail) rail.title = status.pending ? `Messages — ${status.pending} waiting for approval` : 'Messages';
-    } catch { /* silent poll */ }
-  }
-
-  function messagesHead() {
-    return `<div class="dlg-head"><div><p class="eyebrow">Private by design</p><h2>Messages</h2><p>Chalk can read only what you allow, and can never send without this panel.</p></div><div class="im-head-actions"><button type="button" class="btn small" id="im-refresh">Refresh</button><button class="dlg-close" type="button" data-close aria-label="Close">${icon('close', 15)}</button></div></div>`;
-  }
-
-  function bindMessagesChrome() {
-    const body = $('messages-body');
-    if (!body) return;
-    body.querySelectorAll('[data-close]').forEach((b) => { b.onclick = () => $('messages-dialog').close(); });
-    const refresh = body.querySelector('#im-refresh');
-    if (refresh) refresh.onclick = () => refreshMessages();
-  }
-
-  async function openMessages() {
-    const dlg = $('messages-dialog');
-    if (!dlg.open) dlg.showModal();
-    S.imessage.confirmId = null;
-    S.imessage.editId = null;
-    S.imessage.previews = {};
-    $('messages-body').innerHTML = `${messagesHead()}<div class="loading-block" style="height:200px"></div>`;
-    bindMessagesChrome();
-    await refreshMessages();
-  }
-
-  async function refreshMessages() {
-    const body = $('messages-body');
-    if (!body) return;
-    try {
-      const status = await api('/api/imessage/status?db=1');
-      S.imessage.status = status;
-      if (status.ownerMismatch) {
-        S.imessage.outbox = { drafts: [], pending: 0 };
-        S.imessage.allowed = [];
-        S.imessage.enabled = false;
-        S.imessage.conversations = [];
-        renderMessages();
-        return;
-      }
-      const outbox = await api('/api/imessage/outbox');
-      S.imessage.outbox = outbox;
-      S.imessage.allowed = (status.conversations || []).map((c) => ({ ...c }));
-      S.imessage.enabled = !!status.enabled;
-      S.imessage.conversations = [];
-      if (!status.ownerMismatch && status.db?.state === 'ok') {
-        try {
-          const data = await api('/api/imessage/conversations');
-          S.imessage.conversations = data?.conversations || [];
-        } catch { /* the allowlist still works without a picker */ }
-      }
-      renderMessages();
-      loadImessageStatus();
-    } catch (e) {
-      body.innerHTML = `${messagesHead()}<div class="msg-error">${esc(e.message)}</div>`;
-      bindMessagesChrome();
-    }
-  }
-
-  function imessageDbBlock(status) {
-    const db = status.db || {};
-    const access = status.access || {};
-    if (db.state === 'ok') {
-      return `<div class="im-ok">● ${esc(db.detail || 'Full Disk Access is granted.')}</div>`;
-    }
-    const title = db.state === 'needs_full_disk_access'
-      ? 'Full Disk Access needed'
-      : db.state === 'unknown' ? 'Access not checked' : 'Messages unavailable';
-    const guidance = db.state === 'needs_full_disk_access'
-      ? (access.guidance || db.detail || '')
-      : (db.detail || '');
-    const running = access.launchd
-      ? 'Chalk is running as a background service.'
-      : (access.executable ? 'Chalk is running from a terminal session.' : '');
-    return `<div class="im-warning"><strong>${title}</strong><p>${esc(guidance)}</p>
-      ${running ? `<p class="settings-note">${esc(running)}</p>` : ''}
-      <div class="im-actions"><button type="button" class="btn small" id="im-check">Check again</button>
-      <button type="button" class="btn small primary" id="im-help">Open Full Disk Access…</button>${access.launchd ? '<button type="button" class="btn small ghost" id="im-restart">Restart Chalk</button>' : ''}</div></div>`;
-  }
-
-  function imessagePreview(conversation) {
-    const preview = S.imessage.previews[conversation.id];
-    if (!preview) return '';
-    if (preview.loading) return '<div class="im-preview"><p class="settings-note">Loading…</p></div>';
-    if (preview.error) return `<div class="im-preview"><p class="msg-error">${esc(preview.error)}</p></div>`;
-    if (!preview.messages?.length) return '<div class="im-preview"><p class="settings-note">No readable text messages.</p></div>';
-    return `<div class="im-preview">${preview.messages.map((m) => `<div class="im-msg ${m.fromMe ? 'me' : ''}"><span class="im-when">${esc(fmtMsgTime(m.at))}</span><b>${m.fromMe ? 'You' : esc(conversation.label)}</b> ${esc(m.text)}</div>`).join('')}</div>`;
-  }
-
-  function imessageAllowSection(status) {
-    const dbOk = status.db?.state === 'ok';
-    const allowedIds = new Set(S.imessage.allowed.map((c) => c.id));
-    const options = (S.imessage.conversations || []).filter((c) => !allowedIds.has(c.id));
-    let html = `<div class="dlg-section"><h3>Allowed conversations</h3>
-      <label class="check-row"><input type="checkbox" id="im-enabled" ${S.imessage.enabled ? 'checked' : ''}> Let Chalk read these conversations and draft texts to them</label>`;
-    if (S.imessage.allowed.length) {
-      html += S.imessage.allowed.map((c) => `<div class="im-allow-row">
-        <input class="im-label-input" data-label-for="${esc(c.id)}" value="${esc(c.label || c.handle)}" aria-label="Conversation name">
-        <span class="im-handle">${esc(c.handle)}</span>
-        <span class="badge">${esc(c.service || 'iMessage')}</span>
-        <button type="button" class="btn small ghost" data-preview-conv="${esc(c.id)}">Preview</button>
-        <button type="button" class="btn small ghost" data-remove-conv="${esc(c.id)}">Remove</button>
-      </div>${imessagePreview(c)}`).join('');
-    } else {
-      html += '<p class="settings-note">Nothing is allowed yet. Chalk can’t see any texts.</p>';
-    }
-    if (dbOk && options.length) {
-      html += `<div class="im-add"><select id="im-pick"><option value="">Choose a recent one-to-one conversation…</option>${options.map((c) => `<option value="${esc(c.id)}">${esc(c.label)} · ${esc(c.handle)}${c.service === 'SMS' ? ' · SMS' : ''}</option>`).join('')}</select><button type="button" class="btn small" id="im-add">Allow</button></div>`;
-    } else if (!dbOk) {
-      html += '<p class="settings-note">Full Disk Access is needed before Chalk can list conversations to add.</p>';
-    } else {
-      html += '<p class="settings-note">No other recent one-to-one conversations found.</p>';
-    }
-    html += `<div class="dlg-actions" style="margin-top:12px"><button type="button" class="btn small primary" id="im-save">Save access list</button></div>
-      <p class="settings-note">Deny by default. Only one-to-one chats you add here are readable. Group chats, attachments, reactions and everything else stay invisible. The model can only draft; you send.</p>
-    </div>`;
-    return html;
-  }
-
-  function imessageDraftCard(draft) {
-    const id = esc(draft.id);
-    const editing = S.imessage.editId === draft.id;
-    const confirming = S.imessage.confirmId === draft.id;
-    const minutes = Math.max(0, Math.round((Number(draft.expiresAt) * 1000 - Date.now()) / 60000));
-    const service = draft.service === 'SMS' ? 'SMS' : 'iMessage';
-    let html = `<div class="im-draft ${confirming ? 'confirm' : ''}">
-      <div class="im-draft-head"><span class="im-who">${esc(draft.label)}</span><span class="im-handle">${esc(draft.handle)}</span><span class="badge">${esc(service)}</span>${draft.status === 'failed' ? '<span class="badge coral">Not sent</span>' : ''}</div>`;
-    if (editing) {
-      html += `<textarea class="im-edit" data-edit-text="${id}" spellcheck="true">${esc(draft.text)}</textarea>`;
-    } else {
-      html += `<div class="im-text">${esc(draft.text)}</div>`;
-    }
-    if (draft.error) html += `<p class="msg-error">${esc(draft.error)}</p>`;
-    html += `<div class="im-meta">${draft.status === 'failed' ? 'Send failed' : 'Drafted'} ${esc(ago(draft.createdAt))}${draft.canSend ? ` · expires in ${minutes}m` : ''}</div>`;
-    if (editing) {
-      html += `<div class="im-actions"><button type="button" class="btn small ghost" data-cancel-edit="${id}">Cancel</button><button type="button" class="btn small primary" data-save-edit="${id}">Save draft</button></div>`;
-    } else if (confirming) {
-      html += `<div class="im-confirm"><span><strong>Send exactly this text now?</strong> It leaves from your Apple ID after this click.</span>
-        <select data-send-service="${id}" aria-label="Send as">
-          <option value="iMessage" ${service === 'iMessage' ? 'selected' : ''}>iMessage</option>
-          <option value="SMS" ${service === 'SMS' ? 'selected' : ''}>SMS</option>
-        </select>
-        <button type="button" class="btn small ghost" data-cancel-send="${id}">Not yet</button>
-        <button type="button" class="btn small primary" data-send-now="${id}" ${S.imessage.sending ? 'disabled' : ''}>Send now</button>
-      </div>`;
-    } else if (draft.canSend) {
-      html += `<div class="im-actions"><button type="button" class="btn small ghost" data-edit="${id}">Edit</button><button type="button" class="btn small ghost" data-discard="${id}">Discard</button><button type="button" class="btn small primary" data-review="${id}">Review &amp; send</button></div>`;
-    } else {
-      html += `<div class="im-actions"><span class="settings-note">This draft can no longer be sent.</span></div>`;
-    }
-    return `${html}</div>`;
-  }
-
-  function renderMessages() {
-    const body = $('messages-body');
-    const status = S.imessage.status;
-    if (!body || !status) return;
-    let html = messagesHead();
-    if (status.ownerMismatch) {
-      const restrictedTo = status.restrictedTo || 'trignomtry';
-      body.innerHTML = `${html}<div class="im-warning"><strong>Restricted account</strong><p>Messages is restricted to the “${esc(restrictedTo)}” Chalk account on this Mac. Sign in to that account to read, draft or approve texts. This restriction is built into Chalk and cannot be changed from the UI.</p></div>`;
-      bindMessagesChrome();
-      return;
-    }
-    const drafts = S.imessage.outbox?.drafts || [];
-    const waiting = drafts.filter((d) => d.status === 'pending' || d.status === 'failed');
-    const done = drafts.filter((d) => d.status !== 'pending' && d.status !== 'failed');
-
-    html += imessageDbBlock(status);
-    html += `<div class="dlg-section" style="border-top:0;margin-top:14px;padding-top:0"><h3>Waiting for you${waiting.length ? ` · ${waiting.length}` : ''}</h3>`;
-    html += waiting.length
-      ? waiting.map(imessageDraftCard).join('')
-      : '<p class="settings-note">No drafts waiting. If you ask Chalk to text someone, the exact message appears here for approval. Nothing sends automatically.</p>';
-    html += '</div>';
-    html += imessageAllowSection(status);
-    if (done.length) {
-      html += `<div class="dlg-section"><h3>Recent activity</h3><div class="im-history">${done.slice(0, 6).map((d) => `<div class="im-history-row"><span class="badge ${d.status === 'sent' ? '' : 'coral'}">${esc(d.status)}</span><span class="im-history-main"><b>${esc(d.label)}</b> ${esc((d.text || '').slice(0, 110))}</span><span>${esc(ago(d.sentAt || d.createdAt))}</span></div>`).join('')}</div></div>`;
-    }
-    html += '<p class="settings-note" style="margin-top:16px">Reads use macOS Full Disk Access on the app that actually runs Chalk. If Chalk runs as a background service, granting Terminal is not enough — the panel above names the exact file to add. Sends use the Messages app and ask macOS for Automation permission the first time. Chalk never marks messages read, never touches attachments, and never reads group chats.</p>';
-    body.innerHTML = html;
-    bindMessagesChrome();
-
-    const on = (selector, fn) => { const node = body.querySelector(selector); if (node) node.onclick = fn; };
-    on('#im-check', () => refreshMessages());
-    on('#im-help', async () => {
-      try {
-        const res = await api('/api/imessage/access-help', { method: 'POST', body: {} });
-        const access = res?.access || S.imessage.status?.access || {};
-        if (access.recommendedPath) toast(`Revealed ${access.recommendedPath} in Finder. Add it to Full Disk Access, then restart Chalk.`, 'info', 7000);
-        else toast('Opened Full Disk Access settings.', 'info');
-      } catch (e) { toast(e.message, 'error'); }
-    });
-    on('#im-restart', async () => {
-      try {
-        await api('/api/imessage/access-restart', { method: 'POST', body: {} });
-        toast('Restarting Chalk…', 'info');
-        waitForServer();
-      } catch (e) { toast(e.message, 'error'); }
-    });
-    const enabled = body.querySelector('#im-enabled');
-    if (enabled) enabled.onchange = () => { S.imessage.enabled = enabled.checked; };
-    on('#im-save', async () => {
-      const button = body.querySelector('#im-save');
-      button.disabled = true;
-      try {
-        await api('/api/imessage/allowlist', { method: 'POST', body: {
-          enabled: !!S.imessage.enabled,
-          conversations: S.imessage.allowed.map(({ id: cid, handle, label, service: svc }) => ({ id: cid, handle, label, service: svc })),
-        } });
-        toast('Messages access saved', 'success');
-        await refreshMessages();
-      } catch (e) { toast(e.message, 'error'); button.disabled = false; }
-    });
-    on('#im-add', () => {
-      const pick = body.querySelector('#im-pick');
-      if (!pick?.value) { toast('Choose a conversation first.'); return; }
-      const conversation = S.imessage.conversations.find((c) => c.id === pick.value);
-      if (conversation && !S.imessage.allowed.some((c) => c.id === conversation.id)) {
-        S.imessage.allowed.push({ ...conversation });
-        renderMessages();
-      }
-    });
-    body.querySelectorAll('[data-label-for]').forEach((input) => {
-      input.oninput = () => {
-        const conversation = S.imessage.allowed.find((c) => c.id === input.dataset.labelFor);
-        if (conversation) conversation.label = input.value;
-      };
-    });
-    body.querySelectorAll('[data-remove-conv]').forEach((button) => {
-      button.onclick = () => {
-        const id = button.dataset.removeConv;
-        const conversation = S.imessage.allowed.find((c) => c.id === id);
-        if (!confirm(`Stop allowing “${conversation?.label || 'this conversation'}”? Save the list to apply it.`)) return;
-        S.imessage.allowed = S.imessage.allowed.filter((c) => c.id !== id);
-        delete S.imessage.previews[id];
-        renderMessages();
-      };
-    });
-    body.querySelectorAll('[data-preview-conv]').forEach((button) => {
-      button.onclick = async () => {
-        const id = button.dataset.previewConv;
-        S.imessage.previews[id] = { loading: true };
-        renderMessages();
-        try {
-          const data = await api(`/api/imessage/messages?chat=${encodeURIComponent(id)}&limit=8`);
-          S.imessage.previews[id] = { messages: data?.messages || [] };
-        } catch (e) {
-          S.imessage.previews[id] = { error: e.message };
-        }
-        renderMessages();
-      };
-    });
-    body.querySelectorAll('[data-review]').forEach((button) => {
-      button.onclick = () => {
-        S.imessage.editId = null;
-        S.imessage.confirmId = button.dataset.review;
-        renderMessages();
-      };
-    });
-    body.querySelectorAll('[data-cancel-send]').forEach((button) => {
-      button.onclick = () => { S.imessage.confirmId = null; renderMessages(); };
-    });
-    body.querySelectorAll('[data-send-now]').forEach((button) => {
-      button.onclick = async () => {
-        const id = button.dataset.sendNow;
-        const draft = (S.imessage.outbox?.drafts || []).find((d) => d.id === id);
-        const select = body.querySelector(`[data-send-service="${id}"]`);
-        if (!draft?.approvalToken) { toast('Refresh the panel and review the draft again.', 'error'); return; }
-        button.disabled = true;
-        S.imessage.sending = true;
-        try {
-          const result = await api(`/api/imessage/outbox/${encodeURIComponent(id)}/approve`, { method: 'POST', body: {
-            token: draft.approvalToken,
-            service: select?.value || draft.service,
-          } });
-          if (result.ok) toast(result.saved === false ? `Sent to ${draft.label}, but the draft status couldn't be saved.` : `Sent to ${draft.label}`, 'success');
-          else toast(result.error || 'Messages did not confirm the send.', 'error');
-          S.imessage.confirmId = null;
-          await refreshMessages();
-        } catch (e) { toast(e.message, 'error'); button.disabled = false; }
-        finally { S.imessage.sending = false; }
-      };
-    });
-    body.querySelectorAll('[data-edit]').forEach((button) => {
-      button.onclick = () => {
-        S.imessage.confirmId = null;
-        S.imessage.editId = button.dataset.edit;
-        renderMessages();
-      };
-    });
-    body.querySelectorAll('[data-cancel-edit]').forEach((button) => {
-      button.onclick = () => { S.imessage.editId = null; renderMessages(); };
-    });
-    body.querySelectorAll('[data-save-edit]').forEach((button) => {
-      button.onclick = async () => {
-        const id = button.dataset.saveEdit;
-        const draft = (S.imessage.outbox?.drafts || []).find((d) => d.id === id);
-        const editor = body.querySelector(`[data-edit-text="${id}"]`);
-        const text = (editor?.value || '').trim();
-        if (!text) { toast('Write something first.', 'error'); return; }
-        if (!draft?.approvalToken) { toast('Refresh the panel and try again.', 'error'); return; }
-        button.disabled = true;
-        try {
-          await api(`/api/imessage/outbox/${encodeURIComponent(id)}/edit`, { method: 'POST', body: { token: draft.approvalToken, text } });
-          S.imessage.editId = null;
-          toast('Draft updated', 'success');
-          await refreshMessages();
-        } catch (e) { toast(e.message, 'error'); button.disabled = false; }
-      };
-    });
-    body.querySelectorAll('[data-discard]').forEach((button) => {
-      button.onclick = async () => {
-        const id = button.dataset.discard;
-        const draft = (S.imessage.outbox?.drafts || []).find((d) => d.id === id);
-        if (!draft?.approvalToken) { toast('Refresh the panel and try again.', 'error'); return; }
-        if (!confirm(`Discard the draft to ${draft.label}?`)) return;
-        button.disabled = true;
-        try {
-          await api(`/api/imessage/outbox/${encodeURIComponent(id)}/discard`, { method: 'POST', body: { token: draft.approvalToken } });
-          toast('Draft discarded');
-          await refreshMessages();
-        } catch (e) { toast(e.message, 'error'); button.disabled = false; }
-      };
-    });
-    if (S.imessage.editId) {
-      const editor = body.querySelector(`[data-edit-text="${S.imessage.editId}"]`);
-      if (editor) { editor.focus(); editor.setSelectionRange(editor.value.length, editor.value.length); }
-    }
-  }
-
   // ───────────────────────── Settings ─────────────────────────
   const SETTINGS_SECTIONS = [
     ['chat', 'Chat'],
@@ -2780,9 +2427,6 @@
     S.threads = [];
     S.activeThread = 'general';
     S.threadLoaded = false;
-    S.imessage = { status: null, outbox: null, conversations: [], allowed: [], enabled: false, confirmId: null, editId: null, previews: {}, sending: false };
-    const badge = $('imessage-count');
-    if (badge) badge.hidden = true;
     $('feed').innerHTML = '';
     $('today-content').innerHTML = '';
     $('feed-content').innerHTML = '';
@@ -2833,7 +2477,6 @@
     openMenu(event.currentTarget, [
       { label: `Signed in as ${name}` },
       { text: 'Settings', action: () => openSettings('chat') },
-      { text: 'Messages', action: () => openMessages() },
       { text: 'Download my data', action: () => { window.location.href = '/api/export'; } },
       { text: 'Sign out', danger: true, action: () => { if (confirm('Sign out of Chalk?')) logout(); } },
     ]);
@@ -2859,13 +2502,11 @@
   // ───────────────────────── polling / boot ─────────────────────────
   let pollTimer = null;
   let notifyTimer = null;
-  let imessageTimer = null;
 
   function stopPolling() {
     if (pollTimer) clearInterval(pollTimer);
     if (notifyTimer) clearInterval(notifyTimer);
-    if (imessageTimer) clearInterval(imessageTimer);
-    pollTimer = notifyTimer = imessageTimer = null;
+    pollTimer = notifyTimer = null;
     if (S.todayPoll) { clearInterval(S.todayPoll); S.todayPoll = null; }
     if (S.feedPoll) { clearInterval(S.feedPoll); S.feedPoll = null; }
     stopModelPolling();
@@ -2878,7 +2519,6 @@
       try { await refreshActivity({ syncThread: true }); } catch { /* offline */ }
     }, 3500);
     notifyTimer = setInterval(() => { if (!document.hidden) loadNotifications().catch(() => {}); }, 60000);
-    imessageTimer = setInterval(() => { if (!document.hidden) loadImessageStatus().catch(() => {}); }, 20000);
   }
 
   async function waitForServer() {
@@ -2918,7 +2558,6 @@
         loadFeed({ quiet: true }),
         loadThreads(),
         loadNotifications(),
-        loadImessageStatus(),
         ensureThreadLoaded('general'),
       ]);
       startPolling();
@@ -2947,10 +2586,6 @@
       if (ev.target === 'heartbeat') refreshActivity().catch(() => {});
       if (ev.target === 'memory') {
         if ($('settings-dialog')?.open && S.settingsSection === 'memory') loadMemoryEditor(S.memoryThread);
-      }
-      if (ev.target === 'imessage') {
-        loadImessageStatus().catch(() => {});
-        if ($('messages-dialog')?.open) refreshMessages().catch(() => {});
       }
       if (ev.target === 'thread') loadThreads().catch(() => {});
     }
@@ -3026,7 +2661,6 @@
       });
     });
     $('settings-btn')?.addEventListener('click', () => openSettings('chat'));
-    $('rail-messages')?.addEventListener('click', openMessages);
     $('bell-btn').addEventListener('click', openNotifications);
     $('account-btn').addEventListener('click', openAccountMenu);
     $('thread-add').addEventListener('click', () => openThreadEditor(null));
@@ -3104,13 +2738,11 @@
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) {
         refreshActivity({ syncThread: true }).catch(() => {});
-        loadImessageStatus().catch(() => {});
         loadNotifications().catch(() => {});
       }
     });
     window.addEventListener('focus', () => {
       refreshActivity({ syncThread: true }).catch(() => {});
-      loadImessageStatus().catch(() => {});
     });
   }
 

@@ -13,7 +13,6 @@ mod docs;
 #[allow(dead_code)]
 mod guides;
 mod heartbeat;
-mod imessage;
 #[allow(dead_code)]
 mod intent;
 mod learner;
@@ -110,8 +109,6 @@ pub struct AppState {
     pub version: Option<String>,
     pub store: store::Store,
     pub learners: learner::LearnerStore,
-    /// The Mac's Messages app, behind a deny-by-default allowlist and a UI-only send path.
-    pub imessage: imessage::Imessage,
     pub auth: auth::AuthConfig,
     pub limiter: auth::Limiter,
     /// Short-lived state/PKCE pairs for in-progress Vortice sign-ins.
@@ -225,14 +222,6 @@ async fn run(models_dir: PathBuf) {
         eprintln!("Could not open learner data directory {learners_path}: {e}");
         std::process::exit(1);
     });
-    // Messages is machine-wide, so the module hard-codes the only Chalk account allowed
-    // to touch it (`trignomtry`) and still gates every read/write behind the allowlist.
-    let imessage_path = Path::new(&data_path)
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("data"))
-        .join("imessage.json");
-    let imessage = imessage::Imessage::open(imessage_path);
     let push_path = Path::new(&data_path)
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -306,7 +295,6 @@ async fn run(models_dir: PathBuf) {
         version: env::var("CHALK_VERSION").ok().filter(|v| !v.is_empty()),
         store,
         learners,
-        imessage,
         auth: auth::AuthConfig::from_env(),
         limiter: auth::Limiter::default(),
         logins: auth::PendingLogins::default(),
@@ -429,19 +417,6 @@ async fn run(models_dir: PathBuf) {
         .route("/api/calendar/feed", post(calendar_feed_save))
         .route("/api/calendar/sync", post(calendar_sync_now))
         .route("/api/calendar/export.ics", get(calendar_export))
-        .route("/api/imessage/status", get(imessage_status))
-        .route("/api/imessage/access-help", post(imessage_access_help))
-        .route(
-            "/api/imessage/access-restart",
-            post(imessage_access_restart),
-        )
-        .route("/api/imessage/conversations", get(imessage_conversations))
-        .route("/api/imessage/messages", get(imessage_messages))
-        .route("/api/imessage/allowlist", post(imessage_allowlist_save))
-        .route("/api/imessage/outbox", get(imessage_outbox))
-        .route("/api/imessage/outbox/{id}/approve", post(imessage_approve))
-        .route("/api/imessage/outbox/{id}/edit", post(imessage_edit))
-        .route("/api/imessage/outbox/{id}/discard", post(imessage_discard))
         .route("/api/heartbeat", get(heartbeat_get))
         .route("/api/heartbeat/wake", post(heartbeat_wake))
         .route("/api/browser/state", get(browser_api::state))
@@ -548,10 +523,6 @@ async fn run(models_dir: PathBuf) {
     println!("  endpoint: {}", model.base_url);
     println!("  data:     {}", state.store.path().display());
     println!("  learners: {}", state.learners.dir().display());
-    println!(
-        "  messages: restricted to Chalk account “{}”",
-        imessage::ALLOWED_USER
-    );
     match &state.auth.vortice {
         Some(vortice) => {
             println!("  sign-in:  Vortice ({})", vortice.issuer);
@@ -687,8 +658,9 @@ async fn binary_asset(
 
 // ---- downloads -----------------------------------------------------------------------
 
-/// The rail's Mac button. The universal app is built by `mac/build.sh`, which writes the
-/// zip next to the app bundle; set `CHALK_MAC_DOWNLOAD` to serve it from another path.
+/// The rail's Mac button. The universal app is built on a Mac by `mac/build.sh`, which writes
+/// the zip next to the app bundle; copy that zip to this server (default path below) or set
+/// `CHALK_MAC_DOWNLOAD` to serve it from somewhere else.
 async fn download_mac_app() -> Response {
     let path = env::var_os("CHALK_MAC_DOWNLOAD")
         .map(PathBuf::from)
@@ -697,13 +669,13 @@ async fn download_mac_app() -> Response {
         Ok(bytes) if !bytes.is_empty() => bytes,
         _ => {
             eprintln!(
-                "chalk: Mac download not found at {} (run ./mac/build.sh)",
+                "chalk: Mac download not found at {} (build it on a Mac with ./mac/build.sh and copy it here)",
                 path.display()
             );
             return (
                 StatusCode::NOT_FOUND,
                 [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-                "Chalk for Mac hasn't been built on this server yet.\nRun ./mac/build.sh on the Mac that runs Chalk, then try again.\n",
+                "The Mac app isn't on this server yet.\nBuild it on a Mac with ./mac/build.sh, then copy mac/build/Chalk-mac-universal.zip to the same path in this server's checkout (or point CHALK_MAC_DOWNLOAD at it).\n",
             )
                 .into_response();
         }
@@ -774,7 +746,7 @@ async fn me(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
 // ---- native app sign-in / push ---------------------------------------------------------
 
 /// The address the phone should type. A loopback PUBLIC_URL is useless to another device,
-/// so fall back to this Mac's LAN address and let the UI warn when Chalk is bound to 127.0.0.1.
+/// so fall back to this machine's LAN address and let the UI warn when Chalk is bound to 127.0.0.1.
 fn suggested_server_url() -> String {
     if let Ok(url) = env::var("PUBLIC_URL") {
         let url = url.trim().trim_end_matches('/');
@@ -3426,52 +3398,55 @@ fn write_env_value(path: &Path, key: &str, value: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Restart after the response has been written: kick the launchd service when it exists,
-/// otherwise re-exec the current binary with `.env` reloaded.
+/// Restart after the response has been written so a changed `.env` takes effect.
+///
+/// Under `chalk-service.sh` the server is a child of the supervisor, which systemd restarts
+/// whenever it exits. Stopping the supervisor therefore restarts the whole service with `.env`
+/// re-read from scratch. Run by hand, the server re-execs itself with `.env` reloaded.
 fn schedule_restart() {
-    let label = env::var("CHALK_LABEL").unwrap_or_else(|_| "com.chalk.server".into());
-    let under_service = env::var("HOME")
+    if let Some(supervisor) = env::var("CHALK_SUPERVISOR_PID")
         .ok()
-        .map(|home| {
-            Path::new(&home)
-                .join("Library/LaunchAgents")
-                .join(format!("{label}.plist"))
-                .exists()
-        })
-        .unwrap_or(false);
+        .and_then(|v| v.trim().parse::<u32>().ok())
+    {
+        tokio::spawn(async move {
+            // Let the HTTP response reach the browser before the service goes down.
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let result = tokio::process::Command::new("kill")
+                .arg("-TERM")
+                .arg(supervisor.to_string())
+                .status()
+                .await;
+            if !matches!(result, Ok(status) if status.success()) {
+                eprintln!("chalk: couldn't ask the service supervisor (pid {supervisor}) to restart");
+            }
+        });
+        return;
+    }
 
+    let Ok(exe) = env::current_exe() else {
+        eprintln!("chalk: couldn't find the server binary to restart");
+        return;
+    };
+    let Ok(cwd) = env::current_dir() else {
+        eprintln!("chalk: couldn't find the server directory to restart");
+        return;
+    };
     let mut cmd = std::process::Command::new("/bin/sh");
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    if under_service {
-        cmd.arg("-c")
-            .arg("sleep 3; launchctl kickstart -k \"gui/$(id -u)/$CHALK_LABEL\"")
-            .env("CHALK_LABEL", &label);
-    } else {
-        let Ok(exe) = env::current_exe() else {
-            eprintln!("chalk: couldn't find the server binary to restart");
-            return;
-        };
-        let Ok(cwd) = env::current_dir() else {
-            eprintln!("chalk: couldn't find the server directory to restart");
-            return;
-        };
-        cmd.arg("-c")
-            .arg("sleep 3; cd \"$CHALK_RESTART_DIR\" || exit 1; set -a; [ -f .env ] && . ./.env; set +a; exec \"$CHALK_RESTART_EXE\"")
-            .env("CHALK_RESTART_EXE", exe)
-            .env("CHALK_RESTART_DIR", cwd);
-    }
+        .stderr(std::process::Stdio::null())
+        .arg("-c")
+        .arg("sleep 3; cd \"$CHALK_RESTART_DIR\" || exit 1; set -a; [ -f .env ] && . ./.env; set +a; exec \"$CHALK_RESTART_EXE\"")
+        .env("CHALK_RESTART_EXE", exe)
+        .env("CHALK_RESTART_DIR", cwd);
     match cmd.spawn() {
-        Ok(_) if !under_service => {
-            // Let the HTTP response flush before the old process exits; the shell above
-            // starts the replacement a moment later.
+        Ok(_) => {
+            // The shell above starts the replacement a moment after this process exits.
             tokio::spawn(async {
                 tokio::time::sleep(Duration::from_millis(1200)).await;
                 std::process::exit(0);
             });
         }
-        Ok(_) => {}
         Err(e) => eprintln!("chalk: couldn't schedule a restart: {e}"),
     }
 }
@@ -4513,252 +4488,6 @@ async fn calendar_export(State(st): State<Arc<AppState>>, headers: HeaderMap) ->
         body,
     )
         .into_response()
-}
-
-// ---- Messages ------------------------------------------------------------------------
-//
-// Everything below is UI-only. No model tool calls these handlers. A draft can only be
-// turned into a real text by the person pressing "Send now" in the Messages panel; the
-// per-draft approval token in that panel is never exposed to the model.
-
-#[derive(Deserialize)]
-struct ImessageStatusQuery {
-    /// `0` skips opening chat.db; the background badge poll uses that.
-    db: Option<u8>,
-}
-
-async fn imessage_status(
-    State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Query(query): Query<ImessageStatusQuery>,
-) -> Response {
-    let Some((_, user)) = auth::current_user(&st, &headers) else {
-        return unauthorized();
-    };
-    Json(st.imessage.status(&user.username, query.db != Some(0))).into_response()
-}
-
-/// Opens the exact Full Disk Access pane and reveals the app Chalk is actually running
-/// from. macOS has no supported API to add a TCC grant, so the person still flips the
-/// switch, but they no longer have to guess whether Terminal or Chalk needs it.
-async fn imessage_access_help(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let Some((_, user)) = auth::current_user(&st, &headers) else {
-        return unauthorized();
-    };
-    if user.username != imessage::ALLOWED_USER {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "Messages is restricted to the Chalk account on this Mac.",
-        );
-    }
-    let info = imessage::Imessage::access_info();
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(path) = info["recommendedPath"].as_str().filter(|p| !p.is_empty()) {
-            let _ = std::process::Command::new("/usr/bin/open")
-                .args(["-R", path])
-                .spawn();
-        }
-        let _ = std::process::Command::new("/usr/bin/open")
-            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
-            .spawn();
-    }
-    Json(json!({ "ok": true, "access": info })).into_response()
-}
-
-/// Restarts the launchd job that runs Chalk so a freshly granted Full Disk Access applies.
-/// It is only useful for the owner account; a terminal run gets a clear manual instruction.
-async fn imessage_access_restart(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let Some((_, user)) = auth::current_user(&st, &headers) else {
-        return unauthorized();
-    };
-    if user.username != imessage::ALLOWED_USER {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "Messages is restricted to the Chalk account on this Mac.",
-        );
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let label = env::var("CHALK_LAUNCHD_LABEL")
-            .ok()
-            .or_else(|| {
-                env::var("XPC_SERVICE_NAME")
-                    .ok()
-                    .filter(|v| !v.is_empty() && v != "0")
-            })
-            .or_else(|| env::var("LAUNCH_JOB_NAME").ok())
-            .filter(|v| v.starts_with("com.") || v.starts_with("org."));
-        if let Some(label) = label {
-            let label: String = label
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-                .collect();
-            let uid = std::process::Command::new("/usr/bin/id")
-                .arg("-u")
-                .output()
-                .ok()
-                .and_then(|out| String::from_utf8(out.stdout).ok())
-                .map(|s| s.trim().to_string())
-                .unwrap_or_else(|| "501".into());
-            // Let this response reach the browser before launchd stops the job.
-            let _ = std::process::Command::new("/bin/sh")
-                .arg("-c")
-                .arg(format!(
-                    "sleep 0.8; /bin/launchctl kickstart -k gui/{uid}/{label}"
-                ))
-                .spawn();
-            return Json(json!({
-                "ok": true,
-                "restarting": true,
-                "label": label,
-            }))
-            .into_response();
-        }
-    }
-    json_error(
-        StatusCode::BAD_REQUEST,
-        "Chalk isn't running as a background service. Restart it from the terminal you started it in.",
-    )
-}
-
-async fn imessage_conversations(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let Some((_, user)) = auth::current_user(&st, &headers) else {
-        return unauthorized();
-    };
-    match st.imessage.list_conversations(&user.username) {
-        Ok(conversations) => Json(json!({ "conversations": conversations })).into_response(),
-        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
-    }
-}
-
-#[derive(Deserialize)]
-struct ImessageMessagesQuery {
-    chat: String,
-    limit: Option<i64>,
-}
-
-async fn imessage_messages(
-    State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Query(query): Query<ImessageMessagesQuery>,
-) -> Response {
-    let Some((_, user)) = auth::current_user(&st, &headers) else {
-        return unauthorized();
-    };
-    match st
-        .imessage
-        .read_for_ui(&user.username, &query.chat, query.limit)
-    {
-        Ok(messages) => Json(json!({ "messages": messages })).into_response(),
-        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ImessageAllowlistInput {
-    enabled: bool,
-    #[serde(default)]
-    conversations: Vec<imessage::AllowedInput>,
-}
-
-async fn imessage_allowlist_save(
-    State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(body): Json<ImessageAllowlistInput>,
-) -> Response {
-    let Some((_, user)) = auth::current_user(&st, &headers) else {
-        return unauthorized();
-    };
-    match st
-        .imessage
-        .set_allowlist(&user.username, body.enabled, body.conversations)
-    {
-        Ok(status) => Json(status).into_response(),
-        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
-    }
-}
-
-async fn imessage_outbox(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let Some((_, user)) = auth::current_user(&st, &headers) else {
-        return unauthorized();
-    };
-    match st.imessage.outbox(&user.username) {
-        Ok(outbox) => Json(outbox).into_response(),
-        Err(e) => json_error(StatusCode::FORBIDDEN, e),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ImessageApproveInput {
-    token: String,
-    #[serde(default)]
-    service: Option<String>,
-}
-
-async fn imessage_approve(
-    State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(id): AxumPath<String>,
-    Json(body): Json<ImessageApproveInput>,
-) -> Response {
-    let Some((_, user)) = auth::current_user(&st, &headers) else {
-        return unauthorized();
-    };
-    match st
-        .imessage
-        .approve_draft(&user.username, &id, &body.token, body.service.as_deref())
-        .await
-    {
-        Ok(result) => Json(result).into_response(),
-        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
-    }
-}
-
-#[derive(Deserialize)]
-struct ImessageEditInput {
-    token: String,
-    text: String,
-}
-
-async fn imessage_edit(
-    State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(id): AxumPath<String>,
-    Json(body): Json<ImessageEditInput>,
-) -> Response {
-    let Some((_, user)) = auth::current_user(&st, &headers) else {
-        return unauthorized();
-    };
-    match st
-        .imessage
-        .edit_draft(&user.username, &id, &body.token, &body.text)
-    {
-        Ok(result) => Json(result).into_response(),
-        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
-    }
-}
-
-#[derive(Deserialize)]
-struct ImessageTokenInput {
-    token: String,
-}
-
-async fn imessage_discard(
-    State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(id): AxumPath<String>,
-    Json(body): Json<ImessageTokenInput>,
-) -> Response {
-    let Some((_, user)) = auth::current_user(&st, &headers) else {
-        return unauthorized();
-    };
-    match st.imessage.discard_draft(&user.username, &id, &body.token) {
-        Ok(result) => Json(result).into_response(),
-        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
-    }
 }
 
 // ---- study sessions ------------------------------------------------------------------

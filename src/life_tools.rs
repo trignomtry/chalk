@@ -366,40 +366,6 @@ pub fn definitions(ctx: &ToolCtx) -> Vec<Value> {
             }),
         ));
     }
-    // Messages tools exist only in an active conversation. Background heartbeats and
-    // follow-ups never see them, so internal work cannot wander into the person's texts.
-    if !ctx.internal && ctx.st.imessage.tools_available(&ctx.username) {
-        let labels = ctx.st.imessage.allowed_labels(&ctx.username);
-        let allowed = labels.join(", ");
-        defs.push(tool(
-            "read_imessages",
-            &format!(
-                "Read recent text messages from ONE allowlisted Messages conversation. Allowed conversations: {allowed}. Use only when the person asks about their texts. Group chats, attachments and every conversation not on this list are invisible."
-            ),
-            json!({
-                "type": "object",
-                "properties": {
-                    "conversation": { "type": "string", "description": "An allowed label, phone number or email. Optional when only one conversation is allowed." },
-                    "search": { "type": "string", "description": "Optional words to find in that conversation." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 20, "description": "How many recent messages. Default 10." }
-                }
-            }),
-        ));
-        defs.push(tool(
-            "draft_imessage",
-            &format!(
-                "Prepare a text message for the person to approve in the Messages panel. This does NOT send anything. Allowed conversations: {allowed}. Only draft when the person explicitly asks you to text someone; the person must press “Send now” themselves."
-            ),
-            json!({
-                "type": "object",
-                "properties": {
-                    "conversation": { "type": "string", "description": "An allowed label, phone number or email. Optional when only one conversation is allowed." },
-                    "text": { "type": "string", "description": "The exact message to draft. It will be shown to the person for approval." }
-                },
-                "required": ["text"]
-            }),
-        ));
-    }
     defs
 }
 
@@ -428,44 +394,7 @@ pub async fn execute(ctx: &ToolCtx, name: &str, args: &Value) -> Outcome {
         "resume_assistant" => resume(ctx),
         "switch_topics" => switch_topics(ctx, args),
         "notify_user" => notify_user(ctx, args),
-        "read_imessages" => read_imessages(ctx, args),
-        "draft_imessage" => draft_imessage(ctx, args),
         other => Outcome::err(format!("Unknown tool: {other}")),
-    }
-}
-
-/// Messages are read-only here. Background runs are refused even if a caller slips through.
-fn read_imessages(ctx: &ToolCtx, args: &Value) -> Outcome {
-    if ctx.internal {
-        return Outcome::err("Messages tools are only available in an active conversation.");
-    }
-    let search = str_arg(args, "search");
-    match ctx.st.imessage.read_for_tool(
-        &ctx.username,
-        str_arg(args, "conversation"),
-        int_arg(args, "limit"),
-        search,
-    ) {
-        Ok((summary, model)) => Outcome::ok(summary, model),
-        Err(e) => Outcome::err(e),
-    }
-}
-
-/// Creates a draft only. There is deliberately no send tool: the person approves the
-/// exact text in the Messages panel.
-fn draft_imessage(ctx: &ToolCtx, args: &Value) -> Outcome {
-    if ctx.internal {
-        return Outcome::err("Messages tools are only available in an active conversation.");
-    }
-    match ctx.st.imessage.draft_for_tool(
-        &ctx.username,
-        str_arg(args, "conversation"),
-        str_arg(args, "text"),
-    ) {
-        Ok((summary, model)) => {
-            Outcome::ok(summary, model).ui(json!({ "type": "refresh", "target": "imessage" }))
-        }
-        Err(e) => Outcome::err(e),
     }
 }
 

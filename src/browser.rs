@@ -693,12 +693,19 @@ fn kill_stale_bridge(pid_file: &Path) {
         let _ = std::fs::remove_file(pid_file);
         return;
     };
-    let command = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "command="])
-        .output()
+    // Linux exposes the command line under /proc; elsewhere ask `ps`.
+    let command = std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|raw| String::from_utf8_lossy(&raw).replace('\0', " "))
         .ok()
-        .map(|out| String::from_utf8_lossy(&out.stdout).to_string())
-        .unwrap_or_default();
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or_else(|| {
+            Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "command="])
+                .output()
+                .ok()
+                .map(|out| String::from_utf8_lossy(&out.stdout).to_string())
+                .unwrap_or_default()
+        });
     if command.contains("bridge.py") {
         let _ = Command::new("kill").arg(pid.to_string()).status();
         std::thread::sleep(Duration::from_millis(250));

@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
-# Chalk as an always-on service that keeps itself up to date (macOS, launchd).
+# Chalk as an always-on Linux service that keeps itself up to date (systemd).
 #
-#   ./chalk-service.sh install     # install + start it; it then survives crashes and reboots
+#   ./chalk-service.sh install     # set everything up, start it; it then survives crashes and reboots
 #   ./chalk-service.sh status      # running? which commit? last log lines
 #   ./chalk-service.sh logs        # follow the log (.service/chalk.log)
 #   ./chalk-service.sh restart     # e.g. after editing .env
 #   ./chalk-service.sh uninstall
-#   ./chalk-service.sh run         # what launchd runs (you can also run it by hand in a terminal)
+#   ./chalk-service.sh browser     # (re)install the browser agent's Python + Chromium
+#   ./chalk-service.sh run         # what systemd runs (you can also run it by hand in a terminal)
+#
+# On a fresh machine: clone the repo as the user that should run Chalk, then run install. It asks
+# for sudo only to install missing packages and to register the systemd unit. It also installs
+# Rust (rustup) for that user if cargo is missing.
 #
 # Once installed, the service checks GitHub every minute. When the branch this checkout tracks has
 # new commits it fast-forwards, builds them (the old version keeps serving meanwhile), then swaps
@@ -14,9 +19,11 @@
 # dropped and the last working version keeps running. Nothing here needs SSH after the install.
 #
 # Settings go in .env next to this script (same file run-local.sh reads), plus:
-#   CHECK_INTERVAL=60     seconds between update checks
-#
-# Written for the bash 3.2 that ships with macOS: no `wait -n`, no associative arrays.
+#   CHECK_INTERVAL=60        seconds between update checks
+#   CHALK_UNIT=chalk         systemd unit name, to run several checkouts on one machine
+#   CHALK_FEATURES=          extra cargo features, e.g. mistralrs/cuda for an NVIDIA GPU
+#   CHALK_SKIP_BROWSER=1     don't set up the browser agent during install
+#   CHALK_ALLOW_ROOT=1       allow installing as root (not recommended)
 set -u
 
 cd "$(dirname "$0")" || exit 1
@@ -24,9 +31,11 @@ ROOT="$(pwd -P)"
 SCRIPT="$ROOT/$(basename "$0")"
 STATE="$ROOT/.service"
 LOG="$STATE/chalk.log"
-LABEL="${CHALK_LABEL:-com.chalk.server}"
-PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-DOMAIN="gui/$(id -u)"
+UNIT_NAME="${CHALK_UNIT:-chalk}"
+UNIT_NAME="${UNIT_NAME%.service}"
+UNIT="$UNIT_NAME.service"
+UNIT_PATH="/etc/systemd/system/$UNIT"
+VENV="$STATE/venv"
 
 say() { printf '\n==> %s\n' "$*"; }
 die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
@@ -42,10 +51,11 @@ saved_provider() {
   sed -n 's/.*"model_provider"[[:space:]]*:[[:space:]]*"\([a-zA-Z.]*\)".*/\1/p' "$file" | head -n 1
 }
 
-# launchd starts agents with a bare PATH, so fall back to where cargo, Homebrew and Ollama usually live
+# systemd starts services with a bare PATH, so add where cargo, pipx tools and Ollama usually live
 # (after the existing PATH, so whatever you installed from wins).
 setup_path() {
-  PATH="$PATH:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/Applications/Ollama.app/Contents/Resources"
+  case ":$PATH:" in *":$HOME/.cargo/bin:"*) return 0 ;; esac
+  PATH="$PATH:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/sbin"
   export PATH
 }
 
@@ -75,230 +85,295 @@ load_env() {
     MODEL_URL="${MODEL_URL:-http://127.0.0.1:1234/v1}"
     export MODEL_URL
   fi
+  # The browser agent runs in the virtualenv `install` / `browser` created, if there is one.
+  if [ -z "${CHALK_BROWSER_PYTHON:-}" ] && [ -x "$VENV/bin/python" ]; then
+    CHALK_BROWSER_PYTHON="$VENV/bin/python"
+    export CHALK_BROWSER_PYTHON
+  fi
   CHECK_INTERVAL="${CHECK_INTERVAL:-60}"
+  CHALK_FEATURES="${CHALK_FEATURES:-}"
   # The embedded mistral.rs engine is large; keep release builds within 8 GB of RAM.
   CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
   export PORT MODEL MODEL_PROVIDER OLLAMA_URL CARGO_BUILD_JOBS
 }
 
-# ---- Chalk.app wrapper ---------------------------------------------------------------------
-# macOS grants Full Disk Access to a process tree through the nearest app bundle above it.
-# launchd starts this bundle's stable launcher, which runs the supervisor below it, so the
-# Chalk server inherits the grant given to Chalk.app (Terminal is irrelevant once installed
-# as a service). The launcher is deliberately tiny and never rebuilt by updates.
-APP_BUNDLE="$ROOT/Chalk.app"
-APP_LAUNCHER="$APP_BUNDLE/Contents/MacOS/Chalk"
-APP_SERVER="$APP_BUNDLE/Contents/MacOS/chalk-server"
-
-# Run the server from inside the bundle too, so its path and its responsible process both
-# point at the app the person granted Full Disk Access to.
-sync_app_binary() {
-  [ -x "$APP_BUNDLE/Contents/MacOS/Chalk" ] || return 0
-  [ -x "$STATE/chalk" ] || return 0
-  if [ ! -x "$APP_SERVER" ] || ! cmp -s "$STATE/chalk" "$APP_SERVER"; then
-    cp "$STATE/chalk" "$APP_SERVER" && chmod 755 "$APP_SERVER"
-  fi
+# No terminal under systemd: a git prompt would hang forever, and an SSH key behind an agent
+# or passphrase would only work while you're logged in. Fail fast instead, in install and in run.
+git_noninteractive() {
+  export GIT_TERMINAL_PROMPT=0
+  GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes}"
+  export GIT_SSH_COMMAND
 }
 
-server_bin() {
-  if [ -x "$APP_SERVER" ]; then printf '%s' "$APP_SERVER"; else printf '%s' "$STATE/chalk"; fi
+# ---- install helpers -----------------------------------------------------------------------
+
+as_root() {
+  if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
 }
 
-install_app_bundle() {
-  mkdir -p "$APP_BUNDLE/Contents/MacOS"
-  cat >"$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleDevelopmentRegion</key><string>en</string>
-  <key>CFBundleExecutable</key><string>Chalk</string>
-  <key>CFBundleIdentifier</key><string>app.chalk.desktop</string>
-  <key>CFBundleName</key><string>Chalk</string>
-  <key>CFBundleDisplayName</key><string>Chalk</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
-  <key>LSMinimumSystemVersion</key><string>12.0</string>
-  <key>LSUIElement</key><true/>
-  <key>NSHighResolutionCapable</key><true/>
-</dict>
-</plist>
-PLIST
-  # Compile the launcher every time. It is tiny, and this also repairs the file if an
-  # earlier layout copied a server binary over it (macOS file systems are case-insensitive).
-  local src="$STATE/ChalkLauncher.c"
-  mkdir -p "$STATE"
-  cat >"$src" <<'LAUNCHER'
-#include <mach-o/dyld.h>
-#include <limits.h>
-#include <signal.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
-static pid_t child = -1;
-static void forward(int sig) { if (child > 0) kill(child, sig); }
-
-int main(void) {
-    char exe[PATH_MAX];
-    uint32_t size = sizeof(exe);
-    if (_NSGetExecutablePath(exe, &size) != 0) return 1;
-    /* .../Chalk.app/Contents/MacOS/Chalk -> repository root */
-    char *p;
-    for (int i = 0; i < 4; i++) {
-        p = strrchr(exe, '/');
-        if (!p) return 1;
-        *p = '\0';
-    }
-    char script[PATH_MAX];
-    if (snprintf(script, sizeof(script), "%s/chalk-service.sh", exe) >= (int)sizeof(script)) return 1;
-    if (chdir(exe) != 0) return 1;
-    signal(SIGTERM, forward);
-    signal(SIGINT, forward);
-    signal(SIGHUP, forward);
-    child = fork();
-    if (child == 0) {
-        execl("/bin/bash", "bash", script, "run", (char *)NULL);
-        _exit(127);
-    }
-    if (child < 0) return 1;
-    int status = 0;
-    while (waitpid(child, &status, 0) < 0) {}
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 0;
-}
-LAUNCHER
-  if command -v cc >/dev/null 2>&1; then
-    cc -O2 -Wall -o "$APP_LAUNCHER" "$src" || return 1
-    chmod 755 "$APP_LAUNCHER"
-  else
-    return 1
-  fi
-  touch "$APP_BUNDLE"
-  return 0
+need_root_ok() {
+  [ "$(id -u)" -eq 0 ] && return 0
+  command -v sudo >/dev/null 2>&1 \
+    || die "This step needs root and sudo isn't installed. Install sudo, or run this as root with CHALK_ALLOW_ROOT=1."
+  # Ask once, up front, rather than halfway through the install.
+  sudo -v || die "sudo failed. The install needs it to add packages and register the systemd unit."
 }
 
-# ---- install / uninstall / status ----------------------------------------------------------
-
-xml_escape() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
-
-wait_until_unloaded() {
-  local i=0
-  while launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 && [ "$i" -lt 50 ]; do
-    sleep 0.2; i=$((i + 1))
+pkg_manager() {
+  local m
+  for m in apt-get dnf yum pacman zypper; do
+    command -v "$m" >/dev/null 2>&1 && { printf '%s' "$m"; return 0; }
   done
+  return 1
 }
+
+# Names of the packages that provide git, curl, a C toolchain, cmake, pkg-config and Python.
+pkg_list() {
+  case "$1" in
+    apt-get) echo "git curl ca-certificates build-essential pkg-config cmake python3 python3-venv" ;;
+    dnf|yum) echo "git curl ca-certificates gcc gcc-c++ make pkgconf-pkg-config cmake python3" ;;
+    pacman)  echo "git curl ca-certificates base-devel cmake python" ;;
+    zypper)  echo "git curl ca-certificates gcc gcc-c++ make pkg-config cmake python3" ;;
+  esac
+}
+
+# Install build tools only when something is actually missing, so a prepared machine isn't touched.
+ensure_packages() {
+  local missing="" tool
+  for tool in git curl cc make cmake pkg-config python3; do
+    command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+  done
+  # Debian/Ubuntu split `python3 -m venv` into its own package.
+  if command -v python3 >/dev/null 2>&1 && ! python3 -c 'import ensurepip, venv' >/dev/null 2>&1; then
+    missing="$missing python3-venv"
+  fi
+  [ -n "$missing" ] || return 0
+
+  local pm
+  pm="$(pkg_manager)" || die "Missing:$missing, and no known package manager (apt, dnf, yum, pacman, zypper) was found.
+Install git, curl, a C compiler, make, cmake, pkg-config and python3, then re-run this."
+  say "Installing build tools with $pm (missing:$missing)"
+  need_root_ok
+  # shellcheck disable=SC2046
+  case "$pm" in
+    apt-get) as_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq \
+               && as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $(pkg_list "$pm") ;;
+    dnf|yum) as_root "$pm" install -y -q $(pkg_list "$pm") ;;
+    pacman)  as_root pacman -S --needed --noconfirm $(pkg_list "$pm") ;;
+    zypper)  as_root zypper --non-interactive install $(pkg_list "$pm") ;;
+  esac || die "Couldn't install packages with $pm. Install git, curl, a C compiler, make, cmake, pkg-config and python3 yourself, then re-run."
+}
+
+# rustup 1.28+ no longer fetches the toolchain named in rust-toolchain.toml on its own, so make
+# sure that exact one is installed. (Without rustup, the system cargo is used as it is.)
+ensure_toolchain() {
+  command -v rustup >/dev/null 2>&1 || return 0
+  local channel
+  channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml 2>/dev/null | head -n 1)"
+  [ -n "$channel" ] || return 0
+  rustup run "$channel" rustc --version >/dev/null 2>&1 && return 0
+  log "Installing the Rust toolchain $channel"
+  rustup toolchain install "$channel" --profile minimal
+}
+
+ensure_rust() {
+  if ! command -v cargo >/dev/null 2>&1; then
+    say "Installing Rust (rustup) for $(id -un)"
+    curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none \
+      || die "rustup failed to install. Install Rust from https://rustup.rs and re-run this."
+    # shellcheck disable=SC1091
+    [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+    command -v cargo >/dev/null 2>&1 || die "cargo still isn't on the PATH after installing rustup."
+  fi
+  ensure_toolchain || die "Couldn't install the Rust toolchain pinned in rust-toolchain.toml."
+}
+
+# Port holder, if any: pid and command, one line. Needs `ss` or `lsof`; skipped when neither exists.
+port_holder() {
+  if command -v ss >/dev/null 2>&1; then
+    ss -H -ltnp "sport = :$PORT" 2>/dev/null | head -n 1
+  elif command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | sed -n 2p
+  fi
+}
+
+# The browser agent is a Python Playwright bridge. A virtualenv keeps it clear of the system
+# Python (Debian and Ubuntu refuse system-wide pip installs) and survives distro upgrades.
+cmd_browser() {
+  setup_path
+  command -v python3 >/dev/null 2>&1 || die "python3 isn't installed."
+  mkdir -p "$STATE"
+  say "Setting up the browser agent in $VENV"
+  python3 -m venv "$VENV" \
+    || die "Couldn't create a virtualenv. On Debian/Ubuntu: sudo apt install python3-venv"
+  "$VENV/bin/python" -m pip install --quiet --upgrade pip \
+    && "$VENV/bin/python" -m pip install --quiet -r browser/requirements.txt \
+    || die "Couldn't install Playwright into $VENV."
+  # Chromium needs a handful of shared libraries; Playwright knows the package names for the
+  # distros it supports. Failing here is not fatal: the rest of Chalk doesn't need a browser.
+  if [ "$(id -u)" -eq 0 ] || command -v sudo >/dev/null 2>&1; then
+    say "Installing Chromium's system libraries"
+    as_root env "PATH=$PATH" "$VENV/bin/python" -m playwright install-deps chromium \
+      || printf 'WARNING: could not install Chromium'"'"'s system libraries; the browser agent may not start.\n' >&2
+  fi
+  say "Downloading Chromium for Playwright"
+  "$VENV/bin/python" -m playwright install chromium \
+    || die "Couldn't download Chromium. Re-run ./chalk-service.sh browser once you're online."
+  say "Browser agent ready. Restart Chalk to use it: ./chalk-service.sh restart"
+}
+
+# ---- systemd unit --------------------------------------------------------------------------
+
+# Systemd splits Environment= and ExecStart= on whitespace and expands % (and, in ExecStart, $), so
+# quote what we put in those. WorkingDirectory= takes one raw path: quotes would become part of it.
+unit_quote() {
+  local s="$1"
+  s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//%/%%}"
+  printf '"%s"' "$s"
+}
+exec_quote() {
+  local s="$1"
+  s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//%/%%}"; s="${s//\$/\$\$}"
+  printf '"%s"' "$s"
+}
+
+unit_text() {
+  local bash_bin
+  bash_bin="$(command -v bash)"
+  cat <<EOF
+[Unit]
+Description=Chalk life assistant (self-updating from git)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=$(id -un)
+Group=$(id -gn)
+WorkingDirectory=${ROOT//%/%%}
+Environment=$(unit_quote "PATH=$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+Environment=$(unit_quote "CHALK_SERVICE_UNIT=$UNIT")
+ExecStart=$(exec_quote "$bash_bin") $(exec_quote "$SCRIPT") run
+# The supervisor restarts the server and the build; anything that makes the supervisor itself
+# exit (new script version, a settings change saved in the app) should bring it straight back.
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+SyslogIdentifier=$UNIT_NAME
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+unit_installed() { [ -f "$UNIT_PATH" ]; }
 
 cmd_install() {
-  [ "$(uname)" = "Darwin" ] || die "install only supports macOS (it uses launchd)."
+  [ "$(uname -s)" = "Linux" ] || die "chalk-service.sh install only supports Linux (it uses systemd)."
+  [ -d /run/systemd/system ] || die "This machine isn't running systemd, which the service needs."
+  command -v systemctl >/dev/null 2>&1 || die "systemctl isn't available."
+  if [ "$(id -u)" -eq 0 ] && [ "${CHALK_ALLOW_ROOT:-0}" != "1" ]; then
+    die "Run the install as the regular user that should run Chalk (it uses sudo where it must), not as root.
+Chromium and the build are better off without root. To really run as root: CHALK_ALLOW_ROOT=1 $0 install"
+  fi
+
+  setup_path
+  need_root_ok
+  ensure_packages
+  ensure_rust
   setup_path
   load_env
 
-  command -v git >/dev/null 2>&1 || die "git isn't installed."
-  command -v cargo >/dev/null 2>&1 || die "Rust (cargo) isn't installed. Install it with:
-  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-then open a new terminal and re-run this."
-  if [ "$MODEL_PROVIDER" = "ollama" ]; then
-    command -v ollama >/dev/null 2>&1 || die "Ollama isn't installed. Get it from https://ollama.com/download"
+  if [ "$MODEL_PROVIDER" = "ollama" ] && ! command -v ollama >/dev/null 2>&1; then
+    die "Ollama isn't installed. Install it with:
+  curl -fsSL https://ollama.com/install.sh | sh
+or choose another engine (MODEL_PROVIDER=mistralrs needs no extra install)."
   fi
+
   git rev-parse --verify -q '@{u}' >/dev/null 2>&1 \
     || die "This checkout's branch doesn't track a remote branch. Run: git branch --set-upstream-to=origin/main"
-  # launchd has no terminal, so a fetch that needs to ask for a password would hang forever.
-  GIT_TERMINAL_PROMPT=0 git fetch --quiet \
-    || die "'git fetch' failed without a terminal. The service needs to fetch without a prompt: a public
-repo, or HTTPS credentials saved in the keychain (git credential-osxkeychain), or an SSH key with no passphrase."
+  git_noninteractive
+  git fetch --quiet || die "'git fetch' failed without a terminal. The service has to fetch on its own: use a
+public repo, HTTPS credentials saved with 'git config credential.helper store', or an SSH key with no
+passphrase (and run 'ssh -T git@github.com' once so the host key is known). Agent-held keys don't work
+for a background service."
 
-  mkdir -p "$STATE" "$(dirname "$PLIST")"
-  install_app_bundle || die "Couldn't build the Chalk.app wrapper (cc/clang is required; install Xcode Command Line Tools)."
-  sync_app_binary || true
-
-  # The service gets the PATH you installed from, so cargo/ollama are found wherever they live.
-  local label script_ root_ state_ path_ app_
-  label="$(xml_escape "$LABEL")"; script_="$(xml_escape "$SCRIPT")"
-  root_="$(xml_escape "$ROOT")"; state_="$(xml_escape "$STATE")"; path_="$(xml_escape "$PATH")"
-  app_="$(xml_escape "$APP_LAUNCHER")"
-  cat >"$PLIST" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>$label</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>$app_</string>
-  </array>
-  <key>WorkingDirectory</key><string>$root_</string>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PATH</key><string>$path_</string>
-  </dict>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>$state_/launchd.log</string>
-  <key>StandardErrorPath</key><string>$state_/launchd.log</string>
-</dict>
-</plist>
-EOF
-  plutil -lint "$PLIST" >/dev/null || die "Generated an invalid $PLIST"
-
-  # Replace an already-installed copy, then make sure nothing else is holding the port.
-  launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
-  wait_until_unloaded
-  local holder
-  holder="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | head -n 1 || true)"
-  if [ -n "$holder" ]; then
-    rm -f "$PLIST"
-    die "Something (pid $holder) is already listening on port $PORT, probably a ./run-local.sh that's still
-running. Stop it (kill $holder), then run ./chalk-service.sh install again."
+  mkdir -p "$STATE"
+  if [ "${CHALK_SKIP_BROWSER:-0}" != "1" ] && [ ! -x "$VENV/bin/python" ]; then
+    # In a subshell: its failures `exit`, and Chalk works fine without a browser.
+    ( cmd_browser ) || printf '\nWARNING: browser agent setup failed; Chalk will work without it. Retry: ./chalk-service.sh browser\n' >&2
   fi
 
-  launchctl bootstrap "$DOMAIN" "$PLIST" || die "launchctl couldn't load the service.
-It runs in your login session, so you need to be logged in to the Mac's desktop (turn on automatic login
-in System Settings → Users & Groups so it also comes back after a reboot), then try again."
-  launchctl enable "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
+  # Replace an already-installed copy, then make sure nothing else is holding the port.
+  if unit_installed; then
+    as_root systemctl stop "$UNIT" >/dev/null 2>&1 || true
+  fi
+  local holder
+  holder="$(port_holder)"
+  if [ -n "$holder" ]; then
+    die "Something is already listening on port $PORT, probably a ./run-local.sh that's still running:
+  $holder
+Stop it, then run ./chalk-service.sh install again."
+  fi
 
-  say "Installed and started ($LABEL)"
+  local tmp
+  tmp="$(mktemp "$STATE/unit.XXXXXX")" || die "Couldn't write to $STATE"
+  unit_text >"$tmp"
+  as_root install -m 0644 -o root -g root "$tmp" "$UNIT_PATH" \
+    || { rm -f "$tmp"; die "Couldn't write $UNIT_PATH"; }
+  rm -f "$tmp"
+  as_root systemctl daemon-reload || die "systemctl daemon-reload failed."
+  as_root systemctl enable --now "$UNIT" || die "systemd couldn't start $UNIT. Check: journalctl -u $UNIT -e"
+
+  say "Installed and started ($UNIT)"
   cat <<EOF
-Chalk will now keep itself running and up to date from $(git rev-parse --abbrev-ref '@{u}').
-The first build compiles the embedded inference engine and takes several minutes; Chalk comes up at http://127.0.0.1:$PORT when it's done.
-
-For Messages access, add this app once in System Settings → Privacy & Security →
-Full Disk Access, then turn it on and restart Chalk:
-
-  $APP_BUNDLE
-
-(Granting Terminal is not enough while Chalk runs as a service.)
+Chalk will now keep itself running and up to date from $(git rev-parse --abbrev-ref '@{u}'),
+and it starts again after a reboot.
+The first build compiles the embedded inference engine and takes several minutes (more on a small
+machine); Chalk comes up on port $PORT when it's done.
 
   ./chalk-service.sh status      check on it
   ./chalk-service.sh logs        watch it build and run
+
+Chalk listens on 127.0.0.1 unless BIND is set in .env. To reach it from other devices set
+BIND=0.0.0.0 (and PUBLIC_URL, and VORTICE_CLIENT_ID / VORTICE_CLIENT_SECRET) in .env, put it
+behind HTTPS, then run: ./chalk-service.sh restart
 EOF
 }
 
 cmd_uninstall() {
-  launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
-  rm -f "$PLIST"
-  say "Removed $LABEL. Your data (data/chalk.json) and .service/ are untouched."
+  if unit_installed; then
+    as_root systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
+    as_root rm -f "$UNIT_PATH"
+    as_root systemctl daemon-reload || true
+  fi
+  say "Removed $UNIT. Your data (data/chalk.json), .env and .service/ are untouched."
 }
 
 cmd_restart() {
-  launchctl kickstart -k "$DOMAIN/$LABEL" || die "Service isn't installed. Run: ./chalk-service.sh install"
+  unit_installed || die "Service isn't installed. Run: ./chalk-service.sh install"
+  as_root systemctl restart "$UNIT" || die "Couldn't restart $UNIT."
   echo "Restarted."
 }
 
 cmd_logs() { exec tail -n 100 -f "$LOG"; }
 
 cmd_status() {
+  setup_path
   load_env
-  local out
-  if out="$(launchctl print "$DOMAIN/$LABEL" 2>&1)"; then
-    printf 'service:   %s (%s)\n' "$LABEL" "$(printf '%s\n' "$out" | grep -m1 -E '^[[:space:]]*state = ' | sed -E 's/.*= //')"
+  if unit_installed; then
+    printf 'service:   %s (%s, %s at boot)\n' "$UNIT" \
+      "$(systemctl is-active "$UNIT" 2>/dev/null || true)" \
+      "$(systemctl is-enabled "$UNIT" 2>/dev/null || echo 'not enabled')"
+    if [ "$(unit_text)" != "$(cat "$UNIT_PATH" 2>/dev/null)" ]; then
+      printf 'note:      the installed unit differs from this script; re-run ./chalk-service.sh install to refresh it\n'
+    fi
   else
-    printf 'service:   %s is NOT installed (run ./chalk-service.sh install)\n' "$LABEL"
+    printf 'service:   %s is NOT installed (run ./chalk-service.sh install)\n' "$UNIT"
   fi
   printf 'running:   %s\n' "$(short "$(slurp "$STATE/chalk.sha")")"
-  printf 'app:       %s\n' "$APP_BUNDLE"
   printf 'checkout:  %s  %s\n' "$(git rev-parse --short=7 HEAD 2>/dev/null)" "$(git log -1 --format=%s 2>/dev/null)"
   printf 'chalk:     '
   curl -fsS -m 3 "http://127.0.0.1:$PORT/api/status" 2>/dev/null || printf 'not answering on port %s' "$PORT"
@@ -306,7 +381,7 @@ cmd_status() {
   tail -n 15 "$LOG" 2>/dev/null || echo "(no log yet)"
 }
 
-# ---- the supervisor (what launchd runs) ----------------------------------------------------
+# ---- the supervisor (what systemd runs) ----------------------------------------------------
 
 CHILD_PID=""       # the chalk server
 CHILD_STARTED=0
@@ -379,13 +454,14 @@ ensure_model() {
 }
 
 start_child() {
-  local sha bin
+  local sha
   sha="$(slurp "$STATE/chalk.sha")"
-  bin="$(server_bin)"
-  CHALK_VERSION="$(short "$sha")" CHALK_APP_BUNDLE="$APP_BUNDLE" CHALK_LAUNCHD_LABEL="$LABEL" "$bin" &
+  # CHALK_SUPERVISOR_PID lets the server ask for a full restart (e.g. after saving a key in the
+  # app): it stops this supervisor, and systemd starts a fresh one that re-reads .env.
+  CHALK_VERSION="$(short "$sha")" CHALK_SUPERVISOR_PID="$$" "$STATE/chalk" &
   CHILD_PID=$!
   CHILD_STARTED=$(date +%s)
-  log "Started chalk $(short "$sha") from $bin (pid $CHILD_PID, port $PORT)"
+  log "Started chalk $(short "$sha") (pid $CHILD_PID, port $PORT)"
 }
 
 stop_child() {
@@ -400,7 +476,7 @@ stop_child() {
 
 ensure_child() {
   [ -z "$CHILD_PID" ] || return 0
-  [ -x "$(server_bin)" ] || return 0
+  [ -x "$STATE/chalk" ] || return 0
   [ "$(date +%s)" -ge "$NEXT_START" ] || return 0
   start_child
 }
@@ -412,7 +488,6 @@ rollback() {
   log "chalk $(short "$bad") crashed right after starting; rolling back to $(short "$(slurp "$STATE/chalk.prev.sha")")"
   mv -f "$STATE/chalk.prev" "$STATE/chalk"
   mv -f "$STATE/chalk.prev.sha" "$STATE/chalk.sha"
-  sync_app_binary || true
   FAIL_SHA="$bad"; FAIL_COUNT=99   # never retry this commit; the next commit will be tried
   NEXT_START=0
 }
@@ -444,7 +519,10 @@ build_and_install() {
   local sha="$1" t0
   t0=$(date +%s)
   log "Building $(short "$sha")..."
-  if ! job nice -n 10 cargo build --release --locked --quiet; then
+  local features=()
+  [ -z "$CHALK_FEATURES" ] || features=(--features "$CHALK_FEATURES")
+  job ensure_toolchain || log "Couldn't make sure the pinned Rust toolchain is installed; trying the build anyway"
+  if ! job nice -n 10 cargo build --release --locked --quiet ${features[@]+"${features[@]}"}; then
     if [ "$FAIL_SHA" = "$sha" ]; then FAIL_COUNT=$((FAIL_COUNT + 1)); else FAIL_SHA="$sha"; FAIL_COUNT=1; fi
     FAIL_AT=$(date +%s)
     log "Build of $(short "$sha") FAILED (see above); still serving $(short "$(slurp "$STATE/chalk.sha")")"
@@ -459,12 +537,10 @@ build_and_install() {
   fi
   mv -f "$STATE/chalk.new" "$STATE/chalk"
   printf '%s\n' "$sha" >"$STATE/chalk.sha"
-  install_app_bundle >/dev/null 2>&1 || true
-  sync_app_binary || log "Couldn't refresh the binary inside Chalk.app; the next start will retry"
   log "Built $(short "$sha") in $(( $(date +%s) - t0 ))s"
 
-  # A new supervisor script only takes effect in a new process. Exiting makes launchd start it, and
-  # it starts the binary we just installed.
+  # A new supervisor script only takes effect in a new process. Exiting makes systemd start it
+  # (Restart=always), and it starts the binary we just installed.
   if [ "$(cksum <"$SCRIPT")" != "$SELF_SUM" ]; then
     log "chalk-service.sh itself changed; restarting the supervisor to pick it up"
     exit 0
@@ -513,29 +589,26 @@ cmd_run() {
   mkdir -p "$STATE"
   setup_path
   load_env
-  install_app_bundle >/dev/null 2>&1 || true
-  sync_app_binary >/dev/null 2>&1 || true
   rotate_log
   exec >>"$LOG" 2>&1
   trap 'exit 143' TERM INT HUP
   trap cleanup EXIT
 
   # A prompt would hang forever without a terminal, and a stalled network shouldn't wedge us.
-  export GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=30
+  git_noninteractive
+  export GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=30
 
   log "Chalk service starting (pid $$) in $ROOT"
   local missing=""
   for tool in git cargo; do command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"; done
   if provider_is_ollama; then command -v ollama >/dev/null 2>&1 || missing="$missing ollama"; fi
   if [ -n "$missing" ]; then
-    log "Missing:$missing. Install them and the service will pick up next start."
-    sleep 60   # launchd restarts us; don't hammer
+    log "Missing:$missing. Install them and the service will pick up on its next start."
+    sleep 60   # systemd restarts us; don't hammer
     exit 1
   fi
 
   SELF_SUM="$(cksum <"$SCRIPT")"
-  # Keep the Mac awake (no idle/AC sleep) for as long as this process lives; the display may still sleep.
-  caffeinate -i -s -w $$ >/dev/null 2>&1 &
 
   local since_check=$CHECK_INTERVAL   # check for updates right away
   while true; do
@@ -560,6 +633,6 @@ case "${1:-}" in
   restart)   cmd_restart ;;
   status)    cmd_status ;;
   logs)      cmd_logs ;;
-  app)       install_app_bundle && sync_app_binary || true; printf 'Chalk.app is at %s\nAdd it in System Settings → Privacy & Security → Full Disk Access.\n' "$APP_BUNDLE" ;;
-  *) echo "usage: $0 {install|status|logs|restart|uninstall|app|run}" >&2; exit 2 ;;
+  browser)   cmd_browser ;;
+  *) echo "usage: $0 {install|status|logs|restart|uninstall|browser|run}" >&2; exit 2 ;;
 esac; exit $?

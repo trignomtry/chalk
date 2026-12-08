@@ -480,10 +480,6 @@ fn compact_tool(def: &Value) -> Value {
         "cancel_followup" => "Cancel one of your scheduled follow-ups.",
         "pause_assistant" => "Pause proactive messages and automatic wake-ups for a while.",
         "resume_assistant" => "Resume paused proactive work.",
-        "read_imessages" => "Read recent texts in one allowlisted Messages conversation.",
-        "draft_imessage" => {
-            "Draft a text for the person to approve in Messages. This does not send."
-        }
         "ask_user" => {
             "Ask the person ONE short question when you cannot continue without the answer."
         }
@@ -590,22 +586,6 @@ fn tool_label(name: &str, args: &Value) -> String {
         "cancel_followup" => "Cancelling a follow-up".into(),
         "pause_assistant" => "Going quiet for a while".into(),
         "resume_assistant" => "Resuming background work".into(),
-        "read_imessages" => {
-            let c = s("conversation");
-            if c.is_empty() {
-                "Checking your texts".into()
-            } else {
-                format!("Checking your texts with {c}")
-            }
-        }
-        "draft_imessage" => {
-            let c = s("conversation");
-            if c.is_empty() {
-                "Drafting a text for your approval".into()
-            } else {
-                format!("Drafting a text to {c} for your approval")
-            }
-        }
         "ask_user" => "Asking you a question".into(),
         other => {
             let mut t = other.replace('_', " ");

@@ -83,7 +83,7 @@ trap cleanup EXIT
 # 3-4. Local model engine (skipped for OpenAI-compatible providers) ---------------------
 if [ "$MODEL_PROVIDER" = "ollama" ]; then
   command -v ollama >/dev/null 2>&1 || die "Ollama isn't installed. Get it from https://ollama.com/download
-(or: brew install ollama), then re-run this script."
+(macOS: brew install ollama; Linux: curl -fsSL https://ollama.com/install.sh | sh), then re-run this script."
 
   ollama_up() { curl -fsS -o /dev/null "$OLLAMA_URL/api/version" 2>/dev/null; }
 

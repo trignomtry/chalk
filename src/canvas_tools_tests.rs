@@ -20,7 +20,6 @@ fn test_state(tag: &str) -> Arc<AppState> {
         version: None,
         store: crate::store::Store::open(dir.join("chalk.json")).unwrap(),
         learners: LearnerStore::open(dir.join("learners")).unwrap(),
-        imessage: crate::imessage::Imessage::open(dir.join("imessage.json")),
         auth: crate::auth::AuthConfig::from_env(),
         limiter: crate::auth::Limiter::default(),
         logins: crate::auth::PendingLogins::default(),

@@ -1339,6 +1339,16 @@ fn ollama_models_dir() -> PathBuf {
             std::env::var("HOME")
                 .ok()
                 .map(|h| Path::new(&h).join(".ollama/models"))
+                .filter(|dir| dir.is_dir())
+        })
+        // The Linux installer for Ollama runs it as its own `ollama` user, which keeps models here.
+        .or_else(|| {
+            Some(PathBuf::from("/usr/share/ollama/.ollama/models")).filter(|dir| dir.is_dir())
+        })
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| Path::new(&h).join(".ollama/models"))
         })
         .unwrap_or_else(|| PathBuf::from(".ollama/models"))
 }
