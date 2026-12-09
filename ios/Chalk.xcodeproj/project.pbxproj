@@ -18,6 +18,9 @@
 		3C4D5E6F0000000000000009 /* ChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6F0000000000000009 /* ChatView.swift */; };
 		3C4D5E6F000000000000000E /* Components.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6F0000000000000010 /* Components.swift */; };
 		3C4D5E6F0000000000000AA1 /* ChalkBuild.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6F0000000000000AA2 /* ChalkBuild.swift */; };
+		3C4D5E6F0000000000000AB1 /* BuildPro.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6F0000000000000AB1 /* BuildPro.swift */; };
+		3C4D5E6F0000000000000AB2 /* BuildProViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6F0000000000000AB2 /* BuildProViews.swift */; };
+		3C4D5E6F0000000000000AB3 /* BuildProTaskViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6F0000000000000AB3 /* BuildProTaskViews.swift */; };
 		3C4D5E6F000000000000000F /* TodayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6F0000000000000011 /* TodayView.swift */; };
 		3C4D5E6F0000000000000010 /* FeedView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6F0000000000000012 /* FeedView.swift */; };
 		3C4D5E6F000000000000000B /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6F000000000000000B /* SettingsView.swift */; };
@@ -37,6 +40,9 @@
 		2B3C4D5E6F0000000000000009 /* ChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatView.swift; sourceTree = "<group>"; };
 		2B3C4D5E6F0000000000000010 /* Components.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components.swift; sourceTree = "<group>"; };
 		2B3C4D5E6F0000000000000AA2 /* ChalkBuild.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChalkBuild.swift; sourceTree = "<group>"; };
+		2B3C4D5E6F0000000000000AB1 /* BuildPro.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BuildPro.swift; sourceTree = "<group>"; };
+		2B3C4D5E6F0000000000000AB2 /* BuildProViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BuildProViews.swift; sourceTree = "<group>"; };
+		2B3C4D5E6F0000000000000AB3 /* BuildProTaskViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BuildProTaskViews.swift; sourceTree = "<group>"; };
 		2B3C4D5E6F0000000000000011 /* TodayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TodayView.swift; sourceTree = "<group>"; };
 		2B3C4D5E6F0000000000000012 /* FeedView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedView.swift; sourceTree = "<group>"; };
 		2B3C4D5E6F000000000000000B /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
@@ -88,6 +94,9 @@
 				2B3C4D5E6F0000000000000012 /* FeedView.swift */,
 				2B3C4D5E6F0000000000000010 /* Components.swift */,
 				2B3C4D5E6F0000000000000AA2 /* ChalkBuild.swift */,
+				2B3C4D5E6F0000000000000AB1 /* BuildPro.swift */,
+				2B3C4D5E6F0000000000000AB2 /* BuildProViews.swift */,
+				2B3C4D5E6F0000000000000AB3 /* BuildProTaskViews.swift */,
 				2B3C4D5E6F000000000000000B /* SettingsView.swift */,
 				2B3C4D5E6F000000000000000C /* Info.plist */,
 				2B3C4D5E6F000000000000000D /* Chalk.entitlements */,
@@ -178,6 +187,9 @@
 				3C4D5E6F0000000000000010 /* FeedView.swift in Sources */,
 				3C4D5E6F000000000000000E /* Components.swift in Sources */,
 				3C4D5E6F0000000000000AA1 /* ChalkBuild.swift in Sources */,
+				3C4D5E6F0000000000000AB1 /* BuildPro.swift in Sources */,
+				3C4D5E6F0000000000000AB2 /* BuildProViews.swift in Sources */,
+				3C4D5E6F0000000000000AB3 /* BuildProTaskViews.swift in Sources */,
 				3C4D5E6F000000000000000B /* SettingsView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

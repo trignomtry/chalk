@@ -337,6 +337,10 @@ private struct MainShellView: View {
                 AppsView()
                     .environmentObject(store.build)
                     .transition(.opacity)
+            case .build:
+                BuildProView()
+                    .environmentObject(store.buildPro)
+                    .transition(.opacity)
             case .settings:
                 SettingsView()
                     .environmentObject(store.build)
@@ -371,6 +375,7 @@ private struct RailView: View {
                 RailButton(section: .chat)
                 RailButton(section: .feed)
                 RailButton(section: .apps)
+                RailButton(section: .build)
             }
 
             Spacer(minLength: 12)
@@ -445,6 +450,15 @@ private struct RailButton: View {
                         .fill(ChalkTheme.mint)
                         .frame(width: 2, height: 26)
                         .offset(x: -11)
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if section == .build && store.buildNeedsAttention {
+                    Circle()
+                        .fill(ChalkTheme.sun)
+                        .frame(width: 8, height: 8)
+                        .padding(8)
+                        .accessibilityLabel("A task needs your attention")
                 }
             }
             .contentShape(Rectangle())

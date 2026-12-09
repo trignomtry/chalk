@@ -128,12 +128,12 @@ struct MainView: View {
                     Label("Feed", systemImage: "newspaper")
                 }
 
-            AppsView()
-                .environmentObject(store.build)
+            BuildHubView()
                 .tag(ChalkTab.apps)
                 .tabItem {
                     Label("Apps", systemImage: "square.grid.2x2")
                 }
+                .badge(store.buildNeedsAttention ? 1 : 0)
 
             SettingsView()
                 .environmentObject(store.build)
@@ -154,5 +154,58 @@ struct MainView: View {
             }
         }
         .animation(.spring(response: 0.36, dampingFraction: 0.86), value: store.toast)
+    }
+}
+
+/// The Apps tab: Chalk's small apps, and Build Pro beside them. The tab bar already holds five
+/// tabs, so Build lives here rather than pushing Settings into "More".
+struct BuildHubView: View {
+    @EnvironmentObject private var store: AppStore
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                chip("Apps", section: .apps, attention: false)
+                chip("Build", section: .build, attention: store.buildNeedsAttention)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 10)
+            .padding(.bottom, 2)
+
+            switch store.buildHub {
+            case .apps:
+                AppsView()
+                    .environmentObject(store.build)
+            case .build:
+                BuildProView()
+                    .environmentObject(store.buildPro)
+            }
+        }
+        .background(ChalkTheme.bg.ignoresSafeArea())
+    }
+
+    private func chip(_ title: String, section: BuildHubSection, attention: Bool) -> some View {
+        let selected = store.buildHub == section
+        return Button {
+            store.buildHub = section
+            Haptics.tap()
+        } label: {
+            HStack(spacing: 6) {
+                Text(title)
+                if attention {
+                    Circle().fill(ChalkTheme.sun).frame(width: 7, height: 7)
+                        .accessibilityLabel("A task needs your attention")
+                }
+            }
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(selected ? ChalkTheme.ink : ChalkTheme.muted)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(Capsule().fill(selected ? ChalkTheme.panel3 : Color.clear))
+            .overlay(Capsule().strokeBorder(selected ? ChalkTheme.lineStrong : ChalkTheme.line, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

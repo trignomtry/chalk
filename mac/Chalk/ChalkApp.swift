@@ -37,6 +37,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.store.selectSection(section)
             }
         }
+        if let raw = env["CHALK_DEBUG_BUILD_TAB"], let tab = BPTab(rawValue: raw) {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 2_200_000_000)
+                self?.store.buildPro.tab = tab
+            }
+        }
+        if let taskId = env["CHALK_DEBUG_BUILD_TASK"], !taskId.isEmpty {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 2_600_000_000)
+                self?.store.buildPro.open(task: taskId)
+            }
+        }
         if let path = env["CHALK_DEBUG_SNAPSHOT"], !path.isEmpty {
             let delay = Double(env["CHALK_DEBUG_SNAPSHOT_DELAY"] ?? "") ?? 4.5
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
@@ -145,6 +157,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         showMainWindow()
     }
 
+    @objc private func goBuild(_ sender: Any?) {
+        store.selectSection(.build)
+        showMainWindow()
+    }
+
     @objc private func refreshSection(_ sender: Any?) {
         store.refreshCurrentSection()
     }
@@ -237,6 +254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         add(to: viewMenu, title: "Chat", action: #selector(goChat(_:)), key: "2", target: self)
         add(to: viewMenu, title: "Feed", action: #selector(goFeed(_:)), key: "3", target: self)
         add(to: viewMenu, title: "Settings", action: #selector(openSettings(_:)), key: "4", target: self)
+        add(to: viewMenu, title: "Build", action: #selector(goBuild(_:)), key: "5", target: self)
         viewMenu.addItem(.separator())
         add(to: viewMenu, title: "Refresh", action: #selector(refreshSection(_:)), key: "r", target: self)
         viewMenu.addItem(.separator())

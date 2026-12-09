@@ -16,6 +16,11 @@ enum ChalkTab: Hashable {
     case today, chat, feed, apps, settings
 }
 
+/// The Apps tab carries two things: the small apps Chalk builds, and Build Pro.
+enum BuildHubSection: Hashable {
+    case apps, build
+}
+
 struct ThreadChatState {
     var loaded = false
     var messages: [ChatMessage] = []
@@ -40,6 +45,10 @@ final class AppStore: ObservableObject {
     @Published var model: ChalkModel?
 
     @Published var selectedTab: ChalkTab = .today
+    /// Which half of the Apps tab is showing: Chalk's small apps, or Build Pro.
+    @Published var buildHub: BuildHubSection = .apps
+    /// A Build Pro task is waiting on the person (an approval, a paused task).
+    @Published var buildNeedsAttention = false
     @Published var threads: [ChalkThread] = []
     @Published var activeThreadID = "general"
     @Published var chats: [String: ThreadChatState] = [:]
@@ -80,6 +89,21 @@ final class AppStore: ObservableObject {
         store.notify = { [unowned self] text in self.showToast(text) }
         return store
     }()
+    /// Chalk Build Pro: the coding agent that works on the person's own computer. Shares this
+    /// store's session and server.
+    private(set) lazy var buildPro: BuildProStore = {
+        let transport = BuildProTransport(
+            send: { [unowned self] path, method, body in
+                try await self.buildProRequest(path, method: method, body: body)
+            },
+            lines: { [unowned self] path in self.buildProLines(path) }
+        )
+        let store = BuildProStore(transport: transport)
+        store.notify = { [unowned self] text in self.showToast(text) }
+        store.askInChat = { [unowned self] prompt in self.askInChat(prompt) }
+        store.onAttentionChange = { [unowned self] needs in self.buildNeedsAttention = needs }
+        return store
+    }()
 
     private var todayPollTask: Task<Void, Never>?
     private var feedPollTask: Task<Void, Never>?
@@ -106,6 +130,10 @@ final class AppStore: ObservableObject {
             case "chat": selectedTab = .chat
             case "feed": selectedTab = .feed
             case "settings": selectedTab = .settings
+            case "apps": selectedTab = .apps
+            case "build":
+                selectedTab = .apps
+                buildHub = .build
             default: selectedTab = .today
             }
         }
@@ -143,6 +171,7 @@ final class AppStore: ObservableObject {
             await loadThreads()
             await ensureThreadLoaded(activeThreadID)
             await refreshPushStatus()
+            Task { await buildPro.loadOverview(quiet: true) } // one cheap read, so the Build dot is right
             async let todayLoad: Void = loadToday(quiet: true)
             async let feedLoad: Void = loadFeed(quiet: true)
             _ = await (todayLoad, feedLoad)
@@ -219,6 +248,7 @@ final class AppStore: ObservableObject {
         await loadThreads()
         await ensureThreadLoaded(activeThreadID)
         await refreshPushStatus()
+        Task { await buildPro.loadOverview(quiet: true) }
         await loadToday(quiet: true)
         await loadFeed(quiet: true)
         Haptics.success()
@@ -257,6 +287,8 @@ final class AppStore: ObservableObject {
         feedPollTask = nil
         for task in followTasks.values { task.cancel() }
         followTasks = [:]
+        buildPro.reset()
+        buildHub = .apps
         Keychain.delete("session")
         authNotice = notice
     }
@@ -907,6 +939,82 @@ final class AppStore: ObservableObject {
             ]
         )
         await refreshPushStatus()
+    }
+
+    // MARK: - Build Pro transport
+
+    /// A Build Pro request. Unlike `request`, a failure keeps its HTTP status and the server's
+    /// `code`, `resetsAt` and `holderTaskId`, so the screens can explain limits and offline agents.
+    private func buildProRequest(_ path: String, method: String, body: Any?) async throws -> Data {
+        let request: URLRequest
+        do {
+            request = try makeRequest(path, method: method, body: body)
+        } catch {
+            throw BuildProError(status: 0, message: error.localizedDescription)
+        }
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch let error as URLError {
+            throw BuildProError.connection(error)
+        } catch {
+            throw BuildProError(status: 0, message: "Can't reach Chalk right now. Check your connection and try again.")
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw BuildProError(status: 0, message: "Chalk didn't answer.")
+        }
+        if http.statusCode == 401 {
+            signOutLocal(notice: "Your session needs a fresh sign-in. Nothing was lost.")
+            throw BuildProError(status: 401, message: "Your session expired. Sign in again to pick up where you left off.")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw BuildProError(status: http.statusCode, body: data)
+        }
+        return data
+    }
+
+    /// The NDJSON event stream of a Build Pro task. Ends when the server closes it.
+    private func buildProLines(_ path: String) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task { @MainActor [weak self] in
+                guard let self else {
+                    continuation.finish()
+                    return
+                }
+                do {
+                    var request = try self.makeRequest(path, method: "GET", timeout: 15 * 60)
+                    request.setValue("application/x-ndjson, application/json", forHTTPHeaderField: "Accept")
+                    let (bytes, response) = try await URLSession.shared.bytes(for: request)
+                    guard let http = response as? HTTPURLResponse else {
+                        throw BuildProError(status: 0, message: "Chalk didn't answer.")
+                    }
+                    if http.statusCode == 401 {
+                        self.signOutLocal(notice: "Your session needs a fresh sign-in. Nothing was lost.")
+                        throw BuildProError(status: 401, message: "Your session expired. Sign in again to pick up where you left off.")
+                    }
+                    guard (200..<300).contains(http.statusCode) else {
+                        var body = Data()
+                        for try await byte in bytes {
+                            body.append(byte)
+                            if body.count >= 8192 { break }
+                        }
+                        throw BuildProError(status: http.statusCode, body: body)
+                    }
+                    for try await line in bytes.lines {
+                        continuation.yield(line)
+                    }
+                    continuation.finish()
+                } catch let error as URLError {
+                    continuation.finish(throwing: BuildProError.connection(error))
+                } catch is CancellationError {
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
     }
 
     // MARK: - Toast
