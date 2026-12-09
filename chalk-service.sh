@@ -145,20 +145,21 @@ pkg_manager() {
   return 1
 }
 
-# Names of the packages that provide git, curl, a C toolchain, cmake, pkg-config and Python.
+# Names of the packages that provide git, curl, a C toolchain, cmake, pkg-config, Python and
+# bubblewrap (the OS sandbox Chalk Build compiles apps inside; the package is `bubblewrap` everywhere).
 pkg_list() {
   case "$1" in
-    apt-get) echo "git curl ca-certificates build-essential pkg-config cmake python3 python3-venv" ;;
-    dnf|yum) echo "git curl ca-certificates gcc gcc-c++ make pkgconf-pkg-config cmake python3" ;;
-    pacman)  echo "git curl ca-certificates base-devel cmake python" ;;
-    zypper)  echo "git curl ca-certificates gcc gcc-c++ make pkg-config cmake python3" ;;
+    apt-get) echo "git curl ca-certificates build-essential pkg-config cmake python3 python3-venv bubblewrap" ;;
+    dnf|yum) echo "git curl ca-certificates gcc gcc-c++ make pkgconf-pkg-config cmake python3 bubblewrap" ;;
+    pacman)  echo "git curl ca-certificates base-devel cmake python bubblewrap" ;;
+    zypper)  echo "git curl ca-certificates gcc gcc-c++ make pkg-config cmake python3 bubblewrap" ;;
   esac
 }
 
 # Install build tools only when something is actually missing, so a prepared machine isn't touched.
 ensure_packages() {
   local missing="" tool
-  for tool in git curl cc make cmake pkg-config python3; do
+  for tool in git curl cc make cmake pkg-config python3 bwrap; do
     command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
   done
   # Debian/Ubuntu split `python3 -m venv` into its own package.
@@ -169,7 +170,7 @@ ensure_packages() {
 
   local pm
   pm="$(pkg_manager)" || die "Missing:$missing, and no known package manager (apt, dnf, yum, pacman, zypper) was found.
-Install git, curl, a C compiler, make, cmake, pkg-config and python3, then re-run this."
+Install git, curl, a C compiler, make, cmake, pkg-config, python3 and bubblewrap, then re-run this."
   say "Installing build tools with $pm (missing:$missing)"
   need_root_ok
   # shellcheck disable=SC2046
@@ -179,7 +180,7 @@ Install git, curl, a C compiler, make, cmake, pkg-config and python3, then re-ru
     dnf|yum) as_root "$pm" install -y -q $(pkg_list "$pm") ;;
     pacman)  as_root pacman -S --needed --noconfirm $(pkg_list "$pm") ;;
     zypper)  as_root zypper --non-interactive install $(pkg_list "$pm") ;;
-  esac || die "Couldn't install packages with $pm. Install git, curl, a C compiler, make, cmake, pkg-config and python3 yourself, then re-run."
+  esac || die "Couldn't install packages with $pm. Install git, curl, a C compiler, make, cmake, pkg-config, python3 and bubblewrap yourself, then re-run."
 }
 
 # rustup 1.28+ no longer fetches the toolchain named in rust-toolchain.toml on its own, so make
