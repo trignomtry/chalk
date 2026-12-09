@@ -120,6 +120,11 @@ pub async fn run_app(st: &Arc<AppState>, user: &str, app_id: &str, event: RunEve
     if meta.status != "ready" || meta.logic_version == 0 {
         return RunResult::failed("That app isn't ready yet.");
     }
+    // Every way of running an app (its screen, chat, schedules) comes through here, so this one
+    // check keeps an app inert until the person has decided about each permission it asked for.
+    if meta.needs_review() {
+        return RunResult::failed("This app is waiting for you to accept or deny its permissions. Open it in Apps to review them.");
+    }
     if let Err(hit) = st.usage.consume(user, Metric::BuildRuns, 1) {
         return RunResult::failed(hit.message());
     }
@@ -158,6 +163,8 @@ pub async fn execute(
 ) -> (RunResult, RunBroker) {
     let handle = tokio::runtime::Handle::current();
     let granted: Vec<String> = meta.permissions.clone();
+    // Turned off by the person: the app may still use the interface, but every call fails softly.
+    let declined: Vec<String> = meta.denied.iter().filter(|c| !granted.contains(c)).cloned().collect();
     let mut broker = RunBroker::new(st.clone(), handle, user, meta, kv, mode);
     let limits = run_limits(st, user);
     let overall = Duration::from_secs(st.usage.limits_for(user).build.run_seconds.max(5));
@@ -170,6 +177,7 @@ pub async fn execute(
         utc_offset_minutes: local.offset().local_minus_utc() / 60,
         seed: rand::random::<u64>(),
         granted,
+        declined,
     };
     let exe = exe.to_path_buf();
     let joined = tokio::task::spawn_blocking(move || {

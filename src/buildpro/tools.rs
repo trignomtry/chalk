@@ -1,0 +1,348 @@
+//! The chat tools of Build Pro: `buildpro_projects`, `buildpro_project_context`,
+//! `buildpro_start_task`, `buildpro_task_status` and `buildpro_cancel_task`.
+//!
+//! They are offered to the model only for people on Chalk Pro, **and every call re-checks that**:
+//! a model that names a tool it was not shown, or a person who lost Pro mid-conversation, reaches
+//! nothing. Starting a task goes through [`create_task`], the same function the HTTP route uses, so
+//! the lock, the usage limits, the offline rule and the audit trail are identical.
+
+use std::fmt::Write as _;
+
+use chalk_protocol::{TaskKind, TaskState};
+use serde_json::{Value, json};
+
+use super::{
+    ProState, memory, pro_state,
+    client_api::offline_explanation,
+    devices::is_online,
+    store::Core,
+    tasks::{CreateError, NewTask, create_task, needs_attention, pending_approvals, state_label},
+};
+use crate::life_tools::{Outcome, ToolCtx, str_arg, tool};
+
+const NOT_ENTITLED: &str = "Build Pro is part of Chalk Pro, which is invite-only, and this account doesn't have it right now. Don't offer to work on the person's code with it.";
+
+fn entitled(ctx: &ToolCtx) -> bool {
+    pro_state(&ctx.st.entitlements, &ctx.username) == ProState::Active
+}
+
+/// The tool definitions, for people who have Build Pro. Background runs never get them.
+pub fn definitions(ctx: &ToolCtx) -> Vec<Value> {
+    if ctx.internal || !entitled(ctx) {
+        return Vec::new();
+    }
+    vec![
+        tool(
+            "buildpro_projects",
+            "List the code projects connected to the person's own computer through Build Pro, and whether their computer is online. Use it when they talk about their code, a repo or a project on their computer.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        tool(
+            "buildpro_project_context",
+            "What Chalk knows about one connected project: what it is, how it builds and tests, and notes from earlier work. Works even when the computer is offline (from what Chalk last knew).",
+            json!({
+                "type": "object",
+                "properties": { "project": { "type": "string", "description": "Project id or name from buildpro_projects." } },
+                "required": ["project"]
+            }),
+        ),
+        tool(
+            "buildpro_start_task",
+            "Start Build Pro on a project: it runs on the person's own computer, can read, change and test the code, and asks them before anything risky. Use kind \"inspect\" for questions about the code (nothing is changed) and \"edit\" to change it. If their computer is offline nothing is started and you must say so honestly. This starts real work: only call it when the person asked for it.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Project id or name from buildpro_projects." },
+                    "instruction": { "type": "string", "description": "What to do, in the person's words, with the detail they gave." },
+                    "kind": { "type": "string", "enum": ["edit", "inspect"], "description": "Default edit." },
+                    "files": { "type": "array", "items": { "type": "string" }, "description": "Files or folders (end a folder with /) the task should change, when the person named them." },
+                    "wait_if_offline": { "type": "boolean", "description": "Queue the task for up to 30 minutes if the computer is offline. Only when the person agreed to wait." }
+                },
+                "required": ["project", "instruction"]
+            }),
+        ),
+        tool(
+            "buildpro_task_status",
+            "Where a Build Pro task stands: what it is doing, whether it waits for the person's approval, and what it changed. Without a task id, lists the latest tasks.",
+            json!({
+                "type": "object",
+                "properties": { "task_id": { "type": "string", "description": "Task id (tsk_…). Optional." } }
+            }),
+        ),
+        tool(
+            "buildpro_cancel_task",
+            "Stop a running Build Pro task at the person's request. What it already changed stays on their computer.",
+            json!({
+                "type": "object",
+                "properties": { "task_id": { "type": "string" } },
+                "required": ["task_id"]
+            }),
+        ),
+    ]
+}
+
+/// Runs one of the tools, or `None` if `name` is not one of them.
+pub async fn execute(ctx: &ToolCtx, name: &str, args: &Value) -> Option<Outcome> {
+    if !name.starts_with("buildpro_") {
+        return None;
+    }
+    // Checked again here: the model cannot reach Build Pro by naming a tool it was not offered.
+    if !entitled(ctx) {
+        return Some(Outcome::err(NOT_ENTITLED));
+    }
+    if ctx.internal && matches!(name, "buildpro_start_task" | "buildpro_cancel_task") {
+        return Some(Outcome::err("Build Pro tasks are only started or stopped when the person asks in chat."));
+    }
+    Some(match name {
+        "buildpro_projects" => projects(ctx),
+        "buildpro_project_context" => project_context(ctx, args),
+        "buildpro_start_task" => start_task(ctx, args),
+        "buildpro_task_status" => task_status(ctx, args),
+        "buildpro_cancel_task" => cancel_task(ctx, args),
+        other => Outcome::err(format!("Unknown tool: {other}")),
+    })
+}
+
+/// A project by id or name (exactly, then by a unique part of the name).
+fn resolve_project(core: &Core, user: &str, query: &str) -> Result<(String, String), String> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Err("Say which project. Use buildpro_projects to see them.".into());
+    }
+    let mut all: Vec<(String, String)> = Vec::new();
+    for dev in core.devices.values().filter(|d| d.username == user && d.revoked_at.is_none()) {
+        if let Some(m) = core.mirrors.get(&dev.id) {
+            all.extend(m.projects.iter().map(|p| (p.id.clone(), p.name.clone())));
+        }
+    }
+    if let Some(hit) = all.iter().find(|(id, name)| id.to_lowercase() == q || name.to_lowercase() == q) {
+        return Ok(hit.clone());
+    }
+    let partial: Vec<&(String, String)> = all.iter().filter(|(_, name)| name.to_lowercase().contains(&q)).collect();
+    match partial.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => Err(format!("No connected project matches \"{query}\". Use buildpro_projects to see them.")),
+        many => Err(format!(
+            "More than one project matches \"{query}\": {}. Ask which one.",
+            many.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
+fn projects(ctx: &ToolCtx) -> Outcome {
+    let text = ctx.st.buildpro.read(|core, now| {
+        let devs: Vec<_> = core.devices.values().filter(|d| d.username == ctx.username && d.revoked_at.is_none()).collect();
+        if devs.is_empty() {
+            return "No computer is connected to Build Pro yet. The person can connect one from the Build page: it gives a short code to run on their computer.".to_string();
+        }
+        let mut out = String::new();
+        for d in devs {
+            let state = if is_online(d, now) { "online" } else { "OFFLINE (Chalk cannot read, change or test anything there until the Chalk Desktop Agent is running)" };
+            let _ = writeln!(out, "Computer \"{}\": {state}", d.name);
+            let projects = core.mirrors.get(&d.id).map(|m| m.projects.as_slice()).unwrap_or(&[]);
+            if projects.is_empty() {
+                out.push_str("  (no projects connected yet)\n");
+            }
+            for p in projects {
+                let _ = writeln!(
+                    out,
+                    "  - {} [{}] {} · {} · {:?}",
+                    p.name,
+                    p.id,
+                    p.display_path,
+                    p.language.clone().unwrap_or_else(|| "unknown language".into()),
+                    p.freshness
+                );
+            }
+        }
+        out
+    });
+    Outcome::ok("Listed Build Pro projects", text)
+}
+
+fn project_context(ctx: &ToolCtx, args: &Value) -> Outcome {
+    let found = ctx.st.buildpro.read(|core, now| {
+        let (id, _) = resolve_project(core, &ctx.username, str_arg(args, "project"))?;
+        let (dev, p) = core.find_project(&ctx.username, &id).ok_or("No such project.")?;
+        let mut out = format!("Project \"{}\" [{}] at {} on \"{}\"\n", p.name, p.id, p.display_path, dev.name);
+        if !is_online(dev, now) {
+            let _ = writeln!(out, "NOTE: {}", offline_explanation(&dev.name));
+        }
+        if !p.description.is_empty() {
+            let _ = writeln!(out, "About: {}", p.description);
+        }
+        if let Some(l) = &p.language {
+            let _ = writeln!(out, "Language: {l}{}", p.framework.as_ref().map(|f| format!(" ({f})")).unwrap_or_default());
+        }
+        if let Some(g) = &p.git {
+            let _ = writeln!(
+                out,
+                "Git: branch {}{}, {} changed file(s)",
+                g.branch.clone().unwrap_or_else(|| "?".into()),
+                if g.dirty { " (uncommitted changes)" } else { "" },
+                g.changed_files
+            );
+        }
+        let _ = writeln!(out, "Freshness: {:?}{}", p.freshness, p.freshness_note.as_ref().map(|n| format!(" — {n}")).unwrap_or_default());
+        for (label, list) in [("Build", &p.build_commands), ("Test", &p.test_commands)] {
+            for c in list {
+                let _ = writeln!(out, "{label}: {}", c.command);
+            }
+        }
+        if let Some(s) = &p.summary {
+            let _ = writeln!(out, "Summary: {s}");
+        }
+        Ok::<_, String>((id, out))
+    });
+    match found {
+        Ok((id, mut text)) => {
+            let notes = memory::notes_for(&ctx.st, &ctx.username, &id);
+            if !notes.is_empty() {
+                text.push_str("Notes from earlier work:\n");
+                for n in notes.iter().rev().take(10) {
+                    let _ = writeln!(text, "- {}", n["text"].as_str().unwrap_or(""));
+                }
+            }
+            Outcome::ok("Read project context", text)
+        }
+        Err(e) => Outcome::err(e),
+    }
+}
+
+fn start_task(ctx: &ToolCtx, args: &Value) -> Outcome {
+    let project = match ctx.st.buildpro.read(|core, _| resolve_project(core, &ctx.username, str_arg(args, "project"))) {
+        Ok(p) => p,
+        Err(e) => return Outcome::err(e),
+    };
+    let kind = match str_arg(args, "kind") {
+        "inspect" => TaskKind::Inspect,
+        "" | "edit" => TaskKind::Edit,
+        other => return Outcome::err(format!("Unknown kind \"{other}\": use \"edit\" or \"inspect\".")),
+    };
+    let files: Vec<String> = args
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let new = NewTask {
+        project_id: project.0.clone(),
+        instruction: str_arg(args, "instruction").to_string(),
+        kind,
+        intent_paths: files,
+        parent_task_id: None,
+        queue_if_offline: args.get("wait_if_offline").and_then(Value::as_bool).unwrap_or(false),
+    };
+    match create_task(&ctx.st, &ctx.username, new) {
+        Ok(rec) => {
+            let waiting = rec.state == TaskState::Queued && rec.delivered_at.is_none();
+            let (label, device_online) = ctx.st.buildpro.read(|core, now| {
+                let online = core.devices.get(&rec.device_id).is_some_and(|d| is_online(d, now));
+                (state_label(&rec, online), online)
+            });
+            let subtitle = format!("{} · {label}", rec.project_name);
+            let model_text = if waiting && !device_online {
+                format!(
+                    "Queued task {} for \"{}\": the computer is offline, so it will start by itself within 30 minutes if it comes online, or be cancelled. Tell the person that plainly.",
+                    rec.id, rec.project_name
+                )
+            } else {
+                format!(
+                    "Started task {} on \"{}\" ({}). It runs on the person's own computer and asks them before anything risky. They can follow it in Build; do not claim it has finished until buildpro_task_status says so.",
+                    rec.id, rec.project_name, label
+                )
+            };
+            let title: String = rec.instruction.chars().take(80).collect();
+            Outcome::ok(format!("Started Build Pro task on {}", rec.project_name), model_text).ui(json!({
+                "type": "artifact", "kind": "buildpro_task", "id": rec.id, "title": title, "subtitle": subtitle
+            }))
+        }
+        Err(e) => Outcome::err(create_error_text(e, &project.1)),
+    }
+}
+
+/// What the model is told when a start is refused. Honest about offline.
+fn create_error_text(e: CreateError, project: &str) -> String {
+    match e {
+        CreateError::Pro(_) => NOT_ENTITLED.to_string(),
+        CreateError::NoProject | CreateError::NoParent => "That project isn't connected any more.".into(),
+        CreateError::Offline { device } => format!(
+            "Nothing was started. {} Offer to queue it for when the computer comes back (wait_if_offline), and meanwhile answer from buildpro_project_context.",
+            offline_explanation(&device)
+        ),
+        CreateError::Unavailable => format!("The folder for \"{project}\" is missing on the person's computer, so nothing was started. They need to reconnect it."),
+        CreateError::Busy { holder } => format!("Another task ({holder}) is already changing \"{project}\". Nothing was started; wait for it, or give the tasks different files."),
+        CreateError::Usage(hit) => format!("{} Nothing was started.", hit.message()),
+        CreateError::NoModel => "Build Pro's model isn't available right now, so nothing was started.".into(),
+        CreateError::QueueFull => "Too many requests are waiting for that computer. Try again in a moment.".into(),
+        CreateError::Invalid(msg) => msg,
+    }
+}
+
+fn task_line(core: &Core, t: &super::store::TaskRec, now: i64) -> String {
+    let online = core.devices.get(&t.device_id).is_some_and(|d| is_online(d, now));
+    let mut s = format!("{} · {} · {} · {}", t.id, t.project_name, state_label(t, online), t.instruction.chars().take(80).collect::<String>());
+    if needs_attention(t) {
+        s.push_str(" · WAITING FOR THE PERSON'S APPROVAL in Build");
+    }
+    s
+}
+
+fn task_status(ctx: &ToolCtx, args: &Value) -> Outcome {
+    let id = str_arg(args, "task_id");
+    let text = ctx.st.buildpro.read(|core, now| {
+        if id.is_empty() {
+            let mut rows: Vec<_> = core.tasks.values().map(|s| &s.rec).filter(|t| t.username == ctx.username).collect();
+            rows.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+            if rows.is_empty() {
+                return Ok("No Build Pro tasks yet.".to_string());
+            }
+            return Ok(rows.iter().take(8).map(|t| task_line(core, t, now)).collect::<Vec<_>>().join("\n"));
+        }
+        let t = core.task_of(&ctx.username, id).ok_or("No such task.")?;
+        let mut out = task_line(core, t, now);
+        out.push('\n');
+        if let Some(a) = &t.activity {
+            let _ = writeln!(out, "Doing now: {}", a.label);
+        }
+        for a in pending_approvals(t) {
+            let _ = writeln!(out, "Needs approval: {} ({:?}). The person answers it in Build.", a.title, a.kind);
+        }
+        if !t.changed_files.is_empty() {
+            let _ = writeln!(out, "Changed files: {}", t.changed_files.iter().take(12).map(|f| f.path.as_str()).collect::<Vec<_>>().join(", "));
+        }
+        if let Some(o) = &t.outcome {
+            let _ = writeln!(out, "Result: {}", o.summary);
+            if let Some(e) = &o.error {
+                let _ = writeln!(out, "Problem: {e}");
+            }
+            if let Some(v) = &o.verification {
+                let _ = writeln!(out, "Checked: build {:?}, tests {:?}", v.build.status, v.tests.status);
+            }
+        }
+        if let Some(d) = &t.reason_detail {
+            let _ = writeln!(out, "Note: {d}");
+        }
+        Ok::<_, &str>(out)
+    });
+    match text {
+        Ok(t) => Outcome::ok("Checked Build Pro task", t),
+        Err(e) => Outcome::err(e),
+    }
+}
+
+fn cancel_task(ctx: &ToolCtx, args: &Value) -> Outcome {
+    let id = str_arg(args, "task_id").to_string();
+    let deps = super::Deps::of(&ctx.st);
+    let found = ctx.st.buildpro.run_fx(&ctx.st, |core, now| core.cancel_task(&deps, &ctx.username, &id, now));
+    if !found {
+        return Outcome::err("No such task.");
+    }
+    let state = ctx.st.buildpro.read(|core, _| core.task_of(&ctx.username, &id).map(|t| t.state));
+    match state {
+        Some(s) if s.is_final() => Outcome::ok("Task already ended", format!("Task {id} had already ended or was stopped before it started.")),
+        _ => Outcome::ok(
+            "Stopping the task",
+            format!("Asked task {id} to stop. What it already changed stays on the person's computer; it will show as stopped once their computer confirms."),
+        ),
+    }
+}

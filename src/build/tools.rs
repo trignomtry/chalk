@@ -20,7 +20,6 @@ pub fn definitions(ctx: &ToolCtx) -> Vec<Value> {
     if ctx.internal || !ctx.st.build.can_run() {
         return Vec::new();
     }
-    let capability_enum = json!({ "type": "string", "enum": ["storage", "ai", "notify", "schedule", "integrations"] });
     let mut defs = vec![tool(
         "list_apps",
         "List the person's Chalk Build apps (small apps Chalk built for them). Use before proposing a new app, and to find an app to run.",
@@ -42,14 +41,13 @@ pub fn definitions(ctx: &ToolCtx) -> Vec<Value> {
     if ctx.st.build.can_build() {
         defs.push(tool(
             "propose_app",
-            "Suggest building a small app for the person. Use this when they ask for a tool, calculator, tracker or dashboard, or when you notice they keep repeating the same calculation, data cleanup or tracking and an app would save them effort. This ONLY shows a suggestion card: nothing is built until the person taps Build, so never say the app exists. At most one suggestion per reply; check list_apps first so you do not duplicate one.",
+            "Suggest building a small app for the person. Use this when they ask for a tool, calculator, tracker or dashboard, or when you notice they keep repeating the same calculation, data cleanup or tracking and an app would save them effort. This ONLY shows a suggestion card: nothing is built until the person taps Build, so never say the app exists. At most one suggestion per reply; check list_apps first so you do not duplicate one. You do not choose permissions: the builder works out what the app needs and the person accepts or denies each one when it is built.",
             json!({
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "A short app name, e.g. 'Mortgage calculator'." },
                     "purpose": { "type": "string", "description": "What the app should do, concretely: inputs, results, what it remembers. 2–5 sentences." },
-                    "why": { "type": "string", "description": "One sentence for the person: why an app beats doing this in chat." },
-                    "capabilities": { "type": "array", "items": capability_enum.clone(), "description": "What the app needs: storage (remember data), ai (read or sort text with Chalk's AI), notify, schedule, integrations (read the calendar). Default storage only; ask for the fewest." }
+                    "why": { "type": "string", "description": "One sentence for the person: why an app beats doing this in chat." }
                 },
                 "required": ["name", "purpose", "why"]
             }),
@@ -62,8 +60,7 @@ pub fn definitions(ctx: &ToolCtx) -> Vec<Value> {
                 "properties": {
                     "app": { "type": "string", "description": "App id or name from list_apps." },
                     "change": { "type": "string", "description": "What should change, concretely." },
-                    "scope": { "type": "string", "enum": ["interface", "both"] },
-                    "capabilities": { "type": "array", "items": capability_enum, "description": "Extra capabilities the change needs, if any." }
+                    "scope": { "type": "string", "enum": ["interface", "both"] }
                 },
                 "required": ["app", "change"]
             }),
@@ -92,13 +89,6 @@ fn find_app(ctx: &ToolCtx, key: &str) -> Result<AppMeta, String> {
     }
 }
 
-fn caps_arg(args: &Value) -> Vec<String> {
-    args.get("capabilities")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect())
-        .unwrap_or_default()
-}
-
 pub async fn execute(ctx: &ToolCtx, name: &str, args: &Value) -> Option<Outcome> {
     Some(match name {
         "list_apps" => list_apps(ctx),
@@ -116,7 +106,10 @@ fn list_apps(ctx: &ToolCtx) -> Outcome {
     }
     let lines: Vec<String> = apps
         .iter()
-        .map(|a| format!("- {} {} [{}] ({}) — {}", a.icon, a.name, a.id, a.status, a.description.chars().take(140).collect::<String>()))
+        .map(|a| {
+            let status = if a.status == "ready" && a.needs_review() { "waiting for the person to review its permissions" } else { a.status.as_str() };
+            format!("- {} {} [{}] ({}) — {}", a.icon, a.name, a.id, status, a.description.chars().take(140).collect::<String>())
+        })
         .collect();
     Outcome::ok(format!("{} app{}", apps.len(), if apps.len() == 1 { "" } else { "s" }), lines.join("\n"))
 }
@@ -180,11 +173,7 @@ fn propose_app(ctx: &ToolCtx, args: &Value) -> Outcome {
     if name.is_empty() || purpose.chars().count() < 10 {
         return Outcome::err("A suggestion needs a name and a concrete description of what the app does.");
     }
-    let mut caps = caps_arg(args);
-    if caps.is_empty() {
-        caps.push("storage".into());
-    }
-    match generate::create_proposal(&ctx.st, &ctx.username, "new", "", name, purpose, str_arg(args, "why"), &caps, "assistant") {
+    match generate::create_proposal(&ctx.st, &ctx.username, "new", "", name, purpose, str_arg(args, "why"), &[], "assistant") {
         Ok(p) => {
             let sub = if p.why.is_empty() { p.description.chars().take(120).collect() } else { p.why.clone() };
             Outcome::ok(
@@ -210,7 +199,7 @@ fn propose_change(ctx: &ToolCtx, args: &Value) -> Outcome {
         return Outcome::err("Describe the change concretely.");
     }
     let kind = if str_arg(args, "scope") == "interface" { "ui" } else { "update" };
-    match generate::create_proposal(&ctx.st, &ctx.username, kind, &app.id, &app.name, change, "", &caps_arg(args), "assistant") {
+    match generate::create_proposal(&ctx.st, &ctx.username, kind, &app.id, &app.name, change, "", &[], "assistant") {
         Ok(p) => Outcome::ok(
             format!("Suggested a change to {}", app.name),
             "A suggestion card is now shown with a Build button. NOTHING has changed yet; the app keeps working as it is until the person approves.",

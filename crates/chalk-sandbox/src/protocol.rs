@@ -108,8 +108,15 @@ pub struct RunStart {
     pub utc_offset_minutes: i32,
     /// Seed for the application's `random` interface.
     pub seed: u64,
-    /// Capability ids granted to this run. A component importing anything else is not run.
+    /// Capability ids granted to this run. A component importing anything else is not run
+    /// (except the `declined` ones below).
     pub granted: Vec<String>,
+    /// Capability ids the owner turned off. A component may still import them, but every call
+    /// returns an error (or nothing) *inside the runner*, without ever reaching the server, so
+    /// the application keeps working without that one feature. Anything that is neither granted
+    /// nor declined is still refused outright.
+    #[serde(default)]
+    pub declined: Vec<String>,
 }
 
 /// Runner → server.

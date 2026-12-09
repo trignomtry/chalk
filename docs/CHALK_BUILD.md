@@ -63,14 +63,43 @@ Nothing else is accepted. A breaking change would add `chalk:build@2.0.0` served
 ## Approval: nothing is built without a person
 
 * The model has **no tool that builds or runs generation.** `propose_app` / `propose_app_change`
-  only record a *pending proposal* and show a suggestion card with the permissions it would get.
+  only record a *pending proposal* and show a suggestion card. The card lists no permissions:
+  Chalk works out what an app needs while building it, and you decide afterwards (see below).
 * Generation starts only from a person's own request: **Build it** on a suggestion
   (`POST /api/apps/proposals/{id}/approve`), **New app** (`POST /api/apps`) or **Change…**
   (`POST /api/apps/{id}/change`) in a client.
 * The proposal tools are offered only in live chat, never to heartbeats or follow-ups, so Chalk
   cannot accumulate or act on ideas in the background. At most 10 proposals wait per person;
   untouched ones expire after 14 days.
-* A person may approve fewer permissions than suggested, never more.
+
+### Permissions: automatic, then reviewed one by one
+
+Nobody picks permissions before a build. The builder may use any of `storage`, `ai`, `notify`,
+`schedule` and `integrations`, told to ask for as few as it can and to give each a plain-language
+reason (`permissionReasons` in its manifest). What an app *actually* needs is read from the
+imports of the compiled program, so the model cannot understate it.
+
+* **Nothing is granted by asking.** A finished app stores `requested` (what it imports), and
+  `permissions` (granted) starts empty. While any requested permission is undecided the app is
+  **inert**: `run_app` refuses it from every entry point (its screen, chat, schedules), it is not
+  even opened once at install, and it cannot be changed. The web client opens a review dialog
+  when the build finishes ("Review permissions" on its card until then).
+* **Per permission, accept or deny.** `POST /api/apps/{id}/permissions {permissions: [...]}` lists
+  the ones to *allow*; every other requested permission is turned off. The same call changes
+  your mind later (Details → Permissions).
+* **A turned-off permission does not break the app.** The runner is told which permissions are
+  `declined`: the app may still import them, but calls to them fail *inside the runner*, never
+  reaching the server (`storage.set`, `ai`, `notify`, `schedule`, `integrations` return an
+  `Err`; `storage.get` and `keys` return nothing). Apps are told to handle every `Err`, so they
+  carry on without that one feature. A permission that is neither granted nor declined still stops
+  the run. Turning `schedule` off also removes the app's schedules.
+* **Changes.** Decisions carry over to a rebuilt app for the capabilities it still uses; a
+  capability the new version adds waits for review again, and denied ones are not asked for
+  again unless the change needs them.
+* **While testing**, a new build gets every capability it imports, but a smoke run can reach no
+  model, notify no one, read no calendar (it gets an empty list) and saves nothing.
+* Native iPhone and Mac clients do not have the review screen yet: opening an app that is waiting
+  for review there shows a message to review it on the web.
 * Running an app that already exists (`run_app`) is allowed in chat because the person approved
   creating it; every run still passes through the broker and usage limits.
 
@@ -293,8 +322,9 @@ cards**, `src/chalk_canvas/cards.rs`); the Settings switch that controls it is n
   models do much better. Failures leave nothing installed and say why.
 * **A proposal's text is written by the model from chat context**, which may include web content.
   That text becomes the generator's brief, so an injected page could try to steer what gets
-  proposed. The person sees the description and the exact permissions on the card before anything
-  is built, and the sandbox, validation and permission model bound what a built app can do.
+  proposed. The person sees the description on the card before anything is built, and the
+  permissions the finished app asks for before it can run; the sandbox, validation and permission
+  model bound what a built app can do.
 * **An approved app with `ai` can spend the owner's AI quota** (capped per run, per day and by the
   per-user limits) and, with `integrations`, can hand calendar text to the model. It cannot reach
   the network, files or any other data.

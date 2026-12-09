@@ -1,6 +1,6 @@
 # Chalk architecture
 
-Chalk is a **life assistant**: one visible conversation, a durable Markdown memory, a real calendar,
+Chalk is a **life assistant**: one visible conversation, a durable segmented memory, a real calendar,
 an internal heartbeat, scheduled follow-ups, and web access. The model is replaceable; the person's
 data is not.
 
@@ -13,7 +13,7 @@ data is not.
 │ cal  │  compact text cards (no per-message avatars)  │  greeting / date         │
 │ mem  │  inline activity rows + result cards          │  mini calendar           │
 │ +    │  server activity line while working           │  next 7 days             │
-│      │  composer pill                                │  memory.md preview       │
+│      │  composer pill                                │  memory preview          │
 └──────┴──────────────────────────────────────────────┴──────────────────────────┘
 ```
 
@@ -62,16 +62,18 @@ text is selected; timestamps are not shown.
 
 `src/agent.rs` builds the model context on every turn:
 
-1. **Memory first.** `memory.md` is read from `data/learners/memory/<username>.md` and placed in
-   the system prompt. It is capped at 12k characters in the prompt while the file itself can grow
-   to 24k.
+1. **Memory first.** `memory::chat_context` builds a small memory block for the system prompt: an
+   index of what is stored, the always-on core profile, a little recent context, and the few
+   entries that match the message just received (about 3-4k characters in all). The store is never
+   loaded wholesale; everything else is one `search_memory` call away. See [MEMORY.md](MEMORY.md).
 2. **Current session.** `life.contextStartedAt` marks the start of the current model context.
    Messages older than that are not sent, even though they remain visible in the thread.
 3. **Two-hour reset.** In `prepare`, `now - life.lastUserAt > 2h` starts a new context epoch,
-   clears the thread summary, and preserves the old summary under Notes in memory.md.
+   clears the thread summary, and preserves the old summary as an `episodic/sessions` memory.
 4. **Long conversations.** Up to 18 messages are sent verbatim. Beyond that, the last 10 plus up
    to four older messages whose words overlap the current request are selected. The rest is
-   compressed by `roll_summary` into a short summary and folded into memory.md.
+   compressed by `roll_summary` into a short summary and folded into memory (a few temporary
+   `working/recent` entries; older ones are archived, not deleted).
 5. **Retrieval.** The model can call `search_conversation` for details that are no longer in the
    window.
 
@@ -80,16 +82,36 @@ earlier messages” button keep the illusion of one long chat.
 
 ## Memory
 
-`src/memory.rs` owns the Markdown file:
+Memory is hierarchical, segmented and independently retrievable. Full details, scoring and the API
+are in [MEMORY.md](MEMORY.md); the shape of it:
 
-- bootstrap from profile/goals/legacy memories on first use;
-- sections: About, Preferences, People, Goals & projects, Important dates, Notes, Recent context;
-- `remember` / `forget_memory` tools write and remove bullets;
-- deterministic capture of durable first-person statements (preferences, plans, dates) as a
-  fallback for small models;
-- calendar writes add a short line to Notes;
-- context resets preserve an “Earlier session” recap under Notes;
-- the full file is editable in the UI via `GET/POST /api/memory-file`.
+- `src/memstore/` is the store and retriever. Entries have a scope (`general`, a `th_…` thread, or
+  `shared`), a category (`core`, `subject`, `episodic`, `working`, `project`, or the model's own
+  word), a subcategory, keywords, a source, a temporal kind (long-term or temporary) and a
+  visibility (`thread`, `shared`, `sealed`). They are saved as segmented JSON under
+  `data/learners/memstore/<username>/` (one file per scope, plus a derived `index.json`), written
+  atomically with mode `0600` under a per-user lock. Nothing is deleted except by an explicit
+  person or tool action, and a deleted fact is remembered only as a hash so it is not re-added.
+- Retrieval is deterministic and never calls a model: BM25F over the person's own vocabulary
+  (stemming, typo tolerance, keyword expansion), category/thread affinity from the compact index,
+  cross-category links, and a wider second pass when the first is weak. A `QueryInterpreter`
+  trait is the one place a model-assisted step could plug in; the default is rule-based.
+- Reader scopes decide what may be read at all: a sub-thread reads itself, shared memory and the
+  core profile; the main thread also finds other threads' notes on demand; background runs read
+  main and shared only; `sealed` entries are returned to their own thread and nowhere else.
+- `src/memory.rs` is the facade the rest of the server calls (`chat_context`,
+  `background_context`, `briefing_context`, `append_*`, `forget_scoped`, `fold_*`, capture, view
+  and export). It falls back to the legacy `memory.md` code until a person's migration validates.
+- Migration is lazy and non-destructive: every old `memory/<user>.md` and `<user>.<scope>.md` is
+  imported verbatim, validated bullet by bullet, and kept untouched as a backup. Until it validates,
+  Chalk keeps reading and writing the old files.
+- Tools: `remember` (with category, subcategory, keywords, temporary, visibility), `search_memory`,
+  `read_memory`, `promote_memory`, `forget_memory`. Deterministic capture of durable first-person
+  statements remains as a fallback for small models. Calendar items are never stored.
+- The Markdown text in Settings -> Memory is a view of the store (`GET/POST /api/memory-file`,
+  grouped under `## category / subcategory`); saving reconciles edits back into entries. A
+  structured list beside it (`src/memory_ui.js`, `/api/memory/*`) shows the compact index, the
+  migration status, and lets a person delete, share or clear entries.
 
 ## Heartbeat and follow-ups
 
@@ -120,7 +142,8 @@ own 10-second clock and do not wait for a slow heartbeat wake.
 `src/life_tools.rs` is the only toolbox the model sees:
 
 `list_calendar`, `create_calendar_event`, `update_calendar_event`, `delete_calendar_event`,
-`get_today`, `remember`, `forget_memory`, `search_memory`, `search_conversation`, `web_search`,
+`get_today`, `remember`, `forget_memory`, `search_memory`, `read_memory`, `promote_memory`,
+`search_conversation`, `web_search`,
 `open_website`, `start_browser_agent`, `check_browser_agent`, `stop_browser_agent`,
 `schedule_browser_task`, `set_heartbeat`, `schedule_followup`, `list_followups`, `cancel_followup`,
 `pause_assistant`, `resume_assistant`, plus `ask_user` injected by the agent.
@@ -264,7 +287,9 @@ worker is not spawned. See `README.md` for the full list.
 - Chalk Pro invites and the admin audit log: `data/entitlements.json` (`CHALK_ENTITLEMENTS`)
 - limits (with the Pro overlay): `data/limits.json` (`CHALK_LIMITS`); model routing: `data/routing.json` (`CHALK_ROUTING`)
 - person: `data/learners/<username>.json`
-- memory: `data/learners/memory/<username>.md`
+- memory: `data/learners/memstore/<username>/` (segments, `index.json`, `migration.json`,
+  `tombstones.json`); the legacy `data/learners/memory/<username>[.<scope>].md` files are kept as
+  the untouched migration backup
 - uploads: `data/learners/files/<username>/`
 - browser profiles: `data/browsers/<username>/` (mode `0700`)
 - atomic writes, mode `0600`

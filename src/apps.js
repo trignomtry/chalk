@@ -56,8 +56,7 @@
     card.appendChild(head);
     if (p.why) card.appendChild(node('p', 'apps-why', p.why));
     card.appendChild(node('p', 'apps-desc', p.description));
-    const label = node('p', 'apps-small', 'It would be allowed to:');
-    card.append(label, permissionList(p.permissions));
+    card.appendChild(node('p', 'apps-small', 'Chalk works out what it needs. When it is built you accept or deny each permission before it can run.'));
     const actions = node('div', 'apps-actions');
     const status = node('span', 'apps-status');
     if (p.status && p.status !== 'pending') {
@@ -107,10 +106,11 @@
   function appCard(app) {
     const card = node('button', `apps-card accent-${app.accent || 'mint'}`); card.type = 'button';
     const top = node('div', 'apps-card-top');
-    top.append(node('span', 'apps-icon', app.icon || '✨'), node('span', `apps-badge st-${app.status}`, app.status === 'ready' ? '' : app.status === 'building' ? 'Building…' : 'Failed'));
+    const review = app.status === 'ready' && app.needsReview;
+    top.append(node('span', 'apps-icon', app.icon || '✨'), node('span', `apps-badge st-${review ? 'review' : app.status}`, review ? 'Review permissions' : app.status === 'ready' ? '' : app.status === 'building' ? 'Building…' : 'Failed'));
     card.append(top, node('h3', '', app.name), node('p', 'apps-desc', app.description || ''));
     if (app.status === 'failed' && app.lastError) card.appendChild(node('p', 'apps-error', app.lastError));
-    card.onclick = () => (app.status === 'ready' ? openApp(app.id) : app.status === 'failed' ? openDetails(app) : toast('Still building…', 'info'));
+    card.onclick = () => (app.status === 'ready' ? (review ? reviewSheet(app) : openApp(app.id)) : app.status === 'failed' ? openDetails(app) : toast('Still building…', 'info'));
     return card;
   }
 
@@ -172,7 +172,14 @@
         if (j.done) {
           A.jobTimers.delete(id);
           toast(j.ok ? j.message : `Couldn't build it: ${j.message}`, j.ok ? 'success' : 'error', 6000);
-          load({ quiet: true });
+          await load({ quiet: true });
+          // A finished app asks for permissions; say which and let the person accept or deny each.
+          const built = (A.data?.apps || []).find((a) => a.id === j.appId && a.status === 'ready' && a.needsReview);
+          if (j.ok && built) {
+            const onApps = !!$('apps-content')?.offsetParent;
+            if (onApps && !A.open) reviewSheet(built);
+            else toast(`${built.name} is waiting for you to review its permissions. Open Apps.`, 'info', 7000);
+          }
           return;
         }
       } catch { A.jobTimers.delete(id); return; }
@@ -191,13 +198,7 @@
     const name = document.createElement('input'); name.placeholder = 'Name (optional)'; name.maxLength = 60; name.value = prefill.name || '';
     const desc = document.createElement('textarea'); desc.rows = 5; desc.placeholder = 'e.g. A mortgage calculator: price, down payment, rate and term → monthly payment and a chart of interest over time.'; desc.required = true;
     form.append(name, desc);
-    form.appendChild(node('p', 'apps-small', 'What may it do?'));
-    const perms = node('div', 'apps-permpick');
-    (A.data?.capabilities || []).forEach((c) => {
-      const l = node('label', 'apps-perm'); const cb = document.createElement('input'); cb.type = 'checkbox'; cb.value = c.id; cb.checked = c.id === 'storage';
-      l.append(cb, node('span', '', c.label)); perms.appendChild(l);
-    });
-    form.appendChild(perms);
+    form.appendChild(node('p', 'apps-small', 'Chalk decides what the app needs. When it is built you will see each permission and can accept or deny it.'));
     const row = node('div', 'apps-actions');
     const cancel = node('button', 'btn ghost', 'Cancel'); cancel.type = 'button'; cancel.onclick = () => dlg.close();
     const go = node('button', 'btn primary', 'Build it'); go.type = 'submit';
@@ -205,7 +206,7 @@
     form.onsubmit = async (e) => {
       e.preventDefault(); go.disabled = true;
       try {
-        const r = await api('/api/apps', { method: 'POST', body: { description: desc.value, name: name.value, permissions: [...perms.querySelectorAll('input:checked')].map((i) => i.value) } });
+        const r = await api('/api/apps', { method: 'POST', body: { description: desc.value, name: name.value } });
         dlg.close();
         toast('Chalk is building it.', 'success');
         if (r.job) watchJob(r.job.id);
@@ -223,6 +224,8 @@
     const host = $('apps-content');
     host.replaceChildren(node('p', 'apps-sub', 'Opening…'));
     try {
+      const known = (A.data?.apps || []).find((a) => a.id === id);
+      if (known?.needsReview) { A.open = null; load(); reviewSheet(known); return; }
       const r = await api(`/api/apps/${id}/canvas`);
       const app = r.app;
       host.replaceChildren();
@@ -247,9 +250,57 @@
       });
     } catch (e) {
       A.open = null;
+      if (e.body?.needsReview && e.body.app) { load(); reviewSheet(e.body.app); return; }
       toast(e.message, 'error');
       load();
     }
+  }
+
+  // ───────────────────────── permission review ─────────────────────────
+  /** One tick-box row per permission the app asks for: ticked = allowed, unticked = turned off. */
+  function reviewRows(app) {
+    const wrap = node('div', 'apps-review');
+    const boxes = [];
+    (app.permissionReview || []).forEach((p) => {
+      const row = node('label', 'apps-review-row');
+      const cb = document.createElement('input'); cb.type = 'checkbox'; cb.value = p.id; cb.checked = p.state !== 'denied';
+      const text = node('span', 'apps-review-text');
+      text.appendChild(node('strong', '', p.label));
+      if (p.reason) text.appendChild(node('span', 'apps-small', `Why: ${p.reason}`));
+      row.append(cb, text); wrap.appendChild(row); boxes.push(cb);
+    });
+    return { el: wrap, count: boxes.length, allowed: () => boxes.filter((c) => c.checked).map((c) => c.value), setAll: (v) => boxes.forEach((c) => { c.checked = v; }) };
+  }
+
+  async function savePermissions(app, allowed) {
+    const updated = await api(`/api/apps/${app.id}/permissions`, { method: 'POST', body: { permissions: allowed } });
+    if (A.data?.apps) A.data.apps = A.data.apps.map((a) => (a.id === updated.id ? updated : a));
+    return updated;
+  }
+
+  /** Shown when an app finishes building: what it asks for, and accept or deny each one. */
+  function reviewSheet(app) {
+    const dlg = document.createElement('dialog'); dlg.className = 'apps-dialog';
+    const box = node('div', 'apps-form');
+    box.append(
+      node('h2', '', `${app.icon || '✨'} ${app.name} is ready`),
+      node('p', 'apps-sub', 'It can’t run until you decide what it may do. Untick anything you don’t want to allow: the app still opens, but that one feature won’t work. You can change this any time in Details.'),
+    );
+    const rows = reviewRows(app);
+    box.appendChild(rows.el);
+    const row = node('div', 'apps-actions');
+    const denyAll = node('button', 'btn ghost', 'Deny all'); denyAll.type = 'button';
+    const allow = node('button', 'btn primary', 'Save & open'); allow.type = 'button';
+    const later = node('button', 'btn ghost', 'Later'); later.type = 'button'; later.onclick = () => dlg.close();
+    const decide = async (allowed) => {
+      allow.disabled = denyAll.disabled = true;
+      try { await savePermissions(app, allowed); dlg.close(); openApp(app.id); }
+      catch (e) { toast(e.message, 'error'); allow.disabled = denyAll.disabled = false; }
+    };
+    denyAll.onclick = () => decide([]);
+    allow.onclick = () => decide(rows.allowed());
+    row.append(later, denyAll, allow); box.appendChild(row);
+    dlg.appendChild(box); document.body.appendChild(dlg); dlg.addEventListener('close', () => dlg.remove()); dlg.showModal();
   }
 
   function changeSheet(app) {
@@ -279,7 +330,18 @@
     const dlg = document.createElement('dialog'); dlg.className = 'apps-dialog wide';
     const box = node('div', 'apps-form');
     box.append(node('h2', '', app.name), node('p', 'apps-sub', app.description || ''));
-    box.append(node('p', 'apps-small', 'Permissions'), permissionList(app.permissions));
+    box.appendChild(node('p', 'apps-small', 'Permissions (tick = allowed)'));
+    const rows = reviewRows(app);
+    if (rows.count) {
+      box.appendChild(rows.el);
+      const save = node('button', 'btn small', 'Save permissions'); save.type = 'button';
+      save.onclick = async () => {
+        save.disabled = true;
+        try { const u = await savePermissions(app, rows.allowed()); Object.assign(app, u); toast('Permissions saved.', 'success'); } catch (e) { toast(e.message, 'error'); }
+        save.disabled = false;
+      };
+      box.appendChild(save);
+    } else box.appendChild(permissionList([]));
     const meta = node('p', 'apps-small', `Logic v${app.logicVersion} · interface v${app.uiVersion} · SDK ${app.sdkVersion || '—'} · using ${Math.round((app.storageBytes || 0) / 1024)} KB of storage`);
     box.appendChild(meta);
     if (app.schedules?.length) {

@@ -22,6 +22,12 @@
 .accent-sun { --accent: var(--sun); --accent-soft: var(--sun-soft); }
 .apps-badge { font-size: 11px; color: var(--faint); }
 .apps-badge.st-failed { color: var(--coral); }
+.apps-badge.st-review { color: var(--sun); font-weight: 600; }
+.apps-review { display: grid; gap: 10px; margin: 6px 0 10px; }
+.apps-review-row { display: flex; gap: 10px; align-items: flex-start; font-size: 13px; color: var(--ink-soft); cursor: pointer; }
+.apps-review-row input { margin-top: 3px; }
+.apps-review-text { display: flex; flex-direction: column; gap: 2px; }
+.apps-review-text strong { color: var(--ink); font-weight: 600; }
 .apps-error { color: var(--coral); font-size: 12px; margin: 4px 0 0; }
 .apps-job { display: flex; flex-direction: column; gap: 2px; padding: 12px 14px; border-radius: 14px; background: var(--surface); border: 1px solid var(--line-strong); }
 .apps-job.ok { border-color: rgba(152, 210, 186, .4); } .apps-job.bad { border-color: rgba(231, 165, 143, .45); }

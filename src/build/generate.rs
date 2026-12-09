@@ -14,7 +14,7 @@
 //! model never learns anything that was not already in its own output or the checker's messages.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     pin::Pin,
     sync::Arc,
@@ -73,9 +73,15 @@ pub struct GenRequest {
     pub scope: Scope,
     pub name: String,
     pub description: String,
-    /// Capability ids the person approved.
+    /// Capabilities the generated code may use. Always every capability: nothing is *granted*
+    /// by this list. The person accepts or denies each one the finished app asks for.
     pub approved: Vec<String>,
     pub proposal_id: String,
+}
+
+/// Every capability id: what the generator may ask for.
+pub fn all_capabilities() -> Vec<String> {
+    Capability::ALL.iter().map(|c| c.id().to_string()).collect()
 }
 
 // ---- parsing -----------------------------------------------------------------------------------
@@ -87,6 +93,8 @@ pub struct Manifest {
     pub icon: String,
     pub accent: String,
     pub permissions: Vec<String>,
+    /// Why each permission is wanted, for the review card.
+    pub permission_reasons: BTreeMap<String, String>,
     pub packages: Vec<String>,
 }
 
@@ -149,12 +157,25 @@ pub fn parse_generation(text: &str, scope: Scope) -> Result<Generated, Vec<Strin
                                 .unwrap_or_default()
                         };
                         let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+                        let reasons: BTreeMap<String, String> = v
+                            .get("permissionReasons")
+                            .and_then(Value::as_object)
+                            .map(|o| {
+                                o.iter()
+                                    .filter_map(|(k, r)| {
+                                        let text: String = r.as_str()?.chars().filter(|c| !c.is_control()).take(160).collect();
+                                        (!text.trim().is_empty()).then(|| (k.trim().to_ascii_lowercase(), text.trim().to_string()))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         g.manifest.get_or_insert(Manifest {
                             name: s("name"),
                             description: s("description"),
                             icon: s("icon"),
                             accent: s("accent").to_ascii_lowercase(),
                             permissions: list("permissions"),
+                            permission_reasons: reasons,
                             packages: list("packages"),
                         });
                     }
@@ -319,15 +340,15 @@ async fn pipeline(st: &Arc<AppState>, job: &Arc<Job>, req: &GenRequest, model: &
     }
     // What the conversation with the model starts from.
     let user_prompt = match &existing {
-        None => prompts::new_app_request(&req.name, &req.description, &req.approved),
+        None => prompts::new_app_request(&req.name, &req.description),
         Some(meta) => {
             let manifest = json!({
                 "name": meta.name, "description": meta.description, "icon": meta.icon, "accent": meta.accent,
-                "permissions": meta.permissions, "packages": meta.packages,
+                "permissions": meta.requested_or_granted(), "packages": meta.packages,
             });
             let source = store.read_source(&user, &meta.id, meta.logic_version).unwrap_or_default();
             let ui = store.read_ui(&user, &meta.id, meta.ui_version).unwrap_or(Value::Null);
-            prompts::change_request(&manifest.to_string(), &source, &ui.to_string(), &req.description, &req.approved, ui_only)
+            prompts::change_request(&manifest.to_string(), &source, &ui.to_string(), &req.description, &meta.denied, ui_only)
         }
     };
     let mut messages = vec![
@@ -481,16 +502,19 @@ async fn check_and_test(
         (bytes, None, None)
     };
 
-    // Smoke tests in the real runner.
+    // Smoke tests in the real runner. Every capability the program imports is switched on for
+    // them: a smoke run is isolated and cannot reach the model, notify anyone, read the person's
+    // calendar or save anything, whatever the person has or has not allowed for the real app.
     job.set("testing", "Trying the app out in the sandbox…");
     let granted: Vec<String> = match &report {
         Some(r) => r.capabilities.clone(),
-        None => existing.as_ref().map(|m| m.permissions.clone()).unwrap_or_default(),
+        None => existing.as_ref().map(|m| m.all_capabilities()).unwrap_or_default(),
     };
     let mut smoke_meta = existing.clone().unwrap_or_default();
     smoke_meta.id = if req.app_id.is_empty() { "app_0000000000000000".into() } else { req.app_id.clone() };
     smoke_meta.name = if manifest.name.is_empty() { smoke_meta.name.clone() } else { manifest.name.clone() };
     smoke_meta.permissions = granted;
+    smoke_meta.denied.clear();
     smoke_meta.schedules.clear();
     // Changes are tried against a copy of the real data; nothing a smoke run does is saved.
     let kv = if req.is_new { Default::default() } else { st.build.store.load_kv(&user, &req.app_id) };
@@ -583,7 +607,23 @@ async fn install(st: &Arc<AppState>, user: &str, req: &GenRequest, existing: Opt
         });
         store.write_logic(user, &req.app_id, n, source, component, &build_report).map_err(|e| e.to_string())?;
         meta.logic_version = n;
-        meta.permissions = report.capabilities.clone();
+        // What the program really imports is what it asks for. Decisions the person already made
+        // about those capabilities carry over; anything new waits for their review, and nothing
+        // is granted just because the app asks.
+        let requested = report.capabilities.clone();
+        let old_granted = meta.permissions.clone();
+        let old_denied = meta.denied.clone();
+        meta.permissions = requested.iter().filter(|c| old_granted.contains(c)).cloned().collect();
+        meta.denied = requested.iter().filter(|c| old_denied.contains(c)).cloned().collect();
+        let mut reasons = BTreeMap::new();
+        for cap in &requested {
+            let why = c.manifest.permission_reasons.get(cap).or_else(|| meta.permission_reasons.get(cap));
+            if let Some(why) = why {
+                reasons.insert(cap.clone(), why.clone());
+            }
+        }
+        meta.permission_reasons = reasons;
+        meta.requested = requested;
         meta.packages = c.manifest.packages.clone();
         meta.component_sha256 = report.sha256.clone();
         meta.sdk_version = report.sdk_version.clone();
@@ -596,6 +636,11 @@ async fn install(st: &Arc<AppState>, user: &str, req: &GenRequest, existing: Opt
     meta.last_error.clear();
     meta.updated_at = t;
     store.save(user, &meta).map_err(|e| e.to_string())?;
+    // An app waiting for the person's permission review does not run at all yet (not even once):
+    // its first screen is drawn the first time they open it after deciding.
+    if meta.needs_review() {
+        return Ok(meta.name);
+    }
     // Open it for real once, so its first screen is cached and any first-run storage is saved.
     let init = runtime::run_app(st, user, &req.app_id, RunEvent::init()).await;
     if !init.ok {

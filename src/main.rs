@@ -3,6 +3,7 @@ mod auth;
 mod browser;
 mod browser_api;
 mod build;
+mod buildpro;
 mod calendar_ics;
 mod chalk_canvas;
 #[allow(dead_code)]
@@ -24,6 +25,7 @@ mod life_tools;
 #[allow(dead_code)]
 mod materials;
 mod memory;
+mod memstore;
 mod model;
 mod models;
 #[allow(dead_code)]
@@ -83,6 +85,7 @@ use crate::{
 
 const INDEX_HTML: &str = include_str!("index.html");
 const APP_JS: &str = include_str!("app.js");
+const MEMORY_UI_JS: &str = include_str!("memory_ui.js");
 const STYLE_CSS: &str = include_str!("style.css");
 const OVERLAYS_JS: &str = include_str!("overlays.js");
 const OVERLAYS_CSS: &str = include_str!("overlays.css");
@@ -90,6 +93,8 @@ const CANVAS_JS: &str = include_str!("canvas.js");
 const APPS_JS: &str = include_str!("apps.js");
 const APPS_CSS: &str = include_str!("apps.css");
 const PRO_JS: &str = include_str!("pro.js");
+const BUILDPRO_JS: &str = include_str!("buildpro.js");
+const BUILDPRO_CSS: &str = include_str!("buildpro.css");
 const FAVICON_SVG: &str = include_str!("favicon.svg");
 const LOGO_MARK_SVG: &str = include_str!("logo-mark.svg");
 const ICON_PNG: &[u8] = include_bytes!("icon.png");
@@ -139,6 +144,8 @@ pub struct AppState {
     pub entitlements: Arc<entitlements::EntitlementStore>,
     /// Which model serves each operation for each tier (`data/routing.json`).
     pub routing: Arc<routing::Routing>,
+    /// Build Pro (Chalk Pro): paired desktop agents, projects, tasks and the model proxy.
+    pub buildpro: Arc<buildpro::BuildProHub>,
 }
 
 impl AppState {
@@ -318,6 +325,13 @@ async fn run(models_dir: PathBuf) {
         &usage_dir,
         &env::var("PUBLIC_URL").unwrap_or_else(|_| format!("http://127.0.0.1:{port}")),
     );
+    let buildpro = buildpro::BuildProHub::open_from_env(
+        &usage_dir,
+        &env::var("PUBLIC_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| format!("http://127.0.0.1:{port}")),
+    );
 
     // Chat responses are long-lived streams, so there is no overall request timeout.
     let http = reqwest::Client::builder()
@@ -406,6 +420,7 @@ async fn run(models_dir: PathBuf) {
         build,
         entitlements,
         routing,
+        buildpro,
     });
 
     // Warm the image-capability cache so the first page load doesn't wait on the catalogue.
@@ -423,6 +438,8 @@ async fn run(models_dir: PathBuf) {
     daily::spawn(state.clone());
     // Scheduled runs of Chalk Build apps.
     build::schedule::spawn(state.clone());
+    // Build Pro's watchdog: time limits, usage metering, Pro cut-off and lost-agent detection.
+    buildpro::spawn_watchdog(state.clone());
 
     let app = Router::new()
         .route(
@@ -439,6 +456,10 @@ async fn run(models_dir: PathBuf) {
             get(|| asset_response("app.js", APP_JS, "text/javascript; charset=utf-8")),
         )
         .route(
+            "/memory_ui.js",
+            get(|| asset_response("memory_ui.js", MEMORY_UI_JS, "text/javascript; charset=utf-8")),
+        )
+        .route(
             "/canvas.js",
             get(|| asset_response("canvas.js", CANVAS_JS, "text/javascript; charset=utf-8")),
         )
@@ -453,6 +474,14 @@ async fn run(models_dir: PathBuf) {
         .route(
             "/pro.js",
             get(|| asset_response("pro.js", PRO_JS, "text/javascript; charset=utf-8")),
+        )
+        .route(
+            "/buildpro.js",
+            get(|| asset_response("buildpro.js", BUILDPRO_JS, "text/javascript; charset=utf-8")),
+        )
+        .route(
+            "/buildpro.css",
+            get(|| asset_response("buildpro.css", BUILDPRO_CSS, "text/css; charset=utf-8")),
         )
         .route(
             "/overlays.js",
@@ -634,10 +663,12 @@ async fn run(models_dir: PathBuf) {
             "/api/canvas/import",
             get(canvas_import_status).post(canvas_import_start),
         )
+        .merge(memstore::routes())
         .route("/auth/vortice", get(auth::start))
         .route("/auth/vortice/callback", get(auth::callback))
         .route("/api/logout", post(auth::logout))
         .merge(entitlements::routes())
+        .merge(buildpro::routes())
         .with_state(state.clone());
 
     let addr: SocketAddr = format!("{bind}:{port}")
@@ -1164,31 +1195,9 @@ async fn bootstrap(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         Ok(d) => d,
         Err(r) => return r,
     };
-    let memory_md = memory::ensure(&st.learners, &user.username, &data);
-    let memory_bullets: Vec<&str> = memory_md
-        .lines()
-        .filter(|l: &&str| l.trim_start().starts_with('-'))
-        .collect();
-    let memory_lines = memory_bullets.len();
-    let personal: Vec<&str> = memory_bullets
-        .iter()
-        .copied()
-        .filter(|l| {
-            let l = l.to_lowercase();
-            !l.contains("preferred name") && !l.contains("reply style:")
-        })
-        .collect();
-    let preview_source: &[&str] = if personal.is_empty() {
-        &memory_bullets
-    } else {
-        &personal
-    };
-    let memory_preview = if preview_source.is_empty() {
-        String::new()
-    } else {
-        let start = preview_source.len().saturating_sub(4);
-        preview_source[start..].join("\n")
-    };
+    memory::ensure_seeded(&st.learners, &user.username, &data, "");
+    let (memory_lines, _) = memory::stats(&st.learners, &user.username, "");
+    let memory_preview = memory::recent_facts(&st.learners, &user.username, 4).join("\n");
     let subjects: Vec<Value> = data
         .active_subjects()
         .iter()
@@ -1243,7 +1252,7 @@ async fn bootstrap(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     obj.insert(
         "memory".into(),
         json!({
-            "chars": memory_md.chars().count(),
+            "chars": memory::stats(&st.learners, &user.username, "").1,
             "facts": memory_lines,
             "preview": memory_preview,
         }),
@@ -2823,19 +2832,7 @@ async fn thread_get(
             .map(|m| thread_meta_json(&data, m))
             .unwrap_or_else(|| json!({ "id": thread_id, "main": false }))
     };
-    let memory_chars = if thread_id == learner::GENERAL_THREAD {
-        st.learners
-            .read_memory(&user.username)
-            .unwrap_or_default()
-            .chars()
-            .count()
-    } else {
-        st.learners
-            .read_scoped_memory(&user.username, &thread_id)
-            .unwrap_or_default()
-            .chars()
-            .count()
-    };
+    let memory_chars = memory::stats(&st.learners, &user.username, &thread_id).1;
     Json(json!({
         "thread": meta,
         "messages": messages,
@@ -4448,7 +4445,7 @@ async fn heartbeat_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> R
         "heartbeat": heartbeat::status_json(&data),
         "serverNow": now(),
         "memory": {
-            "chars": st.learners.read_memory(&user.username).unwrap_or_default().chars().count(),
+            "chars": memory::stats(&st.learners, &user.username, "").1,
         }
     }))
     .into_response()
@@ -4500,11 +4497,11 @@ async fn memory_file_get(
         thread_id.as_str()
     };
     let content = memory::ensure_scoped(&st.learners, &user.username, &data, scope);
-    let path = if scope.is_empty() {
-        format!("data/learners/memory/{}.md", user.username)
-    } else {
-        format!("data/learners/memory/{}.{}.md", user.username, scope)
-    };
+    let path = format!(
+        "data/learners/memstore/{}/{}.json",
+        user.username,
+        if scope.is_empty() { learner::GENERAL_THREAD } else { scope }
+    );
     Json(json!({
         "content": content,
         "path": path,
@@ -4521,6 +4518,9 @@ struct MemoryFileInput {
     content: String,
     #[serde(default)]
     thread: String,
+    /// The text the editor started from, so lines Chalk added meanwhile are not deleted.
+    #[serde(default)]
+    base: Option<String>,
 }
 
 async fn memory_file_save(
@@ -4545,23 +4545,28 @@ async fn memory_file_save(
         thread_id.as_str()
     };
     let content: String = body.content.chars().take(60_000).collect();
-    let saved = if scope.is_empty() {
-        st.learners.write_memory(&user.username, &content)
-    } else {
-        st.learners
-            .write_scoped_memory(&user.username, scope, &content)
-    };
-    match saved {
-        Ok(()) => Json(json!({
+    match memory::save_view(
+        &st.learners,
+        &user.username,
+        &data,
+        scope,
+        &content,
+        body.base.as_deref(),
+    ) {
+        Ok(Ok(saved)) => Json(json!({
             "ok": true,
             "thread": thread_id,
-            "facts": content.lines().filter(|l: &&str| l.trim_start().starts_with('-')).count(),
-            "chars": content.chars().count(),
+            "facts": saved.facts,
+            "chars": saved.chars,
+            "added": saved.added,
+            "removed": saved.removed,
+            "updated": saved.updated,
         }))
         .into_response(),
+        Ok(Err(message)) => json_error(StatusCode::BAD_REQUEST, message),
         Err(e) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Couldn't save memory.md: {e}"),
+            format!("Couldn't save memory: {e}"),
         ),
     }
 }
@@ -5839,13 +5844,7 @@ async fn today_view(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         .iter()
         .filter(|p| p.status == "pending")
         .count();
-    let facts = st
-        .learners
-        .read_memory(&user.username)
-        .unwrap_or_default()
-        .lines()
-        .filter(|l| l.trim_start().starts_with('-'))
-        .count();
+    let facts = memory::stats(&st.learners, &user.username, "").0;
     Json(json!({
         "greeting": greeting,
         "name": name,
@@ -6895,7 +6894,8 @@ async fn export(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response
         "agentProfile": data.agent,
         "canvasSnapshot": data.canvas_snapshot,
         "life": data.life,
-        "memoryMd": st.learners.read_memory(&user.username).unwrap_or_default(),
+        "memoryMd": memory::view(&st.learners, &user.username, ""),
+        "memoryStore": memory::export_json(&st.learners, &user.username, &data),
     });
     let mut resp = Json(payload).into_response();
     let filename = format!("chalk-{}-{}.json", user.username, today_local());

@@ -1,0 +1,15 @@
+[package]
+name = "chalk-protocol"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+description = "Wire protocol between Chalk Cloud and the Chalk Desktop Agent (Build Pro)"
+publish = false
+
+# A workspace of its own, like chalk-sandbox: both the Chalk server and the desktop agent depend on
+# this crate by path, and neither should have to share the other's workspace or lockfile.
+[workspace]
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"

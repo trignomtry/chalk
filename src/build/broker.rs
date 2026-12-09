@@ -197,6 +197,11 @@ impl RunBroker {
     // ---- integrations -------------------------------------------------------------------------
 
     fn integration(&mut self, name: &str, args_json: &str) -> BrokerReply {
+        // While a new build is being tested the person has not reviewed its permissions yet, so
+        // it gets an empty answer rather than their real data.
+        if self.mode == Mode::Smoke {
+            return BrokerReply::Ok(Value::String("[]".into()));
+        }
         match name {
             "calendar.events" => {
                 let args: Value = serde_json::from_str(args_json).unwrap_or(Value::Null);

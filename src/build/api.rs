@@ -2,15 +2,16 @@
 //!
 //! ```text
 //! GET    /api/apps                       status, apps, proposals waiting, jobs
-//! POST   /api/apps                       {description, name?, permissions?}  person-initiated build
+//! POST   /api/apps                       {description, name?}  person-initiated build
 //! GET    /api/apps/{id}                  one app
 //! DELETE /api/apps/{id}
 //! GET    /api/apps/{id}/canvas           the resolved Chalk Canvas tree
 //! POST   /api/apps/{id}/event            {action, payload?, inputs?} → new canvas tree
 //! POST   /api/apps/{id}/change           {instruction, scope?: "ui"|"both"}   person-initiated change
-//! POST   /api/apps/{id}/permissions      {permissions: [...]}
+//! POST   /api/apps/{id}/permissions      {permissions: [...]}  the ones to allow; every other
+//!                                        permission the app asks for is turned off
 //! GET    /api/apps/{id}/source           logic source and interface document, for transparency
-//! POST   /api/apps/proposals/{id}/approve   {permissions?}
+//! POST   /api/apps/proposals/{id}/approve
 //! POST   /api/apps/proposals/{id}/dismiss
 //! GET    /api/apps/jobs/{id}             build progress
 //! ```
@@ -51,11 +52,37 @@ fn permission_json(ids: &[String]) -> Vec<Value> {
         .collect()
 }
 
+/// Every permission the person has a say over for this app, with where it stands:
+/// `pending` (not decided yet: the app is inert), `granted` or `denied`.
+fn review_json(m: &AppMeta) -> Vec<Value> {
+    m.all_capabilities()
+        .iter()
+        .filter_map(|id| Capability::from_id(id))
+        .map(|c| {
+            let state = if m.permissions.iter().any(|p| p == c.id()) {
+                "granted"
+            } else if m.denied.iter().any(|p| p == c.id()) {
+                "denied"
+            } else {
+                "pending"
+            };
+            json!({
+                "id": c.id(),
+                "label": c.describe(),
+                "reason": m.permission_reasons.get(c.id()).cloned().unwrap_or_default(),
+                "state": state,
+            })
+        })
+        .collect()
+}
+
 pub fn app_json(m: &AppMeta) -> Value {
     json!({
         "id": m.id, "name": m.name, "description": m.description, "icon": m.icon, "accent": m.accent,
         "status": m.status, "lastError": m.last_error,
         "permissions": permission_json(&m.permissions),
+        "permissionReview": review_json(m),
+        "needsReview": m.needs_review(),
         "packages": m.packages,
         "schedules": m.schedules.iter().map(|s| json!({ "id": s.id, "action": s.action, "spec": s.spec, "nextAt": s.next_at, "lastError": s.last_error })).collect::<Vec<_>>(),
         "logicVersion": m.logic_version, "uiVersion": m.ui_version,
@@ -89,14 +116,11 @@ fn no_such_app() -> Response {
     json_error(StatusCode::NOT_FOUND, "That app doesn't exist.")
 }
 
-fn parse_permissions(ids: Option<&Vec<String>>, default: &[&str]) -> Result<Vec<String>, String> {
-    let list: Vec<String> = match ids {
-        Some(v) => v.clone(),
-        None => default.iter().map(|s| s.to_string()).collect(),
-    };
+/// Validates a list of capability ids from a client (unknown ids are an error, duplicates collapse).
+fn parse_capability_ids(list: &[String]) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for id in list {
-        let cap = Capability::from_id(&id).ok_or_else(|| format!("`{id}` is not a permission."))?;
+        let cap = Capability::from_id(id).ok_or_else(|| format!("`{id}` is not a permission."))?;
         if !out.contains(&cap.id().to_string()) {
             out.push(cap.id().to_string());
         }
@@ -173,11 +197,11 @@ pub struct CreateRequest {
     pub description: String,
     #[serde(default)]
     pub name: String,
-    #[serde(default)]
-    pub permissions: Option<Vec<String>>,
 }
 
 /// Starts building from a person's own explicit request (the New app sheet in a client).
+/// Permissions are not chosen up front: the builder works out what the app needs and the person
+/// accepts or denies each one when it is finished.
 pub async fn app_create(State(st): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<CreateRequest>) -> Response {
     let user = match require_user(&st, &headers) {
         Ok(u) => u,
@@ -190,10 +214,6 @@ pub async fn app_create(State(st): State<Arc<AppState>>, headers: HeaderMap, Jso
     if description.chars().count() < 10 || description.chars().count() > 1500 {
         return json_error(StatusCode::BAD_REQUEST, "Describe what the app should do in 10–1500 characters.");
     }
-    let permissions = match parse_permissions(body.permissions.as_ref(), &["storage"]) {
-        Ok(p) => p,
-        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
-    };
     let proposal = match generate::create_proposal(
         &st,
         &user.username,
@@ -202,28 +222,16 @@ pub async fn app_create(State(st): State<Arc<AppState>>, headers: HeaderMap, Jso
         if body.name.trim().is_empty() { "New app" } else { body.name.trim() },
         &description,
         "",
-        &permissions,
+        &[],
         "user",
     ) {
         Ok(p) => p,
         Err(e) => return json_error(StatusCode::TOO_MANY_REQUESTS, e),
     };
-    start_from_proposal(&st, &user.username, proposal, permissions).await
+    start_from_proposal(&st, &user.username, proposal).await
 }
 
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct ApproveRequest {
-    #[serde(default)]
-    pub permissions: Option<Vec<String>>,
-}
-
-pub async fn proposal_approve(
-    State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    body: Option<Json<ApproveRequest>>,
-) -> Response {
+pub async fn proposal_approve(State(st): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let user = match require_user(&st, &headers) {
         Ok(u) => u,
         Err(r) => return r,
@@ -241,25 +249,11 @@ pub async fn proposal_approve(
     if proposal.status != "pending" {
         return json_error(StatusCode::CONFLICT, "That suggestion was already handled.");
     }
-    // The person may approve fewer permissions than were suggested, never more.
-    let approved = match body.and_then(|b| b.0.permissions) {
-        Some(chosen) => {
-            let chosen = match parse_permissions(Some(&chosen), &[]) {
-                Ok(c) => c,
-                Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
-            };
-            if let Some(extra) = chosen.iter().find(|c| !proposal.permissions.contains(c)) {
-                return json_error(StatusCode::BAD_REQUEST, format!("`{extra}` wasn't part of this suggestion."));
-            }
-            chosen
-        }
-        None => proposal.permissions.clone(),
-    };
-    start_from_proposal(&st, &user.username, proposal, approved).await
+    start_from_proposal(&st, &user.username, proposal).await
 }
 
 /// The one place a proposal turns into work. Reached only from a person's own request.
-async fn start_from_proposal(st: &Arc<AppState>, user: &str, proposal: Proposal, approved: Vec<String>) -> Response {
+async fn start_from_proposal(st: &Arc<AppState>, user: &str, proposal: Proposal) -> Response {
     let is_new = proposal.kind == "new";
     let limits = st.usage.limits_for(user);
     if is_new && limits.caps.build_apps > 0 && !limits.is_unlimited(user) && st.build.store.list(user).len() as u64 >= limits.caps.build_apps {
@@ -271,6 +265,9 @@ async fn start_from_proposal(st: &Arc<AppState>, user: &str, proposal: Proposal,
         };
         if app.status != "ready" {
             return json_error(StatusCode::CONFLICT, "That app isn't ready to be changed.");
+        }
+        if app.needs_review() {
+            return json_error(StatusCode::CONFLICT, "Accept or deny this app's permissions before changing it.");
         }
     }
     if let Err(hit) = st.usage.consume(user, Metric::BuildGenerations, 1) {
@@ -307,19 +304,8 @@ async fn start_from_proposal(st: &Arc<AppState>, user: &str, proposal: Proposal,
             p.app_id = app_id.clone();
             p.job_id = job.id.clone();
             p.decided_at = now();
-            p.permissions = approved.clone();
         }
         let _ = st.build.store.save_proposals(user, &list);
-    }
-    let mut approved_all = approved.clone();
-    if !is_new {
-        if let Some(app) = st.build.store.get(user, &app_id) {
-            for p in app.permissions {
-                if !approved_all.contains(&p) {
-                    approved_all.push(p);
-                }
-            }
-        }
     }
     let req = GenRequest {
         app_id: app_id.clone(),
@@ -327,7 +313,8 @@ async fn start_from_proposal(st: &Arc<AppState>, user: &str, proposal: Proposal,
         scope: if proposal.kind == "ui" { Scope::UiOnly } else { Scope::Full },
         name: proposal.name.clone(),
         description: proposal.description.clone(),
-        approved: approved_all,
+        // The builder may use any capability; nothing is granted until the person reviews the app.
+        approved: generate::all_capabilities(),
         proposal_id: proposal.id.clone(),
     };
     let model = code_model(st, user);
@@ -364,9 +351,6 @@ pub struct ChangeRequest {
     /// `ui` changes only the interface; anything else may change logic too.
     #[serde(default)]
     pub scope: String,
-    /// Extra permissions the person grants for this change.
-    #[serde(default)]
-    pub permissions: Option<Vec<String>>,
 }
 
 pub async fn app_change(
@@ -389,16 +373,12 @@ pub async fn app_change(
     if instruction.chars().count() < 4 || instruction.chars().count() > 1500 {
         return json_error(StatusCode::BAD_REQUEST, "Describe the change in 4–1500 characters.");
     }
-    let extra = match parse_permissions(body.permissions.as_ref(), &[]) {
-        Ok(p) => p,
-        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
-    };
     let kind = if body.scope == "ui" { "ui" } else { "update" };
-    let proposal = match generate::create_proposal(&st, &user.username, kind, &id, &app.name, &instruction, "", &extra, "user") {
+    let proposal = match generate::create_proposal(&st, &user.username, kind, &id, &app.name, &instruction, "", &[], "user") {
         Ok(p) => p,
         Err(e) => return json_error(StatusCode::TOO_MANY_REQUESTS, e),
     };
-    start_from_proposal(&st, &user.username, proposal, extra).await
+    start_from_proposal(&st, &user.username, proposal).await
 }
 
 pub async fn job_get(State(st): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
@@ -436,6 +416,19 @@ pub async fn app_canvas(State(st): State<Arc<AppState>>, headers: HeaderMap, Pat
     };
     if meta.status != "ready" {
         return json_error(StatusCode::CONFLICT, if meta.status == "building" { "This app is still being built." } else { "This app didn't finish building." });
+    }
+    if meta.needs_review() {
+        // Clients that know about review open the review card instead (the app list says
+        // `needsReview`); older clients just show this sentence.
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "This app is waiting for you to accept or deny its permissions. Open Apps in Chalk on the web to review them.",
+                "needsReview": true,
+                "app": app_json(&meta),
+            })),
+        )
+            .into_response();
     }
     let model = match st.build.store.read_model(&user.username, &id) {
         Some(m) => m,
@@ -514,6 +507,10 @@ pub struct PermissionRequest {
     pub permissions: Vec<String>,
 }
 
+/// The person's decision about an app's permissions: `permissions` are the ones to **allow**,
+/// and every other permission the app asks for is turned off. Works for the first review after a
+/// build and for changing their mind later. Turned-off permissions do not stop the app: the
+/// calls to them fail and the app carries on without that feature.
 pub async fn app_permissions(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -524,26 +521,36 @@ pub async fn app_permissions(
         Ok(u) => u,
         Err(r) => return r,
     };
-    let Some(mut meta) = st.build.store.get(&user.username, &id) else {
+    if !valid_app_id(&id) || st.build.store.get(&user.username, &id).is_none() {
         return no_such_app();
-    };
-    let wanted = match parse_permissions(Some(&body.permissions), &[]) {
+    }
+    let wanted = match parse_capability_ids(&body.permissions) {
         Ok(p) => p,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
     };
-    // Only what the compiled program can actually use may be granted.
+    let lock = st.build.run_lock(&user.username, &id);
+    let _g = lock.lock().await;
+    let Some(mut meta) = st.build.store.get(&user.username, &id) else {
+        return no_such_app();
+    };
+    // Only what the compiled program can actually use is the person's to decide.
     let usable: Vec<String> = st
         .build
         .store
         .read_build_report(&user.username, &id, meta.logic_version)
         .and_then(|r| r["capabilities"].as_array().map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect()))
-        .unwrap_or_default();
+        .filter(|v: &Vec<String>| !v.is_empty())
+        .unwrap_or_else(|| meta.all_capabilities());
     if let Some(bad) = wanted.iter().find(|c| !usable.contains(c)) {
         return json_error(StatusCode::BAD_REQUEST, format!("This app doesn't use `{bad}`."));
     }
-    let lock = st.build.run_lock(&user.username, &id);
-    let _g = lock.lock().await;
-    meta.permissions = wanted;
+    meta.permissions = usable.iter().filter(|c| wanted.contains(c)).cloned().collect();
+    meta.denied = usable.iter().filter(|c| !wanted.contains(c)).cloned().collect();
+    meta.requested = usable;
+    // Background runs are a permission too: without it nothing stays scheduled.
+    if !meta.permissions.iter().any(|c| c == "schedule") {
+        meta.schedules.clear();
+    }
     meta.updated_at = now();
     match st.build.store.save(&user.username, &meta) {
         Ok(()) => Json(app_json(&meta)).into_response(),

@@ -1,0 +1,216 @@
+//! Preflight: the runner never trusts the registry. Every refusal is `Rejected` with the reason in
+//! plain words, nothing is started, and nothing in the repository is touched.
+
+mod common;
+
+use chalk_agent::engine::scripted::ScriptedEngine;
+use chalk_protocol::{AgentEvent, Capability, GrantMode, TaskKind, TaskState};
+use common::agent_rt::*;
+
+fn quick() -> ScriptedEngine {
+    ScriptedEngine::builder().finish("done").build()
+}
+
+fn assert_rejected(rt: &Rt, task: &str, outcome: &chalk_protocol::Outcome, needles: &[&str]) {
+    assert_eq!(outcome.state, TaskState::Rejected, "{outcome:?}");
+    let text = outcome.error.clone().unwrap_or_default();
+    for n in needles {
+        assert!(text.contains(n), "the reason {text:?} should mention {n:?}");
+    }
+    assert_eq!(outcome.summary, text);
+    assert!(outcome.verification.is_none() && outcome.changed_files.is_empty());
+    let states = rt.sink.states(task);
+    assert_eq!(states.last(), Some(&TaskState::Rejected), "{states:?}");
+    assert!(!states.contains(&TaskState::Running), "a rejected task never runs: {states:?}");
+    let events = rt.sink.events_of(task);
+    assert!(!events.iter().any(|e| matches!(e, AgentEvent::TaskAccepted { .. })), "no TaskAccepted for a rejected task");
+    assert!(matches!(events.last(), Some(AgentEvent::Finished { .. })));
+    assert!(rt.engine.specs().is_empty(), "the engine was never started");
+    assert!(rt.ctx.locks.active(&rt.project_id).is_empty(), "no lock is left behind");
+}
+
+#[tokio::test]
+async fn a_missing_folder_is_rejected() {
+    let rt = Rt::new(quick()).await;
+    let moved = rt.tmp.path.join("moved-away");
+    std::fs::rename(&rt.repo, &moved).unwrap();
+    let start = rt.start(TaskKind::Edit, "x");
+    let task = start.task_id.clone();
+    let out = within(30, "preflight", rt.run(start)).await;
+    assert_rejected(&rt, &task, &out, &["missing"]);
+    // The registry remembers what it learned.
+    let reg = rt.registry.lock().await;
+    assert_eq!(reg.get(&rt.project_id).unwrap().previous_tasks.last().unwrap().state, Some(TaskState::Rejected));
+}
+
+#[tokio::test]
+async fn a_different_repository_at_the_path_is_rejected_and_left_alone() {
+    let rt = Rt::new(quick()).await;
+    std::fs::remove_dir_all(&rt.repo).unwrap();
+    plain_repo(&rt.tmp.path, "project"); // new history at the same path
+    let before = rt.git(&["rev-parse", "HEAD"]);
+    let start = rt.start(TaskKind::Edit, "x");
+    let task = start.task_id.clone();
+    let out = within(30, "preflight", rt.run(start)).await;
+    assert_rejected(&rt, &task, &out, &["different repository"]);
+    assert_eq!(rt.git(&["rev-parse", "HEAD"]), before);
+    assert!(rt.git(&["status", "--porcelain"]).is_empty());
+}
+
+#[tokio::test]
+async fn an_unexpected_branch_is_rejected_and_never_switched() {
+    let rt = Rt::new(quick()).await;
+    let mut start = rt.start(TaskKind::Edit, "x");
+    start.expected_branch = Some("release".into());
+    let task = start.task_id.clone();
+    let out = within(30, "preflight", rt.run(start)).await;
+    assert_rejected(&rt, &task, &out, &["main", "release", "never switches"]);
+    assert_eq!(rt.git(&["branch", "--show-current"]), "main", "the branch was not changed");
+
+    // The right branch is accepted.
+    let mut start = rt.start(TaskKind::Edit, "x");
+    start.expected_branch = Some("main".into());
+    let out = within(30, "accepted", rt.run(start)).await;
+    assert_ne!(out.state, TaskState::Rejected, "{out:?}");
+
+    // Detached HEAD is a mismatch too.
+    rt.git(&["checkout", "-q", "--detach"]);
+    let mut start = rt.start(TaskKind::Edit, "x");
+    start.expected_branch = Some("main".into());
+    let out = within(30, "detached", rt.run(start)).await;
+    assert_eq!(out.state, TaskState::Rejected);
+    assert!(out.error.unwrap().contains("not on a branch"));
+}
+
+#[tokio::test]
+async fn denied_grants_reject_the_task_that_needs_them() {
+    // Editing denied: an Edit task is refused, an Inspect task still runs.
+    let rt = Rt::new(quick()).await;
+    rt.set_grant(Capability::EditFiles, GrantMode::Deny).await;
+    let start = rt.start(TaskKind::Edit, "x");
+    let task = start.task_id.clone();
+    let out = within(30, "edit denied", rt.run(start)).await;
+    assert_rejected(&rt, &task, &out, &["Editing files is turned off"]);
+    let out = within(30, "inspect allowed", rt.run(rt.start(TaskKind::Inspect, "look"))).await;
+    assert_eq!(out.state, TaskState::Succeeded, "{out:?}");
+
+    // Running commands denied: editing without building or testing is refused.
+    let rt = Rt::new(quick()).await;
+    rt.set_grant(Capability::ExecuteCommands, GrantMode::Deny).await;
+    let start = rt.start(TaskKind::Edit, "x");
+    let task = start.task_id.clone();
+    let out = within(30, "commands denied", rt.run(start)).await;
+    assert_rejected(&rt, &task, &out, &["Running commands is turned off"]);
+
+    // Reading denied: nothing can run.
+    let rt = Rt::new(quick()).await;
+    rt.set_grant(Capability::ReadFiles, GrantMode::Deny).await;
+    let start = rt.start(TaskKind::Inspect, "look");
+    let task = start.task_id.clone();
+    let out = within(30, "read denied", rt.run(start)).await;
+    assert_rejected(&rt, &task, &out, &["Reading files is turned off"]);
+}
+
+#[tokio::test]
+async fn a_conflicting_edit_is_rejected_while_other_work_carries_on() {
+    let engine = ScriptedEngine::builder().delay_ms(1200).finish("done").build();
+    let rt = Rt::new(engine).await;
+    // A second, unrelated project.
+    let second_repo = plain_repo(&rt.tmp.path, "second");
+    let second_id = {
+        let mut reg = rt.registry.lock().await;
+        reg.connect(&second_repo).await.unwrap().id().to_string()
+    };
+
+    let mut first = rt.start(TaskKind::Edit, "first");
+    first.intent_paths = vec!["src/app.txt".into()];
+    let first_id = first.task_id.clone();
+    let (_h, first_join) = rt.spawn(first);
+    rt.wait_state(&first_id, TaskState::Running).await;
+
+    // Overlapping scope in the same project: refused with the human explanation.
+    let mut clash = rt.start(TaskKind::Edit, "clash");
+    clash.intent_paths = vec!["src/app.txt".into()];
+    let clash_id = clash.task_id.clone();
+    let out = within(30, "clash", rt.run(clash)).await;
+    assert_eq!(out.state, TaskState::Rejected, "{out:?}");
+    let reason = out.error.unwrap();
+    assert!(reason.contains("src/app.txt"), "{reason}");
+    assert!(rt.sink.has_state(&clash_id, TaskState::Rejected));
+
+    // Whole-project scope (unknown intent) also conflicts with a running edit.
+    let unknown = rt.start(TaskKind::Edit, "unknown scope");
+    let out = within(30, "unknown scope", rt.run(unknown)).await;
+    assert_eq!(out.state, TaskState::Rejected, "{out:?}");
+
+    // Inspect never conflicts; a disjoint edit scope and another project are unaffected.
+    let (_h1, inspect) = rt.spawn(rt.start(TaskKind::Inspect, "look"));
+    let mut disjoint = rt.start(TaskKind::Edit, "docs");
+    disjoint.intent_paths = vec!["docs/".into()];
+    let (_h2, disjoint) = rt.spawn(disjoint);
+    let mut other = rt.start(TaskKind::Edit, "elsewhere");
+    other.project_id = second_id;
+    other.intent_paths = vec!["src/app.txt".into()];
+    let (_h3, other) = rt.spawn(other);
+    for (name, join) in [("inspect", inspect), ("disjoint edit", disjoint), ("other project", other)] {
+        let out = within(30, name, join).await.unwrap();
+        assert!(!matches!(out.state, TaskState::Rejected | TaskState::Failed), "{name}: {out:?}");
+    }
+    let first_out = within(30, "first", first_join).await.unwrap();
+    assert_ne!(first_out.state, TaskState::Rejected);
+    assert!(rt.ctx.locks.active(&rt.project_id).is_empty());
+
+    // Once the first is done the same scope is free again.
+    let mut again = rt.start(TaskKind::Edit, "again");
+    again.intent_paths = vec!["src/app.txt".into()];
+    let out = within(30, "again", rt.run(again)).await;
+    assert_ne!(out.state, TaskState::Rejected, "{out:?}");
+}
+
+#[tokio::test]
+async fn an_unavailable_or_unknown_engine_is_rejected_honestly() {
+    let rt = Rt::new(ScriptedEngine::builder().unavailable("opencode is not installed on this computer").finish("x").build()).await;
+    let start = rt.start(TaskKind::Edit, "x");
+    let task = start.task_id.clone();
+    let out = within(30, "unavailable", rt.run(start)).await;
+    assert_rejected(&rt, &task, &out, &["not available", "not installed"]);
+
+    let rt = Rt::new(quick()).await;
+    let mut start = rt.start(TaskKind::Edit, "x");
+    start.engine = Some("does-not-exist".into());
+    let task = start.task_id.clone();
+    let out = within(30, "unknown", rt.run(start)).await;
+    assert_rejected(&rt, &task, &out, &["does-not-exist"]);
+
+    // An engine that cannot even start is a failed task, not a hang.
+    let rt = Rt::new(ScriptedEngine::builder().fail_start("the binary crashed at launch").finish("x").build()).await;
+    let out = within(30, "fail start", rt.run(rt.start(TaskKind::Edit, "x"))).await;
+    assert_eq!(out.state, TaskState::Failed, "{out:?}");
+    assert!(out.error.unwrap().contains("binary crashed"));
+    assert!(rt.ctx.locks.active(&rt.project_id).is_empty());
+}
+
+#[tokio::test]
+async fn unknown_projects_missing_models_and_bad_ids_are_rejected() {
+    let rt = Rt::new(quick()).await;
+    let mut start = rt.start(TaskKind::Edit, "x");
+    start.project_id = "prj_unknown".into();
+    let task = start.task_id.clone();
+    let out = within(30, "unknown project", rt.run(start)).await;
+    assert_eq!(out.state, TaskState::Rejected);
+    assert!(out.error.unwrap().contains("not connected"));
+    assert!(rt.sink.has_state(&task, TaskState::Rejected));
+
+    let mut start = rt.start(TaskKind::Edit, "x");
+    start.llm = None;
+    let out = within(30, "no model", rt.run(start)).await;
+    assert_eq!(out.state, TaskState::Rejected);
+    assert!(out.error.unwrap().contains("model"));
+
+    let mut start = rt.start(TaskKind::Edit, "x");
+    start.task_id = "../../etc/passwd".into();
+    let out = within(30, "bad id", rt.run(start)).await;
+    assert_eq!(out.state, TaskState::Rejected);
+    assert!(!rt.dev.root().join("../etc").exists());
+    assert!(rt.engine.specs().is_empty());
+}

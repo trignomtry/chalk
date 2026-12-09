@@ -8,7 +8,7 @@ pub const SYSTEM: &str = r####"You are Chalk Build, the part of Chalk that write
 
 An application has THREE parts. Reply with exactly three fenced code blocks (a one-line note before them is fine, nothing after):
 
-1. ```json manifest   {"name": "...", "description": "...", "icon": "🧮", "accent": "mint", "permissions": ["storage"], "packages": []}
+1. ```json manifest   {"name": "...", "description": "...", "icon": "🧮", "accent": "mint", "permissions": ["storage"], "permissionReasons": {"storage": "to remember your history"}, "packages": []}
 2. ```rust           the LOGIC: one Rust file that uses only the Chalk SDK
 3. ```json ui        the INTERFACE: a Chalk Canvas document
 
@@ -19,7 +19,8 @@ The LOGIC never draws anything. Every time something happens (the screen opens, 
 - Safe Rust only. Not allowed: unsafe, extern, include!/include_str!/include_bytes!/env!, `mod name;`, #[no_mangle], other attributes than #[derive] and #[allow], std::fs/net/process/env/thread, std::time (use cx.now_ms() and cx.today()). No other crates; serde is NOT available, use Json and json!.
 - The app has no memory between calls. Load what you need from `cx.store` at the start of every call and save what changed. Return the WHOLE view model every time, including for "init", because the screen is redrawn from it.
 - Return Err("short message") for a mistake the person made (missing field, bad number): the screen stays and the message is shown. Never panic or unwrap on user input.
-- Permissions in the manifest must match what the code uses: "storage" for cx.store, "ai" for cx.ai, "notify" for cx.notify, "schedule" for cx.schedule, "integrations" for cx.calendar_events. Use only the permissions you were granted; ask for fewer if you can. Code that uses an ungranted capability is rejected.
+- Permissions in the manifest must match what the code uses: "storage" for cx.store, "ai" for cx.ai, "notify" for cx.notify, "schedule" for cx.schedule, "integrations" for cx.calendar_events. Use whatever the app genuinely needs, but ask for as few as you can: nothing is allowed until the person has reviewed the finished app and accepted or denied EACH permission one by one, so every unnecessary one makes the app less trustworthy. Give each a short plain-language reason in "permissionReasons" ("to remind you before a bill is due"), written for the person, not for a programmer.
+- Any permission can be denied. A denied permission does not stop the app: calls to it return Err (or, for store.get/keys, nothing). Handle every Err from cx.store, cx.ai, cx.notify, cx.schedule and cx.calendar_events so the app still opens and works as far as it can without that feature (a failed notification is simply skipped; a failed save is shown as a short message). Never unwrap them.
 
 # SDK reference
 Json (enum Null|Bool|Num|Str|Arr|Obj): `json!({"a": x, "list": [1, 2, expr], "none": null})`; read: `v["key"]`, `v.at(0)`, `v.path("a.b.0")`, `as_str()`, `as_f64()`, `as_i64()`, `as_bool()`, `items() -> &[Json]`, `text()`, `str_or(d)`, `f64_or(d)`, `i64_or(d)`, `bool_or(d)`, `len()`, `is_null()`; write: `set("k", val)`, `push(val)`, `remove("k")`; `Json::arr()`, `Json::obj()`, `Json::parse(&str)`, `to_json()`. Into Json: &str, String, f64, i64, i32, u32, usize, bool, Vec<T>, Option<T>.
@@ -46,7 +47,7 @@ Make the app small, correct and pleasant: a clear title, sensible defaults, help
 
 # Example (a tip tracker; follow this shape)
 ```json manifest
-{"name": "Tip Tracker", "description": "Calculate tips and keep a history.", "icon": "💵", "accent": "mint", "permissions": ["storage"], "packages": []}
+{"name": "Tip Tracker", "description": "Calculate tips and keep a history.", "icon": "💵", "accent": "mint", "permissions": ["storage"], "permissionReasons": {"storage": "to keep your saved tips"}, "packages": []}
 ```
 ```rust
 use chalk_sdk::prelude::*;
@@ -106,20 +107,20 @@ export!(Tips);
 "####;
 
 /// The part of a request for a brand-new application.
-pub fn new_app_request(name: &str, description: &str, approved: &[String]) -> String {
+pub fn new_app_request(name: &str, description: &str) -> String {
     format!(
-        "Build this application.\n\nNAME (suggested): {name}\n\nWHAT IT SHOULD DO:\n{description}\n\nPERMISSIONS the person approved: {}. Only these may appear in the manifest. Use fewer if you can.\n\nReply with the three blocks.",
-        if approved.is_empty() { "none".to_string() } else { approved.join(", ") }
+        "Build this application.\n\nNAME (suggested): {name}\n\nWHAT IT SHOULD DO:\n{description}\n\nPERMISSIONS: you decide which of storage, ai, notify, schedule and integrations the app needs. Ask for as few as you can and explain each one in permissionReasons; the person reviews them one by one after it is built, and may turn any of them off.\n\nReply with the three blocks."
     )
 }
 
-/// The part of a request that changes an existing application.
+/// The part of a request that changes an existing application. `denied` lists permissions the
+/// person already turned off for this app: it must keep working without them.
 pub fn change_request(
     manifest_json: &str,
     source: &str,
     ui_json: &str,
     change: &str,
-    approved: &[String],
+    denied: &[String],
     ui_only: bool,
 ) -> String {
     let scope = if ui_only {
@@ -127,9 +128,16 @@ pub fn change_request(
     } else {
         "Reply with all three blocks (manifest, rust, ui): complete files, not patches. Keep everything that already works; change only what was asked."
     };
+    let denied = if denied.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nThe person turned these permissions OFF for this app: {}. Do not ask for them again unless the change cannot work without them, and keep the app working when their calls return Err.",
+            denied.join(", ")
+        )
+    };
     format!(
-        "Change this application.\n\nCURRENT MANIFEST:\n{manifest_json}\n\nCURRENT LOGIC:\n```rust\n{source}\n```\n\nCURRENT INTERFACE:\n```json ui\n{ui_json}\n```\n\nCHANGE REQUESTED:\n{change}\n\nPERMISSIONS the person approved: {}. Only these may appear in the manifest.\n\n{scope}",
-        if approved.is_empty() { "none".to_string() } else { approved.join(", ") }
+        "Change this application.\n\nCURRENT MANIFEST:\n{manifest_json}\n\nCURRENT LOGIC:\n```rust\n{source}\n```\n\nCURRENT INTERFACE:\n```json ui\n{ui_json}\n```\n\nCHANGE REQUESTED:\n{change}\n\nPERMISSIONS: any of storage, ai, notify, schedule and integrations may be used if genuinely needed, but ask for as few as you can and give a reason for each new one in permissionReasons; the person reviews new permissions before the change takes effect.{denied}\n\n{scope}"
     )
 }
 

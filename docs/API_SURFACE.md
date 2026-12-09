@@ -34,7 +34,13 @@ All endpoints are JSON and require the Chalk session (browser cookie or
 - `POST /api/chat/stop` `{ turn }`
 - `GET /api/activity?thread=…` → `{ activeTurn, lastMessage, thread, serverNow }`
 - `GET /api/memory-file?thread=…` → `{ content, path, thread, facts, chars }`
-- `POST /api/memory-file` `{ content, thread }` → `{ ok, thread, facts, chars }`
+- `POST /api/memory-file` `{ content, thread, base? }` → `{ ok, thread, facts, chars, added, removed, updated }`
+  (the content is a Markdown view of the memory store; `base` is the text the editor started from,
+  so lines Chalk added meanwhile are kept)
+- `GET /api/memory/index?thread=`, `GET /api/memory/entries?thread=&category=&q=&include=archived&limit=`,
+  `POST /api/memory/search`, `PATCH|DELETE /api/memory/entries/{id}`, `POST /api/memory/promote`,
+  `POST /api/memory/clear {scope}`, `GET /api/memory/migration`, `POST /api/memory/migrate`
+  — the structured memory API; see [MEMORY.md](MEMORY.md).
 
 A stored message has:
 `{ id, role: "user"|"assistant"|"divider", content, at, images?, proactive?,
@@ -134,21 +140,58 @@ Chalk Pro is invite-only. Only the server decides a plan; clients display it.
 - `POST /api/models/provider`, `POST /api/models/select` and `POST /api/models/install` change the
   server-wide engine and model and answer **403** `owner_only` to everyone but the owner.
 
+## Build Pro (Chalk Pro only; full contract in `docs/BUILD_PRO.md`)
+
+Every `/api/buildpro/*` route needs the signed-in person; ids of another account do not exist. All of
+them except `GET /api/buildpro` and `GET /api/buildpro/plan` answer **403** `pro_required` /
+`pro_suspended` (same bodies as above) without an active Chalk Pro, and **429** `usage_limit`
+`{ metric, limit, used, resetsAt }` when a Build Pro meter is used up. JSON is camelCase.
+
+- `GET /api/buildpro` (overview: `entitled`, `agent`, `devices`, `projects`, latest `tasks`,
+  `capabilities`, Build Pro `usage` meters) · `GET /api/buildpro/plan`.
+- Devices: `POST /api/buildpro/devices/pair` → `{ code, expiresAt, command }` · `GET …/devices` ·
+  `PATCH|DELETE …/devices/{id}` (DELETE revokes at once and interrupts its tasks) ·
+  `POST …/devices/{id}/discover` (202 `{ ok }`) · `GET …/devices/{id}/candidates` → `{ candidates, at }` ·
+  `POST …/devices/{id}/connect` `{ candidateId }` (202).
+- Projects: `GET …/projects` · `GET …/projects/{id}` → `{ project, tasks, memory }` ·
+  `POST …/projects/{id}/refresh|disconnect|relocate|grants` (202 `{ ok }`; grants tighten only;
+  disconnect is refused with 409 `project_busy` while a task works on it).
+- Tasks: `POST …/tasks` → 202 `{ task }` (409 `agent_offline` | `project_busy` | `project_unavailable`,
+  404, 429, 503 `model_unavailable`) · `GET …/tasks?projectId=&limit=&before=` · `GET …/tasks/{id}` ·
+  `GET …/tasks/{id}/events?offset=` (NDJSON, replay then `{"type":"resume"}` then live until final) ·
+  `POST …/tasks/{id}/cancel` · `POST …/tasks/{id}/approvals/{approvalId}` `{ decision }`
+  (400 `cannot_always_allow` for destructive, push and deploy approvals).
+- **Desktop Agent routes** (`/api/agent/*`, authenticated by the **device token** from pairing, never
+  by a session): `POST /api/agent/claim` (the only unauthenticated one: pairing code → device token;
+  rate limited) · `POST /api/agent/hello` · `GET /api/agent/commands?after=&wait=` (long poll and
+  heartbeat) · `POST /api/agent/events` (≤ 200 events, idempotent) ·
+  `POST /api/agent/llm/v1/chat/completions` and `GET /api/agent/llm/v1/models` (the metered model
+  proxy, authenticated by a **task token**). They answer 426 `protocol_mismatch` when the agent speaks
+  another protocol version, 401 `invalid_token` / `device_revoked`, and 403 when the owner no longer
+  has Chalk Pro. Not for clients.
+- Chat: Pro people's Chalk gets the tools `buildpro_projects`, `buildpro_project_context`,
+  `buildpro_start_task`, `buildpro_task_status`, `buildpro_cancel_task`; a started task is a chat
+  artifact `{ type: "artifact", kind: "buildpro_task", id, title, subtitle }`.
+
 ## Chalk Build and Chalk Canvas
 
 All routes need the signed-in person; ids of another account do not exist.
 
 - `GET /api/apps` → `{ build: {available, canRun, mode, reason}, apps: [App], proposals: [Proposal]
   (pending), jobs: [Job], capabilities: [{id,label}], canvasVersion }`
-- `POST /api/apps` `{ description, name?, permissions? }` → 202 `{ appId, job }` (a person's own
+- `POST /api/apps` `{ description, name? }` → 202 `{ appId, job }` (a person's own
   request; counts as approval)
 - `GET /api/apps/{id}` · `DELETE /api/apps/{id}` · `GET /api/apps/{id}/source`
-- `POST /api/apps/{id}/change` `{ instruction, scope: "ui"|"both", permissions? }` → 202
-- `POST /api/apps/{id}/permissions` `{ permissions }` (only what the compiled app can use)
-- `GET /api/apps/{id}/canvas` → `{ ok, app, canvas }`
+- `POST /api/apps/{id}/change` `{ instruction, scope: "ui"|"both" }` → 202
+- `POST /api/apps/{id}/permissions` `{ permissions }`: the ones to allow; every other permission
+  the app asks for is turned off (the app keeps running without it). An app JSON carries
+  `needsReview` and `permissionReview: [{id, label, reason, state: pending|granted|denied}]`;
+  while `needsReview` the app does not run
+- `GET /api/apps/{id}/canvas` → `{ ok, app, canvas }` (409 with `needsReview: true` while the
+  app waits for its permission review)
 - `POST /api/apps/{id}/event` `{ action, payload?, inputs? }` →
   `{ ok:true, canvas, toast?, fuelUsed }` or `{ ok:false, error, crashed }`
-- `POST /api/apps/proposals/{id}/approve` `{ permissions? }` (fewer, never more) → 202 ·
+- `POST /api/apps/proposals/{id}/approve` → 202 ·
   `POST /api/apps/proposals/{id}/dismiss`
 - `GET /api/apps/jobs/{id}` → `{ stage, message, attempt, attempts, done, ok, error, log }`
 

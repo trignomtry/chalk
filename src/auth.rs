@@ -349,7 +349,7 @@ impl Limiter {
     }
 
     /// If `key` already has `max` hits inside `window`, how long until it may try again.
-    fn blocked(&self, key: &str, max: usize, window: Duration) -> Option<Duration> {
+    pub(crate) fn blocked(&self, key: &str, max: usize, window: Duration) -> Option<Duration> {
         let mut map = self.lock();
         let now = Instant::now();
         let v = map.get_mut(key)?;
@@ -362,7 +362,7 @@ impl Limiter {
         }
     }
 
-    fn hit(&self, key: &str) {
+    pub(crate) fn hit(&self, key: &str) {
         let mut map = self.lock();
         let now = Instant::now();
         if map.len() > 10_000 {
@@ -379,7 +379,7 @@ impl Limiter {
 /// Who is calling, for rate limiting. When Chalk sits behind a reverse proxy on the same
 /// machine (the connection comes from loopback), trust the address the proxy appended to
 /// `X-Forwarded-For` (the last entry); otherwise use the connection's own address.
-fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
+pub(crate) fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
     if peer.ip().is_loopback() {
         let forwarded = headers
             .get("x-forwarded-for")

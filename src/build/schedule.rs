@@ -101,7 +101,11 @@ pub async fn run_due(st: &Arc<AppState>) {
     let t = now();
     for user in st.build.store.users() {
         for meta in st.build.store.list(&user) {
-            if meta.status != "ready" || meta.logic_version == 0 {
+            if meta.status != "ready" || meta.logic_version == 0 || meta.needs_review() {
+                continue;
+            }
+            // Running in the background is itself a permission: when it is off, nothing fires.
+            if !meta.permissions.iter().any(|c| c == "schedule") {
                 continue;
             }
             for sched in meta.schedules.iter().filter(|s| s.next_at > 0 && s.next_at <= t) {

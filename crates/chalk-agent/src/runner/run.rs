@@ -1,0 +1,1741 @@
+//! The life of one task: the run loop and everything it reacts to. See the module documentation of
+//! [`super`] for the overall flow.
+
+use super::labels::{self, is_edit_tool};
+use super::meta::{self, TaskMeta};
+use super::permissions::{Effects, JudgeEnv, Judgement, judge};
+use super::scrub::Scrubber;
+use super::verify::{self, Facts, pick_command, run_shell, tail_chars};
+use super::{Prepared, RunnerContext, TaskControl, one_line, plain_approval, state_label, summarize, task_ref};
+use crate::baseline::{AfterReport, Baseline, ChangeMonitor, ExternalSignal, ReportOptions};
+use crate::devdir::is_valid_id;
+use crate::engine::{
+    BoxFuture, EngineError, EngineEvent, EngineRunSpec, EngineSession, PermissionKind, PermissionRequest,
+};
+use crate::git;
+use crate::policy::{Access, AskInfo, PathGuard, Policy};
+use crate::registry::CommandKind;
+use crate::tasklock::{LeaseError, paths_overlap};
+use crate::util::{new_id, now_unix};
+use chalk_protocol::{
+    AgentEvent, ApprovalKind, ChangeKind, CheckResult, CheckStatus, Decision, DiffPayload, LlmEndpoint, LogStream,
+    MAX_DIFF_BYTES, Outcome, StartTask, TaskKind, TaskState, Verification,
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::Write;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::time::{Instant, MissedTickBehavior, timeout};
+
+// ───────────────────────────── emitting events ─────────────────────────────
+
+/// Sends a task's events to the sink (the outbox) and keeps a local copy in `events.jsonl`.
+/// Everything passes through the [`Scrubber`] on the way out.
+pub(super) struct Emitter {
+    sink: Arc<dyn crate::transport::EventSink>,
+    file: Option<std::fs::File>,
+    pub scrub: Scrubber,
+}
+
+impl Emitter {
+    fn new(ctx: &RunnerContext, task_id: &str) -> Emitter {
+        let file = if is_valid_id(task_id) {
+            ctx.dev.task_dir(task_id).ok().and_then(|dir| {
+                let mut opts = std::fs::OpenOptions::new();
+                opts.create(true).append(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                opts.open(dir.join("events.jsonl")).ok()
+            })
+        } else {
+            None
+        };
+        Emitter { sink: ctx.sink.clone(), file, scrub: Scrubber::none() }
+    }
+
+    pub(super) fn emit(&mut self, mut event: AgentEvent) {
+        scrub_event(&mut event, &self.scrub);
+        let env = self.sink.emit(event);
+        if let Some(f) = &mut self.file
+            && let Ok(mut line) = serde_json::to_vec(&env)
+        {
+            line.push(b'\n');
+            let _ = f.write_all(&line);
+        }
+    }
+}
+
+fn scrub_outcome(o: &mut Outcome, s: &Scrubber) {
+    o.summary = s.text(&o.summary);
+    o.error = o.error.take().map(|e| s.text(&e));
+    if let Some(v) = &mut o.verification {
+        for n in &mut v.notes {
+            *n = s.text(n);
+        }
+        for c in [&mut v.build, &mut v.tests] {
+            c.command = c.command.take().map(|x| s.text(&x));
+            c.output_tail = c.output_tail.take().map(|x| s.text(&x));
+        }
+    }
+    if let Some(d) = &mut o.diff {
+        d.patch = s.strict(&d.patch);
+    }
+}
+
+fn scrub_event(event: &mut AgentEvent, s: &Scrubber) {
+    match event {
+        AgentEvent::Log { text, .. } | AgentEvent::Notice { text } => *text = s.text(text),
+        AgentEvent::Activity { label, detail, .. } => {
+            *label = s.text(label);
+            *detail = detail.take().map(|d| s.text(&d));
+        }
+        AgentEvent::TaskState { message, .. } => *message = message.take().map(|m| s.text(&m)),
+        AgentEvent::ApprovalRequested { approval, .. } => {
+            approval.title = s.text(&approval.title);
+            approval.detail = s.text(&approval.detail);
+            approval.command = approval.command.take().map(|c| s.text(&c));
+            for p in &mut approval.paths {
+                *p = s.strict(p);
+            }
+        }
+        AgentEvent::Finished { outcome, .. } => scrub_outcome(outcome, s),
+        _ => {}
+    }
+}
+
+// ───────────────────────────── how a run ends ─────────────────────────────
+
+enum End {
+    /// The engine said it finished.
+    Finished { summary: String },
+    Failed { error: String },
+    Cancelled,
+    /// The agent is shutting down.
+    ShutDown,
+    /// The person chose not to continue after the project changed underneath the task.
+    PauseDenied,
+    Limit(String),
+    LockLost,
+    EngineGone(String),
+    /// The engine stopped on its own account without finishing.
+    EngineInterrupted,
+}
+
+enum Stop {
+    Cancel,
+    Shutdown,
+}
+
+async fn next_control(rx: &mut mpsc::UnboundedReceiver<TaskControl>) -> TaskControl {
+    match rx.recv().await {
+        Some(c) => c,
+        None => std::future::pending().await,
+    }
+}
+
+// ───────────────────────────── the entry points ─────────────────────────────
+
+fn outcome_of(state: TaskState, summary: String, error: Option<String>, started: std::time::Instant) -> Outcome {
+    Outcome {
+        state,
+        summary,
+        error,
+        verification: None,
+        changed_files: Vec::new(),
+        diff: None,
+        commands_run: 0,
+        duration_secs: started.elapsed().as_secs(),
+        branch: None,
+        head_before: None,
+        head_after: None,
+    }
+}
+
+pub(super) async fn reject_only(ctx: &RunnerContext, start: &StartTask, reason: &str) -> Outcome {
+    let started = std::time::Instant::now();
+    let mut em = Emitter::new(ctx, &start.task_id);
+    let mut meta = if is_valid_id(&start.task_id) && is_valid_id(&start.project_id) {
+        Some(TaskMeta::new(&start.task_id, &start.project_id, start.kind, &start.instruction))
+    } else {
+        None
+    };
+    finish_rejected(ctx, &mut em, meta.as_mut(), start, reason.to_string(), started).await
+}
+
+async fn finish_rejected(
+    ctx: &RunnerContext,
+    em: &mut Emitter,
+    meta: Option<&mut TaskMeta>,
+    start: &StartTask,
+    reason: String,
+    started: std::time::Instant,
+) -> Outcome {
+    let outcome = outcome_of(TaskState::Rejected, reason.clone(), Some(reason.clone()), started);
+    em.emit(AgentEvent::TaskState { task_id: start.task_id.clone(), state: TaskState::Rejected, message: Some(reason.clone()) });
+    em.emit(AgentEvent::Finished { task_id: start.task_id.clone(), outcome: Box::new(outcome.clone()) });
+    if let Some(meta) = meta {
+        meta.state = TaskState::Rejected;
+        meta.summary = Some(reason.clone());
+        meta.error = Some(reason.clone());
+        let _ = meta.save(&ctx.dev);
+    }
+    if is_valid_id(&start.project_id) {
+        let mut reg = ctx.registry.lock().await;
+        if reg.get(&start.project_id).is_some() {
+            let _ = reg.record_task(&start.project_id, task_ref(&start.task_id, start.kind, TaskState::Rejected, &reason));
+        }
+    }
+    outcome
+}
+
+pub(super) async fn execute(ctx: &RunnerContext, start: StartTask, mut control: mpsc::UnboundedReceiver<TaskControl>) -> Outcome {
+    let started = std::time::Instant::now();
+    let mut em = Emitter::new(ctx, &start.task_id);
+    if !is_valid_id(&start.task_id) || !is_valid_id(&start.project_id) {
+        return finish_rejected(ctx, &mut em, None, &start, "The task or project id is not valid, so nothing was started.".to_string(), started).await;
+    }
+    let mut meta = TaskMeta::new(&start.task_id, &start.project_id, start.kind, &start.instruction);
+    if let Err(e) = meta.save(&ctx.dev) {
+        eprintln!("chalk-agent: could not save the task's metadata: {e}");
+    }
+    em.emit(AgentEvent::TaskState { task_id: start.task_id.clone(), state: TaskState::Preflight, message: None });
+
+    let prepared = match super::preflight(ctx, &start).await {
+        Ok(p) => p,
+        Err(reason) => return finish_rejected(ctx, &mut em, Some(&mut meta), &start, reason, started).await,
+    };
+    em.scrub = Scrubber::for_project(&prepared.project.path);
+
+    let Prepared { project, engine, engine_id, lease, baseline } = prepared;
+    let root = match std::fs::canonicalize(&project.path) {
+        Ok(r) => r,
+        Err(_) => project.path.clone(),
+    };
+    let guard = match PathGuard::new(&root) {
+        Ok(g) => g,
+        Err(e) => {
+            drop(lease);
+            return finish_rejected(ctx, &mut em, Some(&mut meta), &start, format!("The project folder can't be used: {e}"), started).await;
+        }
+    };
+    meta.engine = Some(engine_id.clone());
+    meta.branch = baseline.branch().map(str::to_string);
+    meta.head_before = baseline.head().map(str::to_string);
+    em.emit(AgentEvent::TaskAccepted {
+        task_id: start.task_id.clone(),
+        branch: baseline.branch().map(str::to_string),
+        head: baseline.head().map(str::to_string),
+        dirty_files: baseline.dirty_count(),
+        engine: engine_id.clone(),
+    });
+
+    let monitor = ChangeMonitor::new(&baseline, &start.intent_paths);
+    let spec = EngineRunSpec {
+        task_id: start.task_id.clone(),
+        project_root: root.clone(),
+        kind: start.kind,
+        instruction: start.instruction.clone(),
+        context: engine_context(&start),
+        llm: start.llm.clone().unwrap_or_else(placeholder_llm),
+        engine_home: ctx.dev.root().join("engines").join(&engine_id).join(&start.task_id),
+        resume_session: None,
+        deny_paths: deny_paths(&root),
+        allow_edit: start.kind == TaskKind::Edit,
+    };
+    let _ = crate::devdir::create_dir_private(&spec.engine_home);
+
+    let heartbeat_every = (ctx.locks.config().stale_after / 3).max(Duration::from_secs(1));
+    let mut run = Run {
+        ctx,
+        start: &start,
+        em,
+        meta,
+        started,
+        root,
+        guard,
+        baseline,
+        monitor,
+        lease: Some(lease),
+        session: Box::new(DeadSession),
+        events: closed_receiver(),
+        events_closed: false,
+        state: TaskState::Preflight,
+        pending: BTreeMap::new(),
+        pause: None,
+        interrupts_outstanding: 0,
+        commands_run: 0,
+        unmatched_allows: 0,
+        allowed_shell: VecDeque::new(),
+        shell_reqs: BTreeMap::new(),
+        denied_shell: VecDeque::new(),
+        started_unmatched: Vec::new(),
+        shell_running: BTreeMap::new(),
+        git_depth: 0,
+        text_buf: String::new(),
+        recent_text: String::new(),
+        last_text_flush: Instant::now(),
+        announced: BTreeSet::new(),
+        emitted_changes: BTreeMap::new(),
+        files_dirty: false,
+        last_reconcile: Instant::now(),
+        suspects: Vec::new(),
+        reasons: Vec::new(),
+        flagged_external: BTreeSet::new(),
+        external_ref_moved: false,
+        last_monitor: Instant::now(),
+        last_progress: Instant::now(),
+        last_heartbeat: Instant::now(),
+        heartbeat_every,
+        reported_monitor_error: false,
+    };
+    run.set_state(TaskState::Running, None);
+
+    let start_result = timeout(ctx.config.engine_start_timeout, engine.start(spec)).await;
+    let end = match start_result {
+        Ok(Ok(mut session)) => match session.take_events() {
+            Some(rx) => {
+                run.events = rx;
+                run.session = session;
+                run.drive(&mut control).await
+            }
+            None => {
+                run.session = session;
+                End::Failed { error: "The coding assistant did not provide a way to follow its work.".to_string() }
+            }
+        },
+        Ok(Err(e)) => End::Failed { error: format!("The coding assistant could not be started: {e}") },
+        Err(_) => End::Failed { error: "The coding assistant did not start in time.".to_string() },
+    };
+    run.finish(end, &mut control).await
+}
+
+fn placeholder_llm() -> LlmEndpoint {
+    LlmEndpoint { base_url: String::new(), api_key: String::new(), model: String::new(), context_window: None, supports_images: false, expires_at: 0 }
+}
+
+fn closed_receiver() -> mpsc::Receiver<EngineEvent> {
+    let (_tx, rx) = mpsc::channel(1);
+    rx
+}
+
+/// Background for the engine: what Chalk remembered plus the rules of this task.
+fn engine_context(start: &StartTask) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(c) = &start.context
+        && !c.trim().is_empty()
+    {
+        parts.push(c.trim().to_string());
+    }
+    let mut rules: Vec<String> = Vec::new();
+    if start.kind == TaskKind::Inspect {
+        rules.push("This is a read-only task: look and explain, but do not change, create or delete any file.".to_string());
+    }
+    if !start.intent_paths.is_empty() {
+        rules.push(format!("The files this task is expected to change: {}. Keep changes inside them where you can.", start.intent_paths.join(", ")));
+    }
+    rules.push("Never read or change .env files, keys or other secrets, and never switch branches, reset, stash or clean the repository.".to_string());
+    parts.push(format!("Rules from Chalk for this task:\n- {}", rules.join("\n- ")));
+    Some(parts.join("\n\n"))
+}
+
+/// Project-relative globs the engine must never read or edit: the usual secret names plus every
+/// sensitive file actually present in the project.
+pub(super) fn deny_paths(root: &std::path::Path) -> Vec<String> {
+    let mut out: Vec<String> = [
+        "**/.env",
+        "**/.env.local",
+        "**/.env.*.local",
+        "**/.env.production",
+        "**/.env.development",
+        "**/.env.staging",
+        "**/.env.test",
+        "**/*.pem",
+        "**/*.key",
+        "**/*.p12",
+        "**/*.pfx",
+        "**/*.jks",
+        "**/*.keystore",
+        "**/*.kdbx",
+        "**/*.tfstate",
+        "**/*.tfvars",
+        "**/id_rsa*",
+        "**/id_ed25519*",
+        "**/id_ecdsa*",
+        "**/id_dsa*",
+        "**/.npmrc",
+        "**/.pypirc",
+        "**/.netrc",
+        "**/.git-credentials",
+        "**/.htpasswd",
+        "**/.pgpass",
+        "**/credentials",
+        "**/credentials.json",
+        "**/secrets.json",
+        "**/secrets.yml",
+        "**/secrets.yaml",
+        "**/service-account*.json",
+        "**/.ssh/**",
+        "**/.aws/**",
+        "**/.gnupg/**",
+        "**/.kube/**",
+        ".git/config",
+        ".git/credentials",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    // Plus the concrete files found in the work tree (a bounded walk).
+    let mut stack: Vec<(std::path::PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
+    let mut seen = 0usize;
+    let mut found = 0usize;
+    while let Some((dir, rel, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            seen += 1;
+            if seen > 20_000 || found >= 400 {
+                return out;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            let child_rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                if depth < 6 && name != ".git" && !crate::index::is_noise_dir(&name) {
+                    stack.push((e.path(), child_rel, depth + 1));
+                }
+            } else if crate::policy::is_sensitive(&child_rel) {
+                found += 1;
+                out.push(child_rel);
+            }
+        }
+    }
+    out
+}
+
+// ───────────────────────────── a session that does nothing ─────────────────────────────
+
+/// Stands in for the engine session until (or unless) the real one has started.
+struct DeadSession;
+
+impl EngineSession for DeadSession {
+    fn take_events(&mut self) -> Option<mpsc::Receiver<EngineEvent>> {
+        None
+    }
+    fn reply_permission(&self, _id: &str, _allow: bool, _message: Option<&str>) -> BoxFuture<'_, Result<(), EngineError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn send_message(&self, _text: &str) -> BoxFuture<'_, Result<(), EngineError>> {
+        Box::pin(async { Err(EngineError("the coding assistant is not running".to_string())) })
+    }
+    fn interrupt(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    fn shutdown(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    fn session_id(&self) -> Option<String> {
+        None
+    }
+}
+
+// ───────────────────────────── the run ─────────────────────────────
+
+struct Pending {
+    /// The engine's own request id (none for the external-change pause).
+    engine_req: Option<String>,
+    ask: AskInfo,
+    effects: Effects,
+    asked: Instant,
+    external: bool,
+}
+
+struct Pause {
+    changed: BTreeSet<String>,
+    notes: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SuspectKind {
+    /// Changed outside the declared scope.
+    Outside,
+    /// A file the person already had modified when the task began.
+    Prior,
+    /// Inside the scope but never announced by the engine.
+    Unattributed,
+}
+
+struct Suspect {
+    path: String,
+    kind: SuspectKind,
+    seen: Instant,
+}
+
+enum Reason {
+    Branch { from: Option<String>, to: Option<String> },
+    Head { from: Option<String>, to: Option<String> },
+    Files { paths: Vec<String>, kind: SuspectKind },
+}
+
+struct ShellInfo {
+    git: bool,
+    command: String,
+}
+
+struct Run<'a> {
+    ctx: &'a RunnerContext,
+    start: &'a StartTask,
+    em: Emitter,
+    meta: TaskMeta,
+    started: std::time::Instant,
+    root: std::path::PathBuf,
+    guard: PathGuard,
+    baseline: Baseline,
+    monitor: ChangeMonitor,
+    lease: Option<crate::tasklock::Lease>,
+    session: Box<dyn EngineSession>,
+    events: mpsc::Receiver<EngineEvent>,
+    events_closed: bool,
+    state: TaskState,
+    pending: BTreeMap<String, Pending>,
+    pause: Option<Pause>,
+    interrupts_outstanding: u32,
+    commands_run: u32,
+    unmatched_allows: u32,
+    allowed_shell: VecDeque<(String, Effects)>,
+    /// Shell permission requests not answered yet: request id to command.
+    shell_reqs: BTreeMap<String, String>,
+    /// Commands that were refused; the engine may still report them as (failed) tool calls.
+    denied_shell: VecDeque<String>,
+    /// Shell tools counted when they started, before any permission request named them (OpenCode
+    /// announces the tool first and asks second): command and tool id. The answer to the request
+    /// finds them here, so each command is counted once, and a refused one is not counted at all.
+    started_unmatched: Vec<(String, String)>,
+    shell_running: BTreeMap<String, ShellInfo>,
+    git_depth: u32,
+    text_buf: String,
+    recent_text: String,
+    last_text_flush: Instant,
+    announced: BTreeSet<String>,
+    emitted_changes: BTreeMap<String, (ChangeKind, u32, u32, bool)>,
+    files_dirty: bool,
+    last_reconcile: Instant,
+    suspects: Vec<Suspect>,
+    /// Reasons to pause that were noticed since the last evaluation.
+    reasons: Vec<Reason>,
+    flagged_external: BTreeSet<String>,
+    /// The branch or HEAD moved in a way the task did not cause.
+    external_ref_moved: bool,
+    last_monitor: Instant,
+    last_progress: Instant,
+    last_heartbeat: Instant,
+    heartbeat_every: Duration,
+    reported_monitor_error: bool,
+}
+
+fn short(h: &str) -> &str {
+    &h[..h.len().min(8)]
+}
+
+fn list_some(paths: &[String]) -> String {
+    let shown: Vec<&str> = paths.iter().take(6).map(String::as_str).collect();
+    let more = paths.len().saturating_sub(6);
+    if more > 0 { format!("{} and {more} more", shown.join(", ")) } else { shown.join(", ") }
+}
+
+impl Run<'_> {
+    fn task_id(&self) -> String {
+        self.start.task_id.clone()
+    }
+
+    // ── small emitters ──
+
+    fn set_state(&mut self, state: TaskState, message: Option<String>) {
+        if self.state == state && message.is_none() {
+            return;
+        }
+        self.state = state;
+        self.meta.state = state;
+        if let Err(e) = self.meta.save(&self.ctx.dev) {
+            eprintln!("chalk-agent: could not save the task's metadata: {e}");
+        }
+        let task_id = self.task_id();
+        self.em.emit(AgentEvent::TaskState { task_id, state, message });
+    }
+
+    /// Running, waiting for an approval, or paused: whichever is true right now.
+    fn refresh_state(&mut self, message: Option<String>) {
+        let want = if self.pause.is_some() {
+            TaskState::Paused
+        } else if !self.pending.is_empty() {
+            TaskState::WaitingApproval
+        } else {
+            TaskState::Running
+        };
+        self.set_state(want, message);
+    }
+
+    fn log(&mut self, stream: LogStream, text: String) {
+        let task_id = self.task_id();
+        self.em.emit(AgentEvent::Log { task_id, stream, text });
+    }
+
+    fn log_system(&mut self, text: impl Into<String>) {
+        self.log(LogStream::System, text.into());
+    }
+
+    fn activity(&mut self, label: String, tool: Option<String>, detail: Option<String>) {
+        let task_id = self.task_id();
+        self.em.emit(AgentEvent::Activity { task_id, label, tool, detail });
+    }
+
+    /// Send buffered engine text as one log event. Unless `force`, only whole words are sent so a
+    /// secret split across two chunks is not cut in the middle.
+    fn flush_text(&mut self, force: bool) {
+        self.last_text_flush = Instant::now();
+        if self.text_buf.trim().is_empty() {
+            if force {
+                self.text_buf.clear();
+            }
+            return;
+        }
+        let text = if force {
+            std::mem::take(&mut self.text_buf)
+        } else {
+            match self.text_buf.rfind(char::is_whitespace) {
+                Some(i) => {
+                    let cut = i + self.text_buf[i..].chars().next().map_or(1, char::len_utf8);
+                    let rest = self.text_buf.split_off(cut);
+                    std::mem::replace(&mut self.text_buf, rest)
+                }
+                None if self.text_buf.len() > 4000 => std::mem::take(&mut self.text_buf),
+                None => return,
+            }
+        };
+        if !text.trim().is_empty() {
+            self.log(LogStream::Engine, text);
+        }
+    }
+
+    // ── talking to the engine ──
+
+    async fn reply(&mut self, id: &str, allow: bool, message: Option<&str>) {
+        let call = self.session.reply_permission(id, allow, message);
+        match timeout(self.ctx.config.engine_call_timeout, call).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => self.log_system(format!("Could not answer the coding assistant: {e}")),
+            Err(_) => self.log_system("The coding assistant did not take the answer in time."),
+        }
+    }
+
+    async fn deny(&mut self, id: &str, message: &str) {
+        if let Some(cmd) = self.shell_reqs.remove(id) {
+            if let Some(i) = self.started_unmatched.iter().position(|(c, _)| *c == cmd) {
+                // Its tool was counted when it started, but it will never run.
+                let (_, tool_id) = self.started_unmatched.remove(i);
+                self.shell_running.remove(&tool_id);
+                self.commands_run = self.commands_run.saturating_sub(1);
+            } else {
+                self.denied_shell.push_back(cmd);
+            }
+        }
+        self.reply(id, false, Some(message)).await;
+    }
+
+    async fn current_policy(&self) -> Policy {
+        let reg = self.ctx.registry.lock().await;
+        reg.policy(&self.start.project_id).unwrap_or_default()
+    }
+
+    // ── file bookkeeping ──
+
+    fn rel_of(&self, path: &str) -> Option<String> {
+        self.guard.resolve(path, Access::Read).ok().map(|r| r.relative).filter(|r| !r.is_empty())
+    }
+
+    fn announce_edit(&mut self, path: &str) {
+        if let Some(rel) = self.rel_of(path) {
+            self.monitor.note_engine_edit(&rel);
+            self.announced.insert(rel);
+        }
+    }
+
+    fn scope(&self) -> Vec<String> {
+        super::normalized_scopes(&self.start.intent_paths)
+    }
+
+    /// Called when a request is about to be allowed: tell the change monitor about the edit and
+    /// widen the project lock if the task reaches beyond the files it declared.
+    fn prepare_allow(&mut self, fx: &Effects) -> Result<(), String> {
+        if fx.edited.is_empty() {
+            return Ok(());
+        }
+        let scope = self.scope();
+        if self.start.kind == TaskKind::Edit && !scope.is_empty() {
+            let outside: Vec<String> =
+                fx.edited.iter().filter(|p| !scope.iter().any(|s| paths_overlap(p, s))).cloned().collect();
+            if !outside.is_empty() {
+                if let Some(lease) = &mut self.lease {
+                    lease
+                        .widen(&outside)
+                        .map_err(|c| format!("{} Stay within the files this task declared, or ask for a new task.", c.reason))?;
+                }
+                self.log_system(format!("The task is also changing {}, which it did not list up front.", list_some(&outside)));
+            }
+        }
+        for p in &fx.edited {
+            self.monitor.note_engine_edit(p);
+            self.announced.insert(p.clone());
+        }
+        self.files_dirty = true;
+        Ok(())
+    }
+
+    /// Allow a request (after the final checks) and, for a shell command, count it.
+    async fn grant(&mut self, req_id: &str, fx: Effects) {
+        match self.prepare_allow(&fx) {
+            Err(message) => {
+                self.log_system(format!("Refused: {message}"));
+                self.deny(req_id, &message).await;
+            }
+            Ok(()) => {
+                self.shell_reqs.remove(req_id);
+                if let Some(cmd) = fx.shell.clone() {
+                    if let Some(i) = self.started_unmatched.iter().position(|(c, _)| *c == cmd) {
+                        // Its tool already started and was counted then.
+                        self.started_unmatched.remove(i);
+                    } else {
+                        self.commands_run += 1;
+                        self.unmatched_allows += 1;
+                        self.allowed_shell.push_back((cmd, fx));
+                    }
+                }
+                self.reply(req_id, true, None).await;
+            }
+        }
+    }
+
+    // ── engine events ──
+
+    async fn on_engine_event(&mut self, ev: EngineEvent) -> Option<End> {
+        match ev {
+            EngineEvent::Started { session_id } => {
+                if let Some(s) = session_id {
+                    self.meta.session_id = Some(s);
+                    let _ = self.meta.save(&self.ctx.dev);
+                }
+                None
+            }
+            EngineEvent::Text { text } => {
+                self.recent_text.push_str(&text);
+                if self.recent_text.len() > 12_000 {
+                    let cut = self.recent_text.len() - 8_000;
+                    let boundary = (cut..self.recent_text.len()).find(|i| self.recent_text.is_char_boundary(*i)).unwrap_or(cut);
+                    self.recent_text.drain(..boundary);
+                }
+                self.text_buf.push_str(&text);
+                if self.text_buf.len() >= 1800 {
+                    self.flush_text(false);
+                }
+                None
+            }
+            EngineEvent::ToolStarted { id, tool, title, paths, command } => self.on_tool_started(id, tool, title, paths, command).await,
+            EngineEvent::ToolFinished { id, ok, detail } => self.on_tool_finished(id, ok, detail).await,
+            EngineEvent::FileEdited { path } => {
+                self.announce_edit(&path);
+                self.files_dirty = true;
+                None
+            }
+            EngineEvent::Permission(req) => self.on_permission(req).await,
+            EngineEvent::Usage { .. } => None,
+            EngineEvent::Finished { summary } => {
+                let summary = if summary.trim().is_empty() { self.recent_text.clone() } else { summary };
+                Some(End::Finished { summary })
+            }
+            EngineEvent::Failed { error } => Some(End::Failed { error }),
+            EngineEvent::Interrupted => {
+                if self.interrupts_outstanding > 0 {
+                    self.interrupts_outstanding -= 1;
+                    None
+                } else {
+                    Some(End::EngineInterrupted)
+                }
+            }
+        }
+    }
+
+    async fn on_tool_started(&mut self, id: String, tool: String, title: String, paths: Vec<String>, command: Option<String>) -> Option<End> {
+        self.flush_text(true);
+        self.recent_text.clear();
+        let label = labels::describe_tool(&self.root, &tool, &title, &paths, command.as_deref());
+        self.activity(label.label, Some(tool.clone()), label.detail);
+        if let Some(cmd) = command {
+            if let Some(i) = self.denied_shell.iter().position(|c| *c == cmd) {
+                // A refused command shows up as a failed tool call: it never ran, so it is not counted.
+                self.denied_shell.remove(i);
+                return None;
+            }
+            let fx = match self.allowed_shell.iter().position(|(c, _)| *c == cmd) {
+                Some(i) => self.allowed_shell.remove(i).map(|(_, fx)| fx).unwrap_or_default(),
+                None => Effects::default(),
+            };
+            if self.unmatched_allows > 0 {
+                self.unmatched_allows -= 1;
+            } else {
+                self.commands_run += 1;
+                if self.commands_run > self.start.limits.max_commands {
+                    return Some(End::Limit(format!("Stopped after reaching the limit of {} commands.", self.start.limits.max_commands)));
+                }
+                self.started_unmatched.push((cmd.clone(), id.clone()));
+            }
+            if fx.git {
+                self.git_depth += 1;
+            }
+            self.shell_running.insert(id, ShellInfo { git: fx.git, command: cmd });
+        } else if is_edit_tool(&tool) && self.start.kind == TaskKind::Edit {
+            for p in &paths {
+                self.announce_edit(p);
+            }
+            self.files_dirty = true;
+        }
+        None
+    }
+
+    async fn on_tool_finished(&mut self, id: String, ok: bool, detail: Option<String>) -> Option<End> {
+        if let Some(d) = detail.filter(|d| !d.trim().is_empty()) {
+            let text = if ok { d } else { format!("A step did not succeed: {d}") };
+            self.log(LogStream::Engine, tail_chars(&text, 2000));
+        }
+        if let Some(i) = self.started_unmatched.iter().position(|(_, tool_id)| *tool_id == id) {
+            let (cmd, _) = self.started_unmatched.remove(i);
+            if !ok && self.shell_reqs.values().any(|c| *c == cmd) {
+                // The engine gave up on it (a pause interrupted it) while it still waited for an
+                // answer: it never ran, so it is not counted.
+                self.commands_run = self.commands_run.saturating_sub(1);
+            }
+        }
+        if let Some(info) = self.shell_running.remove(&id) {
+            // Whatever the command touched is the task's own doing.
+            if let Err(e) = self.monitor.absorb_changes_as_engine().await {
+                self.log_system(format!("Could not compare the project after a command: {e}"));
+            }
+            if info.git {
+                self.git_depth = self.git_depth.saturating_sub(1);
+                self.after_git_command().await;
+            }
+            self.files_dirty = true;
+        } else {
+            self.files_dirty = true;
+        }
+        None
+    }
+
+    /// A git command the task ran (for example a commit it was allowed to make) moved HEAD or the
+    /// branch on purpose: tell the monitor so it is not called an outside change.
+    async fn after_git_command(&mut self) {
+        if let Ok(Some(head)) = git::head(&self.root).await {
+            self.monitor.expect_head(head);
+        }
+        match self.monitor.poll().await {
+            Ok(signals) => {
+                for s in signals {
+                    match s {
+                        ExternalSignal::BranchChanged { .. } | ExternalSignal::HeadMoved { .. } => {
+                            self.log_system("The branch or the latest commit changed because of a command that was approved for this task.");
+                        }
+                        other => self.note_signal(other),
+                    }
+                }
+            }
+            Err(e) => self.log_system(format!("Could not compare the project after a git command: {e}")),
+        }
+    }
+
+    // ── permissions ──
+
+    async fn on_permission(&mut self, req: PermissionRequest) -> Option<End> {
+        if req.kind == PermissionKind::Shell {
+            self.shell_reqs.insert(req.id.clone(), req.command.clone().unwrap_or_else(|| req.title.clone()));
+        }
+        if self.pause.is_some() {
+            self.deny(&req.id, "The task is paused because the project changed. Wait until the person decides.").await;
+            return None;
+        }
+        if req.kind == PermissionKind::Shell && self.commands_run >= self.start.limits.max_commands {
+            self.deny(&req.id, "The limit on commands for this task has been reached.").await;
+            return Some(End::Limit(format!("Stopped after reaching the limit of {} commands.", self.start.limits.max_commands)));
+        }
+        let policy = self.current_policy().await;
+        let judgement = judge(&JudgeEnv { kind: self.start.kind, policy: &policy, guard: &self.guard }, &req);
+        match judgement {
+            Judgement::Allow(fx) => self.grant(&req.id, fx).await,
+            Judgement::Deny(message) => {
+                self.log_system(format!("Refused \"{}\": {message}", one_line(&req.command.clone().unwrap_or_else(|| req.title.clone()), 120)));
+                self.deny(&req.id, &message).await;
+            }
+            Judgement::Ask(info, fx) => self.raise_approval(Some(req.id.clone()), *info, fx),
+        }
+        None
+    }
+
+    fn raise_approval(&mut self, engine_req: Option<String>, info: AskInfo, effects: Effects) {
+        let id = new_id("apr");
+        let mut approval = info.clone().into_approval(&id);
+        if info.command.is_empty() {
+            approval.command = None;
+        }
+        self.pending.insert(id, Pending { engine_req, ask: info, effects, asked: Instant::now(), external: false });
+        let task_id = self.task_id();
+        self.em.emit(AgentEvent::ApprovalRequested { task_id, approval });
+        self.refresh_state(None);
+    }
+
+    async fn remember(&mut self, ask: &AskInfo) -> bool {
+        let mut reg = self.ctx.registry.lock().await;
+        reg.remember_approval(&self.start.project_id, ask).unwrap_or(false)
+    }
+
+    /// The person answered an approval.
+    async fn resolve(&mut self, approval_id: &str, decision: Decision) -> Option<End> {
+        let Some(p) = self.pending.remove(approval_id) else {
+            self.log_system("An answer arrived for an approval that is no longer waiting; it was ignored.");
+            return None;
+        };
+        let task_id = self.task_id();
+        if p.external {
+            let honoured = if decision == Decision::Deny { Decision::Deny } else { Decision::Approve };
+            self.em.emit(AgentEvent::ApprovalResolved { task_id, approval_id: approval_id.to_string(), decision: honoured });
+            if decision == Decision::Deny {
+                self.pause = None;
+                return Some(End::PauseDenied);
+            }
+            return self.resume_after_pause().await;
+        }
+        let engine_req = p.engine_req.clone().unwrap_or_default();
+        match decision {
+            Decision::Deny => {
+                self.em.emit(AgentEvent::ApprovalResolved { task_id, approval_id: approval_id.to_string(), decision });
+                self.deny(&engine_req, "The person said no. Do not try this again; choose another way.").await;
+            }
+            Decision::Approve | Decision::ApproveAlways => {
+                let mut honoured = Decision::Approve;
+                if decision == Decision::ApproveAlways {
+                    if p.ask.rememberable && self.remember(&p.ask).await {
+                        honoured = Decision::ApproveAlways;
+                        self.log_system("Approved, and remembered for this project.");
+                    } else {
+                        self.log_system("Approved this time only: this kind of action is always asked about.");
+                    }
+                }
+                self.em.emit(AgentEvent::ApprovalResolved { task_id, approval_id: approval_id.to_string(), decision: honoured });
+                self.grant(&engine_req, p.effects).await;
+            }
+        }
+        self.refresh_state(None);
+        None
+    }
+
+    async fn expire_approvals(&mut self) -> Option<End> {
+        let timeout_after = self.ctx.config.approval_timeout;
+        let expired: Vec<String> =
+            self.pending.iter().filter(|(_, p)| p.asked.elapsed() >= timeout_after).map(|(id, _)| id.clone()).collect();
+        for id in expired {
+            let Some(p) = self.pending.remove(&id) else { continue };
+            let task_id = self.task_id();
+            self.em.emit(AgentEvent::ApprovalResolved { task_id, approval_id: id, decision: Decision::Deny });
+            self.log_system("Nobody answered in time, so the request was refused.");
+            if p.external {
+                self.pause = None;
+                return Some(End::PauseDenied);
+            }
+            if let Some(req) = p.engine_req {
+                self.deny(&req, "Nobody answered in time, so this was refused. Choose another way.").await;
+            }
+            self.refresh_state(None);
+        }
+        None
+    }
+
+    // ── external changes ──
+
+    fn note_signal(&mut self, signal: ExternalSignal) {
+        let now = Instant::now();
+        match signal {
+            ExternalSignal::BranchChanged { from, to } => {
+                if self.git_depth == 0 {
+                    self.queue_reason(Reason::Branch { from, to });
+                }
+            }
+            ExternalSignal::HeadMoved { from, to } => {
+                if self.git_depth == 0 {
+                    self.queue_reason(Reason::Head { from, to });
+                }
+            }
+            ExternalSignal::PriorDirtyFileChanged(path) => self.suspects.push(Suspect { path, kind: SuspectKind::Prior, seen: now }),
+            ExternalSignal::ChangedOutsideScope(paths) => {
+                self.suspects.extend(paths.into_iter().map(|path| Suspect { path, kind: SuspectKind::Outside, seen: now }));
+            }
+            ExternalSignal::UnattributedChange(paths) => {
+                self.suspects.extend(paths.into_iter().map(|path| Suspect { path, kind: SuspectKind::Unattributed, seen: now }));
+            }
+        }
+    }
+
+    fn queue_reason(&mut self, reason: Reason) {
+        self.reasons.push(reason);
+    }
+}
+
+// ── pausing when the project changes underneath the task ──
+
+fn describe_reasons(reasons: &[Reason]) -> (String, Vec<String>) {
+    let mut lines: Vec<String> = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
+    for r in reasons {
+        match r {
+            Reason::Branch { from, to } => lines.push(format!(
+                "The checked-out branch changed from \"{}\" to \"{}\".",
+                from.as_deref().unwrap_or("a detached commit"),
+                to.as_deref().unwrap_or("a detached commit")
+            )),
+            Reason::Head { from, to } => lines.push(format!(
+                "The latest commit moved from {} to {}, and the task did not make a commit.",
+                from.as_deref().map(short).unwrap_or("nothing"),
+                to.as_deref().map(short).unwrap_or("nothing")
+            )),
+            Reason::Files { paths: p, kind } => {
+                let what = match kind {
+                    SuspectKind::Prior => "Files that already had your own unsaved changes were changed again",
+                    SuspectKind::Outside => "Files outside the ones this task was meant to change were changed",
+                    SuspectKind::Unattributed => "Files changed that the task did not account for",
+                };
+                lines.push(format!("{what}: {}.", list_some(p)));
+                paths.extend(p.iter().cloned());
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    let detail = format!(
+        "Something changed in the repository that this task did not account for. {} The task is paused and nothing was reset, stashed or removed. Approve to let it re-read what changed and carry on, or deny to stop here (everything stays exactly as it is).",
+        lines.join(" ")
+    );
+    (detail, paths)
+}
+
+impl Run<'_> {
+    async fn check_external(&mut self) {
+        if self.last_monitor.elapsed() < self.ctx.config.monitor_interval {
+            return;
+        }
+        self.last_monitor = Instant::now();
+        match self.monitor.poll().await {
+            Ok(signals) => {
+                for s in signals {
+                    self.note_signal(s);
+                }
+            }
+            Err(e) => {
+                if !self.reported_monitor_error {
+                    self.reported_monitor_error = true;
+                    self.log_system(format!("Could not compare the project with where the task started: {e}"));
+                }
+            }
+        }
+        self.evaluate_suspects().await;
+    }
+
+    /// Decide what to do with changes the task has not accounted for.
+    async fn evaluate_suspects(&mut self) {
+        let attributed: BTreeSet<String> = self.monitor.engine_paths().into_iter().chain(self.announced.iter().cloned()).collect();
+        let grace = self.ctx.config.external_grace;
+        let now = Instant::now();
+        let mut reasons: Vec<Reason> = std::mem::take(&mut self.reasons);
+        // A command that is really running may touch files, so those are looked at when it ends. One
+        // that the engine announced but is still waiting for an answer has not started yet.
+        let executing = self.shell_running.values().any(|i| !self.shell_reqs.values().any(|c| *c == i.command));
+        if !executing {
+            let mut due: Vec<(String, SuspectKind)> = Vec::new();
+            self.suspects.retain(|s| {
+                if attributed.contains(&s.path) {
+                    return false; // the task announced it after all
+                }
+                if now.duration_since(s.seen) >= grace {
+                    due.push((s.path.clone(), s.kind));
+                    return false;
+                }
+                true
+            });
+            for kind in [SuspectKind::Prior, SuspectKind::Outside, SuspectKind::Unattributed] {
+                let paths: Vec<String> = due.iter().filter(|(_, k)| *k == kind).map(|(p, _)| p.clone()).collect();
+                if paths.is_empty() {
+                    continue;
+                }
+                self.flagged_external.extend(paths.iter().cloned());
+                if kind == SuspectKind::Unattributed {
+                    // Inside the declared scope and not announced: noted in the result, no pause.
+                    self.log_system(format!("Noticed changes the task did not announce: {}.", list_some(&paths)));
+                } else {
+                    reasons.push(Reason::Files { paths, kind });
+                }
+            }
+        }
+        if reasons.is_empty() {
+            return;
+        }
+        for r in &reasons {
+            match r {
+                Reason::Branch { .. } | Reason::Head { .. } => self.external_ref_moved = true,
+                Reason::Files { paths, .. } => self.flagged_external.extend(paths.iter().cloned()),
+            }
+        }
+        self.enter_pause(reasons).await;
+    }
+
+    async fn enter_pause(&mut self, reasons: Vec<Reason>) {
+        let (detail, paths) = describe_reasons(&reasons);
+        if let Some(p) = &mut self.pause {
+            // Already paused: remember what else changed; the person decides once.
+            p.changed.extend(paths);
+            p.notes.push(detail);
+            return;
+        }
+        let id = new_id("apr");
+        let approval = plain_approval(&id, ApprovalKind::ExternalChange, "The project changed outside this task", detail.clone(), paths.clone());
+        let ask = AskInfo {
+            kind: ApprovalKind::ExternalChange,
+            capability: None,
+            reason: detail.clone(),
+            rememberable: false,
+            command: String::new(),
+            paths: paths.clone(),
+        };
+        self.pending.insert(id.clone(), Pending { engine_req: None, ask, effects: Effects::default(), asked: Instant::now(), external: true });
+        self.pause = Some(Pause { changed: paths.into_iter().collect(), notes: vec![detail.clone()] });
+        let task_id = self.task_id();
+        self.em.emit(AgentEvent::ApprovalRequested { task_id, approval });
+        self.set_state(TaskState::Paused, Some("Paused: the project changed outside this task.".to_string()));
+        self.interrupts_outstanding += 1;
+        let call = self.session.interrupt();
+        if timeout(self.ctx.config.engine_call_timeout, call).await.is_err() {
+            self.log_system("The coding assistant did not stop in time; it will be refused anything it asks for while paused.");
+        }
+        self.log_system("Paused. Nothing was changed, reset or removed.");
+    }
+
+    async fn resume_after_pause(&mut self) -> Option<End> {
+        let pause = self.pause.take();
+        self.git_depth = 0;
+        self.refresh_state(None);
+        if self.events_closed {
+            return Some(End::EngineGone("The coding assistant stopped and could not continue after the pause.".to_string()));
+        }
+        let changed: Vec<String> = pause.as_ref().map(|p| p.changed.iter().cloned().collect()).unwrap_or_default();
+        let notes = pause.as_ref().map(|p| p.notes.join(" ")).unwrap_or_default();
+        let mut message = String::from(
+            "The repository changed while you were working, and not because of anything you did. \
+Before you continue, re-read the files that changed, check whether your plan and what you assumed earlier still hold, and revalidate your work against the repository as it is now. \
+Do not overwrite changes you did not make.",
+        );
+        if !changed.is_empty() {
+            message.push_str(&format!(" Files that changed: {}.", list_some(&changed)));
+        }
+        if !notes.is_empty() {
+            message.push_str(&format!(" What was noticed: {notes}"));
+        }
+        message.push_str(" Then carry on with the task.");
+        let call = self.session.send_message(&message);
+        match timeout(self.ctx.config.engine_call_timeout, call).await {
+            Ok(Ok(())) => {
+                self.log_system("Resumed after approval: the coding assistant was told to re-read what changed and revalidate.");
+                None
+            }
+            Ok(Err(e)) => Some(End::EngineGone(format!("The coding assistant could not continue after the pause: {e}"))),
+            Err(_) => Some(End::EngineGone("The coding assistant did not respond when asked to continue after the pause.".to_string())),
+        }
+    }
+
+    // ── verified file changes ──
+
+    /// Emit `FileChanged` for the task's own edits that really differ from the baseline.
+    fn emit_file_changes(&mut self, report: &AfterReport) {
+        let attributed: BTreeSet<String> = self.monitor.engine_paths().into_iter().chain(self.announced.iter().cloned()).collect();
+        for fc in &report.changed_files {
+            if !attributed.contains(&fc.path) {
+                continue;
+            }
+            let key = (fc.kind, fc.additions, fc.deletions, fc.redacted);
+            if self.emitted_changes.get(&fc.path) != Some(&key) {
+                self.emitted_changes.insert(fc.path.clone(), key);
+                let task_id = self.task_id();
+                self.em.emit(AgentEvent::FileChanged { task_id, change: fc.clone() });
+            }
+        }
+    }
+
+    async fn reconcile_files(&mut self) {
+        self.files_dirty = false;
+        self.last_reconcile = Instant::now();
+        if let Ok(report) = self.baseline.report_after(&ReportOptions { max_patch_bytes: 2048 }).await {
+            self.emit_file_changes(&report);
+        }
+    }
+
+    // ── the loop ──
+
+    async fn on_tick(&mut self) -> Option<End> {
+        let now = Instant::now();
+        if now.duration_since(self.last_text_flush) >= self.ctx.config.log_flush_interval {
+            self.flush_text(false);
+        }
+        if now.duration_since(self.last_heartbeat) >= self.heartbeat_every {
+            self.last_heartbeat = now;
+            if let Some(lease) = &mut self.lease
+                && let Err(LeaseError::Lost) = lease.touch()
+            {
+                return Some(End::LockLost);
+            }
+        }
+        if let Some(end) = self.expire_approvals().await {
+            return Some(end);
+        }
+        self.check_external().await;
+        if self.files_dirty && now.duration_since(self.last_reconcile) >= self.ctx.config.monitor_interval {
+            self.reconcile_files().await;
+        }
+        if now.duration_since(self.last_progress) >= self.ctx.config.progress_interval {
+            self.last_progress = now;
+            let task_id = self.task_id();
+            self.em.emit(AgentEvent::Progress { task_id, commands_run: self.commands_run, elapsed_secs: self.started.elapsed().as_secs() });
+        }
+        None
+    }
+
+    async fn drive(&mut self, control: &mut mpsc::UnboundedReceiver<TaskControl>) -> End {
+        let max_minutes = self.start.limits.max_minutes.max(1);
+        let deadline = Instant::now() + self.ctx.config.minute * max_minutes;
+        let mut tick = tokio::time::interval(self.ctx.config.tick);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut events_open = true;
+        loop {
+            tokio::select! {
+                biased;
+                ctl = next_control(control) => match ctl {
+                    TaskControl::Cancel => return End::Cancelled,
+                    TaskControl::Shutdown => return End::ShutDown,
+                    TaskControl::Resolve { approval_id, decision } => {
+                        if let Some(end) = self.resolve(&approval_id, decision).await {
+                            return end;
+                        }
+                    }
+                },
+                ev = self.events.recv(), if events_open => match ev {
+                    Some(e) => {
+                        if let Some(end) = self.on_engine_event(e).await {
+                            return end;
+                        }
+                    }
+                    None => {
+                        events_open = false;
+                        self.events_closed = true;
+                        if self.pause.is_none() && self.interrupts_outstanding == 0 {
+                            return End::EngineGone("The coding assistant stopped without saying it was done.".to_string());
+                        }
+                    }
+                },
+                _ = tick.tick() => {
+                    if let Some(end) = self.on_tick().await {
+                        return end;
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    return End::Limit(format!("Stopped after reaching the time limit of {max_minutes} minutes."));
+                }
+            }
+        }
+    }
+
+    /// Refuse what is in flight, ask the engine to stop, wait briefly for its last word, then
+    /// make sure nothing it started is left running.
+    async fn stop_engine(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        for (_, p) in pending {
+            if let Some(req) = p.engine_req {
+                self.deny(&req, "The task is stopping.").await;
+            }
+        }
+        if !self.events_closed {
+            self.interrupts_outstanding += 1;
+            let call = self.session.interrupt();
+            let _ = timeout(self.ctx.config.engine_call_timeout, call).await;
+            let deadline = Instant::now() + self.ctx.config.cancel_grace;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match timeout(remaining, self.events.recv()).await {
+                    Ok(Some(EngineEvent::Permission(req))) => self.deny(&req.id, "The task is stopping.").await,
+                    Ok(Some(EngineEvent::FileEdited { path })) => self.announce_edit(&path),
+                    Ok(Some(EngineEvent::Finished { .. } | EngineEvent::Failed { .. } | EngineEvent::Interrupted)) => break,
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+        self.shutdown_engine().await;
+    }
+
+    async fn shutdown_engine(&mut self) {
+        let call = self.session.shutdown();
+        let _ = timeout(self.ctx.config.engine_call_timeout, call).await;
+    }
+}
+
+// ── finishing: verify, decide, report ──
+
+fn not_run() -> CheckResult {
+    CheckResult { command: None, status: CheckStatus::NotRun, output_tail: None }
+}
+
+fn not_available() -> CheckResult {
+    CheckResult { command: None, status: CheckStatus::NotAvailable, output_tail: None }
+}
+
+fn empty_report(baseline: &Baseline) -> AfterReport {
+    AfterReport {
+        changed_files: Vec::new(),
+        branch_before: baseline.branch().map(str::to_string),
+        branch_after: baseline.branch().map(str::to_string),
+        head_before: baseline.head().map(str::to_string),
+        head_after: baseline.head().map(str::to_string),
+        branch_changed: false,
+        head_moved: false,
+        history_diverged: false,
+        untouched_prior_changes: Vec::new(),
+        patch: None,
+        notes: Vec::new(),
+    }
+}
+
+impl Run<'_> {
+    /// One last look at the repository: whatever changed unexplained is flagged, never hidden.
+    async fn final_external_check(&mut self) {
+        match self.monitor.poll().await {
+            Ok(signals) => {
+                for s in signals {
+                    match s {
+                        ExternalSignal::BranchChanged { .. } | ExternalSignal::HeadMoved { .. } => {
+                            if self.git_depth == 0 {
+                                self.external_ref_moved = true;
+                            }
+                        }
+                        other => self.note_signal(other),
+                    }
+                }
+            }
+            Err(e) => self.log_system(format!("Could not take a last look at the project: {e}")),
+        }
+        for r in std::mem::take(&mut self.reasons) {
+            match r {
+                Reason::Branch { .. } | Reason::Head { .. } => self.external_ref_moved = true,
+                Reason::Files { paths, .. } => self.flagged_external.extend(paths),
+            }
+        }
+        for s in std::mem::take(&mut self.suspects) {
+            self.flagged_external.insert(s.path);
+        }
+    }
+
+    async fn ask_blocking(&mut self, info: AskInfo, control: &mut mpsc::UnboundedReceiver<TaskControl>) -> Result<bool, Stop> {
+        let id = new_id("apr");
+        let mut approval = info.clone().into_approval(&id);
+        if info.command.is_empty() {
+            approval.command = None;
+        }
+        let task_id = self.task_id();
+        self.em.emit(AgentEvent::ApprovalRequested { task_id: task_id.clone(), approval });
+        self.set_state(TaskState::WaitingApproval, None);
+        let deadline = Instant::now() + self.ctx.config.approval_timeout;
+        let decision = loop {
+            tokio::select! {
+                ctl = next_control(control) => match ctl {
+                    TaskControl::Resolve { approval_id, decision } if approval_id == id => break decision,
+                    TaskControl::Cancel => return Err(Stop::Cancel),
+                    TaskControl::Shutdown => return Err(Stop::Shutdown),
+                    TaskControl::Resolve { .. } => {}
+                },
+                _ = tokio::time::sleep_until(deadline) => break Decision::Deny,
+            }
+        };
+        let mut honoured = decision;
+        if decision == Decision::ApproveAlways {
+            honoured = if info.rememberable && self.remember(&info).await { Decision::ApproveAlways } else { Decision::Approve };
+        }
+        self.em.emit(AgentEvent::ApprovalResolved { task_id, approval_id: id, decision: honoured });
+        self.set_state(TaskState::Running, None);
+        Ok(decision != Decision::Deny)
+    }
+
+    async fn run_check(
+        &mut self,
+        kind: CommandKind,
+        control: &mut mpsc::UnboundedReceiver<TaskControl>,
+        notes: &mut Vec<String>,
+    ) -> Result<CheckResult, Stop> {
+        let (word, label) = match kind {
+            CommandKind::Build => ("build", "Building the project"),
+            CommandKind::Test => ("tests", "Running tests"),
+        };
+        let list = {
+            let reg = self.ctx.registry.lock().await;
+            reg.get(&self.start.project_id)
+                .map(|p| match kind {
+                    CommandKind::Build => p.build_commands.clone(),
+                    CommandKind::Test => p.test_commands.clone(),
+                })
+                .unwrap_or_default()
+        };
+        let Some(command) = pick_command(&list) else {
+            notes.push(format!("No {word} command is known for this project, so that could not be checked."));
+            return Ok(not_available());
+        };
+        let policy = self.current_policy().await;
+        let (_, verdict) = policy.check_command(&command, &self.root, &self.root);
+        match verdict {
+            crate::policy::Verdict::Deny(why) => {
+                notes.push(format!("The {word} check was not run: {why}"));
+                return Ok(CheckResult { command: Some(command), status: CheckStatus::NotRun, output_tail: Some(why) });
+            }
+            crate::policy::Verdict::Ask(info) => {
+                if !self.ask_blocking(info, control).await? {
+                    notes.push(format!("The {word} check was not run because it was not approved."));
+                    return Ok(CheckResult {
+                        command: Some(command),
+                        status: CheckStatus::NotRun,
+                        output_tail: Some("It was not approved.".to_string()),
+                    });
+                }
+            }
+            crate::policy::Verdict::Allow => {}
+        }
+        self.activity(label.to_string(), None, Some(command.clone()));
+        let res = {
+            let run = run_shell(&command, &self.root, self.ctx.config.check_timeout);
+            tokio::pin!(run);
+            loop {
+                tokio::select! {
+                    r = &mut run => break r,
+                    ctl = next_control(control) => match ctl {
+                        TaskControl::Cancel => return Err(Stop::Cancel),
+                        TaskControl::Shutdown => return Err(Stop::Shutdown),
+                        TaskControl::Resolve { .. } => {}
+                    },
+                }
+            }
+        };
+        if let Some(e) = res.spawn_error {
+            notes.push(format!("The {word} check could not be started: {e}"));
+            return Ok(CheckResult { command: Some(command), status: CheckStatus::NotRun, output_tail: Some(e) });
+        }
+        let mut tail = tail_chars(&res.tail, 4000);
+        if res.timed_out {
+            tail = format!("The command did not finish within {} seconds and was stopped.\n{tail}", self.ctx.config.check_timeout.as_secs());
+        }
+        let tail = self.em.scrub.text(&tail);
+        if !tail.trim().is_empty() {
+            self.log(LogStream::Stdout, tail_chars(&tail, 2000));
+        }
+        {
+            let mut reg = self.ctx.registry.lock().await;
+            let _ = reg.record_command_result(&self.start.project_id, kind, &command, res.ok);
+        }
+        Ok(CheckResult {
+            command: Some(command),
+            status: if res.ok { CheckStatus::Passed } else { CheckStatus::Failed },
+            output_tail: Some(tail),
+        })
+    }
+
+    async fn finish(mut self, end: End, control: &mut mpsc::UnboundedReceiver<TaskControl>) -> Outcome {
+        let engine_ok = matches!(end, End::Finished { .. });
+        match &end {
+            End::Finished { .. } | End::Failed { .. } | End::EngineInterrupted => self.shutdown_engine().await,
+            _ => self.stop_engine().await,
+        }
+        self.flush_text(true);
+        self.final_external_check().await;
+
+        let kind = self.start.kind;
+        let (report, report_error) = match self.baseline.report_after(&ReportOptions::default()).await {
+            Ok(r) => (r, None),
+            Err(e) => (empty_report(&self.baseline), Some(e.to_string())),
+        };
+        self.emit_file_changes(&report);
+
+        let attributed: BTreeSet<String> = self.monitor.engine_paths().into_iter().chain(self.announced.iter().cloned()).collect();
+        let external: Vec<String> = self.flagged_external.iter().filter(|p| !attributed.contains(*p)).cloned().collect();
+        let scope = self.scope();
+        let undeclared: Vec<String> = if kind == TaskKind::Edit && !scope.is_empty() {
+            report
+                .changed_files
+                .iter()
+                .map(|f| f.path.clone())
+                .filter(|p| !scope.iter().any(|s| paths_overlap(p, s)) && !external.contains(p))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Run the project's own checks (Edit tasks whose engine finished).
+        let mut notes: Vec<String> = Vec::new();
+        let mut stop: Option<Stop> = None;
+        let (mut build, mut tests) = if kind == TaskKind::Inspect { (not_available(), not_available()) } else { (not_run(), not_run()) };
+        let mut ran_checks = false;
+        if kind == TaskKind::Edit && engine_ok && report_error.is_none() {
+            self.activity("Checking the result".to_string(), None, None);
+            match self.run_check(CommandKind::Build, control, &mut notes).await {
+                Ok(b) => {
+                    build = b;
+                    match self.run_check(CommandKind::Test, control, &mut notes).await {
+                        Ok(t) => {
+                            tests = t;
+                            ran_checks = true;
+                        }
+                        Err(s) => stop = Some(s),
+                    }
+                }
+                Err(s) => stop = Some(s),
+            }
+        }
+
+        // The tree as it is left (running a build can change it too).
+        let mut final_report = report;
+        if ran_checks && let Ok(after) = self.baseline.report_after(&ReportOptions::default()).await {
+            let before: BTreeSet<&str> = final_report.changed_files.iter().map(|f| f.path.as_str()).collect();
+            let new_paths: Vec<String> =
+                after.changed_files.iter().filter(|f| !before.contains(f.path.as_str())).map(|f| f.path.clone()).collect();
+            if !new_paths.is_empty() {
+                notes.push(format!("Running the checks also produced changes in: {}.", list_some(&new_paths)));
+            }
+            final_report = after;
+        }
+
+        let changed_paths: Vec<String> = final_report.changed_files.iter().map(|f| f.path.clone()).collect();
+        let repo_changed = !final_report.changed_files.is_empty() || final_report.head_moved || final_report.branch_changed;
+
+        // Decide.
+        let (mut state, mut error): (TaskState, Option<String>) = match (&end, &stop) {
+            (_, Some(Stop::Cancel)) => (TaskState::Cancelled, None),
+            (_, Some(Stop::Shutdown)) => (TaskState::Interrupted, None),
+            (End::Finished { .. }, None) => {
+                let d = verify::decide(&Facts { kind, engine_ok, repo_changed, changed: &changed_paths, build: build.status, tests: tests.status });
+                (d.state, d.error)
+            }
+            (End::Failed { error }, _) => (TaskState::Failed, Some(error.clone())),
+            (End::Cancelled | End::PauseDenied, _) => (TaskState::Cancelled, None),
+            (End::ShutDown | End::EngineInterrupted, _) => (TaskState::Interrupted, None),
+            (End::Limit(m), _) => (TaskState::Failed, Some(m.clone())),
+            (End::LockLost, _) => (
+                TaskState::Failed,
+                Some("Chalk lost its lock on this project (another process took it over), so the task was stopped.".to_string()),
+            ),
+            (End::EngineGone(m), _) => (TaskState::Failed, Some(m.clone())),
+        };
+        if let Some(e) = &report_error
+            && matches!(state, TaskState::Succeeded | TaskState::CompletedUnverified)
+        {
+            state = TaskState::Failed;
+            error = Some(format!("Chalk could not compare the project with where the task started, so the result can't be confirmed: {e}"));
+        }
+
+        // Notes for the person.
+        notes.splice(0..0, final_report.notes.iter().cloned());
+        if self.baseline.dirty_count() > 0 {
+            notes.push(format!(
+                "{} file(s) already had uncommitted changes when the task started; they were preserved and are marked in the file list.",
+                self.baseline.dirty_count()
+            ));
+        }
+        if !final_report.untouched_prior_changes.is_empty() {
+            notes.push(format!("{} of those files were not touched by the task.", final_report.untouched_prior_changes.len()));
+        }
+        if final_report.changed_files.iter().any(|f| f.redacted) {
+            notes.push("Changes to sensitive files are listed, but their content is hidden.".to_string());
+        }
+        if !external.is_empty() || self.external_ref_moved {
+            notes.push("Something changed in the repository while the task ran that the task did not account for.".to_string());
+        }
+        if !undeclared.is_empty() {
+            notes.push("The task also changed files beyond the ones declared up front.".to_string());
+        }
+        if kind == TaskKind::Edit
+            && engine_ok
+            && stop.is_none()
+            && build.status != CheckStatus::Passed
+            && tests.status != CheckStatus::Passed
+            && build.status != CheckStatus::Failed
+            && tests.status != CheckStatus::Failed
+        {
+            notes.push("No build or test could be run, so the result is not confirmed.".to_string());
+        }
+        if kind == TaskKind::Edit && engine_ok && !repo_changed && report_error.is_none() {
+            notes.push("The task finished without changing any files.".to_string());
+        }
+        if let Some(e) = &report_error {
+            notes.push(format!("The comparison with the starting state failed: {e}"));
+        }
+
+        let summary = match (&end, state) {
+            (End::Finished { summary }, _) => {
+                let s = summarize(summary, self.ctx.config.max_summary_chars);
+                if s.is_empty() {
+                    if changed_paths.is_empty() { "The task finished without changing any files.".to_string() } else { format!("The task finished and changed {} file(s).", changed_paths.len()) }
+                } else {
+                    s
+                }
+            }
+            (End::Failed { .. }, _) => "The coding assistant stopped with an error.".to_string(),
+            (End::Cancelled, _) | (_, TaskState::Cancelled) if !matches!(end, End::PauseDenied) => {
+                "Cancelled. Changes made so far were left in place.".to_string()
+            }
+            (End::PauseDenied, _) => "Stopped: the project changed outside the task and you chose not to continue. Changes made so far were left exactly as they are.".to_string(),
+            (End::ShutDown, _) | (_, TaskState::Interrupted) => {
+                "The Chalk Desktop Agent stopped while this task was running. Changes made so far were left in place.".to_string()
+            }
+            (End::Limit(m), _) => format!("{m} Changes made so far were left in place."),
+            (End::LockLost, _) => "The task was stopped when its project lock was lost. Changes made so far were left in place.".to_string(),
+            (End::EngineGone(_), _) => "The coding assistant stopped unexpectedly. Changes made so far were left in place.".to_string(),
+            _ => "The task ended.".to_string(),
+        };
+
+        let verification = Verification {
+            engine_exit_ok: engine_ok,
+            repo_changed,
+            build,
+            tests,
+            undeclared_changes: undeclared,
+            external_changes: external,
+            notes,
+        };
+        let mut outcome = Outcome {
+            state,
+            summary,
+            error,
+            verification: Some(verification),
+            changed_files: final_report.changed_files.clone(),
+            diff: final_report.patch.clone().map(|p| DiffPayload { patch: p.patch, truncated: p.truncated, omitted_paths: p.omitted_paths }),
+            commands_run: self.commands_run,
+            duration_secs: self.started.elapsed().as_secs(),
+            branch: final_report.branch_after.clone(),
+            head_before: final_report.head_before.clone(),
+            head_after: final_report.head_after.clone(),
+        };
+        if let Some(d) = &mut outcome.diff
+            && d.patch.len() > MAX_DIFF_BYTES
+        {
+            d.patch.truncate(MAX_DIFF_BYTES);
+            d.truncated = true;
+        }
+        scrub_outcome(&mut outcome, &self.em.scrub);
+
+        // Release the project before announcing the end, so a follow-up task can start at once.
+        self.lease.take();
+        self.meta.summary = Some(outcome.summary.chars().take(500).collect());
+        self.meta.error = outcome.error.clone();
+        self.set_state(state, outcome.error.clone().or_else(|| Some(state_label(state).to_string())));
+        let task_id = self.task_id();
+        self.em.emit(AgentEvent::Finished { task_id: task_id.clone(), outcome: Box::new(outcome.clone()) });
+
+        // Remember it in the registry (prose only, never code).
+        {
+            let mut reg = self.ctx.registry.lock().await;
+            let pid = &self.start.project_id;
+            let _ = reg.record_activity(pid, &format!("{}: {}", state_label(state), one_line(&outcome.summary, 160)));
+            let _ = reg.record_task(pid, task_ref(&task_id, kind, state, &outcome.summary));
+            if kind == TaskKind::Inspect
+                && state == TaskState::Succeeded
+                && outcome.summary.chars().count() >= 120
+                && !outcome.summary.contains("[code omitted]")
+                && reg.get(pid).is_some_and(|p| p.summary.is_none() || p.summary_stale)
+            {
+                let _ = reg.set_summary(pid, &outcome.summary);
+            }
+        }
+        outcome
+    }
+}
+
+// ───────────────────────────── recovery after a restart ─────────────────────────────
+
+pub(super) async fn recover(ctx: &RunnerContext) -> Vec<String> {
+    let mut done = Vec::new();
+    for mut meta in meta::unfinished(&ctx.dev) {
+        if ctx.locks.active(&meta.project_id).iter().any(|l| l.task_id == meta.task_id) {
+            continue; // a live agent process still owns it
+        }
+        let mut em = Emitter::new(ctx, &meta.task_id);
+        let root = {
+            let reg = ctx.registry.lock().await;
+            reg.get(&meta.project_id).map(|p| p.path.clone())
+        };
+        if let Some(root) = &root {
+            em.scrub = Scrubber::for_project(root);
+        }
+        let report = match Baseline::load(&ctx.dev, &meta.task_id) {
+            Ok(Some(b)) => b.report_after(&ReportOptions::default()).await.ok(),
+            _ => None,
+        };
+        let message = "The Chalk Desktop Agent stopped (or was restarted) while this task was running. What was done so far was kept.".to_string();
+        let (changed, diff, branch, before, after, notes, changed_flag) = match report {
+            Some(r) => (
+                r.changed_files.clone(),
+                r.patch.clone().map(|p| DiffPayload { patch: p.patch, truncated: p.truncated, omitted_paths: p.omitted_paths }),
+                r.branch_after.clone(),
+                r.head_before.clone(),
+                r.head_after.clone(),
+                r.notes.clone(),
+                !r.changed_files.is_empty() || r.head_moved || r.branch_changed,
+            ),
+            None => (Vec::new(), None, meta.branch.clone(), meta.head_before.clone(), None, Vec::new(), false),
+        };
+        let mut outcome = Outcome {
+            state: TaskState::Interrupted,
+            summary: message.clone(),
+            error: None,
+            verification: Some(Verification {
+                engine_exit_ok: false,
+                repo_changed: changed_flag,
+                build: not_run(),
+                tests: not_run(),
+                undeclared_changes: Vec::new(),
+                external_changes: Vec::new(),
+                notes,
+            }),
+            changed_files: changed,
+            diff,
+            commands_run: 0,
+            duration_secs: (now_unix() - meta.started_at).max(0) as u64,
+            branch,
+            head_before: before,
+            head_after: after,
+        };
+        scrub_outcome(&mut outcome, &em.scrub);
+        em.emit(AgentEvent::TaskState { task_id: meta.task_id.clone(), state: TaskState::Interrupted, message: Some(message.clone()) });
+        em.emit(AgentEvent::Finished { task_id: meta.task_id.clone(), outcome: Box::new(outcome) });
+        meta.state = TaskState::Interrupted;
+        meta.summary = Some(message.clone());
+        let _ = meta.save(&ctx.dev);
+        {
+            let mut reg = ctx.registry.lock().await;
+            if reg.get(&meta.project_id).is_some() {
+                let _ = reg.record_task(&meta.project_id, task_ref(&meta.task_id, meta.kind, TaskState::Interrupted, &message));
+                let _ = reg.record_activity(&meta.project_id, &format!("{}: {}", state_label(TaskState::Interrupted), one_line(&message, 160)));
+            }
+        }
+        done.push(meta.task_id.clone());
+    }
+    done
+}

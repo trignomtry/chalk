@@ -34,6 +34,7 @@ fn test_state(tag: &str) -> Arc<AppState> {
         build: crate::build::BuildHub::for_tests(&dir),
         entitlements,
         routing: Arc::new(crate::routing::Routing::default()),
+        buildpro: crate::buildpro::BuildProHub::for_tests(&dir),
     })
 }
 

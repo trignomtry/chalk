@@ -92,7 +92,7 @@ impl Outcome {
         let short: String = text.chars().take(90).collect();
         self.ui.push(json!({
             "type": "artifact", "kind": "memory", "id": "memory",
-            "title": "Updated memory.md", "subtitle": short
+            "title": "Updated memory", "subtitle": short
         }));
         self.ui
             .push(json!({ "type": "refresh", "target": "memory" }));
@@ -180,32 +180,72 @@ pub fn definitions(ctx: &ToolCtx) -> Vec<Value> {
         ),
         tool(
             "remember",
-            "Save a durable fact about the person in memory.md: a preference, relationship, goal, decision, research finding or useful detail. Never save calendar events, appointments, meetings, reminders, deadlines or one-off requests; those belong in the calendar.",
+            "Save a durable fact about the person in memory: a preference, relationship, goal, decision, research finding or useful detail. Memory is segmented by topic, so give it a category, a subcategory and a few keywords; that is how it is found again. Never save calendar events, appointments, meetings, reminders, deadlines or one-off requests; those belong in the calendar.",
             json!({
                 "type": "object",
                 "properties": {
-                    "text": { "type": "string", "description": "The fact, stated plainly." },
-                    "section": { "type": "string", "enum": ["about", "preferences", "people", "goals", "dates", "notes"] }
+                    "text": { "type": "string", "description": "The fact, stated plainly and completely." },
+                    "category": { "type": "string", "description": "core (long-term preferences, goals, background), subject (specialised knowledge by topic), episodic (events, decisions, outcomes), working (current projects, plans), project (coding or app project context), or your own word." },
+                    "subcategory": { "type": "string", "description": "A short topic slug such as car-shopping, chemistry/unit-3 or preferences." },
+                    "keywords": { "type": "array", "items": { "type": "string" }, "description": "3-6 words this fact relates to, including related topics (for a car fact: car, budget, commute)." },
+                    "temporary": { "type": "boolean", "description": "True for something only true for a while." },
+                    "expires_in_days": { "type": "integer", "description": "For temporary facts: days until it is hidden." },
+                    "visibility": { "type": "string", "enum": ["thread", "shared", "sealed"], "description": "thread (default), shared (useful in every thread) or sealed (this thread only, never retrieved elsewhere)." },
+                    "section": { "type": "string", "enum": ["about", "preferences", "people", "goals", "dates", "notes"], "description": "Older way to choose a category." }
                 },
                 "required": ["text"]
             }),
         ),
         tool(
             "forget_memory",
-            "Remove a fact from memory.md when the person says it is wrong or asks Chalk to forget it.",
+            "Remove a fact from memory when the person says it is wrong or asks Chalk to forget it. Give a distinctive phrase, or the id from search_memory.",
             json!({
                 "type": "object",
-                "properties": { "text": { "type": "string", "description": "A distinctive phrase from the memory." } },
-                "required": ["text"]
+                "properties": {
+                    "text": { "type": "string", "description": "A distinctive phrase from the memory." },
+                    "id": { "type": "string", "description": "An entry id from search_memory." }
+                }
             }),
         ),
         tool(
             "search_memory",
-            "Search memory.md before asking the person to repeat something they may already have told Chalk.",
+            "Search memory before asking the person to repeat something they may already have told Chalk. Memory is segmented by topic but fully stored and retrievable: the prompt only shows an index and the entries relevant to the message, so search for anything else. Returns ranked entries with ids and why they matched. If the first results look weak or incomplete, search again with deep=true, better words, or category/subcategory/scope filters.",
             json!({
                 "type": "object",
-                "properties": { "query": { "type": "string" } },
-                "required": ["query"]
+                "properties": {
+                    "query": { "type": "string", "description": "What to look for, in the person's likely words." },
+                    "categories": { "type": "array", "items": { "type": "string" }, "description": "Restrict to categories, e.g. core, subject, episodic, working, project." },
+                    "subcategories": { "type": "array", "items": { "type": "string" }, "description": "Restrict to subcategories, e.g. car-shopping or chemistry." },
+                    "scope": { "type": "string", "description": "this (default), shared, all, or thread:<id or title> (main thread only)." },
+                    "deep": { "type": "boolean", "description": "Widen the search: all readable scopes and categories, relaxed matching." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 25 }
+                }
+            }),
+        ),
+        tool(
+            "read_memory",
+            "Read the full text of memory entries by id (from search_memory or the prompt), or list a subcategory.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Entry id, e.g. mem_ab12cd34ef567890." },
+                    "ids": { "type": "array", "items": { "type": "string" } },
+                    "category": { "type": "string" },
+                    "subcategory": { "type": "string", "description": "List the entries of this subcategory." },
+                    "scope": { "type": "string", "description": "this (default), shared, all, or thread:<id or title>." }
+                }
+            }),
+        ),
+        tool(
+            "promote_memory",
+            "Make a fact saved in a sub-thread available to every thread (shared) or the core profile, without copying it. Use when a thread learns something about the person that matters everywhere.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Entry id from search_memory." },
+                    "to": { "type": "string", "enum": ["shared", "core", "general"], "description": "shared (default), core (shared core profile) or general (main thread)." }
+                },
+                "required": ["id"]
             }),
         ),
         tool(
@@ -354,6 +394,7 @@ pub fn definitions(ctx: &ToolCtx) -> Vec<Value> {
         ));
     }
     defs.extend(crate::build::tools::definitions(ctx));
+    defs.extend(crate::buildpro::tools::definitions(ctx));
     if ctx.internal && ctx.notify_allowed {
         defs.push(tool(
             "notify_user",
@@ -380,6 +421,8 @@ pub async fn execute(ctx: &ToolCtx, name: &str, args: &Value) -> Outcome {
         "remember" => remember(ctx, args),
         "forget_memory" => forget(ctx, args),
         "search_memory" => search_memory(ctx, args),
+        "read_memory" => read_memory(ctx, args),
+        "promote_memory" => promote_memory(ctx, args),
         "search_conversation" => search_conversation(ctx, args),
         "web_search" => web_search(ctx, args).await,
         "open_website" => open_website(ctx, args).await,
@@ -397,7 +440,10 @@ pub async fn execute(ctx: &ToolCtx, name: &str, args: &Value) -> Outcome {
         "notify_user" => notify_user(ctx, args),
         other => match crate::build::tools::execute(ctx, other, args).await {
             Some(outcome) => outcome,
-            None => Outcome::err(format!("Unknown tool: {other}")),
+            None => match crate::buildpro::tools::execute(ctx, other, args).await {
+                Some(outcome) => outcome,
+                None => Outcome::err(format!("Unknown tool: {other}")),
+            },
         },
     }
 }
@@ -1197,12 +1243,6 @@ async fn create_event(ctx: &ToolCtx, args: &Value) -> Outcome {
     });
     match result {
         Ok(()) => {
-            let _ = memory::append(
-                &ctx.st.learners,
-                &ctx.username,
-                "notes",
-                &format!("Scheduled “{title}” — {when}"),
-            );
             Outcome::ok(
                 format!("Added “{title}” — {when}"),
                 format!("Created: {title} · {when}. Calendar artifact shown."),
@@ -1330,12 +1370,6 @@ fn update_event(ctx: &ToolCtx, args: &Value) -> Outcome {
     });
     match result {
         Ok(()) => {
-            let _ = memory::append(
-                &ctx.st.learners,
-                &ctx.username,
-                "notes",
-                &format!("Updated “{title}” — {when}"),
-            );
             Outcome::ok(
                 format!("Updated “{title}” — {when}"),
                 format!("Updated: {title} · {when}."),
@@ -1368,12 +1402,6 @@ fn delete_event(ctx: &ToolCtx, args: &Value) -> Outcome {
     });
     match result {
         Ok(()) => {
-            let _ = memory::append(
-                &ctx.st.learners,
-                &ctx.username,
-                "notes",
-                &format!("Removed from the calendar: “{title}”"),
-            );
             Outcome::ok(
                 format!("Removed “{title}”"),
                 format!("Deleted “{title}” from the calendar."),
@@ -1461,17 +1489,12 @@ fn switch_topics(ctx: &ToolCtx, args: &Value) -> Outcome {
     let summary = str_arg(args, "summary");
     let remember = bool_arg(args, "remember").unwrap_or(!summary.is_empty());
     if remember && !summary.is_empty() && !memory::is_calendar_like(summary) {
-        let line = format!(
-            "Topic — {}: {}",
-            topic.chars().take(80).collect::<String>(),
-            summary.chars().take(600).collect::<String>()
-        );
-        let _ = memory::append_scoped(
+        let _ = memory::append_topic(
             &ctx.st.learners,
             &ctx.username,
             memory_scope(ctx),
-            "notes",
-            &line,
+            topic,
+            summary,
         );
     }
     let thread_id = ctx.thread_id.clone();
@@ -1506,14 +1529,56 @@ fn switch_topics(ctx: &ToolCtx, args: &Value) -> Outcome {
     }
 }
 
+/// The segmented memory tools share one environment: where the person's data lives, which
+/// thread is asking and what is known about the threads. Each tool body below is one small
+/// function, so usage metering can be added with a single call at its top.
+fn memory_env_run(
+    ctx: &ToolCtx,
+    f: impl FnOnce(&crate::memstore::tools::ToolEnv) -> Option<crate::memstore::tools::ToolOut>,
+) -> Option<Outcome> {
+    let threads = ctx
+        .st
+        .learners
+        .read(&ctx.username, |d| memory::thread_infos(d))
+        .unwrap_or_default();
+    let env = crate::memstore::tools::ToolEnv {
+        ms: crate::memstore::store::MemStore::new(ctx.st.learners.dir()),
+        user: &ctx.username,
+        thread_id: &ctx.thread_id,
+        internal: ctx.internal,
+        threads: &threads,
+    };
+    f(&env).map(|out| {
+        let mut o = if out.ok {
+            Outcome::ok(out.summary, out.model)
+        } else {
+            let mut o = Outcome::err(out.model);
+            o.summary = out.summary;
+            o
+        };
+        if let Some(card) = out.card {
+            o = o.memory_card(&card);
+        }
+        o
+    })
+}
+
+fn memory_unavailable() -> Outcome {
+    Outcome::err("Memory is not available for this action right now. Try again in a moment.")
+}
+
 fn remember(ctx: &ToolCtx, args: &Value) -> Outcome {
+    if let Some(o) = memory_env_run(ctx, |env| crate::memstore::tools::remember(env, args)) {
+        return o;
+    }
+    // Legacy path: the segmented store is not active for this person yet.
     let text = str_arg(args, "text");
     if text.is_empty() {
         return Outcome::err("There's nothing to remember.");
     }
     if memory::is_calendar_like(text) {
         return Outcome::err(
-            "Don't store scheduled events, appointments, meetings, reminders or deadlines in memory.md. The calendar is the source of truth; use the calendar tools instead.",
+            "Don't store scheduled events, appointments, meetings, reminders or deadlines in memory. The calendar is the source of truth; use the calendar tools instead.",
         );
     }
     let section = match str_arg(args, "section") {
@@ -1533,8 +1598,18 @@ fn remember(ctx: &ToolCtx, args: &Value) -> Outcome {
     ) {
         Ok(()) => Outcome::ok("Saved to memory", format!("Saved under {section}: {text}"))
             .memory_card(text),
-        Err(e) => Outcome::err(format!("Couldn't update memory.md: {e}")),
+        Err(e) => Outcome::err(format!("Couldn't update memory: {e}")),
     }
+}
+
+fn read_memory(ctx: &ToolCtx, args: &Value) -> Outcome {
+    memory_env_run(ctx, |env| crate::memstore::tools::read(env, args))
+        .unwrap_or_else(memory_unavailable)
+}
+
+fn promote_memory(ctx: &ToolCtx, args: &Value) -> Outcome {
+    memory_env_run(ctx, |env| crate::memstore::tools::promote(env, args))
+        .unwrap_or_else(memory_unavailable)
 }
 
 fn notify_user(ctx: &ToolCtx, args: &Value) -> Outcome {
@@ -1554,22 +1629,33 @@ fn notify_user(ctx: &ToolCtx, args: &Value) -> Outcome {
 }
 
 fn forget(ctx: &ToolCtx, args: &Value) -> Outcome {
+    if let Some(o) = memory_env_run(ctx, |env| crate::memstore::tools::forget(env, args)) {
+        return o;
+    }
+    // Legacy path.
     let needle = str_arg(args, "text");
     if needle.is_empty() {
         return Outcome::err("Tell me which memory to remove.");
     }
     match memory::forget_scoped(&ctx.st.learners, &ctx.username, memory_scope(ctx), needle) {
-        Ok(0) => Outcome::err(format!("I couldn't find “{needle}” in memory.md.")),
+        Ok(0) => Outcome::err(format!("I couldn't find “{needle}” in memory.")),
         Ok(n) => Outcome::ok(
             format!("Removed {n} memory line(s)"),
-            format!("Removed {n} matching line(s) from memory.md."),
+            format!("Removed {n} matching line(s) from memory."),
         )
         .memory_card("Removed an outdated detail"),
-        Err(e) => Outcome::err(format!("Couldn't update memory.md: {e}")),
+        Err(e) => Outcome::err(format!("Couldn't update memory: {e}")),
     }
 }
 
 fn search_memory(ctx: &ToolCtx, args: &Value) -> Outcome {
+    if let Err(hit) = ctx.st.usage.consume(&ctx.username, crate::usage::Metric::MemoryOps, 1) {
+        return Outcome::err(hit.message());
+    }
+    if let Some(o) = memory_env_run(ctx, |env| crate::memstore::tools::search(env, args)) {
+        return o;
+    }
+    // Legacy path: search the whole file(s) line by line.
     let query = str_arg(args, "query");
     let mut text = ctx
         .st
@@ -1591,7 +1677,7 @@ fn search_memory(ctx: &ToolCtx, args: &Value) -> Outcome {
     if hits.is_empty() {
         return Outcome::ok(
             "No matching memory",
-            "Nothing in memory.md matches that. Ask the person instead of guessing.".to_string(),
+            "Nothing in memory matches that. Ask the person instead of guessing.".to_string(),
         );
     }
     Outcome::ok(

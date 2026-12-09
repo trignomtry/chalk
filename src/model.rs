@@ -422,6 +422,26 @@ impl ModelClient {
         req
     }
 
+    /// The chat-completions URL of an OpenAI-compatible provider. Used by the Build Pro model
+    /// proxy, which forwards a request body as-is instead of going through [`ModelClient::stream`].
+    pub(crate) fn chat_completions_url(&self) -> String {
+        self.openai_url()
+    }
+
+    /// Adds the provider's credentials (and OpenCode's routing headers) to a request Chalk
+    /// forwards on someone's behalf. The key itself is never handed out; callers can only send
+    /// it back to the provider this client talks to.
+    pub(crate) fn authorize_forward(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        self.authorize(req)
+    }
+
+    /// Tests point a client at a fake upstream and give it a key to check for leaks.
+    #[cfg(test)]
+    pub(crate) fn with_api_key(mut self, key: &str) -> Self {
+        self.api_key = Some(key.to_string());
+        self
+    }
+
     fn openai_url(&self) -> String {
         let b = self.base_url.trim_end_matches('/');
         if b.ends_with("/chat/completions") {

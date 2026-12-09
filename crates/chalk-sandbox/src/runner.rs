@@ -75,6 +75,8 @@ impl ResourceLimiter for Limits {
 struct Host {
     limits: Limits,
     granted: BTreeSet<Capability>,
+    /// Turned off by the owner: calls fail softly instead of stopping the run.
+    declined: BTreeSet<Capability>,
     out: std::io::Stdout,
     input: std::io::StdinLock<'static>,
     next_id: u64,
@@ -94,12 +96,21 @@ impl Host {
         }
     }
 
-    fn need(&self, cap: Capability) -> wasmtime::Result<()> {
+    /// `Ok(true)`: go ahead. `Ok(false)`: the owner turned this capability off, so the call
+    /// fails softly (the caller returns an error or an empty value). Anything else is a
+    /// violation and stops the run.
+    fn gate(&self, cap: Capability) -> wasmtime::Result<bool> {
         if self.granted.contains(&cap) {
-            Ok(())
+            Ok(true)
+        } else if self.declined.contains(&cap) {
+            Ok(false)
         } else {
             Err(Stop::Denied(format!("the `{}` permission was not granted", cap.id())).into())
         }
+    }
+
+    fn turned_off(cap: Capability) -> String {
+        format!("The owner turned off the `{}` permission for this app.", cap.id())
     }
 
     /// Sends one privileged request to the server and waits for its answer.
@@ -171,23 +182,31 @@ impl chalk::build::random::Host for Host {
 
 impl chalk::build::storage::Host for Host {
     fn get(&mut self, key: String) -> wasmtime::Result<Option<String>> {
-        self.need(Capability::Storage)?;
+        if !self.gate(Capability::Storage)? {
+            return Ok(None);
+        }
         Ok(self.rpc("storage.get", json!({ "key": key }))?.ok().and_then(|v| v.as_str().map(str::to_string)))
     }
 
     fn set(&mut self, key: String, value: String) -> wasmtime::Result<Result<(), String>> {
-        self.need(Capability::Storage)?;
+        if !self.gate(Capability::Storage)? {
+            return Ok(Err(Self::turned_off(Capability::Storage)));
+        }
         Ok(self.rpc("storage.set", json!({ "key": key, "value": value }))?.map(|_| ()))
     }
 
     fn delete(&mut self, key: String) -> wasmtime::Result<()> {
-        self.need(Capability::Storage)?;
+        if !self.gate(Capability::Storage)? {
+            return Ok(());
+        }
         let _ = self.rpc("storage.delete", json!({ "key": key }))?;
         Ok(())
     }
 
     fn keys(&mut self, prefix: String) -> wasmtime::Result<Vec<String>> {
-        self.need(Capability::Storage)?;
+        if !self.gate(Capability::Storage)? {
+            return Ok(Vec::new());
+        }
         let v = self.rpc("storage.keys", json!({ "prefix": prefix }))?.unwrap_or(Value::Null);
         Ok(v.as_array()
             .map(|a| a.iter().filter_map(|k| k.as_str().map(str::to_string)).collect())
@@ -197,7 +216,9 @@ impl chalk::build::storage::Host for Host {
 
 impl chalk::build::ai::Host for Host {
     fn complete(&mut self, request: String) -> wasmtime::Result<Result<String, String>> {
-        self.need(Capability::Ai)?;
+        if !self.gate(Capability::Ai)? {
+            return Ok(Err(Self::turned_off(Capability::Ai)));
+        }
         Ok(self
             .rpc("ai.complete", json!({ "request": request }))?
             .map(|v| v.as_str().unwrap_or("").to_string()))
@@ -206,21 +227,27 @@ impl chalk::build::ai::Host for Host {
 
 impl chalk::build::notify::Host for Host {
     fn send(&mut self, title: String, body: String) -> wasmtime::Result<Result<(), String>> {
-        self.need(Capability::Notify)?;
+        if !self.gate(Capability::Notify)? {
+            return Ok(Err(Self::turned_off(Capability::Notify)));
+        }
         Ok(self.rpc("notify.send", json!({ "title": title, "body": body }))?.map(|_| ()))
     }
 }
 
 impl chalk::build::schedule::Host for Host {
     fn set(&mut self, id: String, action: String, spec: String) -> wasmtime::Result<Result<(), String>> {
-        self.need(Capability::Schedule)?;
+        if !self.gate(Capability::Schedule)? {
+            return Ok(Err(Self::turned_off(Capability::Schedule)));
+        }
         Ok(self
             .rpc("schedule.set", json!({ "id": id, "action": action, "spec": spec }))?
             .map(|_| ()))
     }
 
     fn cancel(&mut self, id: String) -> wasmtime::Result<()> {
-        self.need(Capability::Schedule)?;
+        if !self.gate(Capability::Schedule)? {
+            return Ok(());
+        }
         let _ = self.rpc("schedule.cancel", json!({ "id": id }))?;
         Ok(())
     }
@@ -228,7 +255,9 @@ impl chalk::build::schedule::Host for Host {
 
 impl chalk::build::integrations::Host for Host {
     fn call(&mut self, name: String, args: String) -> wasmtime::Result<Result<String, String>> {
-        self.need(Capability::Integrations)?;
+        if !self.gate(Capability::Integrations)? {
+            return Ok(Err(Self::turned_off(Capability::Integrations)));
+        }
         Ok(self
             .rpc("integrations.call", json!({ "name": name, "args": args }))?
             .map(|v| v.as_str().unwrap_or("").to_string()))
@@ -279,6 +308,15 @@ pub fn run_main() -> i32 {
     crate::os::apply_self_limits(limits.wall_ms / 1000 + 20, 64 * 1024 * 1024, 64);
 
     let granted: BTreeSet<Capability> = start.granted.iter().filter_map(|c| Capability::from_id(c)).collect();
+    // A capability can't be both: granted wins.
+    let declined: BTreeSet<Capability> = start
+        .declined
+        .iter()
+        .filter_map(|c| Capability::from_id(c))
+        .filter(|c| !granted.contains(c))
+        .collect();
+    // What the component may import: granted capabilities, plus turned-off ones whose calls fail softly.
+    let importable: BTreeSet<Capability> = granted.union(&declined).copied().collect();
     let bytes = match base64::decode(&start.component_b64) {
         Ok(b) => b,
         Err(_) => {
@@ -294,7 +332,7 @@ pub fn run_main() -> i32 {
         }
     };
     // Validated again here, immediately before it runs, against the capabilities for this run.
-    let (component, _report) = match validate::inspect(&engine, &bytes, 8 * 1024 * 1024, Some(&granted)) {
+    let (component, _report) = match validate::inspect(&engine, &bytes, 8 * 1024 * 1024, Some(&importable)) {
         Ok(r) => r,
         Err(e) => {
             fail(&stdout, FailKind::Invalid, e, Vec::new());
@@ -313,6 +351,7 @@ pub fn run_main() -> i32 {
             hit_memory: false,
         },
         granted,
+        declined,
         out: std::io::stdout(),
         input: stdin,
         next_id: 0,

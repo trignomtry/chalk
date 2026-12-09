@@ -67,11 +67,13 @@ If you open Chalk at `http://localhost:32786` instead, set `PUBLIC_URL=http://lo
 ## What it does now
 
 **One long chat, with a real memory.**
-- Everything important lives in `data/learners/memory/<username>.md`. It is plain Markdown, readable and editable in the app, and it is fed into every new model context window automatically — there is nothing to search for first.
-- The assistant writes durable facts there through its `remember` tool; a small deterministic capture also catches obvious first-person facts so they are not lost if a small model forgets to call the tool. The heartbeat reviews new conversation every wake and saves significant details it missed.
-- `memory.md` never stores calendar events, appointments, reminders, deadlines or one-off commands. Those live in the calendar, which stays authoritative when an item moves or is deleted. Stale calendar copies are scrubbed on load.
-- The **visible** conversation is never broken up. Under the hood, the model's context is cleared after **two hours without a user message**. Long conversations are selectively compressed: recent turns stay verbatim, a few older turns relevant to the current question are pulled back in, and the rest is summarized and folded into `memory.md` without calendar items.
-- When a context window is about to be cleared, its summary is preserved under Notes so a later rolling summary cannot overwrite it.
+- Everything important lives in a **hierarchical memory** under `data/learners/memstore/<username>/`: small entries filed by category (core, subject, episodic, working, project) and subcategory, each with keywords, a source, and whether it is long-term or temporary. It is readable and editable in the app (Settings → Memory shows it as Markdown and as a list), and nothing in it is thrown away to save space. See [docs/MEMORY.md](docs/MEMORY.md).
+- Each model context window gets a short index of what exists, the always-on core profile and the few memories relevant to the message just sent (about 3-4k characters), not the whole store. The assistant calls `search_memory` / `read_memory` for anything else, so selective loading is about relevance, never about forgetting. Retrieval is deterministic (no embeddings, no extra model calls).
+- The assistant writes durable facts with `remember`, files them with a category, subcategory and keywords, and can mark them temporary or shared; a small deterministic capture also catches obvious first-person facts so they are not lost if a small model forgets to call the tool. The heartbeat reviews new conversation every wake and saves significant details it missed.
+- Memory never stores calendar events, appointments, reminders, deadlines or one-off commands. Those live in the calendar, which stays authoritative when an item moves or is deleted. Old calendar notes in a legacy `memory.md` are archived on migration, not shown.
+- Existing `memory.md` files are migrated automatically and non-destructively: every fact is copied verbatim, checked line by line, and the original files are left untouched. Until that check passes for a person, Chalk keeps using their `memory.md`.
+- The **visible** conversation is never broken up. Under the hood, the model's context is cleared after **two hours without a user message**. Long conversations are selectively compressed: recent turns stay verbatim, a few older turns relevant to the current question are pulled back in, and the rest is summarized and folded into memory without calendar items.
+- When a context window is about to be cleared, its summary is preserved as an `episodic/sessions` memory so a later rolling summary cannot overwrite it.
 
 **A day that starts itself.**
 - The home screen is **Today**, not a calendar grid: a short, human summary and a few cards Chalk chooses from real calendar, follow-up, goal and memory data. There is no separate calendar screen.
@@ -79,8 +81,8 @@ If you open Chalk at `http://localhost:32786` instead, set `PUBLIC_URL=http://lo
 - The **Feed** is a small, considered reading list built from your interests: fresh headlines (Google News RSS, with the DuckDuckGo search as a fallback) plus local cards from your own day. No infinite scroll.
 
 **Threads that stay out of each other's way.**
-- The main conversation is still one long story, but you can create sub-threads for a project, a subject or a season of life. Each has its own visible history, context window and `memory.md`; facts saved in a focused thread never leak into the main memory.
-- When a topic genuinely ends, the assistant can call `switch_topics`: durable facts are packed into the right memory file, the next model context starts clean, and a visible divider marks the change. A random one-off question can be packed without being remembered at all. The visible chat is never deleted.
+- The main conversation is still one long story, but you can create sub-threads for a project, a subject or a season of life. Each has its own visible history, context window and memory scope; facts saved in a focused thread never leak into the main memory, `sealed` ones are never retrieved outside their thread, and the assistant can `promote_memory` a fact to shared memory when it matters everywhere.
+- When a topic genuinely ends, the assistant can call `switch_topics`: durable facts are packed into the right memory scope, the next model context starts clean, and a visible divider marks the change. A random one-off question can be packed without being remembered at all. The visible chat is never deleted.
 
 **A calendar that actually gets updated.**
 - Ask for reminders, appointments, deadlines, trips, focus blocks or tasks. The assistant creates, moves, completes and deletes them through tools.
@@ -184,7 +186,7 @@ The model turn runs in the server process, not the browser tab. `POST /api/chat`
 - **Today & Feed:** turn the briefing and feed on or off, choose interests, send the phone notification, refresh now.
 - **Proactive messages:** master switch, quiet hours (these also define when the next briefing is prepared).
 - **Calendar:** direct-write permission, private iCal feed, `.ics` export.
-- **Memory:** pick a thread and edit its `memory.md` by hand; full JSON export under Data.
+- **Memory:** pick a thread, edit its memory as Markdown, or browse it as a list (delete, share, clear, see the index Chalk gets and the migration status); full JSON export under Data, including every thread's entries.
 - **Model:** engine, model, and download progress. **OpenCode Go** is always the default engine and offers DeepSeek V4.1 Flash 1017 (plus any other chat models your key can use) once `OPENCODE_API_KEY` is set. **mistral.rs** and **Ollama** only appear here when `MISTRALRS_ENABLED=1` / `OLLAMA_ENABLED=1` is set on the server. The `trignomtry` account can also save the key from **Settings → Model → OpenCode Go**; Chalk writes it to `.env` and restarts itself.
 - **Devices:** push status and the phones signed in to this account. Native apps sign in with Vortice, never a pairing code.
 
@@ -216,6 +218,7 @@ Useful environment variables:
 | `CHALK_LIMITS` | Usage limits file (default `data/limits.json`; created with every default on first start, reloaded when edited). Holds Chalk's own limits and the `tiers.pro` overlay for Chalk Pro |
 | `CHALK_ENTITLEMENTS` | Chalk Pro invites and the owner's audit log (default `data/entitlements.json`, mode `0600`, created on first start). Chalk Pro is invite-only; the owner manages it in Settings → Plan |
 | `CHALK_ROUTING` | Model routing by operation and plan (default `data/routing.json`; created with every default on first start, reloaded when edited). No secrets: provider API keys stay in the variables above |
+| `CHALK_BUILDPRO_DIR` | Build Pro (Chalk Pro): paired computers, task history and event logs (default `<data>/buildpro`, directory mode `0700`, files `0600`). Holds only SHA-256 hashes of device and task tokens. Agents reach the server, and the model proxy is advertised to them, at `PUBLIC_URL` |
 | `CHALK_BUILD_MODE` | Chalk Build: `auto` (default: remote if `CHALK_BUILDER_URL` is set, local only when `PUBLIC_URL` is loopback, else off), `local`, `remote`, `off` |
 | `CHALK_BUILDER_URL` / `CHALK_BUILDER_TOKEN` | A builder on another machine (`chalk-sandbox serve`) |
 | `CHALK_SANDBOX_BIN` / `CHALK_BUILD_SYSROOT` | Sandbox helper binary / pinned Rust toolchain for compiling apps |
@@ -248,7 +251,9 @@ Those modules (`study.rs`, `resources.rs`, `instructure*.rs` — the Canvas LMS 
 | Vortice OAuth sign-in and server-side sessions | `src/auth.rs` |
 | Chat, model/tool loop, context reset | `src/agent.rs` |
 | Life tools (calendar, memory, web, scheduling, heartbeat control) | `src/life_tools.rs` |
-| `memory.md` storage and capture | `src/memory.rs` |
+| Memory facade, legacy `memory.md` fallback and capture | `src/memory.rs` |
+| Segmented memory store, retrieval, migration, tools and API | `src/memstore/` |
+| Memory settings list | `src/memory_ui.js` |
 | Background heartbeat and due follow-ups | `src/heartbeat.rs` |
 | Web search / readable pages | `src/web.rs` |
 | Isolated browsers, browser sub-agent, scheduling | `src/browser.rs` |
@@ -262,6 +267,7 @@ Those modules (`study.rs`, `resources.rs`, `instructure*.rs` — the Canvas LMS 
 | Usage accounting and the central limits file (per-plan limits) | `src/usage.rs`, `src/hotfile.rs` |
 | Chalk Pro: invite-only entitlements, plan, owner admin API | `src/entitlements.rs`, `src/pro.js`, `docs/CHALK_PRO.md` |
 | Tier-aware model routing (`data/routing.json`) | `src/routing.rs` |
+| Build Pro cloud side (pairing, agent API, orchestration, model proxy, chat tools) | `src/buildpro/`, `docs/BUILD_PRO.md`, `crates/chalk-protocol` |
 | Chalk Canvas (cards, document format, resolver) | `src/chalk_canvas/` |
 | Chalk Build (store, broker, generation, API, chat tools, schedules) | `src/build/` |
 | Chalk Build sandbox: builder, validator, Wasmtime runner, SDK, WIT interface | `crates/chalk-sandbox/` |
@@ -293,4 +299,4 @@ python3 browser/demo_site.py --port 8799
 
 The demo path needs `CHALK_BROWSER_ALLOW_LOCAL=1` because Chalk blocks loopback addresses by default.
 
-Data is stored per person at `data/learners/<username>.json`, with originals under `data/learners/files/<username>/` and memory at `data/learners/memory/<username>.md`. Browser profiles live under `data/browsers/<username>/`. Writes are atomic and mode `0600`. The server listens on localhost by default. Only accounts linked to a Vortice identity can sign in; a first sign-in links the existing local account with the same username. Nothing is sent anywhere except Vortice during sign-in, the model endpoint you configure, and the public web requests the assistant makes when you ask it to look something up.
+Data is stored per person at `data/learners/<username>.json`, with originals under `data/learners/files/<username>/` and memory under `data/learners/memstore/<username>/` (the old `data/learners/memory/<username>.md` files are kept untouched as the migration backup). Browser profiles live under `data/browsers/<username>/`. Writes are atomic and mode `0600`. The server listens on localhost by default. Only accounts linked to a Vortice identity can sign in; a first sign-in links the existing local account with the same username. Nothing is sent anywhere except Vortice during sign-in, the model endpoint you configure, and the public web requests the assistant makes when you ask it to look something up.

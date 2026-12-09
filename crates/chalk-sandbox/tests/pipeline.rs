@@ -94,6 +94,27 @@ fn run(component_b64: &str, input: Value, granted: &[&str], limits: RunLimits, b
         utc_offset_minutes: -300,
         seed: 42,
         granted: granted.iter().map(|s| s.to_string()).collect(),
+        declined: Vec::new(),
+    };
+    run_component(Path::new(EXE), &start, Duration::from_secs(60), broker, true)
+}
+
+fn run_with_declined(
+    component_b64: &str,
+    input: Value,
+    granted: &[&str],
+    declined: &[&str],
+    broker: &mut MemBroker,
+) -> RunOutcome {
+    let start = RunStart {
+        component_b64: component_b64.to_string(),
+        input: input.to_string(),
+        limits: small_limits(),
+        now_ms: 1_765_152_000_000,
+        utc_offset_minutes: -300,
+        seed: 42,
+        granted: granted.iter().map(|s| s.to_string()).collect(),
+        declined: declined.iter().map(|s| s.to_string()).collect(),
     };
     run_component(Path::new(EXE), &start, Duration::from_secs(60), broker, true)
 }
@@ -323,6 +344,35 @@ fn ai_results_flow_through_the_broker_and_denials_stop_the_run() {
     };
     let r = run(&wasm, json!({ "action": "go", "inputs": { "text": "x" } }), &granted, small_limits(), &mut broker);
     assert_eq!(r.result.expect_err("denied").kind, FailKind::Denied);
+}
+
+#[test]
+fn a_turned_off_capability_fails_softly_and_never_reaches_the_server() {
+    let built = build(app_source("tip.rs"), &[]);
+    let wasm = built.component_b64.unwrap();
+    let mut broker = MemBroker::default();
+    // Storage is declined, not granted: the app still opens (reads come back empty) ...
+    let init = run_with_declined(&wasm, json!({ "action": "init", "trigger": "init" }), &[], &["storage"], &mut broker);
+    let out: Value = serde_json::from_str(&init.result.expect("init ran")).unwrap();
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["model"]["count"], 0);
+    // ... and a write is an error the app can report, not a crash.
+    let calc = run_with_declined(
+        &wasm,
+        json!({ "action": "calc", "inputs": { "bill": "84.50", "pct": 20 } }),
+        &[],
+        &["storage"],
+        &mut broker,
+    );
+    let out: Value = serde_json::from_str(&calc.result.expect("calc ran")).unwrap();
+    assert_eq!(out["ok"], false, "{out}");
+    assert!(out["error"].as_str().unwrap_or("").contains("turned off"), "{out}");
+    // Nothing was ever sent to the server's broker.
+    assert!(broker.calls.is_empty(), "{:?}", broker.calls);
+    assert!(broker.store.is_empty());
+    // Neither granted nor declined is still refused outright.
+    let r = run_with_declined(&wasm, json!({ "action": "init" }), &[], &[], &mut broker);
+    assert_eq!(r.result.expect_err("refused").kind, FailKind::Invalid);
 }
 
 #[test]

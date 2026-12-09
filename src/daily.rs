@@ -241,7 +241,14 @@ async fn prepare(
         .read(username, |d| d.clone())
         .map_err(|e| e.to_string())?;
     let name = data.display_name();
-    let memory_md = memory::ensure(&st.learners, username, &data);
+    // Not the whole memory file: the index, core profile and the facts relevant to the day
+    // (goals, calendar, tasks, follow-ups). Main memory and shared memory only.
+    let memory_md = memory::briefing_context(
+        &st.learners,
+        username,
+        &data,
+        &memory_focus(&data, target),
+    );
 
     if today_due {
         let mut view = match build_today(st, &data, &name, target, &memory_md).await {
@@ -490,6 +497,22 @@ Kinds: agenda, focus, tasks, note, stat, links, idea, routine. Accents: mint, co
         widgets,
         ..Default::default()
     })
+}
+
+/// What the day is about, as words to retrieve memory for.
+fn memory_focus(data: &LearnerData, date: &str) -> String {
+    let mut parts: Vec<String> = data
+        .profile
+        .goals
+        .iter()
+        .filter(|g| g.status == "active")
+        .map(|g| g.text.clone())
+        .take(6)
+        .collect();
+    parts.extend(agenda_lines(data, date));
+    parts.extend(task_lines(data, date));
+    parts.extend(followup_lines(data, date));
+    parts.join(". ")
 }
 
 fn agenda_lines(data: &LearnerData, date: &str) -> Vec<String> {

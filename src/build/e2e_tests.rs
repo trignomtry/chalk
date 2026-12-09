@@ -134,11 +134,27 @@ async fn a_model_written_app_is_repaired_checked_installed_run_and_changed() {
     let meta = st.build.store.get(user, &app_id).unwrap();
     assert_eq!(meta.status, "ready");
     assert_eq!((meta.logic_version, meta.ui_version), (1, 1));
-    assert_eq!(meta.permissions, vec!["storage"]);
+    // Nothing is granted just because the app asks: what it needs is read from the compiled
+    // program, and the person has not decided yet.
+    assert_eq!(meta.requested, vec!["storage"]);
+    assert!(meta.permissions.is_empty() && meta.denied.is_empty());
+    assert_eq!(meta.pending_review(), vec!["storage"]);
+    assert_eq!(meta.permission_reasons.get("storage").map(String::as_str), Some("to keep your saved tips"));
     assert_eq!(meta.name, "Tip Tracker");
     assert_eq!(meta.component_sha256.len(), 64);
+    // Until then it is inert from every entry point, and was not even opened once.
+    assert!(st.build.store.read_model(user, &app_id).is_none());
+    let r = run_app(&st, user, &app_id, RunEvent::init()).await;
+    assert!(!r.ok && r.error.unwrap_or_default().contains("accept or deny"));
 
-    // The first screen was cached when it was installed, and it draws.
+    // The person allows it (what POST /api/apps/{id}/permissions stores).
+    let mut allowed = meta.clone();
+    allowed.permissions = allowed.requested.clone();
+    st.build.store.save(user, &allowed).unwrap();
+    let r = run_app(&st, user, &app_id, RunEvent::init()).await;
+    assert!(r.ok, "{:?}", r.error);
+
+    // Its first screen is cached by that first run, and it draws.
     let model_v = st.build.store.read_model(user, &app_id).unwrap();
     assert_eq!(model_v["count"], 0);
     let tree = doc::resolve(&st.build.store.read_ui(user, &app_id, 1).unwrap(), &model_v, &doc::AppInfo { name: &meta.name }).unwrap();
@@ -161,6 +177,22 @@ async fn a_model_written_app_is_repaired_checked_installed_run_and_changed() {
     assert_eq!(st.build.store.load_kv(user, &app_id), before);
     assert!(meta.storage_bytes == 0 || true);
     assert!(st.build.store.get(user, &app_id).unwrap().storage_bytes > 0);
+
+    // Turning a permission off does not break the app: the screen still opens and only the
+    // feature that needs it fails, as an error the app returns (nothing is saved).
+    let mut off = st.build.store.get(user, &app_id).unwrap();
+    off.permissions.clear();
+    off.denied = vec!["storage".into()];
+    st.build.store.save(user, &off).unwrap();
+    let r = run_app(&st, user, &app_id, event("init", Value::Null)).await;
+    assert!(r.ok, "{:?}", r.error);
+    let r = run_app(&st, user, &app_id, event("save", json!({ "bill": "10" }))).await;
+    assert!(!r.ok && !r.crashed, "{:?}", r.error);
+    assert!(r.error.unwrap_or_default().contains("turned off"));
+    assert_eq!(st.build.store.load_kv(user, &app_id), before);
+    off.denied.clear();
+    off.permissions = vec!["storage".into()];
+    st.build.store.save(user, &off).unwrap();
 
     // Every run was counted.
     assert!(st.usage.used_today(user, Metric::BuildRuns) >= 4);

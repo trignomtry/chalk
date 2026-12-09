@@ -14,3 +14,5 @@ __pycache__/
 *.bak
 
 /crates/chalk-sandbox/target
+/crates/chalk-protocol/target
+/crates/chalk-agent/target

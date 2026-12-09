@@ -1,0 +1,294 @@
+# Chalk Build Pro
+
+Build Pro is a full coding agent that is a native part of Chalk. Chalk Cloud decides *what* to do and
+keeps the history; **your own computer does the work**, through the **Chalk Desktop Agent**. It is part
+of **Chalk Pro**, which is invite-only (see `docs/CHALK_PRO.md`).
+
+This file is the design contract between the four pieces. The wire protocol between the cloud and the
+agent is the Rust crate `crates/chalk-protocol` (the source of truth for those types).
+
+```
+ phone / web / Mac client ──HTTPS──▶ Chalk Cloud (src/buildpro/) ◀──outbound HTTPS── Chalk Desktop Agent
+   start a task, watch, approve        auth · entitlements · usage         (crates/chalk-agent)
+                                        projects metadata · task history     registry · policy · locks
+                                        task queue · event log               engine adapter → OpenCode
+                                        model proxy (keys stay here)         runs git, tests, edits locally
+```
+
+## Responsibilities
+
+| Piece | Owns | Never does |
+|---|---|---|
+| **Chalk Cloud** `src/buildpro/` | sign-in, Pro entitlement checks, usage metering, device pairing and tokens, project *metadata* mirror, task queue/orchestration, task + event history, the model proxy, push notifications, memory coordination | execute code, touch the user's files, hold provider keys in the agent's reach |
+| **Desktop Agent** `crates/chalk-agent` | local workspace authorization, project registry, path/command policy, locks, change monitoring, running the engine, git/test verification, diffs | listen on a port, accept commands except from Chalk Cloud over its own outbound connection, widen its own permissions remotely |
+| **Engine adapter** `chalk-agent::engine` | start/stream/cancel one coding run behind a trait; the OpenCode implementation | decide policy (the agent does) |
+| **Project registry** `chalk-agent::registry` | cached project identity and knowledge (path, git identity, language, commands, summaries, freshness) | act as the source of truth: the filesystem and Git always win |
+| **Memory** `src/memstore/` | durable summaries/decisions per project (`project` category) | store source code |
+| **Clients** | start, watch, approve, review | execute anything |
+
+## Security model (summary)
+
+* The agent connects out only. Pairing: a signed-in Pro user creates a one-time code (10 min) in a
+  client and runs `chalk-agent pair <code>` on the computer. The agent receives a device token; the
+  server stores only its hash. Revoking a device in any client invalidates the token at once.
+* The cloud can only **narrow** the agent's permissions. Authorising folders, connecting an arbitrary
+  path, and widening a grant happen locally (CLI) on the computer.
+* Remote clients can connect only repositories *discovered inside folders the person authorised*.
+* Sensitive files (`.env`, keys, credentials) are never read into prompts, never sent to the cloud and
+  never part of a diff; they are listed as "changed (content hidden)".
+* Destructive commands (reset --hard, clean, rm -rf outside build dirs, force push, branch switches…),
+  pushes and deploys always raise an approval to the person; they cannot be pre-approved forever.
+* The engine runs with its own config/data directories inside the agent's dev directory, bound to
+  127.0.0.1 with a per-run password, with the model reached only through the cloud's metered proxy.
+* The working tree is never reset, stashed or cleaned by Chalk. External changes pause the task.
+
+## Task lifecycle
+
+`queued → preflight → running ⇄ waiting_approval / paused → (final)`. Final states: `succeeded` (engine
+finished and every check that could run passed), `completed_unverified` (finished, but nothing could
+confirm it — no tests/build), `failed`, `cancelled`, `interrupted` (agent or connection lost; work so far is
+preserved), `rejected` (refused before starting). The cloud never reports success because the agent
+process stopped; it reports what the agent verified.
+
+If the agent is offline, a task is **not** started: the client gets `409 agent_offline` with a plain
+explanation ("I can still talk about the project from what I last knew, but I can't read, change or test
+the repository until the Chalk Desktop Agent is running on <computer>"), unless `queueIfOffline` is set, in
+which case the task waits up to 30 minutes.
+
+## Client API (`/api/buildpro/*`)
+
+All routes need a signed-in person; ids of another account do not exist. Everything except
+`GET /api/buildpro` and `GET /api/buildpro/plan` requires an **active Chalk Pro entitlement** and answers
+`403 {error, code:"pro_required"|"pro_suspended"}` otherwise. Usage limits answer `429 {code:"usage_limit",…}`.
+JSON is camelCase.
+
+### Overview
+`GET /api/buildpro` →
+```
+{ entitled: bool, inviteOnly: true, message: string,           // message explains Pro in plain words
+  plan: {tier,label,status,…},                                  // same object as /api/plan
+  agent: { state: "none"|"offline"|"online", deviceId?, deviceName?, lastSeenAt?, explanation },
+  devices: [Device], projects: [ProjectView], tasks: [TaskSummary],   // latest 25, newest first
+  capabilities: [{id,label,description}],                       // from chalk-protocol Capability::describe
+  usage: [meter],                                               // Build Pro meters only (same shape as /api/usage)
+  serverNow }
+```
+Non-entitled people get `entitled:false`, empty lists and an invite-only message (HTTP 200) so a client can
+explain the feature honestly.
+
+`Device` = `{ id, name, platform, agentVersion, online, lastSeenAt, createdAt, engines:[EngineInfo],
+authorizedRoots:[string], revokedAt? }`.
+`ProjectView` = chalk-protocol `ProjectReport` + `{ deviceId, deviceName, online, usable, lastSeenAt,
+activeTaskId? }` (`usable` = device online and freshness not `unavailable`).
+
+### Devices
+* `POST /api/buildpro/devices/pair` → `{ code, expiresAt, command }` (`command` is the shell line to run).
+* `GET /api/buildpro/devices` → `{ devices: [Device] }`
+* `PATCH /api/buildpro/devices/{id}` `{ name }` · `DELETE /api/buildpro/devices/{id}` (revoke; running tasks of
+  the device become `interrupted`).
+* `POST /api/buildpro/devices/{id}/discover` → 202 (agent scans only its authorised roots) ·
+  `GET /api/buildpro/devices/{id}/candidates` → `{ candidates: [DiscoveredProject], at }` ·
+  `POST /api/buildpro/devices/{id}/connect` `{ candidateId }` → 202.
+
+### Projects
+* `GET /api/buildpro/projects` → `{ projects:[ProjectView] }` · `GET /api/buildpro/projects/{id}` → `{ project, tasks:[TaskSummary], memory:[…] }`
+* `POST /api/buildpro/projects/{id}/refresh` → 202 · `POST …/disconnect` → 202
+* `POST /api/buildpro/projects/{id}/relocate` `{ candidateId }` → 202
+* `POST /api/buildpro/projects/{id}/grants` `{ capability, mode: "ask"|"deny" }` (tighten only; the agent decides
+  anything wider locally)
+
+### Tasks
+* `POST /api/buildpro/tasks` `{ projectId, instruction, kind?: "edit"|"inspect", intentPaths?: [string],
+  parentTaskId?, queueIfOffline?: bool }` → `202 { task: Task }`. Errors: `409 agent_offline`,
+  `409 project_busy {code, error, holderTaskId}`, `409 project_unavailable`, `404`, `429 usage_limit`.
+* `GET /api/buildpro/tasks?projectId=&limit=&before=` → `{ tasks:[TaskSummary] }`
+* `GET /api/buildpro/tasks/{id}` → `{ task: Task }` (includes `outcome` and, when present, `outcome.diff.patch`).
+* `GET /api/buildpro/tasks/{id}/events?offset=0` → NDJSON, one `EventEnvelope` per line (`{seq,at,event}` with
+  the chalk-protocol `AgentEvent` shapes; server-made notices use `notice`/`task_state`). Replays from `offset`,
+  emits `{"type":"resume"}` once, then follows live until the task is final (the same contract as
+  `/api/chat/turn/{id}`). Safe to reconnect with the number of lines already received.
+* `POST /api/buildpro/tasks/{id}/cancel` → `{ task }`
+* `POST /api/buildpro/tasks/{id}/approvals/{approvalId}` `{ decision: "approve"|"approve_always"|"deny" }` → `{ task }`
+* `GET /api/buildpro/plan` → `{ entitled, plan }` (cheap check for clients).
+
+`TaskSummary` = `{ id, projectId, projectName, deviceId, deviceName, kind, instruction (≤200 chars),
+state, stateLabel, needsAttention: bool, createdAt, updatedAt, finishedAt?, changedFileCount, summary? }`.
+`Task` = `TaskSummary` + `{ parentTaskId?, instruction (full), activity?: {label,tool?,at}, pendingApprovals:
+[Approval], changedFiles:[FileChange], outcome?: Outcome, branch?, headBefore?, headAfter?, commandsRun,
+elapsedSecs, offlineNote? }`. `stateLabel` is human text ("Working…", "Waiting for your OK", "Done — verified",
+"Done — not verified", "Stopped: your computer went offline", …).
+
+### Model proxy (agent only)
+`POST /api/agent/llm/v1/chat/completions` (+ `GET …/models`) with the task token: OpenAI-compatible, streaming
+passthrough. The server checks the task is live and the owner is still an active Pro user, routes the alias to
+the concrete model through the central routing config, meters `buildProModelTokens`, and never returns a provider
+key. Provider keys are never present on the computer.
+
+### Chat integration
+Pro users' Chalk gains tools `buildpro_projects`, `buildpro_project_context`, `buildpro_start_task`,
+`buildpro_task_status`, `buildpro_cancel_task`. A started task appears in chat as an artifact
+`{type:"artifact", kind:"buildpro_task", id, title, subtitle}` that clients open in the Build Pro view. Project
+summaries and decisions are written to the `project` memory category (never source code) and retrieved on
+demand.
+
+## Desktop agent
+
+`chalk-agent` (crates/chalk-agent) — CLI: `pair <code> [--server URL] [--name N]`, `run`, `status`, `revoke`,
+`roots add|list|remove`, `project add|list|move|remove|refresh|discover`, `grants show|set`.
+Its dev directory is `~/.chalk/build-pro/` (`CHALK_AGENT_HOME` overrides). See that crate's docs for the
+registry, policy, locks and engine details.
+
+## Contract clarifications
+
+* `GET /api/buildpro/tasks?before=` takes a unix-seconds `createdAt` (tasks strictly older, newest first).
+* `…/tasks/{id}/events?offset=N`: `offset` counts **events**, not lines; the `{"type":"resume"}` marker is
+  sent once after the replay and is never counted. Reconnect with the number of events already received.
+* Each entry of a task's `pendingApprovals` carries `canAlwaysAllow: bool`, computed by the server (false
+  for `destructive`, `push` and `deploy` kinds, which can never be pre-approved).
+* `project.memory[]` entries are `{ id, text, category?, at? }` (prose only, never source code).
+* `devices/{id}/candidates.at` is the unix time the agent **finished** the scan; clients treat a result as
+  current only if `at` is after the time they asked for discovery. `expiresAt` values are unix seconds.
+* `grants`, `connect`, `relocate`, `disconnect`, `refresh` and `discover` answer 202 with `{ok:true}`; the
+  new state arrives through the project mirror on the next read.
+* **Inspect tasks** end `succeeded` only when the engine finished and the agent verified the repository was
+  not modified (`verification.repoChanged == false`, build/tests `not_available`). If an Inspect task changed
+  anything it is `failed` with an explanation. Edit tasks end `succeeded` only when at least one check
+  passed and none failed, `completed_unverified` when no check could run, `failed` otherwise.
+* `Verification.undeclaredChanges` are changes the task itself made beyond its declared `intentPaths`
+  (shown as "also changed beyond the files you listed"); `externalChanges` are changes the agent could not
+  attribute to the task (shown as "something changed outside this task"). Neither names who made them.
+
+## Cloud implementation (`src/buildpro/`)
+
+| File | Role |
+|---|---|
+| `mod.rs` | `BuildProHub` (one mutex over all state, the controllable clock), routes, the 10 s watchdog |
+| `store.rs` | persistence (`<data>/buildpro/`, or `CHALK_BUILDPRO_DIR`): `hub.json` (devices, mirrors, queues, codes), `tasks/<id>.json`, `<id>.log` (event lines), `<id>.patch` (diff text). Directory `0700`, files `0600`, atomic writes |
+| `devices.rs` | pairing codes, device tokens, presence, the per-device command queue |
+| `agent_api.rs` | `/api/agent/*` |
+| `client_api.rs` | `/api/buildpro/*` and the NDJSON stream |
+| `tasks.rs` | orchestration: create, lock, events, approvals, cancel, verdict guard, watchdog |
+| `proxy.rs` | the metered model proxy |
+| `sanitize.rs` | everything an agent sends is cleaned here before it is stored or shown |
+| `memory.rs` | the only file that names the memory system (see below) |
+| `tools.rs` | the chat tools |
+
+### Agent API (device token as `Authorization: Bearer cdt.<device>.<secret>`)
+
+* `POST /api/agent/claim` `{code, deviceName, platform, agentVersion, protocol}` → `{deviceId, token, username,
+  pollSecs, serverTime}`. The only unauthenticated route. A code is 10 characters, valid 10 minutes, single
+  use, stored hashed. Wrong, used and expired codes all answer `400 invalid_code`. Ten attempts per address per
+  ten minutes, then `429 rate_limited` with `Retry-After`. The owner must still be Chalk Pro when it is
+  claimed. At most 10 computers per account (`409 device_limit`).
+* `POST /api/agent/hello` `Hello` → `{deviceId, pollSecs, serverTime, latestCommandSeq}`. Replaces the
+  project mirror and capabilities, and reconciles tasks: a live task the agent does not list becomes
+  `interrupted` ("restarted"); a task interrupted for being silent that the agent lists again is revived;
+  a task the server cut off that the agent still runs gets a `cancel_task`.
+* `GET /api/agent/commands?after=N&wait=S` is the heartbeat and the command channel. Delivery is at least
+  once, with a per-device monotonic `seq`; everything up to `after` is acknowledged and dropped, but only
+  up to the highest sequence the server has actually delivered, so a wrong `after` cannot swallow commands
+  queued later. `wait` defaults to 25 and is capped at 30 seconds; the call wakes as soon as a command is
+  queued and ends with `401` if the computer is revoked while it waits.
+* `POST /api/agent/events` `{events:[{seq,at,event}]}` → `{accepted, duplicates, rejected, errors}` (at most
+  200 events, `413 batch_too_large`). `seq` is per task and must increase; anything at or below the
+  watermark is counted as a duplicate and changes nothing (no state, no usage). `rejected` counts events for
+  tasks that are not this computer's, unknown, malformed or refused by the verdict guard; `errors` says why.
+  Device-level events (`discovery_result`, `project_updated`, `project_removed`, `notice`,
+  `command_rejected`) use `seq: 0`.
+* Every agent route answers `426 {code:"protocol_mismatch", serverProtocol, agentProtocol}` for another
+  protocol version (on claim, before the code is spent), `401 invalid_token`, `401 device_revoked`
+  (revoked devices keep their token hash for exactly this message), and `403 pro_required|pro_suspended`
+  when the owner is no longer Chalk Pro (no tier information in the request is read).
+
+### Orchestration rules
+
+* **Start.** `POST /tasks` checks, in this order: Pro; input (instruction capped at 8000 characters, at most 50
+  `intentPaths`, no absolute, `..` or sensitive paths); the model route is usable (`503 model_unavailable`);
+  the project and parent task belong to the caller; the computer is online (else `409 agent_offline`, or the
+  task waits up to 30 minutes with `queueIfOffline`); the project is not `unavailable`; the lock; every Build
+  Pro meter has room; only then is a task counted (`buildProTasks`) and the `start_task` command queued.
+  A refusal costs nothing and queues nothing. An online start must be picked up within 2 minutes (then
+  `rejected`); once delivered it has 3 further minutes to report.
+* **Lock.** Per project: one Edit at a time unless every task's non-empty `intentPaths` are disjoint (a folder
+  ends in `/` and contains what is under it; an empty scope overlaps everything). Inspect never conflicts and
+  holds no lock. `409 project_busy` names `holderTaskId`.
+* **Task token.** `ctt.<task>.<secret>`, scoped to one task, valid until the task's time limit plus ten
+  minutes, dead the moment the task is final or its owner loses Chalk Pro. Only its hash is stored; the
+  plaintext travels once, inside the `start_task` command, and leaves the queue when the agent acknowledges it.
+* **Verdict guard.** The server does not repeat a claim the evidence does not support (see the Inspect/Edit
+  rules above). A `Finished` event is the only way to a final state; a plain `task_state` of a final state
+  is rejected. Final states are sticky, except that a late `Finished` replaces `interrupted`.
+* **Approvals.** `approve_always` is refused (`400 cannot_always_allow`) for `destructive`, `push` and
+  `deploy`. An answer is relayed once as `resolve_approval` and is idempotent; a different second answer is
+  `409 already_answered`; if the agent rejects the command (`command_rejected`) the question reopens.
+* **Cancel.** Queues `cancel_task` and moves the task to `cancelling`. If the agent never confirms within 90 s
+  the server closes it itself: `cancelled` when the person asked, `interrupted` (with the reason) otherwise.
+  A task that was never delivered is cancelled at once and its `start_task` is dropped.
+* **Watchdog** (every 10 s; `BuildProHub::tick` can be called directly with the hub clock moved). Per live
+  task: stop at the maximum duration (60 min) or command count (400), or when a Build Pro minutes, commands or
+  model-token quota is exhausted (`offlineNote` says which); after 90 s of silence add a "lost contact" note
+  (a running task is **not** declared dead while the agent may still be running it); after 10 minutes of
+  silence mark it `interrupted` ("your computer went offline"). Anything the computer reports later revives
+  it. Finished logs leave memory after 5 minutes (they stay on disk and stream from there); finished tasks are
+  pruned after 90 days. Queued commands past their expiry are dropped and their tasks `rejected`.
+* **Pro cut-off.** When the owner stops being active Chalk Pro (suspended, revoked, expired), within one
+  tick every live task gets a `cancel_task` and moves to `cancelling` (reason: "your Chalk Pro access
+  ended"). If the computer is unreachable it is closed as `interrupted` at once. The agent routes answer
+  `403` from the moment access ends, so the agent holds its outbox: after reinstatement a late `Finished` is
+  accepted and replaces `interrupted`. The model proxy refuses immediately, without waiting for the tick, and
+  aborts a stream that is in flight (re-checked every second).
+* **Metering.** `buildProTasks` at creation. `buildProMinutes` from the **server clock**, only while the task is
+  `preflight`, `running` or `cancelling` and its computer is online (waiting for a person or an offline gap
+  is free); whole minutes are recorded each tick, the last partial minute is rounded up when the task
+  ends, and a single step is capped at 5 minutes. `buildProCommands` from `progress` and `finished` events,
+  never twice. `buildProModelTokens` by the proxy.
+
+### Streams and diffs
+
+The NDJSON stream sends the `{"type":"resume"}` marker exactly once after the replay, whether or not
+there was anything to replay, and never counts it in `offset`. Server-made lines (the queued/started/stopped
+notes, resolved approvals, "lost contact") have `seq: 0`; agent lines keep the agent's `seq`, which clients
+use to dedupe. The `finished` event on the stream carries `outcome.diff.patch: ""`: the diff text is stored
+once on its own and served in `GET /tasks/{id}` as `outcome.diff.patch` (the client refetches the task on
+`finished`). Sensitive paths are removed from diffs on the server whatever the agent sent: they are listed
+in `omittedPaths`, their changed-file entries are marked `redacted`, a diff section naming an unsafe path
+(absolute, `..`) is dropped, private-key blocks are redacted from every text field, and a diff is cut at
+400 KB (`truncated`).
+
+### Model proxy
+
+`POST /api/agent/llm/v1/chat/completions` (task token): JSON body of at most 4 MB (`413`), `Content-Type`
+JSON (`415`), only whitelisted OpenAI fields are forwarded (`model` is replaced by the route's model,
+`max_tokens` is clamped to the route's cap, `stream_options.include_usage` is forced on for streams; `user`,
+`logit_bias`, `n`, `store`, `metadata` and anything unknown are dropped). Streams pass through chunk by chunk.
+The call is checked against every quota before it is forwarded (`429 usage_limit`, `403` without Pro) and
+metered afterwards from the provider's `usage` block (times the route's `tokenWeight`), or estimated from
+the characters sent and received when the provider sends none. At most 4 calls per task at once. Provider
+key, provider headers, provider error text and internal addresses never reach the agent; failures come back as
+OpenAI-shaped `{error:{message,type,code}, code, message}` with a generic message: `401 invalid_token`;
+`429 upstream_busy` for a provider rate limit; `400 upstream_rejected` when the provider refuses the request
+itself; `502` (`upstream_refused`, `upstream_error`, `upstream_unavailable`) for a refused key, a provider
+fault or an unreachable provider; `503 provider_unsupported` for the on-device engine.
+
+### Memory
+
+Notes about a project live in the person's memory store in the scope `buildpro-<projectId>`, category
+`project`, so they appear in Settings -> Memory (and can be deleted there) and never mix into the main thread.
+When a task ends `succeeded` or `completed_unverified`, one line of prose (the summary's first paragraph, code
+blocks removed, at most 400 characters) is added, once per task. The newest notes plus those matching the
+instruction go to the next task as `start_task.context` (at most 2400 characters), and `GET /projects/{id}`
+returns them as `memory[]`. If the memory store is not active for a person the same notes go to
+`<user>.buildpro-<projectId>.md`.
+
+### Known limits
+
+* The task token sits in the persisted command queue (`hub.json`, mode `0600`) until the agent acknowledges
+  the command; it is task-scoped, hashed everywhere else, and short-lived.
+* State is one JSON snapshot rewritten on change behind one lock: fine for an invite-only tier, not meant for
+  thousands of devices.
+* The proxy checks quotas before a call and records usage after it, so concurrent calls can overshoot a quota
+  by the size of the calls in flight (at most 4 per task).
+* An agent that is Pro-suspended cannot report, so a task it finished in that window stays `interrupted` until
+  the agent can report again.
+* A task's event log holds at most 20 000 lines or 24 MB; past that only important lines (state changes,
+  approvals, the outcome) are kept, so a chatty task cannot grow the log without bound.

@@ -573,7 +573,8 @@
 
   // ───────────────────────── views ─────────────────────────
   function switchView(view, { focus = false } = {}) {
-    if (!['today', 'chat', 'feed', 'apps'].includes(view)) return;
+    if (!['today', 'chat', 'feed', 'apps', 'build'].includes(view)) return;
+    if (view !== 'build') window.ChalkBuildPro?.hide();
     S.view = view;
     $$('.view').forEach((node) => { node.hidden = node.dataset.view !== view; });
     $$('.rail-btn[data-go-view]').forEach((btn) => {
@@ -589,6 +590,9 @@
       if (!S.busy) setStatus('Ready', 'idle');
     } else if (view === 'apps') {
       window.ChalkApps?.show();
+      if (!S.busy) setStatus('Ready', 'idle');
+    } else if (view === 'build') {
+      window.ChalkBuildPro?.show();
       if (!S.busy) setStatus('Ready', 'idle');
     } else if (view === 'feed') {
       if (S.feed) renderFeedView();
@@ -783,7 +787,7 @@
     if (state === 'error') return icon('alert', 13);
     if (['web_search', 'open_website'].includes(name)) return icon('globe', 13);
     if (['create_calendar_event', 'update_calendar_event', 'delete_calendar_event', 'list_calendar', 'get_today'].includes(name)) return icon('calendar', 13);
-    if (['remember', 'forget_memory', 'search_memory'].includes(name)) return icon('memory', 13);
+    if (['remember', 'forget_memory', 'search_memory', 'read_memory', 'promote_memory'].includes(name)) return icon('memory', 13);
     if (['search_conversation'].includes(name)) return icon('search', 13);
     if (['set_heartbeat', 'schedule_followup', 'list_followups', 'cancel_followup', 'pause_assistant', 'resume_assistant'].includes(name)) return icon('spark', 13);
     return icon('check', 13);
@@ -902,7 +906,7 @@
       scrollFeed();
       return;
     }
-    const iconName = kind === 'event' ? 'calendar' : kind === 'memory' ? 'memory' : kind === 'browser' ? 'globe' : 'spark';
+    const iconName = kind === 'event' ? 'calendar' : kind === 'memory' ? 'memory' : kind === 'browser' ? 'globe' : kind === 'buildpro_task' ? 'cpu' : 'spark';
     const btn = el(`<button type="button" class="artifact kind-${esc(kind)}"><span class="artifact-ic">${icon(iconName, 14)}</span><span class="artifact-main"><span class="artifact-title"></span><span class="artifact-sub"></span></span><span class="artifact-arrow">${icon('arrow', 13)}</span></button>`);
     btn.querySelector('.artifact-title').textContent = a.title || titleCase(kind);
     btn.querySelector('.artifact-sub').textContent = a.subtitle || '';
@@ -913,6 +917,8 @@
         openSettings('memory', { memoryThread: S.activeThread });
       } else if (kind === 'browser') {
         toast('Browser work runs in the background. Chalk will bring the result back here.', 'info');
+      } else if (kind === 'buildpro_task' && window.ChalkBuildPro) {
+        window.ChalkBuildPro.openTask(a.id);
       } else {
         toast(a.title || 'Done', 'info');
       }
@@ -1830,7 +1836,7 @@
           </section>
 
           <section class="settings-section" id="settings-memory">
-            <div class="section-head"><h2>Memory</h2><p>The one file Chalk reads at the start of every new context window. Each thread keeps its own.</p></div>
+            <div class="section-head"><h2>Memory</h2><p>What Chalk remembers about you, kept in small labelled notes. Each thread keeps its own, and Chalk looks up only what is relevant.</p></div>
             <div class="memory-toolbar">
               <label class="field compact-field"><span>Thread</span><select id="memory-thread">${threadOptions}</select></label>
               <span class="memory-stats" id="memory-stats">Loading…</span>
@@ -1840,7 +1846,8 @@
               <code class="memory-path" id="memory-path">memory.md</code>
               <button type="button" class="btn small primary" id="memory-save">Save memory</button>
             </div>
-            <p class="settings-note">Facts are the lines beginning with a dash. Edit them by hand if Chalk gets something wrong.</p>
+            <p class="settings-note">Facts are the lines beginning with a dash, grouped under their headings. Edit them by hand if Chalk gets something wrong, or use the list below.</p>
+            <div id="memory-panel"></div>
           </section>
 
           <section class="settings-section" id="settings-model">
@@ -2104,9 +2111,11 @@
       const data = await api(`/api/memory-file?thread=${encodeURIComponent(thread)}`);
       if (token !== S.memoryLoadToken) return;
       editor.value = data?.content || '';
+      editor.dataset.base = editor.value;
       editor.disabled = false;
       if (saveButton) saveButton.disabled = false;
       editor.dataset.thread = thread;
+      window.ChalkMemory?.mount($('memory-panel'), thread, { onChange: refreshMemoryEditor });
       updateMemoryStats(editor.value, data?.path || 'memory.md', data?.facts);
       if (!editor.dataset.boundInput) {
         editor.dataset.boundInput = '1';
@@ -2119,6 +2128,12 @@
       if (saveButton) saveButton.disabled = false;
       if (stats) stats.textContent = e.message;
     }
+  }
+
+  // The structured list changed memory: pull the text editor along unless it has unsaved edits.
+  function refreshMemoryEditor() {
+    const editor = $('memory-editor');
+    if (editor && editor.value === editor.dataset.base) loadMemoryEditor(S.memoryThread);
   }
 
   function updateMemoryStats(content, path, facts) {
@@ -2137,9 +2152,10 @@
     button.disabled = true;
     try {
       const thread = S.memoryThread || 'general';
-      const data = await api('/api/memory-file', { method: 'POST', body: { content: editor.value, thread } });
+      const data = await api('/api/memory-file', { method: 'POST', body: { content: editor.value, thread, base: editor.dataset.base ?? null } });
       updateMemoryStats(editor.value, $('memory-path')?.textContent || 'memory.md', data?.facts);
       toast('Memory saved', 'success');
+      loadMemoryEditor(thread);
     } catch (e) {
       toast(e.message, 'error');
     } finally {
@@ -2591,6 +2607,7 @@
       S.interestDraft = [...S.feedInterests];
       syncVision();
       showApp();
+      window.ChalkBuildPro?.init();
       const initials = $('avatar-initials');
       if (initials) initials.textContent = (S.user.name || 'C').slice(0, 1).toUpperCase();
       renderThreadBar();
