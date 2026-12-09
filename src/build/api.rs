@@ -106,7 +106,7 @@ fn parse_permissions(ids: Option<&Vec<String>>, default: &[&str]) -> Result<Vec<
 
 fn code_model(st: &Arc<AppState>, user: &str) -> Arc<dyn CodeModel> {
     let selected = st.learners.read(user, |d| d.settings.model.clone()).unwrap_or_default();
-    Arc::new(st.model_for_user(user, &selected))
+    Arc::new(st.model_for_operation(user, crate::routing::Operation::Build, &selected))
 }
 
 // ---- listing -----------------------------------------------------------------------------------
@@ -261,7 +261,7 @@ pub async fn proposal_approve(
 /// The one place a proposal turns into work. Reached only from a person's own request.
 async fn start_from_proposal(st: &Arc<AppState>, user: &str, proposal: Proposal, approved: Vec<String>) -> Response {
     let is_new = proposal.kind == "new";
-    let limits = st.usage.limits();
+    let limits = st.usage.limits_for(user);
     if is_new && limits.caps.build_apps > 0 && !limits.is_unlimited(user) && st.build.store.list(user).len() as u64 >= limits.caps.build_apps {
         return json_error(StatusCode::CONFLICT, "You've reached the limit on apps. Delete one first.");
     }

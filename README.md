@@ -213,7 +213,9 @@ Useful environment variables:
 | `CHALK_BROWSER_PYTHON` / `CHALK_BROWSER_BRIDGE` | Python executable and bridge script path |
 | `CHALK_BROWSER_ALLOW_LOCAL` | Test only: allow loopback/private demo sites (default off) |
 | `CHALK_BROWSER_DEBUG` | Log every bridge request (default off) |
-| `CHALK_LIMITS` | Usage limits file (default `data/limits.json`; created with every default on first start, reloaded when edited) |
+| `CHALK_LIMITS` | Usage limits file (default `data/limits.json`; created with every default on first start, reloaded when edited). Holds Chalk's own limits and the `tiers.pro` overlay for Chalk Pro |
+| `CHALK_ENTITLEMENTS` | Chalk Pro invites and the owner's audit log (default `data/entitlements.json`, mode `0600`, created on first start). Chalk Pro is invite-only; the owner manages it in Settings → Plan |
+| `CHALK_ROUTING` | Model routing by operation and plan (default `data/routing.json`; created with every default on first start, reloaded when edited). No secrets: provider API keys stay in the variables above |
 | `CHALK_BUILD_MODE` | Chalk Build: `auto` (default: remote if `CHALK_BUILDER_URL` is set, local only when `PUBLIC_URL` is loopback, else off), `local`, `remote`, `off` |
 | `CHALK_BUILDER_URL` / `CHALK_BUILDER_TOKEN` | A builder on another machine (`chalk-sandbox serve`) |
 | `CHALK_SANDBOX_BIN` / `CHALK_BUILD_SYSROOT` | Sandbox helper binary / pinned Rust toolchain for compiling apps |
@@ -257,7 +259,9 @@ Those modules (`study.rs`, `resources.rs`, `instructure*.rs` — the Canvas LMS 
 | Today view and interest feed | `src/daily.rs`, `src/web.rs` |
 | HTTP server and API | `src/main.rs` |
 | Web UI | `src/index.html`, `src/app.js`, `src/style.css` |
-| Usage accounting and the central limits file | `src/usage.rs` |
+| Usage accounting and the central limits file (per-plan limits) | `src/usage.rs`, `src/hotfile.rs` |
+| Chalk Pro: invite-only entitlements, plan, owner admin API | `src/entitlements.rs`, `src/pro.js`, `docs/CHALK_PRO.md` |
+| Tier-aware model routing (`data/routing.json`) | `src/routing.rs` |
 | Chalk Canvas (cards, document format, resolver) | `src/chalk_canvas/` |
 | Chalk Build (store, broker, generation, API, chat tools, schedules) | `src/build/` |
 | Chalk Build sandbox: builder, validator, Wasmtime runner, SDK, WIT interface | `crates/chalk-sandbox/` |

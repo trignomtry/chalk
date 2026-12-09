@@ -195,11 +195,38 @@ fleet. Results are cited in the chat with source chips.
 
 `src/usage.rs` is the only place that decides how much a person may use and the only place that
 counts it. Limits come from `data/limits.json` (every default written on first start, reloaded
-when edited, `0` = off); counters persist in `data/usage.json`; `trignomtry` is counted but never
-limited. Model use is metered inside `ModelClient` (clients made by `AppState::model_for_user`), so
-chat, heartbeats, Today/Feed, the browser sub-agent and Chalk Build are all counted by
-construction. The server enforces everything, so the web, iPhone and Mac clients share one quota;
-`GET /api/usage` feeds all three Settings screens. See `docs/CHALK_BUILD.md`.
+when edited, `0` = off); counters persist in `data/usage.json`; the owner (`entitlements::is_owner`)
+is counted but never limited. **Limits are per plan:** the top-level sections are Chalk's own (Free)
+limits and `tiers.pro` is an overlay for Chalk Pro people (a value replaces the base, `null`
+inherits it); an invite can add per-person overrides on top. `UsageStore::limits_for(user)` is the
+resolved answer and `check`/`consume`/`snapshot` use it; the tier comes through a `PlanSource`
+(the entitlement store) injected at start-up, so `usage.rs` never reads accounts or HTTP state.
+Model use is metered inside `ModelClient` by a `Meter` that counts under one metric (clients made by
+`AppState::model_for_operation`, or `model_for_user` for chat), so chat, heartbeats, Today/Feed, the
+browser sub-agent and Chalk Build are all counted by construction, and Build Pro traffic is counted
+apart from chat. The server enforces everything, so the web, iPhone and Mac clients share one
+quota; `GET /api/usage` feeds all three Settings screens. See `docs/CHALK_PRO.md` for the metric
+table and `docs/CHALK_BUILD.md` for Build.
+
+## Chalk Pro, entitlements and model routing
+
+Chalk is open to anyone who can sign in; **Chalk Pro is invite-only**. `src/entitlements.rs` is the
+only place that decides a person's tier: an *active, unexpired invite* for their username in
+`data/entitlements.json` (or being the owner, who is implicitly Pro). There are no roles on accounts
+and no self-service upgrade. The owner manages invites through an owner-only admin API (invite,
+suspend, reinstate, revoke, update, usage, audit log); every change is audited and effective on the
+person's next request. Handlers guard Pro-only features with `entitlements::require_feature` (`401`
+signed out, `403 pro_required` / `pro_suspended`), never with their own tier checks, and long-running
+work polls `EntitlementStore::is_active_pro`. `GET /api/plan` (and `plan` in `/api/me`,
+`/api/bootstrap` and `/api/usage`) is what clients display; they decide nothing.
+
+`src/routing.rs` maps *operation* (chat, memory, heartbeat, today, browser, build, buildPro) times
+*tier* to optional overrides of the server's model (`model`, `maxTokens`, `think`, `tokenWeight`,
+`provider`) from `data/routing.json`, hot-reloaded. `AppState::model_for_operation(user, op,
+selected)` applies the route for the person's tier and attaches the meter for the operation;
+`model_for_user` is the chat route. Providers and models are configuration, not code, and API keys
+stay in the environment. `/api/models/provider`, `/api/models/select` and `/api/models/install` are
+owner-only, so a client cannot choose its way around routing. See `docs/CHALK_PRO.md`.
 
 ## Chalk Canvas and Chalk Build
 
@@ -220,7 +247,7 @@ worker is not spawned. See `README.md` for the full list.
 
 ## Clients
 
-- `src/index.html`, `src/app.js`, `src/canvas.js`, `src/apps.js`, `src/style.css`, `src/apps.css`: the responsive web client, compiled into the
+- `src/index.html`, `src/app.js`, `src/canvas.js`, `src/apps.js`, `src/pro.js`, `src/style.css`, `src/apps.css`: the responsive web client, compiled into the
   server binary (or read from disk with `CHALK_DEV_STATIC`). It is the visual source of truth.
 - `ios/`: a native SwiftUI iPhone client with Today, Chat, Feed and Settings. Vortice sign-in uses
   `ASWebAuthenticationSession` and the `chalk://` callback; the session lives in the Keychain.
@@ -234,6 +261,8 @@ worker is not spawned. See `README.md` for the full list.
 ## Data
 
 - accounts: `data/chalk.json`
+- Chalk Pro invites and the admin audit log: `data/entitlements.json` (`CHALK_ENTITLEMENTS`)
+- limits (with the Pro overlay): `data/limits.json` (`CHALK_LIMITS`); model routing: `data/routing.json` (`CHALK_ROUTING`)
 - person: `data/learners/<username>.json`
 - memory: `data/learners/memory/<username>.md`
 - uploads: `data/learners/files/<username>/`

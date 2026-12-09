@@ -83,11 +83,56 @@ the server parses them. Clients never execute generated code.
 
 ## Usage limits
 
-- `GET /api/usage` → `{ unlimited, meters: [{ id, label, window: "day"|"month", used, limit|null,
-  resetsAt }], serverNow }`. The same numbers back Settings → Usage in every client.
+- `GET /api/usage` → `{ unlimited, tier: "free"|"pro", label, meters: [{ id, label, window:
+  "day"|"month", used, limit|null, resetsAt }], plan, serverNow }`. The meters and limits are those
+  of the signed-in person's own plan, and only meters their plan can use are listed (Build Pro
+  meters appear only with Chalk Pro). `plan` is the object from `GET /api/plan`. The same numbers
+  back Settings → Usage in every client.
 - Any endpoint that does counted work answers a reached limit with **HTTP 429**
   `{ error, code: "usage_limit", metric, window, limit, used, resetsAt }`. Inside a chat stream the
-  same sentence arrives as the `error` event.
+  same sentence arrives as the `error` event, which also carries `code`, `metric`, `window`, `limit`,
+  `used` and `resetsAt`.
+- Counted work that the person's plan does not include (the Build Pro quotas without Chalk Pro) is
+  **HTTP 403** `{ error, code: "pro_required", metric, feature, inviteOnly: true }`, not a 429.
+
+## Chalk Pro (plan, entitlements, admin)
+
+Chalk Pro is invite-only. Only the server decides a plan; clients display it.
+
+- `GET /api/plan` → `{ tier: "free"|"pro", label: "Chalk"|"Chalk Pro", status: null|"active"|
+  "suspended"|"revoked", expired, invited, inviteOnly: true, isOwner, features: ["buildPro",
+  "advancedModels", "higherLimits"], expiresAt|null, limits: { unlimited, daily, monthly, caps },
+  message }`. `limits` is the person's resolved limits (Pro-only quotas are omitted for Free).
+  The same object is `plan` in `GET /api/me`, `GET /api/bootstrap` and `GET /api/usage`; `/api/me`
+  and `/api/bootstrap` also carry `isOwner`.
+- A handler guarded by a plan feature answers **401** when signed out, **403** `{ error, code:
+  "pro_required", feature, inviteOnly: true, plan }` when the plan lacks it (never invited,
+  revoked or expired), and **403** `{ code: "pro_suspended", ... }` when the person's access is
+  suspended. Nothing in the request other than the session can change that answer.
+- **Owner-only admin API.** Signed out is 401; any other account is **403** `{ error, code:
+  "owner_only" }` before the path or body is looked at, so it reveals nothing about which usernames
+  exist. Usernames follow the account rules (3 to 20 letters, digits, underscores, starting with a
+  letter) and are case-insensitive.
+  - `GET /api/admin/pro` → `{ invites: [Invite + { signedUp, displayName?, usage }], count,
+    serverNow }`; `usage` is the person's live `GET /api/usage` snapshot.
+  - `POST /api/admin/pro/invite` `{ username, note?, expiresAt?, overrides? }` → 201 `{ ok, created:
+    true, invite }` (200 `created: false` when inviting again after a revoke or an expiry); 409 if
+    already active or suspended; 400 for the owner, a past expiry or invalid overrides. The account
+    does not need to exist yet.
+  - `POST /api/admin/pro/{username}/suspend | reinstate | revoke` `{ note? }` → `{ ok, invite }`;
+    404 unknown invite; 409 from the wrong state (reinstate only a suspended invite; a revoked one
+    needs a new invite).
+  - `PATCH /api/admin/pro/{username}` `{ note?, expiresAt?: number|null, overrides?: object|null }`
+    changes an invite that is not revoked (`null` clears).
+  - `GET /api/admin/pro/{username}/usage` → `{ username, signedUp, invite, plan, usage }`.
+  - `GET /api/admin/pro/audit?username=&limit=` → `{ audit: [{ seq, at, by, action, username,
+    detail }], count }`, newest first. Actions: `invite`, `reinvite`, `suspend`, `reinstate`,
+    `revoke`, `update`.
+  - `Invite` = `{ username, tier, status, invitedBy, invitedAt, note, expiresAt|null,
+    suspendedAt|null, revokedAt|null, overrides|null, history: [event], effective:
+    "active"|"suspended"|"revoked"|"expired", currentTier }`.
+- `POST /api/models/provider`, `POST /api/models/select` and `POST /api/models/install` change the
+  server-wide engine and model and answer **403** `owner_only` to everyone but the owner.
 
 ## Chalk Build and Chalk Canvas
 

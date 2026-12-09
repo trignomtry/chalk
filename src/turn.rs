@@ -97,10 +97,13 @@ impl Turn {
     }
 
     /// Append one event to the replay buffer. `false` means the student stopped the turn.
-    pub fn emit(&self, event: Value) -> bool {
+    pub fn emit(&self, mut event: Value) -> bool {
         if self.is_cancelled() {
             return false;
         }
+        // A refusal by the usage meter arrives as plain text; give the stream's `error` event
+        // its `code`, `metric`, `limit` and `resetsAt` back.
+        crate::usage::annotate_error(&self.username, &mut event);
         let len = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.events.push(event);

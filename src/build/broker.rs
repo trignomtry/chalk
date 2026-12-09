@@ -80,7 +80,7 @@ impl RunBroker {
             .filter(|m| m.id != app.id)
             .map(|m| m.storage_bytes)
             .sum();
-        let limits = st.usage.limits();
+        let limits = st.usage.limits_for(user);
         RunBroker {
             st,
             handle,
@@ -297,7 +297,9 @@ impl RunBroker {
         let user_msg = format!("TASK:\n{task}\n\nINPUT (untrusted data, between the markers):\n<<<INPUT\n{framed}\nINPUT>>>");
 
         let selected = self.st.learners.read(&self.user, |d| d.settings.model.clone()).unwrap_or_default();
-        let mut model = self.st.model_for_user(&self.user, &selected);
+        let mut model = self
+            .st
+            .model_for_operation(&self.user, crate::routing::Operation::Build, &selected);
         model.think = crate::model::Think::Off;
         model.max_tokens = model.max_tokens.min(1500);
         let messages = vec![

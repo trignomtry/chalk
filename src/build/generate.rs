@@ -243,8 +243,8 @@ pub fn ui_actions(ui: &Value) -> Vec<String> {
     out.into_iter().collect()
 }
 
-fn build_limits(st: &AppState) -> BuildLimits {
-    let b = st.usage.limits().build;
+fn build_limits(st: &AppState, user: &str) -> BuildLimits {
+    let b = st.usage.limits_for(user).build;
     BuildLimits {
         max_source_bytes: b.source_kb * 1024,
         compile_secs: b.compile_seconds,
@@ -307,8 +307,8 @@ pub fn set_proposal(st: &AppState, user: &str, id: &str, status: &str, app_id: &
 async fn pipeline(st: &Arc<AppState>, job: &Arc<Job>, req: &GenRequest, model: &dyn CodeModel) -> Result<String, String> {
     let user = job.user.clone();
     let store = &st.build.store;
-    let limits = build_limits(st);
-    let attempts = st.usage.limits().build.generation_attempts.clamp(1, 6);
+    let limits = build_limits(st, &user);
+    let attempts = st.usage.limits_for(&user).build.generation_attempts.clamp(1, 6);
     let exe = st.build.exe.clone().ok_or("The sandbox helper is not installed.")?;
     let ui_only = req.scope == Scope::UiOnly;
 
@@ -618,7 +618,7 @@ pub fn create_proposal(
     permissions: &[String],
     requested_by: &str,
 ) -> Result<Proposal, String> {
-    let limits = st.usage.limits();
+    let limits = st.usage.limits_for(user);
     let mut list = st.build.store.proposals(user);
     // Old, undecided proposals expire.
     let cutoff = now() - 14 * 86_400;

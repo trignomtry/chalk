@@ -314,9 +314,23 @@ impl ModelClient {
 
     /// The same client, counting everything it does against `user`.
     pub fn with_meter(mut self, usage: Arc<crate::usage::UsageStore>, user: &str) -> Self {
-        self.meter = Some(crate::usage::Meter {
-            usage,
-            user: user.to_string(),
+        self.meter = Some(crate::usage::Meter::new(usage, user));
+        self
+    }
+
+    /// The same client, counting under `metric` (so Build Pro traffic is accounted apart from
+    /// chat) with the estimated tokens multiplied by `weight` when one is given.
+    pub fn with_meter_for(
+        mut self,
+        usage: Arc<crate::usage::UsageStore>,
+        user: &str,
+        metric: crate::usage::Metric,
+        weight: Option<f64>,
+    ) -> Self {
+        let meter = crate::usage::Meter::for_metric(usage, user, metric);
+        self.meter = Some(match weight {
+            Some(w) => meter.weighted(w),
+            None => meter,
         });
         self
     }

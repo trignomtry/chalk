@@ -169,21 +169,28 @@ trigger is set by the server, so a client cannot pretend to be the scheduler.
 All limits live in **`data/limits.json`** (override with `CHALK_LIMITS`). The file is created with
 every default on first start and re-read within seconds of being saved; a missing field keeps its
 default and `0` turns a limit off. An invalid file keeps the previous limits and logs a warning.
+The sections below are Chalk's own (Free) limits. People with Chalk Pro get the `tiers.pro` overlay
+on top of them (and an invite can add per-person overrides); the Build sections here all read the
+signed-in person's own limits (`UsageStore::limits_for`). The full table, including the Pro values
+and the Build Pro quotas, is in `docs/CHALK_PRO.md`.
 
 ```jsonc
 {
-  "unlimitedUsers": [],              // extra exempt accounts; "trignomtry" is always exempt
+  "unlimitedUsers": [],              // extra exempt accounts; the owner is always exempt
   "daily":   { "chatMessages": 400, "modelTokens": 2500000, "webRequests": 600, "browserTasks": 40,
                "images": 80, "buildGenerations": 30, "buildCompiles": 100, "buildRuns": 10000,
-               "buildAiCalls": 1000 },
-  "monthly": { "modelTokens": 50000000 },
+               "buildAiCalls": 1000, "memoryOps": 300,
+               "buildProTasks": 0, "buildProMinutes": 0, "buildProCommands": 0,
+               "buildProModelTokens": 0 },     // Build Pro: 0 = not part of Chalk's own plan
+  "monthly": { "modelTokens": 50000000, "buildProModelTokens": 0 },
   "caps":    { "activeFollowups": 200, "buildApps": 100, "buildPendingProposals": 10,
                "buildStorageBytesPerApp": 5242880, "buildStorageBytesTotal": 67108864,
                "buildSchedulesPerApp": 10, "buildNotificationsPerAppPerDay": 12 },
   "build":   { "fuel": 1500000000, "memoryMb": 64, "cpuSeconds": 10, "runSeconds": 120,
                "hostCallsPerRun": 400, "aiCallsPerRun": 8, "aiInputChars": 16000,
                "aiOutputChars": 6000, "sourceKb": 128, "compileSeconds": 120,
-               "generationAttempts": 3 }
+               "generationAttempts": 3 },
+  "tiers":   { "pro": { "daily": { ... }, "monthly": { ... }, "caps": { ... }, "build": { ... } } }
 }
 ```
 
@@ -201,12 +208,13 @@ around the clock to hit the chat limit) and exist to stop runaway loops and abus
 * **Other enforcement points:** chat messages and photos (`POST /api/chat`), web searches and page
   reads, browser tasks, follow-up count, and every Chalk Build step (generation, compile, run, AI
   call, storage, schedules, notifications, apps, proposals).
-* **The owner is never limited.** `trignomtry` is counted but never refused, and the limits file
-  cannot remove that.
+* **The owner is never limited.** The owner (`entitlements::is_owner`) is counted but never
+  refused, and the limits file cannot remove that.
 * **Errors are uniform:** HTTP 429 with `{error, code:"usage_limit", metric, window, limit, used,
   resetsAt}`; inside a chat stream the same sentence arrives as the error event.
-* **`GET /api/usage`** → `{unlimited, meters:[{id,label,window,used,limit,resetsAt}]}` feeds the
-  Usage section in Settings in all three clients.
+* **`GET /api/usage`** → `{unlimited, tier, label, meters:[{id,label,window,used,limit,resetsAt}],
+  plan}` feeds the Usage section in Settings in all three clients; the meters are those of the
+  person's own plan.
 
 ## Operating it
 
@@ -222,6 +230,7 @@ CHALK_BUILD_MODE=local ./run-local.sh   # development: compile in the OS sandbox
 | `CHALK_SANDBOX_BIN` | Path to `chalk-sandbox` (default: next to the server binary, or `crates/chalk-sandbox/target/{release,debug}`) |
 | `CHALK_BUILD_SYSROOT` | Pin the Rust toolchain apps are compiled with (default: the sandbox crate's `rust-toolchain.toml`) |
 | `CHALK_LIMITS` | Path of the limits file (default `data/limits.json`) |
+| `CHALK_ENTITLEMENTS` / `CHALK_ROUTING` | Chalk Pro invites (`data/entitlements.json`) and model routing (`data/routing.json`); see `docs/CHALK_PRO.md` |
 
 Data: `data/apps/<user>/proposals.json`, `data/apps/<user>/<app>/{app.json, storage.json,
 model.json, logic/<n>/{source.rs,app.wasm,build.json}, ui/<n>.json}`, `data/build/` (compiled SDK

@@ -447,6 +447,9 @@ mod e2e_tests;
 #[cfg(test)]
 pub(crate) fn test_state(dir: &Path, build: Arc<BuildHub>, limits: crate::usage::Limits) -> Arc<crate::AppState> {
     let http = reqwest::Client::builder().build().unwrap();
+    let usage = Arc::new(crate::usage::UsageStore::in_memory(limits));
+    let entitlements = Arc::new(crate::entitlements::EntitlementStore::in_memory());
+    usage.attach_plans(entitlements.clone());
     Arc::new(crate::AppState {
         http: http.clone(),
         model: std::sync::RwLock::new(crate::model::ModelClient::from_env(http)),
@@ -462,7 +465,9 @@ pub(crate) fn test_state(dir: &Path, build: Arc<BuildHub>, limits: crate::usage:
         browsers: crate::browser::BrowserHub::detached(dir.join("browser")),
         push: crate::push::Push::open(dir.join("push.json")),
         pairing: crate::pair::Pairing::default(),
-        usage: Arc::new(crate::usage::UsageStore::in_memory(limits)),
+        usage,
         build,
+        entitlements,
+        routing: Arc::new(crate::routing::Routing::default()),
     })
 }

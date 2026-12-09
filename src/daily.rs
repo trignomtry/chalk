@@ -463,7 +463,11 @@ Kinds: agenda, focus, tasks, note, stat, links, idea, routine. Accents: mint, co
             memory_excerpt.as_str()
         }
     );
-    let mut model = st.model_for_user(&data.username, &data.settings.model);
+    let mut model = st.model_for_operation(
+        &data.username,
+        crate::routing::Operation::Today,
+        &data.settings.model,
+    );
     model.max_tokens = model.max_tokens.min(2_200).max(1_200);
     model.think = crate::model::Think::Off;
     let reply = model

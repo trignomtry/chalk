@@ -12,6 +12,9 @@ fn test_state(tag: &str) -> Arc<AppState> {
         new_id("t")
     ));
     let http = reqwest::Client::builder().build().unwrap();
+    let usage = Arc::new(crate::usage::UsageStore::in_memory(crate::usage::Limits::default()));
+    let entitlements = Arc::new(crate::entitlements::EntitlementStore::in_memory());
+    usage.attach_plans(entitlements.clone());
     Arc::new(AppState {
         http: http.clone(),
         model: std::sync::RwLock::new(crate::model::ModelClient::from_env(http)),
@@ -27,8 +30,10 @@ fn test_state(tag: &str) -> Arc<AppState> {
         browsers: crate::browser::BrowserHub::detached(dir.join("browser")),
         push: crate::push::Push::open(dir.join("push.json")),
         pairing: crate::pair::Pairing::default(),
-        usage: Arc::new(crate::usage::UsageStore::in_memory(crate::usage::Limits::default())),
+        usage,
         build: crate::build::BuildHub::for_tests(&dir),
+        entitlements,
+        routing: Arc::new(crate::routing::Routing::default()),
     })
 }
 

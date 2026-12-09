@@ -1700,8 +1700,9 @@ async fn web_search(ctx: &ToolCtx, args: &Value) -> Outcome {
 /// A friendly refusal when the person already has as many waiting follow-ups as their limit
 /// allows (the limit lives in `limits.json`).
 fn followup_cap_message(ctx: &ToolCtx) -> Option<String> {
-    let cap = ctx.st.usage.limits().caps.active_followups;
-    if cap == 0 || ctx.st.usage.limits().is_unlimited(&ctx.username) {
+    let limits = ctx.st.usage.limits_for(&ctx.username);
+    let cap = limits.caps.active_followups;
+    if cap == 0 || limits.is_unlimited(&ctx.username) {
         return None;
     }
     let waiting = ctx

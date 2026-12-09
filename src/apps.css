@@ -100,3 +100,31 @@
 .cv-tab { background: transparent; border: 0; padding: 8px 14px; color: var(--muted); border-bottom: 2px solid transparent; } .cv-tab.active { color: var(--ink); border-color: var(--mint); }
 .cv-tabpanel { display: flex; flex-direction: column; gap: 12px; }
 @media (max-width: 640px) { .apps-wrap { padding: 18px 14px 90px; } .apps-head { flex-direction: column; align-items: flex-start; } }
+
+/* Chalk Pro: Settings → Plan and the owner's invitation panel. */
+.pro-card { background: var(--surface); border: 1px solid var(--line-strong); border-radius: 18px; padding: 16px 18px; display: grid; gap: 8px; }
+.pro-card.is-pro { border-color: rgba(152, 210, 186, .45); }
+.pro-head { display: flex; align-items: center; gap: 10px; }
+.pro-badge { font-family: var(--serif); font-size: 20px; font-weight: 500; }
+.pro-badge.pro { color: var(--mint); }
+.pro-sub { font-size: 12px; color: var(--faint); }
+.pro-sub.warn { color: var(--coral); }
+.pro-message { margin: 0; color: var(--ink-soft); max-width: 62ch; }
+.pro-list { margin: 0; padding-left: 18px; display: grid; gap: 6px; color: var(--ink-soft); font-size: 13.5px; }
+.pro-list strong { color: var(--ink); font-weight: 600; }
+.pro-limits { display: grid; gap: 4px; margin-top: 6px; }
+.pro-limit { display: flex; justify-content: space-between; font-size: 13px; }
+.pro-limit-num { color: var(--muted); font-variant-numeric: tabular-nums; }
+.pro-admin { margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--line); display: grid; gap: 10px; }
+.pro-admin h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.pro-invite { display: flex; gap: 8px; flex-wrap: wrap; }
+.pro-invite input { flex: 1 1 140px; min-width: 0; }
+.pro-rows { display: grid; gap: 10px; }
+.pro-row { border: 1px solid var(--line); border-radius: 14px; padding: 10px 12px; background: var(--surface); }
+.pro-row-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pro-row .apps-small { margin: 4px 0 0; }
+.pro-status { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--mint); }
+.pro-status.st-suspended, .pro-status.st-expired { color: var(--sun); }
+.pro-status.st-revoked { color: var(--coral); }
+.pro-actions, .pro-tools { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.pro-audit { display: grid; gap: 2px; }

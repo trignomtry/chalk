@@ -188,6 +188,7 @@
   window.ChalkShell = {
     api: (...a) => api(...a),
     toast: (...a) => toast(...a),
+    isOwner: () => !!S.isOwner,
     switchView: (...a) => switchView(...a),
     askChalk: (...a) => askChalkMain(...a),
   };
@@ -1750,6 +1751,7 @@
     ['memory', 'Memory'],
     ['model', 'Model'],
     ['usage', 'Usage'],
+    ['plan', 'Plan'],
     ['devices', 'Devices'],
     ['data', 'Data'],
   ];
@@ -1765,7 +1767,7 @@
   function settingsHTML() {
     const settings = S.settings || {};
     const life = S.life || {};
-    const owner = S.user?.username === 'trignomtry';
+    const owner = !!S.isOwner;
     const memoryThread = S.memoryThread || S.activeThread || 'general';
     const threadOptions = threadsForMemory().map((t) => `<option value="${esc(t.id)}" ${t.id === memoryThread ? 'selected' : ''}>${esc(t.main ? 'Chalk' : t.title || 'Untitled')}</option>`).join('');
     const calendarFeed = life.calendarFeed || settings.calendarFeedUrl || '';
@@ -1849,6 +1851,11 @@
           <section class="settings-section" id="settings-usage">
             <div class="section-head"><h2>Usage</h2><p>What you've used today, across the web, iPhone and Mac apps.</p></div>
             <div id="usage-meters"></div>
+          </section>
+
+          <section class="settings-section" id="settings-plan">
+            <div class="section-head"><h2>Plan</h2><p>Which Chalk you have, and what it includes.</p></div>
+            <div id="plan-panel"><div class="loading-block" style="height:80px"></div></div>
           </section>
 
           <section class="settings-section" id="settings-devices">
@@ -1938,6 +1945,7 @@
     loadModelSection();
     loadDevices();
     window.ChalkApps?.mountUsage($('usage-meters'));
+    window.ChalkPro?.mountPlan($('plan-panel'));
     requestAnimationFrame(() => scrollSettingsTo(section));
   }
 
@@ -2223,7 +2231,7 @@
     const models = listing.models || [];
     const query = (S.modelQuery || '').trim().toLowerCase();
     const visible = query ? models.filter((m) => `${m.id || ''} ${m.label || ''} ${m.note || ''}`.toLowerCase().includes(query)) : models;
-    const owner = S.user?.username === 'trignomtry';
+    const owner = !!S.isOwner;
     const engineText = listing.reachable === false
       ? `${listing.providerLabel || listing.provider || 'Engine'} · not reachable`
       : `${listing.providerLabel || listing.provider || 'Engine'}${listing.thinking ? ` · thinking ${listing.thinking}` : ''}`;
@@ -2277,6 +2285,15 @@
     });
     $('opencode-save')?.addEventListener('click', saveOpencodeKey);
     if (owner && !S.opencode) loadOpencodeStatus();
+    if (!owner) {
+      // The engine and model are server-wide, and which one serves you comes from your plan.
+      // The server refuses these changes from anyone but the owner; the page just says so.
+      panel.querySelectorAll('[data-model-provider],[data-model-use],[data-model-install]').forEach((b) => {
+        b.disabled = true;
+        b.title = 'Only the Chalk owner can change this.';
+      });
+      panel.appendChild(el('<p class="settings-note">Only the Chalk owner can change the engine or model. Which model answers you comes from your plan.</p>'));
+    }
   }
 
   async function switchProvider(provider, button) {
@@ -2324,7 +2341,7 @@
 
   async function loadOpencodeStatus() {
     const status = $('opencode-status');
-    if (!status || S.user?.username !== 'trignomtry') return;
+    if (!status || !S.isOwner) return;
     try {
       const info = await api('/api/opencode');
       S.opencode = info;
@@ -2443,6 +2460,8 @@
     abortStream();
     try { await fetch('/api/logout', { method: 'POST', credentials: 'same-origin' }); } catch { /* ignore */ }
     S.user = null;
+    S.isOwner = false;
+    S.plan = null;
     S.messages = [];
     S.lastMessageId = '';
     S.life = {};
@@ -2562,6 +2581,9 @@
       const bs = await api('/api/bootstrap');
       if (!bs.logged_in) { showAuth(); return; }
       S.user = { ...(bs.user || {}), name: readText(bs.profile?.preferredName) || bs.user?.display_name || bs.user?.username || 'there' };
+      // Who the owner is and which plan this is come from the server; the page never decides.
+      S.isOwner = bs.isOwner === true || bs.plan?.isOwner === true;
+      S.plan = bs.plan || null;
       S.settings = bs.settings || {};
       S.life = bs.life || {};
       S.model = bs.model || {};

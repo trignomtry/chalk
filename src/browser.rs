@@ -533,7 +533,7 @@ impl BrowserHub {
             .learners
             .read(username, |d| (d.settings.model.clone(), d.display_name()))
             .map_err(|e| format!("Could not read your settings: {e}"))?;
-        let model = st.model_for_user(username, &model_name);
+        let model = st.model_for_operation(username, crate::routing::Operation::Browser, &model_name);
 
         let task = Arc::new(BrowserTask::new(
             username,

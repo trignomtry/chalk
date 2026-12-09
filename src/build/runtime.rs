@@ -79,9 +79,9 @@ impl RunResult {
     }
 }
 
-/// The limits one run is held to, from the central limits file.
-pub fn run_limits(st: &AppState) -> RunLimits {
-    let b = st.usage.limits().build;
+/// The limits one run is held to, from the central limits file (the person's own plan).
+pub fn run_limits(st: &AppState, user: &str) -> RunLimits {
+    let b = st.usage.limits_for(user).build;
     RunLimits {
         fuel: b.fuel,
         memory_bytes: b.memory_mb.saturating_mul(1024 * 1024),
@@ -159,8 +159,8 @@ pub async fn execute(
     let handle = tokio::runtime::Handle::current();
     let granted: Vec<String> = meta.permissions.clone();
     let mut broker = RunBroker::new(st.clone(), handle, user, meta, kv, mode);
-    let limits = run_limits(st);
-    let overall = Duration::from_secs(st.usage.limits().build.run_seconds.max(5));
+    let limits = run_limits(st, user);
+    let overall = Duration::from_secs(st.usage.limits_for(user).build.run_seconds.max(5));
     let local = Local::now();
     let start = RunStart {
         component_b64: base64::encode(component),

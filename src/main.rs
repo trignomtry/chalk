@@ -12,9 +12,11 @@ mod instructure_tools;
 mod daily;
 #[allow(dead_code)]
 mod docs;
+mod entitlements;
 #[allow(dead_code)]
 mod guides;
 mod heartbeat;
+mod hotfile;
 #[allow(dead_code)]
 mod intent;
 mod learner;
@@ -30,6 +32,7 @@ mod pair;
 mod push;
 #[allow(dead_code)]
 mod resources;
+mod routing;
 mod runtime;
 #[allow(dead_code)]
 mod scheduler;
@@ -86,6 +89,7 @@ const OVERLAYS_CSS: &str = include_str!("overlays.css");
 const CANVAS_JS: &str = include_str!("canvas.js");
 const APPS_JS: &str = include_str!("apps.js");
 const APPS_CSS: &str = include_str!("apps.css");
+const PRO_JS: &str = include_str!("pro.js");
 const FAVICON_SVG: &str = include_str!("favicon.svg");
 const LOGO_MARK_SVG: &str = include_str!("logo-mark.svg");
 const ICON_PNG: &[u8] = include_bytes!("icon.png");
@@ -131,6 +135,10 @@ pub struct AppState {
     pub usage: Arc<usage::UsageStore>,
     /// Chalk Build: small applications, compiled and run in isolation.
     pub build: Arc<build::BuildHub>,
+    /// Who has Chalk Pro (invite-only) and the owner's audit log (`data/entitlements.json`).
+    pub entitlements: Arc<entitlements::EntitlementStore>,
+    /// Which model serves each operation for each tier (`data/routing.json`).
+    pub routing: Arc<routing::Routing>,
 }
 
 impl AppState {
@@ -140,10 +148,43 @@ impl AppState {
     }
 
     /// Like `model_for`, but every call made through the returned client is counted against
-    /// `username`'s usage quota. Use this for anything done on a person's behalf.
+    /// `username`'s usage quota. Use this for anything done on a person's behalf. It routes as
+    /// [`routing::Operation::Chat`]; pass the right operation to `model_for_operation` instead
+    /// where the work is something else (memory, heartbeat, Today, browser, Build).
     pub fn model_for_user(&self, username: &str, selected: &str) -> ModelClient {
-        self.model_for(selected)
-            .with_meter(self.usage.clone(), username)
+        self.model_for_operation(username, routing::Operation::Chat, selected)
+    }
+
+    /// The model client for `op` done on behalf of `username`: the server's model with the
+    /// overrides `routing.json` names for this operation and the person's tier (Free/Pro), and a
+    /// usage meter on the quota that belongs to the operation. `selected` is the person's saved
+    /// model (Ollama only); a route that names a model wins over it.
+    pub fn model_for_operation(
+        &self,
+        username: &str,
+        op: routing::Operation,
+        selected: &str,
+    ) -> ModelClient {
+        let tier = self.entitlements.tier_of(username);
+        let route = self.routing.route(op, tier);
+        routing::apply_route(&self.model_for(selected), &route, Some(&self.inference))
+            .with_meter_for(self.usage.clone(), username, op.metric(), route.token_weight)
+    }
+
+    /// Like `model_for_operation`, from a route alias such as `chalk-build-pro`. `None` when the
+    /// alias is unknown. The caller guards operations that need a feature (`Operation::feature`)
+    /// with `entitlements::require_feature`.
+    pub fn model_for_alias(
+        &self,
+        username: &str,
+        alias: &str,
+    ) -> Option<(routing::Operation, ModelClient)> {
+        let tier = self.entitlements.tier_of(username);
+        let table = self.routing.table();
+        let (op, client) =
+            routing::resolve_alias(&table, alias, tier, &self.model_for(""), Some(&self.inference))?;
+        let weight = table.route(op, tier).token_weight;
+        Some((op, client.with_meter_for(self.usage.clone(), username, op.metric(), weight)))
     }
 
     /// The model a student chats with: their saved Ollama choice, else the server default.
@@ -265,6 +306,14 @@ async fn run(models_dir: PathBuf) {
             }),
     );
     usage.spawn_flusher();
+    let entitlements = Arc::new(
+        entitlements::EntitlementStore::open_from_env(&usage_dir).unwrap_or_else(|e| {
+            eprintln!("Could not open the Chalk Pro entitlements: {e}");
+            std::process::exit(1);
+        }),
+    );
+    usage.attach_plans(entitlements.clone());
+    let routing = Arc::new(routing::Routing::open_from_env(&usage_dir));
     let build = build::BuildHub::launch(
         &usage_dir,
         &env::var("PUBLIC_URL").unwrap_or_else(|_| format!("http://127.0.0.1:{port}")),
@@ -355,6 +404,8 @@ async fn run(models_dir: PathBuf) {
         pairing: pair::Pairing::default(),
         usage,
         build,
+        entitlements,
+        routing,
     });
 
     // Warm the image-capability cache so the first page load doesn't wait on the catalogue.
@@ -398,6 +449,10 @@ async fn run(models_dir: PathBuf) {
         .route(
             "/apps.css",
             get(|| asset_response("apps.css", APPS_CSS, "text/css; charset=utf-8")),
+        )
+        .route(
+            "/pro.js",
+            get(|| asset_response("pro.js", PRO_JS, "text/javascript; charset=utf-8")),
         )
         .route(
             "/overlays.js",
@@ -582,6 +637,7 @@ async fn run(models_dir: PathBuf) {
         .route("/auth/vortice", get(auth::start))
         .route("/auth/vortice/callback", get(auth::callback))
         .route("/api/logout", post(auth::logout))
+        .merge(entitlements::routes())
         .with_state(state.clone());
 
     let addr: SocketAddr = format!("{bind}:{port}")
@@ -631,7 +687,9 @@ fn unauthorized() -> Response {
 /// The one response every client gets when a usage limit is reached: HTTP 429 with a readable
 /// `error` and machine-readable `metric`, `limit`, `used` and `resetsAt`.
 fn limit_response(hit: &usage::LimitHit) -> Response {
-    (StatusCode::TOO_MANY_REQUESTS, Json(hit.to_json())).into_response()
+    // A plan that does not include the thing is a 403 `pro_required`, not a quota that ran out.
+    let status = if hit.not_in_plan { StatusCode::FORBIDDEN } else { StatusCode::TOO_MANY_REQUESTS };
+    (status, Json(hit.to_json())).into_response()
 }
 
 /// `GET /api/usage`: where the signed-in person stands against their limits. The same numbers
@@ -640,7 +698,10 @@ async fn usage_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     let Some((_, user)) = auth::current_user(&st, &headers) else {
         return unauthorized();
     };
-    Json(st.usage.snapshot(&user.username)).into_response()
+    // The meters and limits are those of the person's own plan; `plan` says which.
+    let mut body = st.usage.snapshot(&user.username);
+    body["plan"] = json!(entitlements::plan_for(&st, &user.username));
+    Json(body).into_response()
 }
 
 fn learner_error(e: impl std::fmt::Display) -> Response {
@@ -821,6 +882,7 @@ pub fn me_json(user: &store::User) -> Value {
     json!({
         "logged_in": true,
         "user": { "username": user.username, "display_name": user.display_name },
+        "isOwner": entitlements::is_owner(&user.username),
         "canvas": canvas,
     })
 }
@@ -828,7 +890,11 @@ pub fn me_json(user: &store::User) -> Value {
 async fn me(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let body = match auth::current_user(&st, &headers) {
         None => json!({ "logged_in": false, "sign_in": auth::sign_in_json(&st) }),
-        Some((_, user)) => me_json(&user),
+        Some((_, user)) => {
+            let mut body = me_json(&user);
+            body["plan"] = json!(entitlements::plan_for(&st, &user.username));
+            body
+        }
     };
     let mut resp = Json(body).into_response();
     resp.headers_mut()
@@ -1184,11 +1250,17 @@ async fn bootstrap(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     );
     obj.insert("serverNow".into(), json!(now()));
     obj.insert(
+        "plan".into(),
+        json!(entitlements::plan_for(&st, &user.username)),
+    );
+    obj.insert(
         "model".into(),
         json!({
             "provider": st.current_model().provider.label(),
             "providerId": st.current_model().provider.id(),
-            "model": st.model_for(&data.settings.model).model,
+            "model": st
+                .model_for_operation(&user.username, routing::Operation::Chat, &data.settings.model)
+                .model,
             "default": st.current_model().model,
             "endpoint": st.current_model().base_url,
             "thinking": st.current_model().think.label(),
@@ -3184,8 +3256,11 @@ async fn models_provider(
     headers: HeaderMap,
     Json(body): Json<ProviderInput>,
 ) -> Response {
-    let Some((_, user)) = auth::current_user(&st, &headers) else {
-        return unauthorized();
+    // Engine and model are server-wide and decide what every account runs on (and what Chalk
+    // Pro routing can override), so only the owner may change them.
+    let user = match entitlements::require_owner(&st, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
     };
     let data = match load_data(&st, &user.username) {
         Ok(d) => d,
@@ -3275,8 +3350,11 @@ async fn models_select(
     headers: HeaderMap,
     Json(body): Json<ModelInput>,
 ) -> Response {
-    let Some((_, user)) = auth::current_user(&st, &headers) else {
-        return unauthorized();
+    // Engine and model are server-wide and decide what every account runs on (and what Chalk
+    // Pro routing can override), so only the owner may change them.
+    let user = match entitlements::require_owner(&st, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
     };
     let client = st.current_model();
     let id = body.model.trim().to_string();
@@ -3355,8 +3433,11 @@ async fn models_install(
     headers: HeaderMap,
     Json(body): Json<ModelInput>,
 ) -> Response {
-    let Some((_, user)) = auth::current_user(&st, &headers) else {
-        return unauthorized();
+    // Engine and model are server-wide and decide what every account runs on (and what Chalk
+    // Pro routing can override), so only the owner may change them.
+    let user = match entitlements::require_owner(&st, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
     };
     let client = st.current_model();
     let id = body.model.trim().to_string();
@@ -3397,26 +3478,16 @@ async fn models_install(
 
 // ---- OpenCode Go (owner only) ---------------------------------------------------------
 
-/// Only this account can write the API key or restart the server from the UI.
-const OWNER_USERNAME: &str = "trignomtry";
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OpencodeKeyInput {
     api_key: String,
 }
 
+/// Only the owner (`entitlements::is_owner`) can write the API key, restart the server, switch
+/// the model engine or choose the server's model. `401` when signed out, `403` for anyone else.
 fn owner_only(st: &Arc<AppState>, headers: &HeaderMap) -> Result<(), Response> {
-    let Some((_, user)) = auth::current_user(st, headers) else {
-        return Err(unauthorized());
-    };
-    if user.username != OWNER_USERNAME {
-        return Err(json_error(
-            StatusCode::FORBIDDEN,
-            "Only the Chalk owner can change the OpenCode Go key.",
-        ));
-    }
-    Ok(())
+    entitlements::require_owner(st, headers).map(|_| ())
 }
 
 async fn opencode_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {

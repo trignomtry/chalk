@@ -313,6 +313,9 @@
     try {
       const u = await api('/api/usage');
       host.replaceChildren();
+      // The server sends the meters and limits of this person's own plan; this only labels them.
+      const planLabel = u.plan?.label || u.label;
+      if (planLabel) host.appendChild(node('p', 'apps-small', `${planLabel} plan${u.unlimited ? '' : ' limits'}`));
       if (u.unlimited) host.appendChild(node('p', 'apps-sub', 'This account has no usage limits.'));
       const list = node('div', 'usage-list');
       (u.meters || []).filter((m) => m.used > 0 || m.limit).forEach((m) => {
@@ -328,7 +331,9 @@
         list.appendChild(row);
       });
       host.appendChild(list);
-      host.appendChild(node('p', 'apps-small', 'AI usage is estimated from text length. These limits are generous and exist to prevent runaway use, not to ration it.'));
+      host.appendChild(node('p', 'apps-small', u.tier === 'pro'
+        ? 'AI usage is estimated from text length. Chalk Pro limits are several times higher than Chalk\'s.'
+        : 'AI usage is estimated from text length. These limits are generous and exist to prevent runaway use, not to ration it.'));
     } catch (e) { host.textContent = e.message; }
   }
 

@@ -671,7 +671,7 @@ fn clean_profile(profile: &Profile) -> Result<(String, String), &'static str> {
 }
 
 /// Returns (lowercase id, display name).
-fn clean_username(raw: &str) -> Result<(String, String), &'static str> {
+pub(crate) fn clean_username(raw: &str) -> Result<(String, String), &'static str> {
     let name = raw.trim();
     if !(3..=20).contains(&name.chars().count()) {
         return Err("Username must be 3 to 20 characters.");
