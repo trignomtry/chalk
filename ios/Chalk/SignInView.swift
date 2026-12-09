@@ -34,15 +34,8 @@ struct SignInView: View {
     @EnvironmentObject private var store: AppStore
     @StateObject private var webAuth = WebAuthCoordinator()
 
-    @State private var server: String = {
-        let stored = UserDefaults.standard.string(forKey: "serverURL")?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return stored?.isEmpty == false ? stored! : AppStore.defaultServer
-    }()
-    @State private var showServer = false
     @State private var busy = false
     @State private var error: String?
-    @FocusState private var serverFocused: Bool
 
     var body: some View {
         ScrollView {
@@ -210,63 +203,11 @@ struct SignInView: View {
                     .transition(.opacity)
                 }
 
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        showServer.toggle()
-                    }
-                    if showServer { serverFocused = true }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "server.rack")
-                            .font(.system(size: 10.5))
-                        Text("Server")
-                            .font(.system(size: 11.5, weight: .semibold))
-                        Text(displayServer)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(ChalkTheme.muted)
-                            .lineLimit(1)
-                        Spacer(minLength: 0)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .bold))
-                            .rotationEffect(.degrees(showServer ? 180 : 0))
-                    }
-                    .foregroundStyle(ChalkTheme.muted)
-                    .padding(.top, 17)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(ChalkPlainButtonStyle())
-                .accessibilityLabel("Server address")
-                .accessibilityHint("Shows an optional field for a local Chalk server.")
-
-                if showServer {
-                    VStack(alignment: .leading, spacing: 7) {
-                        TextField(AppStore.defaultServer, text: $server)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                            .focused($serverFocused)
-                            .font(.system(size: 13, design: .monospaced))
-                            .foregroundStyle(ChalkTheme.ink)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
-                            .background(ChalkTheme.bg.opacity(0.55), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                    .stroke(ChalkTheme.lineStrong, lineWidth: 1)
-                            )
-                        Text("Only change this when you're running Chalk on your own machine.")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(ChalkTheme.muted)
-                    }
-                    .padding(.top, 9)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-
                 Text("Chalk has no password of its own. You'll sign in at vortice.app, then come straight back here.")
                     .font(.system(size: 11))
                     .foregroundStyle(ChalkTheme.muted)
                     .lineSpacing(2.3)
-                    .padding(.top, 16)
+                    .padding(.top, 17)
             }
         }
     }
@@ -282,25 +223,14 @@ struct SignInView: View {
         }
     }
 
-    private var displayServer: String {
-        let clean = server.trimmingCharacters(in: .whitespacesAndNewlines)
-        if clean.isEmpty { return AppStore.defaultServer }
-        return clean.replacingOccurrences(of: "https://", with: "")
-            .replacingOccurrences(of: "http://", with: "")
-    }
-
     private func beginSignIn() {
         guard !busy else { return }
         busy = true
         error = nil
-        serverFocused = false
-        let target = server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? AppStore.defaultServer
-            : server
 
         Task { @MainActor in
             do {
-                let url = try store.authURL(server: target)
+                let url = try store.authURL()
                 webAuth.start(url: url) { callbackURL, authError in
                     Task { @MainActor in
                         if let authError {
@@ -320,7 +250,7 @@ struct SignInView: View {
                             return
                         }
                         do {
-                            try await store.completeSignIn(callback: callbackURL, server: target)
+                            try await store.completeSignIn(callback: callbackURL)
                             busy = false
                         } catch {
                             self.error = error.localizedDescription

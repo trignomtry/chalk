@@ -57,6 +57,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     #endif
 
+    /// `chalkmac://auth?code=…` — the end of a Vortice sign-in, when macOS hands the link to the
+    /// app itself instead of the sign-in sheet (any default browser that isn't Safari).
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            store.handleAuthCallback(url)
+        }
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
     }

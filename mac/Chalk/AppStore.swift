@@ -128,6 +128,9 @@ final class AppStore: ObservableObject {
 
     private var usingDevSession = false
     private var authSession: ASWebAuthenticationSession?
+    /// True from the moment a sign-in code is in hand until the claim request finishes, so the
+    /// sheet and the URL scheme can't both claim the same one-time code.
+    private var claimInFlight = false
     private var authPresenter: AuthPresenter?
     private var streamTasks: [String: Task<Void, Never>] = [:]
     private var streamTurnIds: [String: String] = [:]
@@ -137,20 +140,23 @@ final class AppStore: ObservableObject {
     private let decoder = JSONDecoder()
 
     init() {
-        let configured = ServerConfiguration.displayString(for: ServerConfiguration.current)
-        serverURL = configured
+        ServerConfiguration.purgeLegacyOverride()
+        serverURL = ServerConfiguration.displayString(for: ServerConfiguration.defaultURL)
         var storedSession = ChalkKeychain.readSession()
 
         #if DEBUG
+        // Development only, compiled out of release builds: point a debug build at a local server.
         let env = ProcessInfo.processInfo.environment
-        if let devServer = env["CHALK_DEV_SERVER"],
-           let devSession = env["CHALK_DEV_SESSION"],
-           !devServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           !devSession.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           let normalized = ServerConfiguration.normalize(devServer) {
-            serverURL = ServerConfiguration.displayString(for: normalized)
-            storedSession = devSession.trimmingCharacters(in: .whitespacesAndNewlines)
-            usingDevSession = true
+        if let devServer = env["CHALK_DEV_SERVER"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let devURL = URL(string: devServer),
+           ["http", "https"].contains(devURL.scheme?.lowercased() ?? ""),
+           devURL.host?.isEmpty == false {
+            serverURL = ServerConfiguration.displayString(for: devURL)
+            if let devSession = env["CHALK_DEV_SESSION"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !devSession.isEmpty {
+                storedSession = devSession
+                usingDevSession = true
+            }
         }
         #endif
 
@@ -278,24 +284,81 @@ final class AppStore: ObservableObject {
 
     // MARK: - Sign in / out
 
-    func signIn(serverText: String) {
+    func signIn() {
         guard !isSigningIn else { return }
-        authError = nil
-        let normalized: URL
-        do {
-            normalized = try ServerConfiguration.save(serverText)
-        } catch {
-            authError = error.localizedDescription
+        guard let url = URL(string: baseURLString + "/auth/vortice?app=mac") else {
+            authError = "The Chalk server URL is not valid."
             return
         }
-        serverURL = ServerConfiguration.displayString(for: normalized)
+        authError = nil
         isSigningIn = true
+        claimInFlight = false
+
+        let presenter = AuthPresenter(window: NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first)
+        authPresenter = presenter
+        let webSession = ASWebAuthenticationSession(url: url, callbackURLScheme: "chalkmac") { [weak self] callbackURL, error in
+            Task { @MainActor in
+                guard let self else { return }
+                self.authPresenter = nil
+                self.authSession = nil
+                if let callbackURL {
+                    self.handleAuthCallback(callbackURL)
+                    return
+                }
+                // The sheet closed without a callback. If the code already arrived through the
+                // URL scheme (see handleAuthCallback), this is just the sheet being dismissed.
+                guard self.isSigningIn, !self.claimInFlight else { return }
+                let cancelled = (error as NSError?)?.code == ASWebAuthenticationSessionError.canceledLogin.rawValue
+                self.failSignIn(cancelled
+                    ? "Vortice sign-in was cancelled."
+                    : (error?.localizedDescription ?? "Vortice did not return a sign-in code."))
+            }
+        }
+        webSession.presentationContextProvider = presenter
+        webSession.prefersEphemeralWebBrowserSession = false
+        authSession = webSession
+        if !webSession.start() {
+            failSignIn("Could not open the Vortice sign-in sheet.")
+        }
+    }
+
+    /// Finishes a sign-in from a `chalkmac://auth?code=…` link. It reaches the app two ways:
+    /// the sign-in sheet reports it, or, when the default browser isn't Safari and the sheet
+    /// can't see the redirect, macOS opens the link in the app directly. Both land here.
+    func handleAuthCallback(_ url: URL) {
+        guard url.scheme?.lowercased() == "chalkmac", url.host?.lowercased() == "auth" else { return }
+        guard !claimInFlight, session == nil else { return }
+
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        if let errorCode = items.first(where: { $0.name == "error" })?.value {
+            let message: String
+            switch errorCode {
+            case "denied": message = "Vortice sign-in was cancelled."
+            case "expired": message = "That sign-in link expired. Try again."
+            default: message = "Vortice could not complete the sign-in. Try again."
+            }
+            authSession?.cancel()
+            failSignIn(message)
+            return
+        }
+        guard let code = items.first(where: { $0.name == "code" })?.value, !code.isEmpty else {
+            failSignIn("Vortice did not return a sign-in code.")
+            return
+        }
+
+        claimInFlight = true
+        isSigningIn = true
+        authError = nil
+        // Closes the sheet if it is still up; its completion then sees claimInFlight and stands down.
+        authSession?.cancel()
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.isSigningIn = false }
+            defer {
+                self.isSigningIn = false
+                self.claimInFlight = false
+            }
             do {
-                let code = try await self.requestAuthCode()
                 let deviceName = Host.current().localizedName ?? "Mac"
                 let data = try await self.requestData(
                     "/api/auth/app/claim",
@@ -311,6 +374,7 @@ final class AppStore: ObservableObject {
                 self.usingDevSession = false
                 ChalkKeychain.saveSession(claim.session)
                 self.phase = .starting
+                NSApp.activate(ignoringOtherApps: true)
                 await self.bootstrap(initial: true)
             } catch {
                 self.authError = error.localizedDescription
@@ -320,57 +384,12 @@ final class AppStore: ObservableObject {
         }
     }
 
-    private func requestAuthCode() async throws -> String {
-        guard let url = URL(string: baseURLString + "/auth/vortice?app=mac") else {
-            throw APIError.message("The Chalk server URL is not valid.")
-        }
-        return try await withCheckedThrowingContinuation { continuation in
-            let presenter = AuthPresenter(window: NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first)
-            self.authPresenter = presenter
-            let session = ASWebAuthenticationSession(url: url, callbackURLScheme: "chalkmac") { [weak self] callbackURL, error in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.authPresenter = nil
-                    self.authSession = nil
-                    if let error {
-                        let nsError = error as NSError
-                        if nsError.code == 1 {
-                            continuation.resume(throwing: APIError.message("Vortice sign-in was cancelled."))
-                        } else {
-                            continuation.resume(throwing: APIError.message(error.localizedDescription))
-                        }
-                        return
-                    }
-                    guard let callbackURL,
-                          let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false) else {
-                        continuation.resume(throwing: APIError.message("Vortice did not return a sign-in code."))
-                        return
-                    }
-                    let items = components.queryItems ?? []
-                    if let errorCode = items.first(where: { $0.name == "error" })?.value {
-                        let message: String
-                        switch errorCode {
-                        case "denied": message = "Vortice sign-in was cancelled."
-                        case "expired": message = "That sign-in link expired. Try again."
-                        default: message = "Vortice could not complete the sign-in. Try again."
-                        }
-                        continuation.resume(throwing: APIError.message(message))
-                        return
-                    }
-                    guard let code = items.first(where: { $0.name == "code" })?.value, !code.isEmpty else {
-                        continuation.resume(throwing: APIError.message("Vortice did not return a sign-in code."))
-                        return
-                    }
-                    continuation.resume(returning: code)
-                }
-            }
-            session.presentationContextProvider = presenter
-            session.prefersEphemeralWebBrowserSession = false
-            self.authSession = session
-            if !session.start() {
-                continuation.resume(throwing: APIError.message("Could not open the Vortice sign-in sheet."))
-            }
-        }
+    private func failSignIn(_ message: String) {
+        authError = message
+        isSigningIn = false
+        claimInFlight = false
+        session = nil
+        phase = .signedOut
     }
 
     func signOutLocal() {
@@ -401,22 +420,6 @@ final class AppStore: ObservableObject {
 
     func logout() async {
         _ = try? await requestData("/api/logout", method: "POST", body: [:])
-        signOutLocal()
-    }
-
-    func changeServer(_ raw: String) throws {
-        let url = try ServerConfiguration.save(raw)
-        let display = ServerConfiguration.displayString(for: url)
-        guard display != serverURL else { return }
-        serverURL = display
-        usingDevSession = false
-        signOutLocal()
-    }
-
-    func useDefaultServer() {
-        ServerConfiguration.reset()
-        serverURL = ServerConfiguration.displayString(for: ServerConfiguration.defaultURL)
-        usingDevSession = false
         signOutLocal()
     }
 
@@ -508,7 +511,7 @@ final class AppStore: ObservableObject {
             switch urlError.code {
             case .notConnectedToInternet: return "You're offline. Chalk will reconnect when the network is back."
             case .cannotConnectToHost, .cannotFindHost, .networkConnectionLost:
-                return "Can't reach Chalk at \(serverURL). Check the server address and that it is running."
+                return "Can't reach Chalk at \(serverURL). Check your connection and try again."
             case .timedOut: return "Chalk took too long to answer. Try again."
             default: return urlError.localizedDescription
             }

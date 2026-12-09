@@ -74,7 +74,6 @@ private struct LaunchView: View {
 
 private struct AuthView: View {
     @EnvironmentObject private var store: AppStore
-    @State private var serverText = ""
     @State private var appeared = false
 
     var body: some View {
@@ -94,7 +93,6 @@ private struct AuthView: View {
         }
         .background(ChalkTheme.bg)
         .onAppear {
-            if serverText.isEmpty { serverText = store.serverURL }
             withAnimation(.easeOut(duration: 0.4)) { appeared = true }
         }
         .frame(minWidth: 900, minHeight: 640)
@@ -181,24 +179,7 @@ private struct AuthView: View {
                     .lineSpacing(3)
                     .foregroundStyle(ChalkTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.bottom, 28)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    EyebrowText(text: "Server")
-                    TextField("https://chalk.vortice.app", text: $serverText)
-                        .textFieldStyle(.plain)
-                        .chalkField(monospaced: true)
-                        .onSubmit(signIn)
-                        .disabled(store.isSigningIn)
-                    Text("The default is chalk.vortice.app. Use an http:// local address for development.")
-                        .font(.chalkSans(10.5))
-                        .lineSpacing(2)
-                        .foregroundStyle(ChalkTheme.faint)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 2)
-                }
-                .padding(.bottom, 20)
+                    .padding(.bottom, 24)
 
                 Button(action: signIn) {
                     HStack(spacing: 9) {
@@ -243,7 +224,7 @@ private struct AuthView: View {
     }
 
     private func signIn() {
-        store.signIn(serverText: serverText)
+        store.signIn()
     }
 }
 
@@ -279,7 +260,6 @@ private struct DotField: View {
 private struct UnreachableView: View {
     @EnvironmentObject private var store: AppStore
     let message: String
-    @State private var serverText = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -298,38 +278,11 @@ private struct UnreachableView: View {
                     .foregroundStyle(ChalkTheme.muted)
                     .frame(maxWidth: 480)
 
-                HStack(spacing: 8) {
-                    TextField(ChalkTheme.defaultServerText, text: $serverText)
-                        .textFieldStyle(.plain)
-                        .chalkField(monospaced: true)
-                        .frame(width: 330)
-                    Button("Retry") {
-                        Task { await store.bootstrap() }
-                    }
-                    .buttonStyle(ChalkButtonStyle(.primary))
+                Button("Retry") {
+                    Task { await store.bootstrap() }
                 }
+                .buttonStyle(ChalkButtonStyle(.primary))
                 .padding(.top, 10)
-
-                HStack(spacing: 16) {
-                    Button("Use this server") {
-                        do {
-                            let normalized = try ServerConfiguration.save(serverText)
-                            if ServerConfiguration.displayString(for: normalized) == store.serverURL {
-                                Task { await store.bootstrap() }
-                            } else {
-                                try store.changeServer(serverText)
-                            }
-                        } catch {
-                            store.showToast(error.localizedDescription, tone: .error)
-                        }
-                    }
-                    .buttonStyle(ChalkButtonStyle(.ghost, compact: true))
-                    Button("Use the default server") {
-                        store.useDefaultServer()
-                    }
-                    .buttonStyle(ChalkButtonStyle(.ghost, compact: true))
-                }
-                .padding(.top, 2)
             }
             Spacer()
             Text("Your Chalk data stays on the server. Nothing is lost while the connection is down.")
@@ -337,7 +290,6 @@ private struct UnreachableView: View {
                 .foregroundStyle(ChalkTheme.faint)
                 .padding(.bottom, 30)
         }
-        .onAppear { serverText = store.serverURL }
         .background(
             RadialGradient(
                 colors: [ChalkTheme.coral.opacity(0.04), .clear],
@@ -581,8 +533,4 @@ private struct TopBarView: View {
             Rectangle().fill(ChalkTheme.line).frame(height: 1)
         }
     }
-}
-
-private extension ChalkTheme {
-    static let defaultServerText = "https://chalk.vortice.app"
 }

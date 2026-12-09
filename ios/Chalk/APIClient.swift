@@ -86,9 +86,9 @@ final class AppStore: ObservableObject {
     private var toastTask: Task<Void, Never>?
 
     init() {
-        let storedServer = defaults.string(forKey: "serverURL")?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        serverURL = (storedServer?.isEmpty == false ? storedServer! : Self.defaultServer)
+        // The server is not a setting. Drop anything an earlier build may have saved.
+        defaults.removeObject(forKey: "serverURL")
+        serverURL = Self.defaultServer
         session = Keychain.read("session")
         starting = session != nil
         #if DEBUG
@@ -99,7 +99,6 @@ final class AppStore: ObservableObject {
             if let devSession = env["CHALK_DEV_SESSION"], !devSession.isEmpty {
                 session = devSession
             }
-            defaults.set(devServer, forKey: "serverURL")
             print("Chalk debug: server=\(devServer)")
         }
         if let tab = env["CHALK_START_TAB"] {
@@ -166,35 +165,21 @@ final class AppStore: ObservableObject {
         await refreshPushStatus()
     }
 
-    static func normalizedServer(_ raw: String) throws -> String {
-        var clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { throw APIError.message("Enter the address of your Chalk server.") }
-        if !clean.contains("://") {
-            let local = clean.hasPrefix("127.") || clean.hasPrefix("localhost") || clean.hasPrefix("192.168.")
-                || clean.hasPrefix("10.") || clean.hasPrefix("172.")
-            clean = (local ? "http://" : "https://") + clean
-        }
-        while clean.hasSuffix("/") { clean.removeLast() }
-        guard let components = URLComponents(string: clean),
-              let scheme = components.scheme,
-              ["http", "https"].contains(scheme),
-              components.host?.isEmpty == false
-        else {
-            throw APIError.message("That server address doesn't look like a web address.")
-        }
-        return clean
-    }
-
-    func authURL(server: String) throws -> URL {
-        let clean = try Self.normalizedServer(server)
-        guard let url = URL(string: clean + "/auth/vortice?app=ios") else {
-            throw APIError.message("That server address doesn't look like a web address.")
+    func authURL() throws -> URL {
+        guard let url = URL(string: serverBase + "/auth/vortice?app=ios") else {
+            throw APIError.message("The Chalk server address is not valid.")
         }
         return url
     }
 
-    func completeSignIn(callback: URL, server: String) async throws {
-        let clean = try Self.normalizedServer(server)
+    /// The one-time code can be claimed once. The sign-in sheet and the `chalk://` URL handler can
+    /// both deliver the same callback, so whichever arrives second stands down.
+    private var claimingSignIn = false
+
+    func completeSignIn(callback: URL) async throws {
+        guard !claimingSignIn else { return }
+        claimingSignIn = true
+        defer { claimingSignIn = false }
         guard let components = URLComponents(url: callback, resolvingAgainstBaseURL: false) else {
             throw APIError.message("Sign-in came back in a form Chalk didn't understand. Try once more.")
         }
@@ -213,7 +198,6 @@ final class AppStore: ObservableObject {
             throw APIError.message("Sign-in didn't come back with a code. Try once more.")
         }
 
-        serverURL = clean
         let data: Data
         do {
             data = try await request(
@@ -228,7 +212,6 @@ final class AppStore: ObservableObject {
         let claim = try decoder.decode(AuthClaim.self, from: data)
         session = claim.session
         Keychain.save(claim.session, for: "session")
-        defaults.set(clean, forKey: "serverURL")
         authNotice = nil
         starting = true
         defer { starting = false }

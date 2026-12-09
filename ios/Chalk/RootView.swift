@@ -53,7 +53,7 @@ struct RootView: View {
             guard url.scheme == "chalk", store.session == nil else { return }
             Task {
                 do {
-                    try await store.completeSignIn(callback: url, server: store.serverURL)
+                    try await store.completeSignIn(callback: url)
                 } catch {
                     store.authNotice = error.localizedDescription
                 }

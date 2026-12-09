@@ -1,7 +1,7 @@
 //! Sign in with Vortice.
 //!
 //! Chalk has no passwords of its own. The only way in is an OAuth 2.0
-//! authorization-code flow with PKCE against Vortice (`https://vortice.app`).
+//! authorization-code flow with PKCE against Vortice (`https://www.vortice.app`).
 //!
 //! The browser gets a short-lived authorization code; the server exchanges it
 //! for a 15-minute access token, reads the profile once, maps the stable
@@ -40,6 +40,10 @@ const LOGIN_MAX_PER_IP: usize = 30;
 const PENDING_TTL: Duration = Duration::from_secs(10 * 60);
 const PENDING_MAX: usize = 512;
 
+/// Where Vortice's OAuth endpoints live. This must be the `www` host: the bare `vortice.app`
+/// only answers with a redirect, which the server-side token request deliberately doesn't follow.
+const DEFAULT_ISSUER: &str = "https://www.vortice.app";
+
 // ---- config ----------------------------------------------------------------------------
 
 /// Settings read once at startup.
@@ -53,7 +57,7 @@ pub struct AuthConfig {
 }
 
 pub struct Vortice {
-    /// Origin only, no trailing slash, e.g. `https://vortice.app`.
+    /// Origin only, no trailing slash, e.g. `https://www.vortice.app`.
     pub issuer: String,
     pub client_id: String,
     client_secret: String,
@@ -93,7 +97,7 @@ impl Vortice {
 
         let issuer = match env::var("VORTICE_ISSUER") {
             Ok(v) if !v.trim().is_empty() => v.trim().trim_end_matches('/').to_string(),
-            _ => "https://vortice.app".to_string(),
+            _ => DEFAULT_ISSUER.to_string(),
         };
         if !is_origin(&issuer) {
             eprintln!(
@@ -573,7 +577,7 @@ pub async fn callback(
         if let Some(state) = query.state.as_deref()
             && let Some((_, _, Some(app))) = st.logins.take(state)
         {
-            return Redirect::to(&app_callback(&app, &format!("error={reason}"))).into_response();
+            return native_return_page(&app, &format!("error={reason}"), false);
         }
         return Redirect::to(&format!("/?login_error={reason}")).into_response();
     }
@@ -616,9 +620,9 @@ pub async fn callback(
             println!("vortice sign-in: {}", user.username);
             if let Some(app) = app {
                 // Native clients never type a code. The browser sheet finishes the
-                // Vortice flow, then hands the app a one-time code through its own scheme.
+                // Vortice flow, then a page hands the app a one-time code through its own scheme.
                 let (code, _) = st.pairing.start(&user.username);
-                return Redirect::to(&app_callback(&app, &format!("code={code}"))).into_response();
+                return native_return_page(&app, &format!("code={code}"), true);
             }
             signed_in(&st, &headers, &user.username)
         }
@@ -717,10 +721,31 @@ fn escape_html(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn auth_error_page(status: StatusCode, title: &str, message: &str) -> Response {
-    let title = escape_html(title);
-    let message = escape_html(message);
-    let html = format!(
+const PAGE_CSS: &str = r#"
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100dvh; display: grid; place-items: center; padding: 24px;
+    background: #0b0c0d; color: #ece9e4;
+    font: 15px/1.6 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  main {
+    width: min(460px, 100%); padding: 28px; border: 1px solid #2a2c2f;
+    border-radius: 20px; background: #141618; box-shadow: 0 20px 60px rgba(0,0,0,.35);
+  }
+  h1 { margin: 0 0 8px; font-size: 22px; letter-spacing: -.02em; }
+  p { margin: 0 0 20px; color: #a7a49f; }
+  a {
+    display: inline-flex; align-items: center; justify-content: center;
+    padding: 9px 14px; border-radius: 10px; border: 1px solid #3a3d41;
+    background: #1d2023; color: #ece9e4; font-weight: 600; text-decoration: none;
+  }
+  a:hover { background: #24282c; }
+"#;
+
+/// The one page shell Chalk's sign-in screens share. `title` and `body` are already escaped.
+fn page_shell(title: &str, head_extra: &str, body: &str) -> String {
+    format!(
         r#"<!doctype html>
 <html lang="en">
 <head>
@@ -728,38 +753,74 @@ fn auth_error_page(status: StatusCode, title: &str, message: &str) -> Response {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
 <title>{title} · Chalk</title>
-<style>
-  :root {{ color-scheme: dark; }}
-  * {{ box-sizing: border-box; }}
-  body {{
-    margin: 0; min-height: 100dvh; display: grid; place-items: center; padding: 24px;
-    background: #0b0c0d; color: #ece9e4;
-    font: 15px/1.6 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  }}
-  main {{
-    width: min(460px, 100%); padding: 28px; border: 1px solid #2a2c2f;
-    border-radius: 20px; background: #141618; box-shadow: 0 20px 60px rgba(0,0,0,.35);
-  }}
-  h1 {{ margin: 0 0 8px; font-size: 22px; letter-spacing: -.02em; }}
-  p {{ margin: 0 0 20px; color: #a7a49f; }}
-  a {{
-    display: inline-flex; align-items: center; justify-content: center;
-    padding: 9px 14px; border-radius: 10px; border: 1px solid #3a3d41;
-    background: #1d2023; color: #ece9e4; font-weight: 600; text-decoration: none;
-  }}
-  a:hover {{ background: #24282c; }}
-</style>
+{head_extra}
+<style>{PAGE_CSS}</style>
 </head>
 <body>
 <main>
-  <h1>{title}</h1>
-  <p>{message}</p>
-  <a href="/">Back to Chalk</a>
+{body}
 </main>
 </body>
 </html>"#
+    )
+}
+
+fn auth_error_page(status: StatusCode, title: &str, message: &str) -> Response {
+    let title = escape_html(title);
+    let message = escape_html(message);
+    let html = page_shell(
+        &title,
+        "",
+        &format!("<h1>{title}</h1>\n<p>{message}</p>\n<a href=\"/\">Back to Chalk</a>"),
     );
     (status, [(header::CACHE_CONTROL, "no-store")], Html(html)).into_response()
+}
+
+/// The last hop of a native sign-in: hands the one-time code (or the error) back to the app's
+/// URL scheme.
+///
+/// This is a page, not a redirect. Vortice's consent page submits a form under a CSP
+/// `form-action` that names only Chalk's origin, and browsers that enforce that across the
+/// redirect chain (every Chromium-based default browser) silently drop a redirect that goes
+/// on to `chalkmac://` or `chalk://`. Loading a normal page first ends the form's navigation,
+/// and the script/meta navigation that follows isn't subject to it. The button is the
+/// fallback for browsers that only open an app from a tap.
+fn native_return_page(app: &str, query: &str, signed_in: bool) -> Response {
+    let target = app_callback(app, query);
+    let href = escape_html(&target);
+    // `<` is never in a callback URL, but this string goes into a script, so keep it inert anyway.
+    let js_target = serde_json::to_string(&target)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace('<', "\\u003c");
+    let (title, message, button) = if signed_in {
+        (
+            "You're signed in",
+            "Returning you to the Chalk app. If nothing happens, tap the button.",
+            "Open Chalk",
+        )
+    } else {
+        (
+            "Sign-in didn't finish",
+            "Returning you to the Chalk app. If nothing happens, tap the button.",
+            "Open Chalk",
+        )
+    };
+    let head = format!(
+        r#"<meta http-equiv="refresh" content="0;url={href}">
+<script>setTimeout(function () {{ location.replace({js_target}); }}, 0);</script>"#
+    );
+    let body = format!(
+        "<h1>{title}</h1>\n<p>{message}</p>\n<a id=\"open-chalk\" href=\"{href}\">{button}</a>"
+    );
+    (
+        StatusCode::OK,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        Html(page_shell(title, &head, &body)),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -772,17 +833,42 @@ mod tests {
         assert_eq!(app_callback("ios", "code=abc"), "chalk://auth?code=abc");
     }
 
+    #[tokio::test]
+    async fn native_return_is_a_page_not_a_redirect() {
+        // A redirect to a custom scheme is dropped when it follows Vortice's form POST in a
+        // Chromium-based browser, so the hand-back has to be a page with its own navigation.
+        for (app, scheme) in [("mac", "chalkmac"), ("ios", "chalk")] {
+            let resp = native_return_page(app, "code=123456", true);
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert!(resp.headers().get(header::LOCATION).is_none());
+            let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let html = String::from_utf8(bytes.to_vec()).unwrap();
+            let url = format!("{scheme}://auth?code=123456");
+            assert!(html.contains(&format!("href=\"{url}\"")), "{html}");
+            assert!(html.contains(&format!("content=\"0;url={url}\"")), "{html}");
+            assert!(html.contains(&format!("location.replace(\"{url}\")")), "{html}");
+        }
+        let denied = native_return_page("mac", "error=denied", false);
+        let bytes = axum::body::to_bytes(denied.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let html = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(html.contains("chalkmac://auth?error=denied"));
+    }
+
     #[test]
     fn authorize_url_has_exact_redirect_and_pkce() {
         let vortice = Vortice {
-            issuer: "https://vortice.app".into(),
+            issuer: DEFAULT_ISSUER.into(),
             client_id: "vc_test".into(),
             client_secret: "secret".into(),
             public_url: "http://127.0.0.1:8087".into(),
             http: reqwest::Client::new(),
         };
         let url = reqwest::Url::parse(&vortice.authorize_url("state-1", "challenge-1")).unwrap();
-        assert_eq!(url.origin().ascii_serialization(), "https://vortice.app");
+        assert_eq!(url.origin().ascii_serialization(), "https://www.vortice.app");
         assert_eq!(url.path(), "/oauth/authorize");
         let params: HashMap<_, _> = url.query_pairs().into_owned().collect();
         assert_eq!(

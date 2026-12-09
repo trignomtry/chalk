@@ -7,8 +7,6 @@ struct SettingsView: View {
     @State private var active: SettingsSection = .account
     @State private var draft = SettingsDraft()
     @State private var saving = false
-    @State private var serverText = ""
-    @State private var confirmServer = false
     @State private var confirmSignOut = false
     @State private var interestInput = ""
 
@@ -102,7 +100,6 @@ struct SettingsView: View {
         .background(SettingsBackground())
         .onAppear {
             syncDraft()
-            serverText = store.serverURL
             memoryThread = store.selectedThread
             if !store.threads.contains(where: { $0.id == memoryThread }) {
                 memoryThread = "general"
@@ -139,20 +136,6 @@ struct SettingsView: View {
         }
         .task(id: memoryThread) {
             loadMemory()
-        }
-        .confirmationDialog("Change Chalk server?", isPresented: $confirmServer) {
-            Button("Change Server & Sign Out", role: .destructive) {
-                do {
-                    try store.changeServer(serverText)
-                } catch {
-                    store.showToast(error.localizedDescription, tone: .error)
-                }
-            }
-            Button("Cancel", role: .cancel) {
-                serverText = store.serverURL
-            }
-        } message: {
-            Text("The current session belongs to \(store.serverURL). You will sign in again on the new server.")
         }
         .confirmationDialog("Sign out of Chalk?", isPresented: $confirmSignOut) {
             Button("Sign Out", role: .destructive) {
@@ -282,7 +265,7 @@ struct SettingsView: View {
     // MARK: - Account
 
     private var accountSection: some View {
-        sectionView(.account, title: "Account", description: "The Chalk server, your Vortice identity, and this Mac’s session.") {
+        sectionView(.account, title: "Account", description: "Your Vortice identity and this Mac’s session.") {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .center, spacing: 12) {
                     Text(ChalkFormat.initials(store.displayName))
@@ -311,31 +294,11 @@ struct SettingsView: View {
                 .padding(.bottom, 4)
 
                 VStack(alignment: .leading, spacing: 6) {
-                    EyebrowText(text: "Server URL")
-                    HStack(spacing: 8) {
-                        TextField("https://chalk.vortice.app", text: $serverText)
-                            .textFieldStyle(.plain)
-                            .chalkField(monospaced: true)
-                        Button("Save") {
-                            guard let normalized = ServerConfiguration.normalize(serverText) else {
-                                store.showToast(ServerConfigurationError.invalidURL.localizedDescription, tone: .error)
-                                return
-                            }
-                            let display = ServerConfiguration.displayString(for: normalized)
-                            if display == store.serverURL {
-                                store.showToast("Already using this server.", tone: .info)
-                                serverText = store.serverURL
-                            } else {
-                                confirmServer = true
-                            }
-                        }
-                        .buttonStyle(ChalkButtonStyle(.secondary, compact: true))
-                    }
-                    Text("The default is https://chalk.vortice.app. Bare localhost and LAN addresses use http automatically.")
-                        .font(.chalkSans(10.5))
-                        .lineSpacing(2)
-                        .foregroundStyle(ChalkTheme.faint)
-                        .tint(ChalkTheme.mint)
+                    EyebrowText(text: "Server")
+                    Text(store.serverURL)
+                        .font(.chalkMono(12))
+                        .foregroundStyle(ChalkTheme.inkSoft)
+                        .textSelection(.enabled)
                 }
 
                 HStack {

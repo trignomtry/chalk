@@ -49,14 +49,16 @@ top bar and floating composer.
 
 ## Sign-in and server
 
-The default server is **https://chalk.vortice.app**. A custom server can be saved in
-`UserDefaults` under `ChalkServerURL`; bare `localhost`, `127.0.0.1`, `*.local` and private LAN
-addresses default to `http://`, everything else to `https://`. An explicit scheme wins.
+The server is always **https://chalk.vortice.app**; there is no server setting in the app.
+Debug builds can be pointed at a local server with `CHALK_DEV_SERVER` (below).
 
 Sign-in is native:
 
 1. The app opens `<server>/auth/vortice?app=mac` in an `ASWebAuthenticationSession`.
-2. The server redirects to the registered `chalkmac://auth?code=…` callback.
+2. After Vortice approves, the server returns a small page that opens the registered
+   `chalkmac://auth?code=…` link. The sign-in sheet reports it, or, when the default browser
+   isn't Safari and the sheet can't see the redirect, macOS opens the link in the app itself
+   (`application(_:open:)`); both routes end in `AppStore.handleAuthCallback`.
 3. The app sends `POST /api/auth/app/claim` with the code and this Mac's name.
 4. The returned bearer session is stored in the login Keychain and sent as
    `Authorization: Bearer <session>` on every API request.
@@ -128,7 +130,7 @@ is compiled out entirely in release builds.
 | `Chalk/Models.swift` | Codable API models and formatting helpers |
 | `Chalk/Theme.swift` | Palette, type, glass surface, buttons, switches, layouts and the Chalk mark |
 | `Chalk/Keychain.swift` | macOS Keychain session storage |
-| `Chalk/ServerConfiguration.swift` | Default server, normalization and UserDefaults persistence |
+| `Chalk/ServerConfiguration.swift` | The fixed server address |
 | `Chalk/Info.plist` | Bundle identity, `chalkmac` URL scheme, ATS local networking |
 | `build.sh` | Universal release and debug builds |
 | `make-icon.py` | Icon generated from the shipped `ChalkMark.png` |

@@ -35,16 +35,15 @@ your Vortice account:
 
 1. **Sign in with Vortice** opens `<server>/auth/vortice?app=ios` in a secure
    `ASWebAuthenticationSession` sheet.
-2. After Vortice approves the sign-in, the server sends the app back through
-   `chalk://auth?code=…`.
+2. After Vortice approves the sign-in, the server returns a small page that opens the app
+   through `chalk://auth?code=…` (a page rather than a bare redirect, because a redirect
+   that follows Vortice's consent form is dropped by Chromium-based browsers).
 3. The app posts that one-time code to `/api/auth/app/claim` with the device name, stores
    the returned session in the iOS Keychain, and sends `Authorization: Bearer <session>`
    on every request.
 
-The default server is `https://chalk.vortice.app`. For local development, open **Server**
-under the sign-in button and enter your own address, for example `http://127.0.0.1:32786`
-in the simulator or `http://192.168.1.5:32786` on a phone on the same network. The server
-field is optional; production users never need to touch it.
+The server is always `https://chalk.vortice.app`; the app has no server setting. Debug
+builds can be pointed at a local server with `CHALK_DEV_SERVER` (below).
 
 The web app can revoke the session like any other browser session. Signing out in Settings
 ends it on the phone.
@@ -117,7 +116,7 @@ and `CHALK_DEV_SEND` for UI testing. These do not exist in release builds.
 - `Models.swift` — API models, including the shared row DSL and Today/Feed/thread shapes.
 - `APIClient.swift` — session, bearer requests, threads, streaming/polling, Today, Feed,
   Settings, memory, models and push.
-- `SignInView.swift` — Vortice sign-in and the optional local server field.
+- `SignInView.swift` — Vortice sign-in.
 - `RootView.swift` — Today/Chat/Feed/Settings tabs, launch and toast state.
 - `TodayView.swift` — greeting, status, native widget cards, fallback agenda and skeleton.
 - `ChatView.swift` — thread chips, editor sheet, messages, live replies, composer.
