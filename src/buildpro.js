@@ -430,7 +430,7 @@
         h('p', { class: 'bp-small' }, `Last heard from ${ago(a.lastSeenAt)}`));
       wrap.append(
         can(['Discuss your projects from what it last knew', 'Queue a task to start when the computer is back (up to 30 minutes)'], ['Read, change or test the repository', 'Start a task right now']),
-        h('div', { class: 'bp-stack' }, h('p', { class: 'bp-small' }, 'To bring it back, open Terminal on that computer and run:'), commandBox('chalk-agent run')));
+        h('div', { class: 'bp-stack' }, h('p', { class: 'bp-small' }, 'Chalk’s helper starts by itself when that computer logs in. Make sure it is on, awake and online.'), h('p', { class: 'bp-small' }, 'On Linux or Windows, start it from a terminal with: ', h('code', null, 'chalk-agent run'))));
     } else {
       main.append(
         h('h3', null, 'No computer connected yet'),
@@ -730,7 +730,7 @@
       engines.length ? h('div', { class: 'bp-meta' }, engines.map((e) => h('span', { title: e.note || '' }, `${e.name}${e.version ? ` ${e.version}` : ''}: ${e.available ? 'ready' : (e.note || 'not available')}`))) : null,
       (d.authorizedRoots || []).length && revoked ? null : (d.authorizedRoots || []).length
         ? h('div', null, h('p', { class: 'bp-small' }, 'Folders Chalk may look in (set on the computer):'), h('ul', { class: 'bp-list' }, d.authorizedRoots.map((r) => h('li', null, h('span', { class: 'bp-path' }, r)))))
-        : (revoked ? null : h('p', { class: 'bp-small' }, 'No folders authorised yet. On the computer, run chalk-agent roots add followed by a folder, such as ~/Projects.')),
+        : (revoked ? null : h('p', { class: 'bp-small' }, 'No folders yet. Open Chalk for Mac on that computer and use Build, Computers, Add a folder. On Linux or Windows, run chalk-agent roots add followed by a folder.')),
       revoked ? null : h('div', { class: 'bp-actions left' },
         btn('Rename', { cls: 'small', onclick: () => renameDevice(d) }),
         btn('Find projects', { cls: 'small', icon: 'search', disabled: !d.online, title: d.online ? undefined : 'The computer must be online', onclick: () => openDiscover({ deviceId: d.id }) }),
@@ -783,11 +783,21 @@
     const host = h('div', { class: 'bp-stack' });
     d.body.append(host);
 
+    const isMac = /Mac/i.test(navigator.platform || '') || /Macintosh/i.test(navigator.userAgent || '');
     const intro = () => {
+      const codePath = h('div', { class: 'bp-stack' },
+        h('p', { class: 'bp-small' }, 'For a Linux or Windows computer, or a Mac without Chalk installed. Chalk gives you a one-time code, you paste a single line into a terminal on that computer, and the two connect. The code works once and expires after 10 minutes.'),
+        h('div', { class: 'bp-actions left' }, btn('Create a code', { cls: isMac ? '' : 'primary', onclick: create })));
+      const others = h('details', { class: 'bp-more', open: isMac ? null : '' },
+        h('summary', null, isMac ? 'Linux, Windows, or a Mac without the app' : 'Connect a computer without Chalk for Mac'),
+        codePath);
       host.replaceChildren(
-        h('p', { class: 'bp-lede' }, 'Chalk will give you a one-time code. You paste a single line into Terminal on your computer, and the two connect. The code works once and expires after 10 minutes.'),
-        h('div', { class: 'bp-actions left' }, btn('Create a code', { cls: 'primary', onclick: create })));
-      host.querySelector('button')?.focus();
+        h('p', { class: 'bp-lede' }, 'Chalk for Mac sets Build Pro up in a few clicks. It includes the Chalk Desktop Agent and the OpenCode coding engine, so there is nothing to install and no Terminal.'),
+        h('ol', { class: 'bp-steps' },
+          h('li', null, h('div', null, h('p', null, 'Open Chalk for Mac and sign in.'), h('p', { class: 'bp-small' }, 'Don’t have it yet? Download it below.'))),
+          h('li', null, h('div', null, h('p', null, 'Go to Build and click “Set up this Mac”.'), h('p', { class: 'bp-small' }, 'You choose the folder where your projects live. Chalk only looks inside it.')))),
+        h('div', { class: 'bp-actions left' }, h('a', { class: 'btn primary', href: '/download/chalk-mac.zip', download: '' }, 'Download Chalk for Mac')),
+        others);
     };
 
     async function create() {
@@ -866,8 +876,7 @@
       if (online.length === 1) return start(online[0].id);
       if (!online.length) {
         host.replaceChildren(
-          h('div', { class: 'bp-note warn' }, 'Your computer needs to be online so the agent can look. Start it with the command below, then come back.'),
-          commandBox('chalk-agent run'),
+          h('div', { class: 'bp-note warn' }, 'Your computer needs to be on and online so Chalk’s helper can look. It starts by itself when the computer logs in.'),
           h('div', { class: 'bp-actions' }, btn('Close', { cls: 'ghost', onclick: () => d.close() }), btn('Check again', { onclick: async () => { await loadOverview(); d.close(); openDiscover({ deviceId, relocate }); } })));
         return null;
       }
@@ -880,7 +889,7 @@
     async function start(devId) {
       const dev = (B.ov?.devices || []).find((x) => x.id === devId);
       if (relocate && dev && !dev.online) {
-        host.replaceChildren(h('div', { class: 'bp-note warn' }, `${dev.name || 'That computer'} is offline, so Chalk can’t look for the project. Start the agent there with chalk-agent run, then try again.`));
+        host.replaceChildren(h('div', { class: 'bp-note warn' }, `${dev.name || 'That computer'} is offline, so Chalk can’t look for the project. Make sure it is on and online (Chalk’s helper starts when it logs in), then try again.`));
         return;
       }
       host.replaceChildren(h('div', { class: 'bp-wait', role: 'status' }, h('span', { class: 'bp-spin' }), 'Asking your computer to look…'));
@@ -915,7 +924,7 @@
       const connected = new Set(projects().map((p) => `${p.deviceId}|${p.displayPath}`));
       if (relocate) {
         const sorted = [...cands].sort((a, b) => (b.matchesProject === relocate.id) - (a.matchesProject === relocate.id));
-        if (!sorted.length) kids.push(h('div', { class: 'bp-note' }, 'Chalk didn’t find a project to replace this one in the folders you authorised. If it moved somewhere else, authorise that folder on your computer with chalk-agent roots add, then try again.'));
+        if (!sorted.length) kids.push(h('div', { class: 'bp-note' }, 'Chalk didn’t find a project to replace this one in the folders you authorised. If it moved somewhere else, add that folder from Chalk on your computer (Build, Computers, Add a folder), then try again.'));
         sorted.forEach((c) => kids.push(candidateRow(c, {
           match: c.matchesProject === relocate.id, label: 'Use this folder',
           action: async (b) => {
@@ -930,7 +939,7 @@
           },
         })));
       } else {
-        if (!cands.length) kids.push(h('div', { class: 'bp-note' }, `Chalk didn’t find any projects${roots.length ? ` in ${roots.join(', ')}` : ''}. To let it look somewhere else, run chalk-agent roots add on your computer followed by the folder, then search again.`));
+        if (!cands.length) kids.push(h('div', { class: 'bp-note' }, `Chalk didn’t find any projects${roots.length ? ` in ${roots.join(', ')}` : ''}. To let it look somewhere else, add a folder from Chalk on your computer (Build, Computers, Add a folder), then search again.`));
         cands.forEach((c) => {
           const already = connected.has(`${devId}|${c.displayPath}`);
           kids.push(candidateRow(c, {
@@ -946,7 +955,7 @@
           }));
         });
       }
-      if (roots.length) kids.push(h('p', { class: 'bp-small' }, `Searched: ${roots.join(', ')}. To search another folder, run chalk-agent roots add on your computer.`));
+      if (roots.length) kids.push(h('p', { class: 'bp-small' }, `Searched: ${roots.join(', ')}. To search another folder, add it from Chalk on your computer (Build, Computers, Add a folder).`));
       kids.push(h('div', { class: 'bp-actions' }, btn('Search again', { cls: 'ghost', icon: 'refresh', onclick: () => start(devId) }), btn('Done', { cls: 'primary', onclick: () => d.close() })));
       host.replaceChildren(...kids);
     }

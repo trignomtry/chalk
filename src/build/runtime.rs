@@ -93,13 +93,13 @@ pub fn run_limits(st: &AppState, user: &str) -> RunLimits {
 
 fn friendly_failure(kind: FailKind, message: &str) -> String {
     match kind {
-        FailKind::Fuel => "This app used too much computation and was stopped.".into(),
-        FailKind::Time => "This app ran for too long and was stopped.".into(),
-        FailKind::Memory => "This app tried to use too much memory and was stopped.".into(),
-        FailKind::Limit => format!("This app was stopped: {message}"),
-        FailKind::Denied => format!("This app tried something it has no permission for: {message}"),
-        FailKind::Invalid => format!("This app can't run: {message}"),
-        FailKind::Trap => "This app crashed. Nothing it was doing was saved.".into(),
+        FailKind::Fuel => "This bit used too much computation and was stopped.".into(),
+        FailKind::Time => "This bit ran for too long and was stopped.".into(),
+        FailKind::Memory => "This bit tried to use too much memory and was stopped.".into(),
+        FailKind::Limit => format!("This bit was stopped: {message}"),
+        FailKind::Denied => format!("This bit tried something it has no permission for: {message}"),
+        FailKind::Invalid => format!("This bit can't run: {message}"),
+        FailKind::Trap => "This bit crashed. Nothing it was doing was saved.".into(),
     }
 }
 
@@ -109,21 +109,21 @@ fn friendly_failure(kind: FailKind, message: &str) -> String {
 /// commits storage, schedules and notifications only when the run returns `ok`.
 pub async fn run_app(st: &Arc<AppState>, user: &str, app_id: &str, event: RunEvent) -> RunResult {
     if !valid_app_id(app_id) {
-        return RunResult::failed("That app doesn't exist.");
+        return RunResult::failed("That bit doesn't exist.");
     }
     let Some(exe) = st.build.exe.clone() else {
-        return RunResult::failed("Apps can't run on this server: the sandbox helper is not installed.");
+        return RunResult::failed("Bits can't run on this server: the sandbox helper is not installed.");
     };
     let Some(meta) = st.build.store.get(user, app_id) else {
-        return RunResult::failed("That app doesn't exist.");
+        return RunResult::failed("That bit doesn't exist.");
     };
     if meta.status != "ready" || meta.logic_version == 0 {
-        return RunResult::failed("That app isn't ready yet.");
+        return RunResult::failed("That bit isn't ready yet.");
     }
     // Every way of running an app (its screen, chat, schedules) comes through here, so this one
     // check keeps an app inert until the person has decided about each permission it asked for.
     if meta.needs_review() {
-        return RunResult::failed("This app is waiting for you to accept or deny its permissions. Open it in Apps to review them.");
+        return RunResult::failed("This bit is waiting for you to accept or deny its permissions. Open it in Bits to review them.");
     }
     if let Err(hit) = st.usage.consume(user, Metric::BuildRuns, 1) {
         return RunResult::failed(hit.message());
@@ -132,11 +132,11 @@ pub async fn run_app(st: &Arc<AppState>, user: &str, app_id: &str, event: RunEve
     let _guard = lock.lock().await;
     // Re-read under the lock: an earlier run may have changed storage or schedules.
     let Some(meta) = st.build.store.get(user, app_id) else {
-        return RunResult::failed("That app doesn't exist.");
+        return RunResult::failed("That bit doesn't exist.");
     };
     let component = match st.build.store.read_component(user, app_id, meta.logic_version) {
         Ok(c) => c,
-        Err(e) => return RunResult::failed(format!("The app's program is missing: {e}")),
+        Err(e) => return RunResult::failed(format!("The bit's program is missing: {e}")),
     };
     let kv = st.build.store.load_kv(user, app_id);
     let (result, broker) = execute(st, &exe, user, meta.clone(), kv, &component, &event, Mode::Real).await;
@@ -145,7 +145,7 @@ pub async fn run_app(st: &Arc<AppState>, user: &str, app_id: &str, event: RunEve
     }
     match commit(st, user, meta, broker, &result).await {
         Ok(()) => result,
-        Err(e) => RunResult::failed(format!("The app ran, but its changes could not be saved: {e}")),
+        Err(e) => RunResult::failed(format!("The bit ran, but its changes could not be saved: {e}")),
     }
 }
 
@@ -217,7 +217,7 @@ pub async fn execute(
                 if model.to_string().len() > 512 * 1024 {
                     RunResult {
                         crashed: true,
-                        error: Some("The app returned too much data for its screen.".into()),
+                        error: Some("The bit returned too much data for its screen.".into()),
                         logs,
                         fuel_used: fuel,
                         ..Default::default()
@@ -239,7 +239,7 @@ pub async fn execute(
                     v["error"]
                         .as_str()
                         .map(|e| e.chars().take(300).collect::<String>())
-                        .unwrap_or_else(|| "The app reported a problem.".into()),
+                        .unwrap_or_else(|| "The bit reported a problem.".into()),
                 ),
                 logs,
                 fuel_used: fuel,
@@ -247,7 +247,7 @@ pub async fn execute(
             },
             Err(_) => RunResult {
                 crashed: true,
-                error: Some("The app returned something Chalk couldn't read.".into()),
+                error: Some("The bit returned something Chalk couldn't read.".into()),
                 logs,
                 fuel_used: fuel,
                 ..Default::default()
@@ -300,7 +300,7 @@ async fn commit(st: &Arc<AppState>, user: &str, original: AppMeta, broker: RunBr
 pub async fn run_scheduled(st: &Arc<AppState>, user: &str, app_id: &str, sched_id: &str, action: &str) -> Result<(), String> {
     // Move the schedule forward first so a slow or failing run is never started twice.
     let Some(mut meta) = st.build.store.get(user, app_id) else {
-        return Err("the app no longer exists".into());
+        return Err("the bit no longer exists".into());
     };
     let Some(i) = meta.schedules.iter().position(|s| s.id == sched_id) else {
         return Ok(());

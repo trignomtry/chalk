@@ -946,17 +946,46 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+/// The `PATH` a login service should run with. launchd and systemd start services with a bare
+/// `PATH`, which would hide the tools a project needs (`node`, `npm`, `cargo`, Homebrew's `git`),
+/// so this keeps the installing shell's `PATH`, then the usual places, and puts the agent's own
+/// folder first so the OpenCode that ships beside it is found.
+pub fn service_path(exe: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut add = |p: String| {
+        if !p.is_empty() && !parts.contains(&p) {
+            parts.push(p);
+        }
+    };
+    if let Some(dir) = exe.parent() {
+        add(dir.to_string_lossy().into_owned());
+    }
+    if let Some(current) = std::env::var_os("PATH") {
+        for p in std::env::split_paths(&current) {
+            add(p.to_string_lossy().into_owned());
+        }
+    }
+    for p in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        add(p.to_string());
+    }
+    if let Some(home) = home_dir() {
+        add(home.join(".cargo/bin").to_string_lossy().into_owned());
+    }
+    parts.join(":")
+}
+
 /// The macOS LaunchAgent that runs `chalk-agent run`. It only keeps the agent alive while the
 /// credentials file exists, so an unpaired or revoked computer does not restart in a loop.
 pub fn launchd_plist(exe: &Path, dev: &DevDir, home_override: bool) -> String {
-    let env_block = if home_override {
-        format!(
-            "    <key>EnvironmentVariables</key>\n    <dict>\n        <key>{HOME_ENV}</key>\n        <string>{}</string>\n    </dict>\n",
-            xml_escape(&dev.root().to_string_lossy())
-        )
+    let home_entry = if home_override {
+        format!("        <key>{HOME_ENV}</key>\n        <string>{}</string>\n", xml_escape(&dev.root().to_string_lossy()))
     } else {
         String::new()
     };
+    let env_block = format!(
+        "    <key>EnvironmentVariables</key>\n    <dict>\n        <key>PATH</key>\n        <string>{}</string>\n{home_entry}    </dict>\n",
+        xml_escape(&service_path(exe))
+    );
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
@@ -1067,6 +1096,10 @@ fn install_service(env: &CliEnv, out: &mut (dyn Write + Send), enable: bool, pri
         }
         let status = if os == "macos" {
             let uid = unsafe_uid();
+            // Re-running setup must work: take any earlier copy of the service out first (it is
+            // an error if there is none, which does not matter), so the new one starts fresh with
+            // the current program and pairing.
+            let _ = std::process::Command::new("launchctl").args(["bootout", &format!("gui/{uid}/{SERVICE_LABEL}")]).output();
             std::process::Command::new("launchctl").args(["bootstrap", &format!("gui/{uid}"), &path.to_string_lossy()]).status()
         } else {
             std::process::Command::new("sh").args(["-c", &enable_cmd]).status()

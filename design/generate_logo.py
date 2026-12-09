@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Generate the Chalk mark and every app icon from one deterministic geometry.
+"""SUPERSEDED by generate_glass_logo.py, which reuses this file's c outline (the tapered
+bowl) for the Liquid Glass icon. Running this directly needs --legacy.
+
+Generate the Chalk mark and every app icon from one deterministic geometry.
 
 The shipped mark is "Check-C": a tapered c bowl that stops at the bottom,
 leaves a deliberate chalk gap, and hands off to a mint check arm that cuts
@@ -677,4 +680,8 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--legacy" not in sys.argv:
+        sys.exit("Superseded by design/generate_glass_logo.py (Liquid Glass icon), which still "
+                 "imports this file for the c outline. Pass --legacy to rebuild the old "
+                 "Check-C icons anyway.")
     main()

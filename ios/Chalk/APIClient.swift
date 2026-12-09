@@ -64,6 +64,9 @@ final class AppStore: ObservableObject {
     @Published var feedLoading = false
     @Published var feedRefreshing = false
     @Published var feedError: String?
+    @Published var storyDocs: [String: StoryDoc] = [:]
+    @Published var storyLoading: Set<String> = []
+    @Published var storyErrors: [String: String] = [:]
 
     @Published var calendarFeedURL = ""
     @Published var calendarFeedStatus = ""
@@ -280,6 +283,8 @@ final class AppStore: ObservableObject {
         activeThreadID = "general"
         today = nil
         feed = nil
+        storyDocs = [:]
+        storyErrors = [:]
         selectedTab = .today
         todayPollTask?.cancel()
         feedPollTask?.cancel()
@@ -776,14 +781,68 @@ final class AppStore: ObservableObject {
         guard !feedRefreshing else { return }
         feedRefreshing = true
         do {
-            _ = try await request("/api/feed/refresh", method: "POST", body: [:])
-            startFeedPoll()
-            showToast("Gathering a fresh feed")
+            let data = try await request("/api/feed/refresh", method: "POST", body: [:])
+            let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            if (reply?["status"] as? String) == "ready" {
+                // The server only rebuilds a stale feed; a fresh one comes back as it is.
+                feedRefreshing = false
+                await loadFeed(quiet: true)
+                showToast((reply?["message"] as? String) ?? "Your feed is already up to date.")
+            } else {
+                startFeedPoll()
+                showToast("Finding fresh stories")
+            }
         } catch {
             feedRefreshing = false
             feedError = error.localizedDescription
             showToast(error.localizedDescription)
             Haptics.warning()
+        }
+    }
+
+    /// A thumb on a story. Tapping the thumb you already gave takes it back. It shows at once and
+    /// is rolled back if the server doesn't take it.
+    func voteFeedItem(_ id: String, _ vote: String) {
+        guard let current = feed?.feed.items.first(where: { $0.id == id }) else { return }
+        let prior = current.vote
+        let next = prior == vote ? "none" : vote
+        setFeedVote(id, next == "none" ? "" : next)
+        Haptics.tap()
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await self.request("/api/feed/items/\(id)/vote", method: "POST", body: ["vote": next])
+            } catch {
+                self.setFeedVote(id, prior)
+                self.showToast(error.localizedDescription)
+                Haptics.warning()
+            }
+        }
+    }
+
+    private func setFeedVote(_ id: String, _ vote: String) {
+        guard var payload = feed, let index = payload.feed.items.firstIndex(where: { $0.id == id }) else { return }
+        payload.feed.items[index].vote = vote
+        feed = payload
+    }
+
+    func loadStory(_ id: String, force: Bool = false) async {
+        if storyDocs[id] != nil && !force { return }
+        guard !storyLoading.contains(id) else { return }
+        storyLoading.insert(id)
+        storyErrors[id] = nil
+        defer { storyLoading.remove(id) }
+        do {
+            let data = try await request("/api/feed/items/\(id)/story")
+            let response = try decoder.decode(StoryResponse.self, from: data)
+            if let story = response.story { storyDocs[id] = story }
+            if let item = response.item, var payload = feed,
+               let index = payload.feed.items.firstIndex(where: { $0.id == id }) {
+                payload.feed.items[index] = item
+                feed = payload
+            }
+        } catch {
+            storyErrors[id] = error.localizedDescription
         }
     }
 

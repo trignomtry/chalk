@@ -313,3 +313,15 @@ button.bp-file-path:hover { color: var(--mint-deep); text-decoration: underline;
 .bp-adv-card > summary::-webkit-details-marker { display: none; }
 .bp-adv-card > summary::before { content: "▸"; color: var(--faint); font-size: 12px; transition: transform .12s; }
 .bp-adv-card[open] > summary::before { transform: rotate(90deg); }
+
+/* "Another computer" disclosure inside the connect dialog */
+.bp-more { border: 1px solid var(--line); border-radius: 14px; background: var(--surface); padding: 0; }
+.bp-more > summary {
+  cursor: pointer; list-style: none; padding: 12px 15px; font-size: 12.5px; font-weight: 650; color: var(--muted);
+  display: flex; align-items: center; gap: 8px;
+}
+.bp-more > summary::-webkit-details-marker { display: none; }
+.bp-more > summary::before { content: "›"; display: inline-block; transition: transform 0.15s; color: var(--faint); font-size: 15px; }
+.bp-more[open] > summary::before { transform: rotate(90deg); }
+.bp-more > summary:hover { color: var(--ink-soft); }
+.bp-more > :not(summary) { padding: 0 15px 15px; }

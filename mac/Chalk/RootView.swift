@@ -211,7 +211,7 @@ private struct AuthView: View {
                     .padding(.top, 15)
                 }
 
-                Text("The session is stored in your macOS Keychain and can be revoked from Chalk like any other device.")
+                Text("This Mac stays signed in until you sign out. You can also revoke it from Chalk like any other device.")
                     .font(.chalkSans(10.5))
                     .lineSpacing(2)
                     .foregroundStyle(ChalkTheme.faint)
@@ -427,8 +427,7 @@ private struct RailButton: View {
             store.selectSection(section)
         } label: {
             VStack(spacing: 3) {
-                Image(systemName: section.symbol)
-                    .font(.system(size: 17, weight: active ? .semibold : .regular))
+                SectionIcon(section: section, size: 17, active: active)
                     .foregroundStyle(active ? ChalkTheme.mint : (hovering ? ChalkTheme.inkSoft : ChalkTheme.muted))
                     .frame(height: 22)
                 Text(section.title)
@@ -482,14 +481,15 @@ private struct TopBarView: View {
 
     var body: some View {
         HStack(spacing: 11) {
-            ChalkMarkView(size: 29)
-                .shadow(color: store.statusBusy ? ChalkTheme.mint.opacity(0.25) : .clear, radius: 9)
-
+            // The rail already carries the Chalk mark, so the bar names where you are instead,
+            // the way a Mac app's title does.
             VStack(alignment: .leading, spacing: 0) {
-                Text("Chalk")
+                Text(store.section.title)
                     .font(.chalkSerif(18, weight: .semibold))
                     .tracking(-0.35)
                     .foregroundStyle(ChalkTheme.ink)
+                    .id(store.section)
+                    .transition(.opacity)
                 HStack(spacing: 5) {
                     if store.statusBusy {
                         PulseDot()
@@ -503,6 +503,7 @@ private struct TopBarView: View {
                 }
                 .frame(height: 15)
             }
+            .animation(.easeOut(duration: 0.14), value: store.section)
 
             Spacer(minLength: 12)
 

@@ -308,7 +308,7 @@ final class BuildStore: ObservableObject {
                 guard let data = try? await self.requester("/api/apps/jobs/\(jobID)", "GET", nil),
                       let job = try? self.decode(BuildJob.self, data) else { break }
                 if job.done {
-                    self.notify(job.ok ? (job.message ?? "Your app is ready") : "Couldn't build it: \(job.message ?? "")")
+                    self.notify(job.ok ? (job.message ?? "Your Bit is ready") : "Couldn't build it: \(job.message ?? "")")
                     break
                 }
                 await self.load(quiet: true)
@@ -986,7 +986,7 @@ struct AppScreen: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
-                Button { onClose() } label: { Label("Apps", systemImage: "chevron.left") }
+                Button { onClose() } label: { Label("Bits", systemImage: "chevron.left") }
                     .buttonStyle(.plain).foregroundStyle(ChalkTheme.muted).font(.system(size: 13, weight: .medium))
                 Spacer()
                 Button("Change…") { showChange = true }.buttonStyle(BuildButtonStyle())
@@ -1041,7 +1041,7 @@ struct ProposalCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(proposal.kind == "new" ? "CHALK SUGGESTS AN APP" : "CHALK SUGGESTS A CHANGE")
+            Text(proposal.kind == "new" ? "CHALK SUGGESTS A BIT" : "CHALK SUGGESTS A CHANGE")
                 .font(.system(size: 10.5, weight: .semibold)).tracking(0.8).foregroundStyle(ChalkTheme.mint)
             Text(proposal.name).font(.system(size: 17, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
             if let why = proposal.why, !why.isEmpty { Text(why).font(.system(size: 13.5)).foregroundStyle(ChalkTheme.inkSoft) }
@@ -1089,7 +1089,7 @@ struct ProposalCardView: View {
     private var statusText: String {
         switch status {
         case "building": return "Building… you can keep chatting."
-        case "built": return "Built. Find it in Apps."
+        case "built": return "Built. Find it in Bits."
         case "failed": return proposal.error ?? "Could not be built."
         case "dismissed": return "Dismissed."
         default: return status
@@ -1108,7 +1108,7 @@ struct NewAppSheet: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                Text("New app").font(.chalkSerif(26, weight: .medium)).foregroundStyle(ChalkTheme.ink)
+                Text("New Bit").font(.chalkSerif(26, weight: .medium)).foregroundStyle(ChalkTheme.ink)
                 Text("Describe what it should do. Chalk writes it, checks it and tests it in a sandbox before you see it.")
                     .font(.system(size: 13)).foregroundStyle(ChalkTheme.muted)
                 TextField("Name (optional)", text: $name).textFieldStyle(.roundedBorder)
@@ -1207,7 +1207,7 @@ struct AppDetailsSheet: View {
                     .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(ChalkTheme.bg2))
                     .textSelection(.enabled)
                 HStack {
-                    Button("Delete app") { confirmDelete = true }.buttonStyle(BuildButtonStyle(kind: .danger))
+                    Button("Delete Bit") { confirmDelete = true }.buttonStyle(BuildButtonStyle(kind: .danger))
                     Spacer()
                     Button("Done") { isPresented = false }.buttonStyle(BuildButtonStyle(kind: .primary))
                 }
@@ -1231,7 +1231,7 @@ struct AppDetailsSheet: View {
     }
 }
 
-/// The Apps tab / section.
+/// The Bits tab / section.
 struct AppsView: View {
     @EnvironmentObject private var build: BuildStore
     @State private var open: BuildApp?
@@ -1261,12 +1261,12 @@ struct AppsView: View {
         HStack(alignment: .bottom) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("CHALK BUILD").font(.system(size: 11, weight: .semibold)).tracking(1).foregroundStyle(ChalkTheme.mint)
-                Text("Apps").font(.chalkSerif(32, weight: .medium)).foregroundStyle(ChalkTheme.ink)
-                Text("Small tools Chalk builds for you. Each runs in a locked-down sandbox and keeps its own data.")
+                Text("Bits").font(.chalkSerif(32, weight: .medium)).foregroundStyle(ChalkTheme.ink)
+                Text("Little pieces of Chalk: small tools it builds for you. Each runs in a locked-down sandbox and keeps its own data.")
                     .font(.system(size: 13)).foregroundStyle(ChalkTheme.muted)
             }
             Spacer()
-            Button("New app") { showNew = true }
+            Button("New Bit") { showNew = true }
                 .buttonStyle(BuildButtonStyle(kind: .primary))
                 .disabled(build.payload?.build.available == false)
         }
@@ -1289,7 +1289,7 @@ struct AppsView: View {
                 ForEach(payload.proposals) { p in ProposalCardView(proposal: p) }
             }
             if payload.apps.isEmpty {
-                Text("No apps yet. Ask Chalk for a calculator or tracker in chat, or tap New app.")
+                Text("No Bits yet. Ask Chalk for a calculator or tracker in chat, or tap New Bit.")
                     .font(.system(size: 13.5)).foregroundStyle(ChalkTheme.muted)
                     .frame(maxWidth: .infinity).padding(.vertical, 30)
             } else {

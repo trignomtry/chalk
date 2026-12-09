@@ -78,7 +78,7 @@ If you open Chalk at `http://localhost:32786` instead, set `PUBLIC_URL=http://lo
 **A day that starts itself.**
 - The home screen is **Today**, not a calendar grid: a short, human summary and a few cards Chalk chooses from real calendar, follow-up, goal and memory data. There is no separate calendar screen.
 - During your quiet hours the server prepares the next day's briefing in a separate slot, so tonight's view never replaces the day you are still living. It is promoted at midnight, and one APNs note reaches the phone when quiet hours end.
-- The **Feed** is a small, considered reading list built from your interests: fresh headlines (Google News RSS, with the DuckDuckGo search as a fallback) plus local cards from your own day. No infinite scroll.
+- The **Feed** is current events picked for you: Chalk gathers fresh headlines for your interests (Bing News RSS, with the DuckDuckGo search as a fallback), asks the model once to choose and caption about a dozen, and opens each story in an in-app reader with a Chalk-written rundown (written on first open, then cached). Thumbs up and down teach it your taste. It costs one small model call per refresh and one per story you read; no infinite scroll.
 
 **Threads that stay out of each other's way.**
 - The main conversation is still one long story, but you can create sub-threads for a project, a subject or a season of life. Each has its own visible history, context window and memory scope; facts saved in a focused thread never leak into the main memory, `sealed` ones are never retrieved outside their thread, and the assistant can `promote_memory` a fact to shared memory when it matters everywhere.
@@ -171,9 +171,9 @@ The app registers its device token automatically after notification permission i
 open mac/build/Chalk.app
 ```
 
-The output is one universal `Chalk.app` for Intel and Apple silicon (macOS 13+), ad-hoc signed so it launches and keeps its Keychain session locally. For distribution, sign and notarize it with your Developer ID. `build.sh` also writes `mac/build/Chalk-mac-universal.zip`, which the web rail's download button serves at `/download/chalk-mac.zip`. A Linux server can't build the Mac app, so copy that zip to `mac/build/` in the server's checkout (it's git-ignored, so updates leave it alone) or point `CHALK_MAC_DOWNLOAD` at it.
+The output is one universal `Chalk.app` for Intel and Apple silicon (macOS 13+), ad-hoc signed so it launches locally, and it keeps its session in a private file in Application Support so rebuilding never asks for your password. For distribution, sign and notarize it with your Developer ID. `build.sh` also writes `mac/build/Chalk-mac-universal.zip`, which the web rail's download button serves at `/download/chalk-mac.zip`. A Linux server can't build the Mac app, so copy that zip to `mac/build/` in the server's checkout (it's git-ignored, so updates leave it alone) or point `CHALK_MAC_DOWNLOAD` at it.
 
-Sign-in opens the system's native Vortice sheet, then returns a one-time code to the app over the `chalkmac://` callback. The app exchanges it for a bearer session and stores that session in the macOS Keychain; there is no pairing code. Replies stream from the server and keep running if the window closes or another thread is selected. Both native clients use Apple's Liquid Glass surfaces on iOS 26 / macOS 26 and fall back to a quiet material treatment on older systems, so this machine's SDK still builds them. See [`mac/README.md`](mac/README.md) for details.
+Sign-in opens the system's native Vortice sheet, then returns a one-time code to the app over the `chalkmac://` callback. The app exchanges it for a bearer session and stores it in an owner-only file in Application Support; there is no pairing code. Chalk Build Pro sets itself up from the Build screen (*Set up this Mac*): the release build bundles the Chalk Desktop Agent and OpenCode, so nothing is installed by hand (about 240 MB; `build.sh` fetches OpenCode and adds the Intel Rust target the first time, so that build needs the network). Replies stream from the server and keep running if the window closes or another thread is selected. Both native clients use Apple's Liquid Glass surfaces on iOS 26 / macOS 26 and fall back to a quiet material treatment on older systems, so this machine's SDK still builds them. See [`mac/README.md`](mac/README.md) for details.
 
 ## Server-owned chat
 
@@ -226,7 +226,7 @@ Useful environment variables:
 
 ## Chalk Build, Chalk Canvas and usage limits
 
-**Chalk Build** makes small apps for you: a calculator, a tracker, a data tool that remembers things. Chalk can *suggest* one when it notices you repeating the same calculation or cleanup, and you can ask for one in chat or from the **Apps** tab; **nothing is built until you tap Build**. An app's logic is Rust compiled to WebAssembly and run in Wasmtime inside an isolated, OS-sandboxed process with explicit permissions (storage, AI, notifications, schedules, read-only calendar); its screen is a **Chalk Canvas** document drawn by native components in the web, iPhone and Mac apps. Apps can use Chalk's AI for what ordinary code can't do (understanding text, extracting fields) through a metered, brokered interface that never exposes credentials. Compilation happens in a sandbox with no secrets, and in production is off unless you point Chalk at a separate builder.
+**Chalk Build** makes small apps for you: a calculator, a tracker, a data tool that remembers things. Chalk can *suggest* one when it notices you repeating the same calculation or cleanup, and you can ask for one in chat or from the **Bits** tab; **nothing is built until you tap Build**. An app's logic is Rust compiled to WebAssembly and run in Wasmtime inside an isolated, OS-sandboxed process with explicit permissions (storage, AI, notifications, schedules, read-only calendar); its screen is a **Chalk Canvas** document drawn by native components in the web, iPhone and Mac apps. Apps can use Chalk's AI for what ordinary code can't do (understanding text, extracting fields) through a metered, brokered interface that never exposes credentials. Compilation happens in a sandbox with no secrets, and in production is off unless you point Chalk at a separate builder.
 
 **Chalk Canvas** is the name for everything Chalk shows interactively: the small `<ui card>` blocks in chat replies and the full app interfaces (layouts, forms, inputs, tables, charts, buttons).
 
@@ -261,7 +261,8 @@ Those modules (`study.rs`, `resources.rs`, `instructure*.rs` — the Canvas LMS 
 | Playwright bridge, demo dealership, smoke test | `browser/bridge.py`, `browser/demo_site.py`, `browser/smoke_test.py` |
 | iCal import/export | `src/calendar_ics.rs` |
 | Data model and per-person store | `src/learner.rs` |
-| Today view and interest feed | `src/daily.rs`, `src/web.rs` |
+| Today view | `src/daily.rs`, `src/web.rs` |
+| Interest feed, in-app reader, thumbs | `src/feed.rs`, `src/web.rs` |
 | HTTP server and API | `src/main.rs` |
 | Web UI | `src/index.html`, `src/app.js`, `src/style.css` |
 | Usage accounting and the central limits file (per-plan limits) | `src/usage.rs`, `src/hotfile.rs` |
@@ -271,12 +272,12 @@ Those modules (`study.rs`, `resources.rs`, `instructure*.rs` — the Canvas LMS 
 | Chalk Canvas (cards, document format, resolver) | `src/chalk_canvas/` |
 | Chalk Build (store, broker, generation, API, chat tools, schedules) | `src/build/` |
 | Chalk Build sandbox: builder, validator, Wasmtime runner, SDK, WIT interface | `crates/chalk-sandbox/` |
-| Web Canvas renderer and Apps screen | `src/canvas.js`, `src/apps.js`, `src/apps.css` |
-| Native Canvas renderer and Apps screen (identical in both) | `ios/Chalk/ChalkBuild.swift`, `mac/Chalk/ChalkBuild.swift` |
+| Web Canvas renderer and Bits screen | `src/canvas.js`, `src/apps.js`, `src/apps.css` |
+| Native Canvas renderer and Bits screen (identical in both) | `ios/Chalk/ChalkBuild.swift`, `mac/Chalk/ChalkBuild.swift` |
 | Linux service: install, auto-update, rollback | `chalk-service.sh` |
 | Native iPhone client | `ios/Chalk/*.swift` |
 | Native Mac client | `mac/Chalk/*.swift` |
-| Shared app icon and logo sources | `design/generate_logo.py` |
+| Shared app icon and logo sources (Liquid Glass `design/AppIcon.icon`, regenerated by the script) | `design/generate_glass_logo.py` |
 
 ## Development
 

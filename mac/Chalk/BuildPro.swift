@@ -802,6 +802,8 @@ final class BuildProStore: ObservableObject {
     var askInChat: (String) -> Void = { _ in }
     /// Told whenever "a task needs your attention" changes, so the app can show a dot.
     var onAttentionChange: (Bool) -> Void = { _ in }
+    /// The Chalk server this app is signed in to (Chalk for Mac hands it to the helper it installs).
+    var serverURLProvider: () -> String = { "" }
     private var lastAttention = false
     let transport: BuildProTransport
     /// Server time minus this device's clock, so "5m ago" is right even when the clocks differ.

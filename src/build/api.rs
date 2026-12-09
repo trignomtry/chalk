@@ -113,7 +113,7 @@ fn unavailable(st: &AppState) -> Response {
 }
 
 fn no_such_app() -> Response {
-    json_error(StatusCode::NOT_FOUND, "That app doesn't exist.")
+    json_error(StatusCode::NOT_FOUND, "That bit doesn't exist.")
 }
 
 /// Validates a list of capability ids from a client (unknown ids are an error, duplicates collapse).
@@ -185,7 +185,7 @@ pub async fn app_delete(State(st): State<Arc<AppState>>, headers: HeaderMap, Pat
     let _g = lock.lock().await;
     match st.build.store.delete(&user.username, &id) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Couldn't delete the app: {e}")),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Couldn't delete the bit: {e}")),
     }
 }
 
@@ -212,14 +212,14 @@ pub async fn app_create(State(st): State<Arc<AppState>>, headers: HeaderMap, Jso
     }
     let description = body.description.trim().to_string();
     if description.chars().count() < 10 || description.chars().count() > 1500 {
-        return json_error(StatusCode::BAD_REQUEST, "Describe what the app should do in 10–1500 characters.");
+        return json_error(StatusCode::BAD_REQUEST, "Describe what the bit should do in 10–1500 characters.");
     }
     let proposal = match generate::create_proposal(
         &st,
         &user.username,
         "new",
         "",
-        if body.name.trim().is_empty() { "New app" } else { body.name.trim() },
+        if body.name.trim().is_empty() { "New bit" } else { body.name.trim() },
         &description,
         "",
         &[],
@@ -257,17 +257,17 @@ async fn start_from_proposal(st: &Arc<AppState>, user: &str, proposal: Proposal)
     let is_new = proposal.kind == "new";
     let limits = st.usage.limits_for(user);
     if is_new && limits.caps.build_apps > 0 && !limits.is_unlimited(user) && st.build.store.list(user).len() as u64 >= limits.caps.build_apps {
-        return json_error(StatusCode::CONFLICT, "You've reached the limit on apps. Delete one first.");
+        return json_error(StatusCode::CONFLICT, "You've reached the limit on bits. Delete one first.");
     }
     if !is_new {
         let Some(app) = st.build.store.get(user, &proposal.app_id) else {
             return no_such_app();
         };
         if app.status != "ready" {
-            return json_error(StatusCode::CONFLICT, "That app isn't ready to be changed.");
+            return json_error(StatusCode::CONFLICT, "That bit isn't ready to be changed.");
         }
         if app.needs_review() {
-            return json_error(StatusCode::CONFLICT, "Accept or deny this app's permissions before changing it.");
+            return json_error(StatusCode::CONFLICT, "Accept or deny this bit's permissions before changing it.");
         }
     }
     if let Err(hit) = st.usage.consume(user, Metric::BuildGenerations, 1) {
@@ -292,8 +292,8 @@ async fn start_from_proposal(st: &Arc<AppState>, user: &str, proposal: Proposal)
             ..Default::default()
         };
         if let Err(e) = st.build.store.save(user, &meta) {
-            job.fail("Couldn't create the app's storage.");
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Couldn't create the app: {e}"));
+            job.fail("Couldn't create the bit's storage.");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Couldn't create the bit: {e}"));
         }
     }
     // Record the decision before any work starts.
@@ -402,7 +402,7 @@ fn canvas_for(st: &AppState, user: &str, meta: &AppMeta, model: &Value) -> Resul
         .build
         .store
         .read_ui(user, &meta.id, meta.ui_version)
-        .ok_or_else(|| "The app's interface is missing.".to_string())?;
+        .ok_or_else(|| "The bit's interface is missing.".to_string())?;
     doc::resolve(&ui, model, &doc::AppInfo { name: &meta.name })
 }
 
@@ -415,7 +415,7 @@ pub async fn app_canvas(State(st): State<Arc<AppState>>, headers: HeaderMap, Pat
         return no_such_app();
     };
     if meta.status != "ready" {
-        return json_error(StatusCode::CONFLICT, if meta.status == "building" { "This app is still being built." } else { "This app didn't finish building." });
+        return json_error(StatusCode::CONFLICT, if meta.status == "building" { "This bit is still being built." } else { "This bit didn't finish building." });
     }
     if meta.needs_review() {
         // Clients that know about review open the review card instead (the app list says
@@ -423,7 +423,7 @@ pub async fn app_canvas(State(st): State<Arc<AppState>>, headers: HeaderMap, Pat
         return (
             StatusCode::CONFLICT,
             Json(json!({
-                "error": "This app is waiting for you to accept or deny its permissions. Open Apps in Chalk on the web to review them.",
+                "error": "This bit is waiting for you to accept or deny its permissions. Open Bits in Chalk on the web to review them.",
                 "needsReview": true,
                 "app": app_json(&meta),
             })),
@@ -436,7 +436,7 @@ pub async fn app_canvas(State(st): State<Arc<AppState>>, headers: HeaderMap, Pat
             let r = runtime::run_app(&st, &user.username, &id, RunEvent::init()).await;
             match (r.ok, r.model) {
                 (true, Some(m)) => m,
-                _ => return json_error(StatusCode::UNPROCESSABLE_ENTITY, r.error.unwrap_or_else(|| "The app didn't start.".into())),
+                _ => return json_error(StatusCode::UNPROCESSABLE_ENTITY, r.error.unwrap_or_else(|| "The bit didn't start.".into())),
             }
         }
     };
@@ -491,12 +491,12 @@ pub async fn app_event(
     )
     .await;
     if !result.ok {
-        return Json(json!({ "ok": false, "error": result.error.unwrap_or_else(|| "The app reported a problem.".into()), "crashed": result.crashed })).into_response();
+        return Json(json!({ "ok": false, "error": result.error.unwrap_or_else(|| "The bit reported a problem.".into()), "crashed": result.crashed })).into_response();
     }
     let model = result.model.unwrap_or(Value::Null);
     match canvas_for(&st, &user.username, &st.build.store.get(&user.username, &id).unwrap_or(meta), &model) {
         Ok(tree) => Json(json!({ "ok": true, "canvas": tree, "toast": result.toast, "fuelUsed": result.fuel_used })).into_response(),
-        Err(e) => Json(json!({ "ok": false, "error": format!("The app's screen couldn't be drawn: {e}"), "crashed": true })).into_response(),
+        Err(e) => Json(json!({ "ok": false, "error": format!("The bit's screen couldn't be drawn: {e}"), "crashed": true })).into_response(),
     }
 }
 
@@ -542,7 +542,7 @@ pub async fn app_permissions(
         .filter(|v: &Vec<String>| !v.is_empty())
         .unwrap_or_else(|| meta.all_capabilities());
     if let Some(bad) = wanted.iter().find(|c| !usable.contains(c)) {
-        return json_error(StatusCode::BAD_REQUEST, format!("This app doesn't use `{bad}`."));
+        return json_error(StatusCode::BAD_REQUEST, format!("This bit doesn't use `{bad}`."));
     }
     meta.permissions = usable.iter().filter(|c| wanted.contains(c)).cloned().collect();
     meta.denied = usable.iter().filter(|c| !wanted.contains(c)).cloned().collect();

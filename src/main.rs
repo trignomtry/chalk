@@ -14,6 +14,7 @@ mod daily;
 #[allow(dead_code)]
 mod docs;
 mod entitlements;
+mod feed;
 #[allow(dead_code)]
 mod guides;
 mod heartbeat;
@@ -624,6 +625,8 @@ async fn run(models_dir: PathBuf) {
         .route("/api/today/refresh", post(today_refresh))
         .route("/api/feed", get(feed_get))
         .route("/api/feed/refresh", post(feed_refresh))
+        .route("/api/feed/items/{id}/vote", post(feed_vote))
+        .route("/api/feed/items/{id}/story", get(feed_story))
         .route("/api/week", get(week))
         .route("/api/agent", get(agent_status))
         .route("/api/agent/run", post(agent_run))
@@ -5886,6 +5889,7 @@ async fn feed_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
         "feed": feed,
         "enabled": data.settings.feed_enabled,
         "interests": data.settings.interests,
+        "learnedTopics": data.feed_taste.learned_topics,
         "serverNow": now(),
     }))
     .into_response()
@@ -5895,13 +5899,75 @@ async fn feed_refresh(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Re
     let Some((_, user)) = auth::current_user(&st, &headers) else {
         return unauthorized();
     };
-    let _ = st.learners.update(&user.username, |d| {
+    // Pressing Refresh over and over must not turn into model calls: a feed made in the last few
+    // minutes is simply reported as fresh.
+    let outcome = st.learners.update(&user.username, |d| {
+        let t = now();
+        let fresh = d.feed.status == "ready"
+            && !d.feed.items.is_empty()
+            && d.feed.version >= feed::FEED_VERSION
+            && t - d.feed.generated_at < feed::MIN_MANUAL_GAP_SECS;
+        if fresh {
+            return Ok(false);
+        }
+        d.feed_taste.manual_refresh_at = t;
         d.feed.date.clear();
         d.feed.status = "refreshing".into();
-        Ok(())
+        Ok(true)
     });
-    daily::refresh_feed(&st, &user.username);
-    Json(json!({ "ok": true, "status": "refreshing" })).into_response()
+    if outcome.ok() == Some(true) {
+        daily::refresh_feed(&st, &user.username);
+        Json(json!({ "ok": true, "status": "refreshing" })).into_response()
+    } else {
+        Json(json!({ "ok": true, "status": "ready", "message": "Your feed is already up to date." })).into_response()
+    }
+}
+
+#[derive(Deserialize)]
+struct FeedVoteBody {
+    vote: String,
+}
+
+async fn feed_vote(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<FeedVoteBody>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let vote = body.vote.trim().to_lowercase();
+    match st
+        .learners
+        .update(&user.username, |d| feed::apply_vote(d, &id, &vote))
+    {
+        Ok(item) => Json(json!({ "ok": true, "item": item })).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+/// The reader: a short rundown of one story in the feed, written by Chalk the first time it is
+/// opened and kept after that.
+async fn feed_story(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let data = match load_data(&st, &user.username) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let Some(item) = data.feed.items.iter().find(|i| i.id == id).cloned() else {
+        return json_error(StatusCode::NOT_FOUND, "That story isn't in your feed any more.");
+    };
+    match feed::story(&st, &user.username, &data.settings.model, &item).await {
+        Ok(story) => Json(json!({ "item": item, "story": story })).into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, e),
+    }
 }
 
 #[derive(Deserialize, Default)]

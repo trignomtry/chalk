@@ -25,6 +25,7 @@
 		3C4D5E6F0000000000000010 /* FeedView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6F0000000000000012 /* FeedView.swift */; };
 		3C4D5E6F000000000000000B /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6F000000000000000B /* SettingsView.swift */; };
 		3C4D5E6F000000000000000C /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6F000000000000000E /* Assets.xcassets */; };
+		3C4D5E6F0000000000000AC1 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6F0000000000000AC1 /* AppIcon.icon */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -49,6 +50,7 @@
 		2B3C4D5E6F000000000000000C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		2B3C4D5E6F000000000000000D /* Chalk.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Chalk.entitlements; sourceTree = "<group>"; };
 		2B3C4D5E6F000000000000000E /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		2B3C4D5E6F0000000000000AC1 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; name = AppIcon.icon; path = ../design/AppIcon.icon; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -101,6 +103,7 @@
 				2B3C4D5E6F000000000000000C /* Info.plist */,
 				2B3C4D5E6F000000000000000D /* Chalk.entitlements */,
 				2B3C4D5E6F000000000000000E /* Assets.xcassets */,
+				2B3C4D5E6F0000000000000AC1 /* AppIcon.icon */,
 			);
 			path = Chalk;
 			sourceTree = "<group>";
@@ -164,6 +167,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				3C4D5E6F000000000000000C /* Assets.xcassets in Resources */,
+				3C4D5E6F0000000000000AC1 /* AppIcon.icon in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

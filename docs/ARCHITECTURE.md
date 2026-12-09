@@ -274,8 +274,8 @@ worker is not spawned. See `README.md` for the full list.
   server binary (or read from disk with `CHALK_DEV_STATIC`). It is the visual source of truth.
 - `ios/`: a native SwiftUI iPhone client with Today, Chat, Feed and Settings. Vortice sign-in uses
   `ASWebAuthenticationSession` and the `chalk://` callback; the session lives in the Keychain.
-- `mac/`: a native SwiftUI/AppKit Mac client with the same four surfaces and no WebKit. It uses the
-  `chalkmac://` callback, a Keychain bearer session and AppKit windows; Liquid Glass is used on
+- `mac/`: a native SwiftUI/AppKit Mac client with Today, Chat, Feed, Bits, Build and Settings and no WebKit. It uses the
+  `chalkmac://` callback, an owner-only session file in Application Support and AppKit windows; Liquid Glass is used on
   macOS 26+ with a visual-effect fallback on older systems.
 - Clients never execute model-generated code. Chalk Canvas cards are the declarative row DSL in
   `docs/API_SURFACE.md`, parsed on the server; Chalk Build screens are resolved Canvas trees of

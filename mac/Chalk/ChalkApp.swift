@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 @main
@@ -157,6 +158,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         showMainWindow()
     }
 
+    @objc private func goBits(_ sender: Any?) {
+        store.selectSection(.apps)
+        showMainWindow()
+    }
+
     @objc private func goBuild(_ sender: Any?) {
         store.selectSection(.build)
         showMainWindow()
@@ -253,8 +259,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         add(to: viewMenu, title: "Today", action: #selector(goToday(_:)), key: "1", target: self)
         add(to: viewMenu, title: "Chat", action: #selector(goChat(_:)), key: "2", target: self)
         add(to: viewMenu, title: "Feed", action: #selector(goFeed(_:)), key: "3", target: self)
-        add(to: viewMenu, title: "Settings", action: #selector(openSettings(_:)), key: "4", target: self)
+        add(to: viewMenu, title: "Bits", action: #selector(goBits(_:)), key: "4", target: self)
         add(to: viewMenu, title: "Build", action: #selector(goBuild(_:)), key: "5", target: self)
+        add(to: viewMenu, title: "Settings", action: #selector(openSettings(_:)), key: "6", target: self)
         viewMenu.addItem(.separator())
         add(to: viewMenu, title: "Refresh", action: #selector(refreshSection(_:)), key: "r", target: self)
         viewMenu.addItem(.separator())
@@ -309,6 +316,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 final class MainWindowController: NSWindowController {
+    private var sectionObserver: AnyCancellable?
+
     init(store: AppStore) {
         let root = RootView().environmentObject(store)
         let hosting = NSHostingController(rootView: root)
@@ -331,6 +340,12 @@ final class MainWindowController: NSWindowController {
         window.setFrameAutosaveName("ChalkMainWindow")
         super.init(window: window)
         shouldCascadeWindows = false
+        // The title bar is transparent, but the Window menu and Mission Control still show it.
+        sectionObserver = store.$section
+            .receive(on: DispatchQueue.main)
+            .sink { [weak window] section in
+                window?.title = section == .today ? "Chalk" : "Chalk — \(section.title)"
+            }
     }
 
     @available(*, unavailable)

@@ -442,13 +442,14 @@ struct TodayAgendaItem: Decodable, Identifiable {
 // MARK: - Feed
 
 struct FeedPayload: Decodable {
-    let feed: FeedState
+    var feed: FeedState
     let enabled: Bool
     let interests: [String]
+    let learnedTopics: [String]
     let serverNow: Int?
 
     enum CodingKeys: String, CodingKey {
-        case feed, enabled, interests, serverNow
+        case feed, enabled, interests, learnedTopics, serverNow
     }
 
     init(from decoder: Decoder) throws {
@@ -456,6 +457,7 @@ struct FeedPayload: Decodable {
         feed = (try? c.decodeIfPresent(FeedState.self, forKey: .feed)) ?? FeedState()
         enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true
         interests = (try? c.decodeIfPresent([String].self, forKey: .interests)) ?? []
+        learnedTopics = (try? c.decodeIfPresent([String].self, forKey: .learnedTopics)) ?? []
         serverNow = try? c.decodeIfPresent(Int.self, forKey: .serverNow)
     }
 }
@@ -465,10 +467,11 @@ struct FeedState: Decodable {
     let generatedAt: Int?
     let status: String?
     let topics: [String]
-    let items: [FeedItem]
+    var items: [FeedItem]
+    let note: String
 
     enum CodingKeys: String, CodingKey {
-        case date, generatedAt, status, topics, items
+        case date, generatedAt, status, topics, items, note
     }
 
     init() {
@@ -477,6 +480,7 @@ struct FeedState: Decodable {
         status = nil
         topics = []
         items = []
+        note = ""
     }
 
     init(from decoder: Decoder) throws {
@@ -486,6 +490,7 @@ struct FeedState: Decodable {
         status = try? c.decodeIfPresent(String.self, forKey: .status)
         topics = (try? c.decodeIfPresent([String].self, forKey: .topics)) ?? []
         items = (try? c.decodeIfPresent([FeedItem].self, forKey: .items)) ?? []
+        note = (try? c.decodeIfPresent(String.self, forKey: .note)) ?? ""
     }
 }
 
@@ -501,9 +506,15 @@ struct FeedItem: Decodable, Identifiable, Hashable {
     let why: String
     let action: String
     let createdAt: Int?
+    /// When the publisher put the story out (unix seconds), if known.
+    let publishedAt: Int?
+    /// A small thumbnail for the story, if there is one.
+    let image: String
+    /// The person's thumb on this story: "up", "down" or empty.
+    var vote: String
 
     enum CodingKeys: String, CodingKey {
-        case id, title, summary, url, source, topic, kind, accent, why, action, createdAt
+        case id, title, summary, url, source, topic, kind, accent, why, action, createdAt, publishedAt, image, vote
     }
 
     init(from decoder: Decoder) throws {
@@ -519,7 +530,53 @@ struct FeedItem: Decodable, Identifiable, Hashable {
         why = (try? c.decodeIfPresent(String.self, forKey: .why)) ?? ""
         action = (try? c.decodeIfPresent(String.self, forKey: .action)) ?? ""
         createdAt = try? c.decodeIfPresent(Int.self, forKey: .createdAt)
+        let published = (try? c.decodeIfPresent(Int.self, forKey: .publishedAt)) ?? 0
+        publishedAt = published > 0 ? published : nil
+        image = (try? c.decodeIfPresent(String.self, forKey: .image)) ?? ""
+        vote = (try? c.decodeIfPresent(String.self, forKey: .vote)) ?? ""
     }
+}
+
+/// A rundown Chalk wrote for one story, shown in the in-app reader.
+struct StorySection: Decodable, Identifiable, Hashable {
+    let title: String
+    let paragraphs: [String]
+    let bullets: [String]
+
+    var id: String { title }
+
+    enum CodingKeys: String, CodingKey { case title, paragraphs, bullets }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? ""
+        paragraphs = (try? c.decodeIfPresent([String].self, forKey: .paragraphs)) ?? []
+        bullets = (try? c.decodeIfPresent([String].self, forKey: .bullets)) ?? []
+    }
+}
+
+struct StoryDoc: Decodable, Hashable {
+    let tldr: String
+    let sections: [StorySection]
+    let limited: Bool
+    let sources: [String]
+    let readMinutes: Int
+
+    enum CodingKeys: String, CodingKey { case tldr, sections, limited, sources, readMinutes }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tldr = (try? c.decodeIfPresent(String.self, forKey: .tldr)) ?? ""
+        sections = (try? c.decodeIfPresent([StorySection].self, forKey: .sections)) ?? []
+        limited = (try? c.decodeIfPresent(Bool.self, forKey: .limited)) ?? false
+        sources = (try? c.decodeIfPresent([String].self, forKey: .sources)) ?? []
+        readMinutes = (try? c.decodeIfPresent(Int.self, forKey: .readMinutes)) ?? 0
+    }
+}
+
+struct StoryResponse: Decodable {
+    let item: FeedItem?
+    let story: StoryDoc?
 }
 
 // MARK: - Memory

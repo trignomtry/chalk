@@ -287,6 +287,16 @@ fn resolve_binary(opts: &OpenCodeOptions) -> Result<PathBuf, String> {
         };
     }
     let names: &[&str] = if cfg!(windows) { &["opencode.exe", "opencode.cmd"] } else { &["opencode"] };
+    // The copy that ships with the agent (Chalk for Mac installs both side by side) wins over
+    // whatever else is on the PATH: it is the version this agent was tested with.
+    if let Some(dir) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
+        for n in names {
+            let cand = dir.join(n);
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
             for n in names {
@@ -298,7 +308,7 @@ fn resolve_binary(opts: &OpenCodeOptions) -> Result<PathBuf, String> {
         }
     }
     Err(format!(
-        "OpenCode is not installed (or not on the PATH). Install OpenCode {SUPPORTED_RANGE}, or set {ENV_BIN} to its location."
+        "OpenCode is not installed. Chalk for Mac includes it; on other computers install OpenCode {SUPPORTED_RANGE} (or set {ENV_BIN} to its location)."
     ))
 }
 

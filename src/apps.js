@@ -1,4 +1,4 @@
-/* Chalk Build — the Apps screen, app suggestions in chat, and usage meters.
+/* Chalk Build — the Bits screen, Bit suggestions in chat, and usage meters.
  *
  * Everything an app shows is drawn by Chalk Canvas (canvas.js) from a tree the server resolved;
  * this file only lists apps, starts builds a person asked for, and carries events back. */
@@ -52,7 +52,7 @@
     const card = node('article', `apps-proposal${inChat ? ' in-chat' : ''}`);
     card.dataset.proposal = p.id;
     const head = node('div', 'apps-proposal-head');
-    head.append(node('span', 'apps-kicker', p.kind === 'new' ? 'Chalk suggests an app' : 'Chalk suggests a change'), node('h3', '', p.name));
+    head.append(node('span', 'apps-kicker', p.kind === 'new' ? 'Chalk suggests a Bit' : 'Chalk suggests a change'), node('h3', '', p.name));
     card.appendChild(head);
     if (p.why) card.appendChild(node('p', 'apps-why', p.why));
     card.appendChild(node('p', 'apps-desc', p.description));
@@ -60,7 +60,7 @@
     const actions = node('div', 'apps-actions');
     const status = node('span', 'apps-status');
     if (p.status && p.status !== 'pending') {
-      status.textContent = { building: 'Building…', built: 'Built — find it in Apps', failed: p.error || 'Could not be built', dismissed: 'Dismissed' }[p.status] || p.status;
+      status.textContent = { building: 'Building…', built: 'Built — find it in Bits', failed: p.error || 'Could not be built', dismissed: 'Dismissed' }[p.status] || p.status;
     } else {
       const build = node('button', 'btn primary small', 'Build it'); build.type = 'button';
       const no = node('button', 'btn ghost small', 'Not now'); no.type = 'button';
@@ -130,8 +130,8 @@
     host.replaceChildren();
     const head = node('header', 'apps-head');
     const titles = node('div', '');
-    titles.append(node('p', 'eyebrow', 'Chalk Build'), node('h2', '', 'Apps'), node('p', 'apps-sub', 'Small tools Chalk builds for you. Each runs in a locked-down sandbox and keeps its own data.'));
-    const add = node('button', 'btn primary', 'New app'); add.type = 'button';
+    titles.append(node('p', 'eyebrow', 'Chalk Build'), node('h2', '', 'Bits'), node('p', 'apps-sub', 'Little pieces of Chalk: small tools it builds for you. Each runs in a locked-down sandbox and keeps its own data.'));
+    const add = node('button', 'btn primary', 'New Bit'); add.type = 'button';
     add.onclick = () => newAppSheet();
     head.append(titles, add);
     host.appendChild(head);
@@ -157,7 +157,7 @@
       d.apps.forEach((a) => grid.appendChild(appCard(a)));
       sec.appendChild(grid);
     } else {
-      sec.appendChild(node('div', 'apps-empty', 'No apps yet. Ask Chalk for a calculator or tracker in chat, or tap New app.'));
+      sec.appendChild(node('div', 'apps-empty', 'No Bits yet. Ask Chalk for a calculator or tracker in chat, or tap New Bit.'));
     }
     host.appendChild(sec);
   }
@@ -178,7 +178,7 @@
           if (j.ok && built) {
             const onApps = !!$('apps-content')?.offsetParent;
             if (onApps && !A.open) reviewSheet(built);
-            else toast(`${built.name} is waiting for you to review its permissions. Open Apps.`, 'info', 7000);
+            else toast(`${built.name} is waiting for you to review its permissions. Open Bits.`, 'info', 7000);
           }
           return;
         }
@@ -193,12 +193,12 @@
     const dlg = document.createElement('dialog');
     dlg.className = 'apps-dialog';
     const form = node('form', 'apps-form'); form.method = 'dialog';
-    form.appendChild(node('h2', '', 'New app'));
+    form.appendChild(node('h2', '', 'New Bit'));
     form.appendChild(node('p', 'apps-sub', 'Describe what it should do. Chalk writes it, checks it and tests it in a sandbox before you ever see it.'));
     const name = document.createElement('input'); name.placeholder = 'Name (optional)'; name.maxLength = 60; name.value = prefill.name || '';
     const desc = document.createElement('textarea'); desc.rows = 5; desc.placeholder = 'e.g. A mortgage calculator: price, down payment, rate and term → monthly payment and a chart of interest over time.'; desc.required = true;
     form.append(name, desc);
-    form.appendChild(node('p', 'apps-small', 'Chalk decides what the app needs. When it is built you will see each permission and can accept or deny it.'));
+    form.appendChild(node('p', 'apps-small', 'Chalk decides what the Bit needs. When it is built you will see each permission and can accept or deny it.'));
     const row = node('div', 'apps-actions');
     const cancel = node('button', 'btn ghost', 'Cancel'); cancel.type = 'button'; cancel.onclick = () => dlg.close();
     const go = node('button', 'btn primary', 'Build it'); go.type = 'submit';
@@ -230,7 +230,7 @@
       const app = r.app;
       host.replaceChildren();
       const bar = node('header', 'apps-bar');
-      const back = node('button', 'btn ghost small', '← Apps'); back.type = 'button'; back.onclick = () => { A.open = null; A.canvas?.destroy(); A.canvas = null; load(); };
+      const back = node('button', 'btn ghost small', '← Bits'); back.type = 'button'; back.onclick = () => { A.open = null; A.canvas?.destroy(); A.canvas = null; load(); };
       const title = node('div', 'apps-bar-title'); title.append(node('span', 'apps-icon', app.icon), node('h2', '', app.name));
       const change = node('button', 'btn small', 'Change…'); change.type = 'button'; change.onclick = () => changeSheet(app);
       const more = node('button', 'btn ghost small', 'Details'); more.type = 'button'; more.onclick = () => openDetails(app);
@@ -242,7 +242,7 @@
         onEvent: async (ev) => {
           try {
             const reply = await api(`/api/apps/${id}/event`, { method: 'POST', body: ev });
-            if (!reply.ok) { toast(reply.error || 'The app reported a problem.', 'error', 5000); return reply; }
+            if (!reply.ok) { toast(reply.error || 'The Bit reported a problem.', 'error', 5000); return reply; }
             if (reply.toast) toast(reply.toast, 'success', 2200);
             return reply;
           } catch (e) { toast(e.message, 'error'); return null; }
@@ -278,13 +278,13 @@
     return updated;
   }
 
-  /** Shown when an app finishes building: what it asks for, and accept or deny each one. */
+  /** Shown when a Bit finishes building: what it asks for, and accept or deny each one. */
   function reviewSheet(app) {
     const dlg = document.createElement('dialog'); dlg.className = 'apps-dialog';
     const box = node('div', 'apps-form');
     box.append(
       node('h2', '', `${app.icon || '✨'} ${app.name} is ready`),
-      node('p', 'apps-sub', 'It can’t run until you decide what it may do. Untick anything you don’t want to allow: the app still opens, but that one feature won’t work. You can change this any time in Details.'),
+      node('p', 'apps-sub', 'It can’t run until you decide what it may do. Untick anything you don’t want to allow: the Bit still opens, but that one feature won’t work. You can change this any time in Details.'),
     );
     const rows = reviewRows(app);
     box.appendChild(rows.el);
@@ -306,7 +306,7 @@
   function changeSheet(app) {
     const dlg = document.createElement('dialog'); dlg.className = 'apps-dialog';
     const form = node('form', 'apps-form'); form.method = 'dialog';
-    form.append(node('h2', '', `Change ${app.name}`), node('p', 'apps-sub', 'Say what should be different. If the app breaks while changing, the version you have now keeps working.'));
+    form.append(node('h2', '', `Change ${app.name}`), node('p', 'apps-sub', 'Say what should be different. If the Bit breaks while changing, the version you have now keeps working.'));
     const text = document.createElement('textarea'); text.rows = 4; text.required = true; text.placeholder = 'e.g. Add a monthly chart, or make the layout simpler.';
     const scope = document.createElement('select');
     [['both', 'Behavior and layout'], ['ui', 'Layout only (instant, no rebuild)']].forEach(([v, l]) => { const o = document.createElement('option'); o.value = v; o.textContent = l; scope.appendChild(o); });
@@ -352,7 +352,7 @@
     const code = node('pre', 'apps-code', 'Loading source…'); box.appendChild(code);
     api(`/api/apps/${app.id}/source`).then((s) => { code.textContent = s.source || '(no source yet)'; }).catch(() => { code.textContent = ''; });
     const row = node('div', 'apps-actions');
-    const del = node('button', 'btn danger', 'Delete app'); del.type = 'button';
+    const del = node('button', 'btn danger', 'Delete Bit'); del.type = 'button';
     del.onclick = async () => {
       if (!window.confirm(`Delete “${app.name}” and everything it stored? This can't be undone.`)) return;
       try { await api(`/api/apps/${app.id}`, { method: 'DELETE' }); dlg.close(); A.open = null; toast('Deleted.', 'success'); load(); } catch (e) { toast(e.message, 'error'); }

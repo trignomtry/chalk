@@ -306,7 +306,7 @@ struct SettingsView: View {
                         Text("Session")
                             .font(.chalkSans(12, weight: .semibold))
                             .foregroundStyle(ChalkTheme.inkSoft)
-                        Text("A bearer session in the macOS Keychain. Revocable from Chalk like any device.")
+                        Text("A private session kept only on this Mac. Revocable from Chalk like any device.")
                             .font(.chalkSans(10.5))
                             .foregroundStyle(ChalkTheme.muted)
                     }

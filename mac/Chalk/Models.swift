@@ -381,8 +381,46 @@ struct FeedItem: Codable, Identifiable, Equatable {
     var why: String?
     var action: String?
     var createdAt: Int?
+    var publishedAt: Int?
+    var image: String?
+    /// The person's thumb on this story: "up", "down" or empty.
+    var vote: String?
 
     var resolvedAccent: ChalkAccent { ChalkAccent.named(accent) }
+}
+
+/// A rundown Chalk wrote for one feed story, shown in the in-app reader.
+struct StorySection: Codable, Equatable, Identifiable {
+    var title: String
+    var paragraphs: [String]?
+    var bullets: [String]?
+
+    var id: String { title }
+}
+
+struct StoryDoc: Codable, Equatable {
+    var tldr: String?
+    var sections: [StorySection]?
+    var limited: Bool?
+    var sources: [String]?
+    var readMinutes: Int?
+    var generatedAt: Int?
+}
+
+struct StoryResponse: Codable {
+    var item: FeedItem?
+    var story: StoryDoc?
+}
+
+struct FeedVoteResponse: Codable {
+    var ok: Bool?
+    var item: FeedItem?
+}
+
+struct FeedRefreshResponse: Codable {
+    var ok: Bool?
+    var status: String?
+    var message: String?
 }
 
 struct FeedState: Codable, Equatable {
@@ -391,12 +429,14 @@ struct FeedState: Codable, Equatable {
     var status: String?
     var topics: [String]?
     var items: [FeedItem]?
+    var note: String?
 }
 
 struct FeedData: Codable, Equatable {
     var feed: FeedState?
     var enabled: Bool?
     var interests: [String]?
+    var learnedTopics: [String]?
     var serverNow: Int?
 }
 

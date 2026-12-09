@@ -336,7 +336,7 @@ async fn pipeline(st: &Arc<AppState>, job: &Arc<Job>, req: &GenRequest, model: &
     // The existing application, for changes.
     let existing = if req.is_new { None } else { store.get(&user, &req.app_id) };
     if !req.is_new && existing.is_none() {
-        return Err("That app doesn't exist any more.".into());
+        return Err("That bit doesn't exist any more.".into());
     }
     // What the conversation with the model starts from.
     let user_prompt = match &existing {
@@ -361,7 +361,7 @@ async fn pipeline(st: &Arc<AppState>, job: &Arc<Job>, req: &GenRequest, model: &
         job.attempt(attempt, attempts);
         job.set(
             "generating",
-            if attempt == 1 { "Writing the app…".to_string() } else { format!("Fixing what the checks found (try {attempt} of {attempts})…") },
+            if attempt == 1 { "Writing the bit…".to_string() } else { format!("Fixing what the checks found (try {attempt} of {attempts})…") },
         );
         let reply = model.generate(messages.clone()).await.map_err(|e| format!("The model couldn't write the app: {e}"))?;
         messages.push(json!({ "role": "assistant", "content": reply }));
@@ -397,7 +397,7 @@ async fn pipeline(st: &Arc<AppState>, job: &Arc<Job>, req: &GenRequest, model: &
         messages.push(json!({ "role": "user", "content": prompts::repair_request(&problems, ui_only) }));
     }
     Err(format!(
-        "Chalk couldn't get this app past its checks after {attempts} tries. The last problem: {}",
+        "Chalk couldn't get this bit past its checks after {attempts} tries. The last problem: {}",
         last_problems.first().map(|p| p.lines().next().unwrap_or("")).unwrap_or("unknown")
     ))
 }
@@ -498,14 +498,14 @@ async fn check_and_test(
             .build
             .store
             .read_component(&user, &meta.id, meta.logic_version)
-            .map_err(|e| Failure::Fatal(format!("The app's program is missing: {e}")))?;
+            .map_err(|e| Failure::Fatal(format!("The bit's program is missing: {e}")))?;
         (bytes, None, None)
     };
 
     // Smoke tests in the real runner. Every capability the program imports is switched on for
     // them: a smoke run is isolated and cannot reach the model, notify anyone, read the person's
     // calendar or save anything, whatever the person has or has not allowed for the real app.
-    job.set("testing", "Trying the app out in the sandbox…");
+    job.set("testing", "Trying the bit out in the sandbox…");
     let granted: Vec<String> = match &report {
         Some(r) => r.capabilities.clone(),
         None => existing.as_ref().map(|m| m.all_capabilities()).unwrap_or_default(),
@@ -521,7 +521,7 @@ async fn check_and_test(
     let (init, _) = runtime::execute(st, exe, &user, smoke_meta.clone(), kv.clone(), &component, &RunEvent::init(), Mode::Smoke).await;
     if !init.ok {
         return Err(Failure::Repair(vec![format!(
-            "When the app opened (action \"init\") it failed: {}{}",
+            "When the bit opened (action \"init\") it failed: {}{}",
             init.error.unwrap_or_default(),
             log_tail(&init.logs)
         )]));
@@ -529,7 +529,7 @@ async fn check_and_test(
     let model_value = init.model.unwrap_or(Value::Null);
     let app_name = smoke_meta.name.clone();
     if let Err(e) = doc::resolve(&ui, &model_value, &doc::AppInfo { name: &app_name }) {
-        return Err(Failure::Repair(vec![format!("The interface could not be drawn from what the app returned: {e}")]));
+        return Err(Failure::Repair(vec![format!("The interface could not be drawn from what the bit returned: {e}")]));
     }
     // Fire every action the interface offers. An app-level error (a missing field) is fine; a
     // crash, runaway computation or capability violation is not.
@@ -644,7 +644,7 @@ async fn install(st: &Arc<AppState>, user: &str, req: &GenRequest, existing: Opt
     // Open it for real once, so its first screen is cached and any first-run storage is saved.
     let init = runtime::run_app(st, user, &req.app_id, RunEvent::init()).await;
     if !init.ok {
-        return Err(format!("The app was installed but failed to open: {}", init.error.unwrap_or_default()));
+        return Err(format!("The bit was installed but failed to open: {}", init.error.unwrap_or_default()));
     }
     Ok(meta.name)
 }
@@ -671,7 +671,7 @@ pub fn create_proposal(
     list.retain(|p| p.status != "dismissed" || p.decided_at >= now() - 3 * 86_400);
     let pending = list.iter().filter(|p| p.status == "pending").count() as u64;
     if limits.caps.build_pending_proposals > 0 && pending >= limits.caps.build_pending_proposals && !limits.is_unlimited(user) {
-        return Err("There are already several app ideas waiting for a decision. Build or dismiss one first.".into());
+        return Err("There are already several bit ideas waiting for a decision. Build or dismiss one first.".into());
     }
     if let Some(dup) = list
         .iter()

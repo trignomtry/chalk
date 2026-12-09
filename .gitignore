@@ -11,6 +11,7 @@ __pycache__/
 /ios/build
 /ios/DerivedData
 /mac/build
+/mac/vendor
 *.bak
 
 /crates/chalk-sandbox/target

@@ -556,6 +556,15 @@ pub struct FeedItem {
     pub action: String,
     #[serde(default)]
     pub created_at: i64,
+    /// When the publisher put the story out (unix seconds); 0 when unknown.
+    #[serde(default)]
+    pub published_at: i64,
+    /// A small thumbnail (https) for the card, or empty.
+    #[serde(default)]
+    pub image: String,
+    /// The person's thumb on this story: `up`, `down` or empty.
+    #[serde(default)]
+    pub vote: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -572,6 +581,51 @@ pub struct FeedState {
     pub topics: Vec<String>,
     #[serde(default)]
     pub items: Vec<FeedItem>,
+    /// Which generator made this feed. Feeds from before `FEED_VERSION` are rebuilt.
+    #[serde(default)]
+    pub version: u32,
+    /// A short line for the header, such as why the feed is a general mix.
+    #[serde(default)]
+    pub note: String,
+}
+
+/// A story the person reacted to, kept as a short note so the next feed can lean toward or away
+/// from it. Titles are public headlines, never anything from private memory.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TasteNote {
+    pub title: String,
+    #[serde(default)]
+    pub topic: String,
+    #[serde(default)]
+    pub at: i64,
+}
+
+/// What the thumbs up and down have taught Chalk about the person's feed. Small by design: a few
+/// scores and the last handful of reactions, so it costs almost nothing to put in a prompt.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedTaste {
+    /// Topic name (lower case) to a score. Up votes raise it, down votes lower it, and every
+    /// refresh pulls all scores a little toward zero so old reactions fade.
+    #[serde(default)]
+    pub topic_scores: HashMap<String, f32>,
+    /// Publisher to a score, same idea.
+    #[serde(default)]
+    pub source_scores: HashMap<String, f32>,
+    #[serde(default)]
+    pub liked: Vec<TasteNote>,
+    #[serde(default)]
+    pub disliked: Vec<TasteNote>,
+    /// Topics Chalk picked up from what the person liked, beyond the ones they typed in.
+    #[serde(default)]
+    pub learned_topics: Vec<String>,
+    /// Hashes of stories already shown recently, so a refresh brings something new.
+    #[serde(default)]
+    pub seen: Vec<String>,
+    /// When the person last asked for a refresh by hand (unix seconds).
+    #[serde(default)]
+    pub manual_refresh_at: i64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -1113,6 +1167,9 @@ pub struct LearnerData {
     /// Personalised interest feed.
     #[serde(default)]
     pub feed: FeedState,
+    /// What the person's thumbs on the feed have taught Chalk.
+    #[serde(default)]
+    pub feed_taste: FeedTaste,
     #[serde(default)]
     pub memories: Memories,
     #[serde(default)]

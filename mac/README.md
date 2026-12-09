@@ -2,7 +2,8 @@
 
 Chalk for Mac is a **100% native SwiftUI/AppKit client** for your Chalk server. It contains
 no WKWebView, no WebKit, and no embedded browser. Every screen talks to the same documented
-`/api/*` endpoints the web app uses, with a bearer session in the macOS Keychain.
+`/api/*` endpoints the web app uses, with a bearer session kept in a private file in the app's
+Application Support folder (owner-only, so a rebuilt app never triggers a Keychain prompt).
 
 The visual language follows the web app: the same dark palette, New York serif display type,
 compact sans body text, 18–24 pt cards, quiet accents, and a native glass fallback in the rail,
@@ -27,12 +28,18 @@ top bar and floating composer.
 - **Composer** — multiline text with Return to send, Shift-Return for a new line, stop button,
   and up to four JPEG/PNG attachments. Images are downscaled to a 1600 px edge and only the
   attach control appears when the selected model reports `vision: true`.
-- **Feed** — `GET /api/feed` with topic chips, a hero card, a two-column card grid, source,
-  topic, “why this”, external links and local action cards that ask Chalk in chat. Refresh
-  uses `POST /api/feed/refresh` and polls while the server refreshes. The disabled state is a
-  calm empty state, and there is deliberately no infinite scroll.
+- **Feed** — `GET /api/feed`: current events picked for your interests, with topic chips, a hero
+  story, thumbs up/down (`POST /api/feed/items/{id}/vote`, the feed learns from them) and an
+  in-app reader. Opening a story calls `GET /api/feed/items/{id}/story`, which returns a
+  Chalk-written rundown (TL;DR, sections, why it matters, sources) that the server generates
+  once per story and caches; the original article is one small link at the bottom. Refresh uses
+  `POST /api/feed/refresh` and polls while the server refreshes. There is deliberately no
+  infinite scroll.
+- **Bits** — the small tools Chalk builds for you (formerly Apps), with a chalk-piece icon.
+- **Build** — Chalk Build Pro. *Set up this Mac* installs and starts everything it needs from
+  inside the app; see `docs/BUILD_PRO.md`.
 - **Settings** — one native Settings screen with an inner section rail:
-  - account/server and sign out (`POST /api/logout`, then Keychain removal);
+  - account/server and sign out (`POST /api/logout`, then the stored session is removed);
   - reply style and adaptive UI;
   - Today/feed toggles, notification toggle and an interests chip editor (up to 12);
   - proactive toggle and quiet-hour fields, with copy explaining they drive briefing
@@ -60,7 +67,9 @@ Sign-in is native:
    isn't Safari and the sheet can't see the redirect, macOS opens the link in the app itself
    (`application(_:open:)`); both routes end in `AppStore.handleAuthCallback`.
 3. The app sends `POST /api/auth/app/claim` with the code and this Mac's name.
-4. The returned bearer session is stored in the login Keychain and sent as
+4. The returned bearer session is stored in `~/Library/Application Support/Chalk/session`
+   (mode 0600; a session left in the Keychain by an older build is moved over silently, without
+   a prompt) and sent as
    `Authorization: Bearer <session>` on every API request.
 
 There is no pairing-code UI and no browser cookie jar. `CFBundleURLTypes` registers
@@ -96,11 +105,18 @@ The release build writes `mac/build/Chalk.app` and
 `mac/build/Chalk-mac-universal.zip`, ad-hoc signs the bundle, copies `ChalkMark.png` and the
 app icon into `Contents/Resources`, and serves as the archive behind
 `/download/chalk-mac.zip`. Xcode 16.3+ command line tools are enough; there is no Xcode
-project. To redraw the icon from the real mark:
+project. The app icon is the shared Liquid Glass document `design/AppIcon.icon` (the original
+c, a stick of mint chalk and its dust): `build.sh` compiles it with `actool` into
+`Assets.car`, which macOS 26+ draws with live glass, and keeps a pre-rendered `AppIcon.icns`
+for older macOS. To redraw that fallback after editing the icon (needs Xcode 26+ for
+`ictool`, no Pillow):
 
 ```bash
-python3 mac/make-icon.py    # needs Pillow
+python3 mac/make-icon.py
 ```
+
+`python3 design/generate_glass_logo.py` regenerates the icon document and every other
+Chalk icon and mark, this one included.
 
 ### Debug launch against a local server
 
@@ -112,7 +128,7 @@ CHALK_DEV_SESSION=<session-token> \
 mac/build/ChalkDebug.app/Contents/MacOS/Chalk
 ```
 
-`CHALK_DEV_SESSION` is used in memory only and is not written to the Keychain. The override
+`CHALK_DEV_SESSION` is used in memory only and is never written to disk. The override
 is compiled out entirely in release builds.
 
 ## Files
@@ -123,17 +139,19 @@ is compiled out entirely in release builds.
 | `Chalk/RootView.swift` | Session routing, sign-in screen, rail, top bar, main shell |
 | `Chalk/TodayView.swift` | Today briefing, widget grid, shared fallback and preparing states |
 | `Chalk/ChatView.swift` | Thread bar, message timeline, streaming renderer, composer, thread editor |
-| `Chalk/FeedView.swift` | Topic filters, hero/grid feed cards and empty states |
+| `Chalk/FeedView.swift` | Topic filters, story cards, thumbs, the in-app reader and empty states |
 | `Chalk/SettingsView.swift` | Account, chat, Today/feed, proactive, calendar, memory, model and notifications settings |
 | `Chalk/Components.swift` | Row DSL, adaptive panel cards, Markdown, image strips, asks and sources |
 | `Chalk/AppStore.swift` | Bearer API client, streaming/polling, chat state, settings data, image preparation |
 | `Chalk/Models.swift` | Codable API models and formatting helpers |
 | `Chalk/Theme.swift` | Palette, type, glass surface, buttons, switches, layouts and the Chalk mark |
-| `Chalk/Keychain.swift` | macOS Keychain session storage |
+| `Chalk/SessionStore.swift` | Owner-only session file, plus the one-time silent Keychain migration |
+| `Chalk/BitsGlyph.swift` | The Bits icon (a broken-off piece of chalk) and rail section icons |
+| `Chalk/BuildProLocalAgent.swift` | One-click Build Pro setup: bundled helpers, pairing, folder, login service |
 | `Chalk/ServerConfiguration.swift` | The fixed server address |
 | `Chalk/Info.plist` | Bundle identity, `chalkmac` URL scheme, ATS local networking |
-| `build.sh` | Universal release and debug builds |
-| `make-icon.py` | Icon generated from the shipped `ChalkMark.png` |
+| `build.sh` | Universal release and debug builds; bundles the Build Pro helpers (`--with-helpers`, `CHALK_SKIP_HELPERS=1`) |
+| `make-icon.py` | Pre-Liquid-Glass `AppIcon.icns` fallback, rendered from `design/AppIcon.icon` with `ictool` |
 
 ## Caveats
 

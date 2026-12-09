@@ -29,7 +29,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .today: return "Today"
         case .chat: return "Chat"
         case .feed: return "Feed"
-        case .apps: return "Apps"
+        case .apps: return "Bits"
         case .build: return "Build"
         case .settings: return "Settings"
         }
@@ -117,6 +117,11 @@ final class AppStore: ObservableObject {
     @Published var feedData: FeedData?
     @Published var feedError: String?
     @Published var refreshingFeed = false
+    /// The story open in the feed's reader, with its rundown once Chalk has written it.
+    @Published var readerItemID: String?
+    @Published var storyDocs: [String: StoryDoc] = [:]
+    @Published var storyLoading: Set<String> = []
+    @Published var storyErrors: [String: String] = [:]
 
     // Chat
     @Published var threads: [ThreadMeta] = []
@@ -147,7 +152,7 @@ final class AppStore: ObservableObject {
     init() {
         ServerConfiguration.purgeLegacyOverride()
         serverURL = ServerConfiguration.displayString(for: ServerConfiguration.defaultURL)
-        var storedSession = ChalkKeychain.readSession()
+        var storedSession = ChalkSessionStore.readSession()
 
         #if DEBUG
         // Development only, compiled out of release builds: point a debug build at a local server.
@@ -247,6 +252,7 @@ final class AppStore: ObservableObject {
             phase = .ready
             if initial {
                 Task { await buildPro.loadOverview(quiet: true) } // one cheap read, so the Build dot is right
+                Task { await BPLocalAgent.shared.refreshIfNeeded() } // a newer app brings its helper along
                 await loadThreads()
                 await loadThread(selectedThread, quiet: true)
                 await refreshActivity(thread: selectedThread)
@@ -378,7 +384,7 @@ final class AppStore: ObservableObject {
                 }
                 self.session = claim.session
                 self.usingDevSession = false
-                ChalkKeychain.saveSession(claim.session)
+                ChalkSessionStore.saveSession(claim.session)
                 self.phase = .starting
                 NSApp.activate(ignoringOtherApps: true)
                 await self.bootstrap(initial: true)
@@ -407,6 +413,9 @@ final class AppStore: ObservableObject {
         section = .today
         today = nil
         feedData = nil
+        readerItemID = nil
+        storyDocs = [:]
+        storyErrors = [:]
         threads = []
         threadStates = [:]
         selectedThread = "general"
@@ -421,7 +430,7 @@ final class AppStore: ObservableObject {
         feedPollTask?.cancel()
         buildPro.reset()
         if !usingDevSession {
-            ChalkKeychain.deleteSession()
+            ChalkSessionStore.deleteSession()
         }
     }
 
@@ -462,6 +471,7 @@ final class AppStore: ObservableObject {
         store.notify = { [unowned self] text in self.showToast(text) }
         store.askInChat = { [unowned self] prompt in self.askInChat(prompt) }
         store.onAttentionChange = { [unowned self] needs in self.buildNeedsAttention = needs }
+        store.serverURLProvider = { [unowned self] in self.baseURLString }
         return store
     }()
 
@@ -1378,17 +1388,80 @@ final class AppStore: ObservableObject {
     func refreshFeed() async {
         guard !refreshingFeed else { return }
         refreshingFeed = true
-        defer { refreshingFeed = false }
         if var value = feedData {
             value.feed?.status = "refreshing"
             feedData = value
         }
         do {
-            _ = try await requestData("/api/feed/refresh", method: "POST", body: [:])
-            showToast("Gathering a fresh feed", tone: .info)
-            startFeedPolling()
+            let data = try await requestData("/api/feed/refresh", method: "POST", body: [:])
+            let reply = try? decoder.decode(FeedRefreshResponse.self, from: data)
+            if reply?.status == "ready" {
+                // The server only rebuilds a feed that is stale; a fresh one is returned as is.
+                refreshingFeed = false
+                await loadFeed(quiet: true)
+                showToast(reply?.message ?? "Your feed is already up to date.", tone: .info)
+            } else {
+                showToast("Finding fresh stories", tone: .info)
+                startFeedPolling()
+            }
         } catch {
+            refreshingFeed = false
+            await loadFeed(quiet: true)
             showToast(error.localizedDescription, tone: .error)
+        }
+    }
+
+    /// A thumb on a story. Tapping the thumb you already gave takes it back. The change shows at
+    /// once and is rolled back if the server doesn't take it.
+    func voteFeedItem(_ id: String, _ vote: String) {
+        guard let current = feedData?.feed?.items?.first(where: { $0.id == id }) else { return }
+        let prior = current.vote ?? ""
+        let next = prior == vote ? "none" : vote
+        setFeedVote(id, next == "none" ? "" : next)
+        Task { @MainActor in
+            do {
+                _ = try await requestData("/api/feed/items/\(id)/vote", method: "POST", body: ["vote": next])
+            } catch {
+                setFeedVote(id, prior)
+                showToast(error.localizedDescription, tone: .error)
+            }
+        }
+    }
+
+    private func setFeedVote(_ id: String, _ vote: String) {
+        guard var data = feedData, var items = data.feed?.items,
+              let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].vote = vote
+        data.feed?.items = items
+        feedData = data
+    }
+
+    func openStory(_ id: String) {
+        readerItemID = id
+        Task { await loadStory(id) }
+    }
+
+    func closeStory() {
+        readerItemID = nil
+    }
+
+    func loadStory(_ id: String, force: Bool = false) async {
+        if storyDocs[id] != nil && !force { return }
+        guard !storyLoading.contains(id) else { return }
+        storyLoading.insert(id)
+        storyErrors[id] = nil
+        defer { storyLoading.remove(id) }
+        do {
+            let response: StoryResponse = try await get("/api/feed/items/\(id)/story")
+            if let story = response.story { storyDocs[id] = story }
+            if let item = response.item, var data = feedData, var items = data.feed?.items,
+               let index = items.firstIndex(where: { $0.id == id }) {
+                items[index] = item
+                data.feed?.items = items
+                feedData = data
+            }
+        } catch {
+            storyErrors[id] = error.localizedDescription
         }
     }
 

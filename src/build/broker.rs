@@ -124,12 +124,12 @@ impl RunBroker {
         let total = kv_bytes(&self.kv) - old + new;
         let caps = &self.limits.caps;
         if !self.kv.contains_key(key) && self.kv.len() >= MAX_KEYS {
-            return BrokerReply::Err("This app has stored as many items as it is allowed to.".into());
+            return BrokerReply::Err("This bit has stored as many items as it is allowed to.".into());
         }
         if (caps.build_storage_bytes_per_app > 0 && total > caps.build_storage_bytes_per_app)
             || (caps.build_storage_bytes_total > 0 && total + self.other_apps_bytes > caps.build_storage_bytes_total)
         {
-            return BrokerReply::Err("This app's storage is full.".into());
+            return BrokerReply::Err("This bit's storage is full.".into());
         }
         self.kv.insert(key.to_string(), value.to_string());
         self.storage_changed = true;
@@ -148,7 +148,7 @@ impl RunBroker {
         let cutoff = now() - 86_400;
         self.app.notify_log.retain(|t| *t >= cutoff);
         if cap > 0 && self.app.notify_log.len() as u64 + self.notifications.len() as u64 >= cap {
-            return BrokerReply::Err("This app has sent as many notifications as it may today.".into());
+            return BrokerReply::Err("This bit has sent as many notifications as it may today.".into());
         }
         if self.mode == Mode::Real {
             self.notifications.push((title, body));
@@ -175,7 +175,7 @@ impl RunBroker {
         let cap = self.limits.caps.build_schedules_per_app as usize;
         let existing = self.app.schedules.iter().position(|s| s.id == id);
         if existing.is_none() && cap > 0 && self.app.schedules.len() >= cap {
-            return BrokerReply::Err(format!("An app may have at most {cap} schedules."));
+            return BrokerReply::Err(format!("A bit may have at most {cap} schedules."));
         }
         let entry = Schedule {
             id: id.to_string(),
@@ -249,11 +249,11 @@ impl RunBroker {
     /// memory or any other context, and everything that comes back is untrusted.
     fn ai(&mut self, request_json: &str) -> BrokerReply {
         if self.mode == Mode::Smoke {
-            return BrokerReply::Err("AI is not available while the app is being tested. Handle this error.".into());
+            return BrokerReply::Err("AI is not available while the bit is being tested. Handle this error.".into());
         }
         let res = self.limits.build.clone();
         if self.ai_calls >= res.ai_calls_per_run {
-            return BrokerReply::Err(format!("An app may make at most {} AI calls per run.", res.ai_calls_per_run));
+            return BrokerReply::Err(format!("A bit may make at most {} AI calls per run.", res.ai_calls_per_run));
         }
         let req: Value = match serde_json::from_str(request_json) {
             Ok(v) => v,

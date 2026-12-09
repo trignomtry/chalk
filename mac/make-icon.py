@@ -1,70 +1,52 @@
 #!/usr/bin/env python3
-"""Draw the Chalk app icon from the shipped ChalkMark.png.
+"""Build mac/Chalk/AppIcon.icns, the pre-Liquid-Glass fallback, from design/AppIcon.icon.
 
-The mark is the same transparent 512 px artwork the app loads in its header, so
-the dock icon, About window and in-app brand never drift apart.
+macOS 26 and newer draw the real Liquid Glass icon from the Assets.car that build.sh
+compiles out of the same .icon with actool. This .icns is only what older macOS, and
+builds made without Xcode 26+, show, so it is rendered by ictool (Icon Composer's
+command line renderer) from that one document. Edit the icon in design/, not here.
+
+    python3 mac/make-icon.py        # needs Xcode 26+ and iconutil, no Pillow
 """
-import os
+import shutil
 import subprocess
+import sys
 import tempfile
+from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFilter
+ROOT = Path(__file__).resolve().parent.parent
+ICON = ROOT / "design" / "AppIcon.icon"
+OUT = ROOT / "mac" / "Chalk" / "AppIcon.icns"
+ICTOOL = ("/Applications/Xcode.app/Contents/Applications/Icon Composer.app"
+          "/Contents/Executables/ictool")
 
-S = 1024
-BG = (11, 12, 13, 255)
+# iconset file name -> pixel size
+NAMES = {
+    "icon_16x16.png": 16, "icon_16x16@2x.png": 32,
+    "icon_32x32.png": 32, "icon_32x32@2x.png": 64,
+    "icon_128x128.png": 128, "icon_128x128@2x.png": 256,
+    "icon_256x256.png": 256, "icon_256x256@2x.png": 512,
+    "icon_512x512.png": 512, "icon_512x512@2x.png": 1024,
+}
 
-here = os.path.dirname(os.path.abspath(__file__))
-mark_path = os.path.join(here, "Chalk", "ChalkMark.png")
-out = os.path.join(here, "Chalk", "AppIcon.icns")
-
-# A dark rounded tile with the faintest mint/lilac wash.
-img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-tile = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-td = ImageDraw.Draw(tile)
-td.rounded_rectangle((44, 44, S - 44, S - 44), radius=228, fill=BG)
-
-glow = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-gd = ImageDraw.Draw(glow)
-gd.ellipse((520, 70, 1110, 660), fill=(143, 203, 180, 30))
-gd.ellipse((10, 510, 570, 1070), fill=(180, 168, 224, 22))
-glow = glow.filter(ImageFilter.GaussianBlur(115))
-tile.alpha_composite(glow)
-
-mask = Image.new("L", (S, S), 0)
-ImageDraw.Draw(mask).rounded_rectangle((44, 44, S - 44, S - 44), radius=228, fill=255)
-tile.putalpha(mask)
-img.alpha_composite(tile)
-
-# The real mark, cropped to its drawn bounds and centred on the tile.
-mark = Image.open(mark_path).convert("RGBA")
-mark = mark.crop(mark.getbbox())
-target_height = 612
-scale = target_height / mark.height
-mark = mark.resize(
-    (max(1, round(mark.width * scale)), target_height),
-    Image.LANCZOS,
-)
-img.alpha_composite(
-    mark,
-    ((S - mark.width) // 2, (S - mark.height) // 2 + 4),
-)
-
-# A hairline border keeps the tile crisp on light and dark desktops.
-border = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-ImageDraw.Draw(border).rounded_rectangle(
-    (44, 44, S - 44, S - 44), radius=228, outline=(255, 255, 255, 22), width=2
-)
-img.alpha_composite(border)
+if not Path(ICTOOL).exists():
+    sys.exit("ictool not found: install Xcode 26 or newer.")
 
 with tempfile.TemporaryDirectory() as tmp:
-    iconset = os.path.join(tmp, "AppIcon.iconset")
-    os.makedirs(iconset)
-    for size in (16, 32, 64, 128, 256, 512, 1024):
-        resized = img.resize((size, size), Image.LANCZOS)
-        resized.save(os.path.join(iconset, f"icon_{size}x{size}.png"))
-        if size <= 512:
-            resized2 = img.resize((size * 2, size * 2), Image.LANCZOS)
-            resized2.save(os.path.join(iconset, f"icon_{size}x{size}@2x.png"))
-    subprocess.run(["iconutil", "-c", "icns", iconset, "-o", out], check=True)
+    iconset = Path(tmp) / "AppIcon.iconset"
+    iconset.mkdir()
+    rendered = {}
+    for size in sorted(set(NAMES.values())):
+        png = Path(tmp) / f"{size}.png"
+        subprocess.run(
+            [ICTOOL, str(ICON), "--export-image", "--output-file", str(png),
+             "--platform", "macOS", "--rendition", "Default",
+             "--width", str(size), "--height", str(size), "--scale", "1",
+             "--design-generation", "26"],
+            check=True, capture_output=True)
+        rendered[size] = png
+    for name, size in NAMES.items():
+        shutil.copy(rendered[size], iconset / name)
+    subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(OUT)], check=True)
 
-print(out)
+print(OUT)

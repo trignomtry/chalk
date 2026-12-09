@@ -140,7 +140,7 @@
     refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>',
     branch: '<path d="M5 5v6a3 3 0 0 0 3 3h11"/><path d="m15 10 4 4-4 4"/>',
     more: '<circle cx="5" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.2" fill="currentColor" stroke="none"/>',
-    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4"/>',
+    sun: '<circle cx="12" cy="12" r="4.3"/><path d="M19.50 12.00L21.70 12.00M17.30 17.30L18.86 18.86M12.00 19.50L12.00 21.70M6.70 17.30L5.14 18.86M4.50 12.00L2.30 12.00M6.70 6.70L5.14 5.14M12.00 4.50L12.00 2.30M17.30 6.70L18.86 5.14"/>',
     focus: '<path d="M12 3v4M12 17v4M3 12h4M17 12h4"/><circle cx="12" cy="12" r="3.2"/>',
     tasks: '<rect x="4" y="4" width="16" height="16" rx="4"/><path d="m8 12 2.5 2.5L16 9"/>',
     note: '<path d="M5 4h14v16H5z"/><path d="M8 8h8M8 12h8M8 16h5"/>',
@@ -152,6 +152,11 @@
     cpu: '<rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/>',
     download: '<path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 21h16"/>',
     close: '<path d="M6 6l12 12M18 6 6 18"/>',
+    chevronLeft: '<path d="m15 5-7 7 7 7"/>',
+    thumbUp: '<path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/>',
+    thumbUpFill: '<path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z" fill="currentColor" fill-opacity=".3"/>',
+    thumbDown: '<path d="M17 14V2"/><path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z"/>',
+    bits: '<path d="M8.19 4.42 L17.1 11.37 L17.23 13.64 L14.91 13.85 L15.11 16.03 L13.32 16.54 L4.25 9.46 Q2.52 8.1 3.87 6.37 L5.11 4.79 Q6.46 3.06 8.19 4.42 Z"/><path d="M20.31 17.73 L18.47 18.31 L17.69 17.07 L19.53 16.49 Z" fill="currentColor" stroke-width="1"/><path d="M16.32 20.89 L14.92 20.59 L14.88 19.51 L16.28 19.81 Z" fill="currentColor" stroke-width="1"/>',
   };
   function icon(name, size = 14) {
     return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON[name] || ICON.spark}</svg>`;
@@ -167,7 +172,7 @@
     view: 'today',
 
     today: null, todayLoadedAt: 0, todayRefreshing: false, todayPoll: null,
-    feed: null, feedLoadedAt: 0, feedRefreshing: false, feedTopic: 'all', feedPoll: null,
+    feed: null, feedLoadedAt: 0, feedRefreshing: false, feedTopic: 'all', feedPoll: null, reader: null, feedScroll: 0,
     feedInterests: [],
 
     threads: [], activeThread: 'general', threadLoaded: false,
@@ -1546,13 +1551,16 @@
   }
 
   // ───────────────────────── Feed ─────────────────────────
+  // A news feed Chalk writes for the person: stories from what they follow, a rundown reader
+  // inside Chalk, and thumbs that teach it. Costs almost nothing: the server finds stories without
+  // the model, picks them with one small call, and writes a rundown only when one is opened.
   async function loadFeed({ quiet = false } = {}) {
     try {
       const data = await api('/api/feed');
       S.feed = data || null;
       S.feedInterests = data?.interests || [];
       S.feedLoadedAt = Date.now();
-      if (S.view === 'feed') renderFeedView();
+      if (S.view === 'feed' && !S.reader) renderFeedView();
       if (data?.feed?.status === 'refreshing') scheduleFeedPoll();
     } catch (e) {
       if (!quiet) {
@@ -1564,43 +1572,71 @@
 
   function feedTopics() {
     const set = [];
-    for (const topic of (S.feed?.feed?.topics || []).concat(S.feedInterests || [])) {
+    const learned = S.feed?.learnedTopics || [];
+    for (const topic of (S.feed?.feed?.topics || []).concat(S.feedInterests || [], learned)) {
       const clean = readText(topic);
       if (clean && !set.some((t) => t.toLowerCase() === clean.toLowerCase())) set.push(clean);
     }
     return set;
   }
 
-  function feedItemCard(item, index) {
+  function findFeedItem(id) {
+    return (S.feed?.feed?.items || []).find((item) => item.id === id) || null;
+  }
+
+  function storyTime(item) {
+    return item.publishedAt ? ago(item.publishedAt) : '';
+  }
+
+  function voteButtons(item) {
+    const up = item.vote === 'up';
+    const down = item.vote === 'down';
+    return `<span class="vote-row" role="group" aria-label="Rate this story">
+      <button type="button" class="vote-btn${up ? ' on' : ''}" data-feed-vote="up" data-feed-id="${esc(item.id)}" aria-pressed="${up}" aria-label="More like this" title="More like this">${icon(up ? 'thumbUpFill' : 'thumbUp', 16)}</button>
+      <button type="button" class="vote-btn${down ? ' on' : ''}" data-feed-vote="down" data-feed-id="${esc(item.id)}" aria-pressed="${down}" aria-label="Less like this" title="Less like this">${icon('thumbDown', 16)}</button>
+    </span>`;
+  }
+
+  function storyImage(item, cls = '') {
+    const src = safeUrl(item.image);
+    return src ? `<div class="story-img ${cls}"><img loading="lazy" decoding="async" referrerpolicy="no-referrer" src="${esc(src)}" alt="" onerror="this.parentNode.remove()"></div>` : '';
+  }
+
+  function storyCard(item, index) {
     if (!item) return '';
+    if (item.vote === 'down') {
+      return `<div class="story-hidden"><span>Fewer stories like this.</span><button type="button" class="link-btn" data-feed-vote="down" data-feed-id="${esc(item.id)}">Undo</button></div>`;
+    }
     const accent = normalizeAccent(item.accent);
-    const href = safeUrl(item.url);
-    const action = readText(item.action);
-    const local = !!action;
-    const tag = local ? 'button' : href ? 'a' : 'article';
-    const attrs = local
-      ? `type="button" data-feed-action="${esc(action)}"`
-      : href ? `href="${esc(href)}" target="_blank" rel="noopener noreferrer"` : '';
-    const hero = index === 0 ? ' hero' : '';
-    const meta = [item.source, item.topic].map((v) => readText(v)).filter(Boolean);
-    const summary = readText(item.summary);
-    const why = readText(item.why);
-    const footLabel = local ? 'Ask Chalk' : href ? 'Open in browser' : 'Read';
-    return `<${tag} class="feed-card accent-${accent}${hero}" ${attrs}>
-      <div class="feed-card-top">
-        <span class="feed-card-kicker">${hero ? 'Today’s pick' : (item.kind ? titleCase(item.kind) : 'For you')}</span>
-        <span class="feed-card-source">${meta.map((m) => esc(m)).join('<span class="meta-dot" aria-hidden="true">·</span>')}</span>
+    const hero = index === 0;
+    const time = storyTime(item);
+    const blurb = readText(item.summary);
+    const topic = readText(item.topic);
+    return `<article class="story accent-${accent}${hero ? ' hero' : ''}${item.image ? ' has-img' : ''}" data-story="${esc(item.id)}" tabindex="0" role="link" aria-label="Read: ${esc(item.title || 'story')}">
+      ${storyImage(item)}
+      <div class="story-body">
+        <div class="story-meta">
+          <span class="story-source">${esc(item.source || 'News')}</span>${time ? `<span class="meta-dot" aria-hidden="true">·</span><span>${esc(time)}</span>` : ''}
+        </div>
+        <h2>${esc(item.title || 'Untitled')}</h2>
+        ${blurb ? `<p class="story-blurb">${esc(blurb)}</p>` : ''}
+        <div class="story-foot">
+          ${topic ? `<span class="story-topic">${esc(topic)}</span>` : '<span></span>'}
+          ${voteButtons(item)}
+        </div>
       </div>
-      <h2>${esc(item.title || 'Untitled')}</h2>
-      ${summary ? `<p class="feed-summary">${esc(summary)}</p>` : ''}
-      ${why ? `<p class="feed-why"><span>Why this</span>${esc(why)}</p>` : ''}
-      <div class="feed-card-foot"><span>${esc(footLabel)}</span><span class="feed-arrow" aria-hidden="true">${local ? icon('arrow', 15) : icon('external', 14)}</span></div>
-    </${tag}>`;
+    </article>`;
+  }
+
+  function feedSkeleton() {
+    const row = '<div class="story skeleton-feed"><div class="story-body"><div class="skeleton skeleton-line short"></div><div class="skeleton skeleton-line wide"></div><div class="skeleton skeleton-line medium"></div></div></div>';
+    return `<div class="story-list"><div class="story hero skeleton-feed"><div class="story-body"><div class="skeleton skeleton-line short"></div><div class="skeleton skeleton-line wide"></div><div class="skeleton skeleton-line wide"></div><div class="skeleton skeleton-line medium"></div></div></div>${row}${row}${row}</div>`;
   }
 
   function renderFeedView() {
     const box = $('feed-content');
     if (!box) return;
+    if (S.reader) { renderReader(); return; }
     if (!S.feed) {
       box.innerHTML = `<div class="view-error"><p class="eyebrow">Feed</p><h1>Gathering a few good things.</h1><button type="button" class="btn" id="feed-retry">Try again</button></div>`;
       $('feed-retry')?.addEventListener('click', () => loadFeed());
@@ -1616,9 +1652,9 @@
       ? items
       : items.filter((item) => String(item.topic || '').toLowerCase() === S.feedTopic.toLowerCase());
     const refreshing = !!S.feedRefreshing || feed.status === 'refreshing';
-    const failed = feed.status === 'failed' || !!data.error;
+    const failed = (feed.status === 'failed' && !items.length) || !!data.error;
     const statusText = !enabled ? 'Feed is off'
-      : refreshing ? 'Gathering new ideas'
+      : refreshing ? 'Finding stories'
       : failed ? 'The last refresh didn’t finish'
       : feed.generatedAt ? `Updated ${ago(feed.generatedAt)}` : 'Made for you';
 
@@ -1626,20 +1662,22 @@
     if (!enabled) {
       content = `<div class="feed-state-card"><span class="state-icon">${icon('inbox', 22)}</span><p class="eyebrow">Quiet by choice</p><h2>Your feed is off.</h2><p>You can turn it back on, and choose the topics you care about, in Settings.</p><button type="button" class="btn primary" data-open-settings-section="today">Open Today &amp; Feed settings</button></div>`;
     } else if (refreshing && !items.length) {
-      content = `<div class="feed-grid"><div class="feed-card hero skeleton-feed"><div class="skeleton skeleton-line short"></div><div class="skeleton skeleton-line wide"></div><div class="skeleton skeleton-line medium"></div><div class="skeleton skeleton-line wide"></div></div><div class="feed-card skeleton-feed"><div class="skeleton skeleton-line short"></div><div class="skeleton skeleton-line wide"></div><div class="skeleton skeleton-line medium"></div></div><div class="feed-card skeleton-feed"><div class="skeleton skeleton-line short"></div><div class="skeleton skeleton-line wide"></div><div class="skeleton skeleton-line medium"></div></div></div>`;
+      content = feedSkeleton();
     } else if (!items.length) {
-      content = `<div class="feed-state-card"><span class="state-icon">${icon('sun', 22)}</span><p class="eyebrow">A quiet feed</p><h2>Nothing worth your attention yet.</h2><p>${failed ? 'The last refresh didn’t finish. Try again when you’re ready.' : 'Chalk will gather a few things when there is something worth reading.'}</p><button type="button" class="btn primary" id="feed-refresh">Refresh feed</button></div>`;
+      content = `<div class="feed-state-card"><span class="state-icon">${icon('sun', 22)}</span><p class="eyebrow">A quiet feed</p><h2>No stories yet.</h2><p>${failed ? 'The last refresh didn’t finish. Try again when you’re ready.' : 'Chalk will bring in a few stories as soon as there is news about what you follow.'}</p><button type="button" class="btn primary" id="feed-refresh">Find stories</button></div>`;
     } else if (!filtered.length) {
       content = `<div class="feed-state-card"><span class="state-icon">${icon('search', 22)}</span><h2>Nothing in “${esc(S.feedTopic)}” yet.</h2><p>Try another topic, or see everything Chalk found.</p><button type="button" class="btn" data-feed-topic="all">Show all</button></div>`;
     } else {
-      content = `<div class="feed-grid">${filtered.map(feedItemCard).join('')}</div>`;
+      content = `<div class="story-list">${filtered.map(storyCard).join('')}</div>`;
     }
+
+    const note = enabled && feed.note ? `<div class="feed-note"><span>${esc(feed.note)}</span><button type="button" class="link-btn" data-open-settings-section="today">Choose topics</button></div>` : '';
 
     box.innerHTML = `<div class="feed-head">
       <div>
-        <p class="eyebrow">A little wider than your day</p>
-        <h1>Worth a look.</h1>
-        <p class="feed-sub">A small, considered feed from the things you care about. No infinite scroll.</p>
+        <p class="eyebrow">Current events</p>
+        <h1>For you.</h1>
+        <p class="feed-sub">The stories behind what you follow, written up by Chalk. Give one a thumbs up or down and your feed learns.</p>
       </div>
       <div class="feed-head-actions">
         <span class="feed-status${refreshing ? ' busy' : ''}"><span class="status-dot" aria-hidden="true"></span>${esc(statusText)}</span>
@@ -1649,9 +1687,109 @@
     ${enabled && topics.length ? `<div class="feed-topics" role="group" aria-label="Feed topics">
       <button type="button" class="feed-topic${S.feedTopic === 'all' ? ' active' : ''}" aria-pressed="${S.feedTopic === 'all'}" data-feed-topic="all">All</button>
       ${topics.map((topic) => `<button type="button" class="feed-topic${S.feedTopic.toLowerCase() === topic.toLowerCase() ? ' active' : ''}" aria-pressed="${S.feedTopic.toLowerCase() === topic.toLowerCase()}" data-feed-topic="${esc(topic)}">${esc(topic)}</button>`).join('')}
+      <button type="button" class="feed-topic edit" data-open-settings-section="today" title="Choose what you follow">${icon('plus', 12)}<span>Topics</span></button>
     </div>` : ''}
+    ${note}
     ${content}`;
     $('feed-refresh')?.addEventListener('click', refreshFeed);
+  }
+
+  // ── thumbs ──
+  async function voteFeed(id, vote) {
+    const item = findFeedItem(id);
+    if (!item) return;
+    const prior = item.vote || '';
+    const next = prior === vote ? 'none' : vote;
+    item.vote = next === 'none' ? '' : next;
+    if (S.reader?.id === id && S.reader.item) S.reader.item.vote = item.vote;
+    if (S.view === 'feed') renderFeedView();
+    try {
+      await api(`/api/feed/items/${encodeURIComponent(id)}/vote`, { method: 'POST', body: { vote: next } });
+    } catch (e) {
+      item.vote = prior;
+      if (S.reader?.id === id && S.reader.item) S.reader.item.vote = prior;
+      if (S.view === 'feed') renderFeedView();
+      toast(e.message, 'error');
+    }
+  }
+
+  // ── reader ──
+  async function openStory(id) {
+    const item = findFeedItem(id);
+    if (!item) return;
+    S.feedScroll = $('feed-scroll')?.scrollTop || 0;
+    S.reader = { id, item, state: 'loading' };
+    renderFeedView();
+    $('feed-scroll')?.scrollTo({ top: 0 });
+    try {
+      const data = await api(`/api/feed/items/${encodeURIComponent(id)}/story`);
+      if (S.reader?.id !== id) return;
+      S.reader = { id, item: Object.assign(item, data.item || {}), story: data.story, state: 'ready' };
+    } catch (e) {
+      if (S.reader?.id !== id) return;
+      S.reader = { id, item, state: 'error', error: e.message };
+    }
+    renderFeedView();
+  }
+
+  function closeStory() {
+    S.reader = null;
+    renderFeedView();
+    requestAnimationFrame(() => $('feed-scroll')?.scrollTo({ top: S.feedScroll || 0 }));
+  }
+
+  function storySectionHtml(sec) {
+    const callout = /why it matters/i.test(sec.title) ? ' callout' : '';
+    return `<section class="reader-sec${callout}">
+      <h2>${esc(sec.title)}</h2>
+      ${(sec.paragraphs || []).map((p) => `<p>${esc(p)}</p>`).join('')}
+      ${(sec.bullets || []).length ? `<ul>${sec.bullets.map((b) => `<li>${esc(b)}</li>`).join('')}</ul>` : ''}
+    </section>`;
+  }
+
+  function renderReader() {
+    const box = $('feed-content');
+    const r = S.reader;
+    if (!box || !r) return;
+    const item = r.item;
+    const accent = normalizeAccent(item.accent);
+    const story = r.story;
+    const original = safeUrl(item.url);
+    const meta = [item.topic, item.source, storyTime(item), story?.readMinutes ? `${story.readMinutes} min read` : ''].map(readText).filter(Boolean);
+    let body;
+    if (r.state === 'loading') {
+      body = `<div class="reader-loading" aria-live="polite"><span class="mini-spinner"></span><span>Chalk is reading this one…</span></div>
+        <div class="skeleton skeleton-line wide"></div><div class="skeleton skeleton-line wide"></div><div class="skeleton skeleton-line medium"></div><div class="skeleton skeleton-line wide"></div><div class="skeleton skeleton-line short"></div>`;
+    } else if (r.state === 'error') {
+      body = `<div class="reader-error"><p>${esc(r.error || 'Chalk couldn’t read that story.')}</p><div class="reader-error-actions"><button type="button" class="btn small" data-feed-reader-retry>Try again</button>${original ? `<a class="btn small ghost" href="${esc(original)}" target="_blank" rel="noopener noreferrer">Open the original ${icon('external', 12)}</a>` : ''}</div></div>`;
+    } else {
+      const sources = (story.sources || []).filter(Boolean);
+      const sourceLine = sources.length
+        ? `Rundown written by Chalk from reporting by ${sources.length === 1 ? esc(sources[0]) : `${sources.slice(0, -1).map(esc).join(', ')} and ${esc(sources[sources.length - 1])}`}.`
+        : 'Rundown written by Chalk.';
+      body = `${story.tldr ? `<section class="reader-tldr"><span class="reader-label">The rundown</span><p>${esc(story.tldr)}</p></section>` : ''}
+        ${(story.sections || []).map(storySectionHtml).join('')}
+        ${story.limited ? '<p class="reader-note">Chalk could only see part of this story, so this rundown is short on detail.</p>' : ''}
+        <footer class="reader-foot">
+          <p class="reader-sources">${sourceLine}</p>
+          <div class="reader-foot-row">
+            <span class="reader-rate"><span>Was this useful?</span>${voteButtons(item)}</span>
+            ${original ? `<a class="reader-orig" href="${esc(original)}" target="_blank" rel="noopener noreferrer">Read the original at ${esc(item.source || hostOf(original) || 'the source')} ${icon('external', 12)}</a>` : ''}
+          </div>
+        </footer>`;
+    }
+    box.innerHTML = `<div class="reader-wrap accent-${accent}">
+      <div class="reader-bar">
+        <button type="button" class="reader-back" data-feed-reader-back>${icon('chevronLeft', 16)}<span>For you</span></button>
+        <span class="reader-bar-votes">${voteButtons(item)}</span>
+      </div>
+      <article class="reader">
+        <p class="reader-meta">${meta.map(esc).join('<span class="meta-dot" aria-hidden="true">·</span>')}</p>
+        <h1>${esc(item.title || 'Untitled')}</h1>
+        ${storyImage(item, 'reader-img')}
+        ${body}
+      </article>
+    </div>`;
   }
 
   function scheduleFeedPoll() {
@@ -1664,14 +1802,14 @@
         const data = await api('/api/feed');
         S.feed = data || null;
         S.feedLoadedAt = Date.now();
-        if (S.view === 'feed') renderFeedView();
         const status = data?.feed?.status;
+        if (S.view === 'feed' && !S.reader) renderFeedView();
         if (status === 'ready' || status === 'failed' || tries > 30) {
           clearInterval(S.feedPoll);
           S.feedPoll = null;
           S.feedRefreshing = false;
           if (status === 'ready') toast('Your feed is fresh', 'success');
-          if (S.view === 'feed') renderFeedView();
+          if (S.view === 'feed' && !S.reader) renderFeedView();
         }
       } catch {
         if (tries > 30) { clearInterval(S.feedPoll); S.feedPoll = null; S.feedRefreshing = false; }
@@ -1684,10 +1822,15 @@
     S.feedRefreshing = true;
     renderFeedView();
     try {
-      await api('/api/feed/refresh', { method: 'POST', body: {} });
-      if (S.feed?.feed) S.feed.feed.status = 'refreshing';
-      toast('Gathering a fresh feed', 'info');
-      scheduleFeedPoll();
+      const res = await api('/api/feed/refresh', { method: 'POST', body: {} });
+      if (res?.status === 'ready') {
+        S.feedRefreshing = false;
+        toast(res.message || 'Your feed is already up to date.', 'info');
+      } else {
+        if (S.feed?.feed) S.feed.feed.status = 'refreshing';
+        toast('Finding fresh stories', 'info');
+        scheduleFeedPoll();
+      }
     } catch (e) {
       toast(e.message, 'error');
       S.feedRefreshing = false;
@@ -2741,10 +2884,21 @@
     });
 
     $('feed-content').addEventListener('click', (event) => {
+      const vote = event.target.closest('[data-feed-vote]');
+      if (vote) { event.preventDefault(); event.stopPropagation(); voteFeed(vote.dataset.feedId, vote.dataset.feedVote); return; }
+      if (event.target.closest('[data-feed-reader-back]')) { closeStory(); return; }
+      if (event.target.closest('[data-feed-reader-retry]')) { if (S.reader) openStory(S.reader.id); return; }
       const topic = event.target.closest('[data-feed-topic]');
       if (topic) { S.feedTopic = topic.dataset.feedTopic; renderFeedView(); return; }
+      const story = event.target.closest('[data-story]');
+      if (story) { openStory(story.dataset.story); return; }
       const card = event.target.closest('[data-feed-action]');
       if (card) { event.preventDefault(); askChalkMain(card.dataset.feedAction); }
+    });
+    $('feed-content').addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      const story = event.target.closest?.('[data-story]');
+      if (story && event.target === story) { event.preventDefault(); openStory(story.dataset.story); }
     });
 
     // Shared row actions and settings shortcuts.
@@ -2781,7 +2935,9 @@
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         closeMenu();
+        const anyDialog = $$('dialog').some((d) => d.open);
         $$('dialog').forEach((d) => { if (d.open) d.close(); });
+        if (!anyDialog && S.reader && S.view === 'feed') closeStory();
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();

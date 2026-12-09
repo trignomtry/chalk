@@ -154,7 +154,7 @@ impl BuildHub {
                 set_status(if requested == "off" {
                     "Chalk Build is turned off (CHALK_BUILD_MODE=off).".into()
                 } else {
-                    "Building apps on this server is off. Set CHALK_BUILDER_URL to a separate builder, or CHALK_BUILD_MODE=local to compile here in a sandbox.".into()
+                    "Building bits on this server is off. Set CHALK_BUILDER_URL to a separate builder, or CHALK_BUILD_MODE=local to compile here in a sandbox.".into()
                 });
                 println!("  build:    off ({})", hub.status());
             }

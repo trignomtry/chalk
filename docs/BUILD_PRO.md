@@ -28,9 +28,11 @@ agent is the Rust crate `crates/chalk-protocol` (the source of truth for those t
 
 ## Security model (summary)
 
-* The agent connects out only. Pairing: a signed-in Pro user creates a one-time code (10 min) in a
-  client and runs `chalk-agent pair <code>` on the computer. The agent receives a device token; the
-  server stores only its hash. Revoking a device in any client invalidates the token at once.
+* The agent connects out only. Pairing: a signed-in Pro user creates a one-time code (10 min) and the
+  computer exchanges it for a device token; the server stores only its hash. On a Mac, **Chalk for
+  Mac does this for you**: *Build → Set up this Mac* creates the code, pairs, authorises the folder
+  you pick and starts the agent at login, with no Terminal. Other computers can still run
+  `chalk-agent pair <code>`. Revoking a device in any client invalidates the token at once.
 * The cloud can only **narrow** the agent's permissions. Authorising folders, connecting an arbitrary
   path, and widening a grant happen locally (CLI) on the computer.
 * Remote clients can connect only repositories *discovered inside folders the person authorised*.
@@ -134,9 +136,30 @@ demand.
 ## Desktop agent
 
 `chalk-agent` (crates/chalk-agent) — CLI: `pair <code> [--server URL] [--name N]`, `run`, `status`, `revoke`,
-`roots add|list|remove`, `project add|list|move|remove|refresh|discover`, `grants show|set`.
-Its dev directory is `~/.chalk/build-pro/` (`CHALK_AGENT_HOME` overrides). See that crate's docs for the
-registry, policy, locks and engine details.
+`roots add|list|remove`, `project add|list|move|remove|refresh|discover`, `grants show|set`,
+`install-service --enable`. Its dev directory is `~/.chalk/build-pro/` (`CHALK_AGENT_HOME` overrides).
+See that crate's docs for the registry, policy, locks and engine details.
+
+### One-click setup on a Mac
+
+Chalk for Mac carries everything Build Pro needs, so a person never installs the agent or OpenCode:
+
+* `mac/build.sh` builds `chalk-agent` (both architectures, `lipo`ed) and downloads the pinned OpenCode
+  release for each architecture (SHA-256 checked, cached in the git-ignored `mac/vendor/`). They go
+  into the app as `Contents/Helpers/chalk-agent`, `opencode-*.zip` and `helpers.json`. OpenCode ships
+  as a zip (about 120 MB each) and is unpacked on first use, which keeps the app near 240 MB instead
+  of twice that. A debug build leaves the helpers out unless you pass `--with-helpers`;
+  `CHALK_SKIP_HELPERS=1` leaves them out of a release build. Building the Intel half adds the
+  `x86_64-apple-darwin` Rust target for you the first time (it needs the network).
+* *Set up this Mac* (`mac/Chalk/BuildProLocalAgent.swift`) copies the helpers to
+  `~/Library/Application Support/Chalk/Build Pro/`, unpacks OpenCode there, pairs the device through
+  the same pairing API, asks for the projects folder with the standard Open panel (that choice is the
+  authorisation, exactly like `roots add`), and runs `chalk-agent install-service --enable` so it
+  starts at login. The LaunchAgent gets a `PATH` that includes the usual git/Node/Homebrew locations
+  and the agent looks for `opencode` next to its own binary first. Opening Chalk later refreshes the
+  helpers when the app has a newer version.
+* The Mac app is ad-hoc signed, so macOS shows its normal "background item added" notice for the
+  login helper. A Developer ID signed and notarized build removes the Gatekeeper warnings.
 
 ## Contract clarifications
 

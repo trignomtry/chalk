@@ -1,12 +1,11 @@
 //! The Today view and the personal feed.
 //!
 //! Chalk prepares a small, human briefing during quiet hours so it is ready when the person
-//! wakes. It is made from real data only: calendar, follow-ups, goals and memory. The feed is
-//! built from the person's explicit interests (never private memory text) plus a quiet web
-//! search, with a few local cards when there is something worth acting on.
+//! wakes. It is made from real data only: calendar, follow-ups, goals and memory. The personal
+//! news feed is built in `feed.rs`; this file decides when it is rebuilt (rarely, and only for
+//! people who are actually using Chalk) so it stays cheap.
 
 use std::{
-    collections::HashSet,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -19,16 +18,19 @@ use serde_json::json;
 
 use crate::{
     AppState,
+    feed,
     learner::{
-        FeedItem, FeedState, LearnerData, TodayView, TodayWidget, TodayWidgetRow, add_days,
-        expand_dates, new_id, now, today_local,
+        LearnerData, TodayView, TodayWidget, TodayWidgetRow, add_days, expand_dates, new_id, now,
+        today_local,
     },
-    memory, web, workspace,
+    memory, workspace,
 };
 
-const DEFAULT_TOPICS: [&str; 4] = ["design", "technology", "science", "productivity"];
 const RETRY_SECS: i64 = 10 * 60;
-const FEED_REFRESH_SECS: i64 = 6 * 60 * 60;
+/// A ready feed is refreshed on its own at most this often, and only for someone who has used
+/// Chalk in the last two days. (They can always pull to refresh.)
+const FEED_REFRESH_SECS: i64 = 12 * 60 * 60;
+const FEED_ACTIVE_WINDOW_SECS: i64 = 2 * 24 * 60 * 60;
 
 static PREPARING: AtomicBool = AtomicBool::new(false);
 
@@ -113,10 +115,15 @@ async fn tick(st: Arc<AppState>) -> Result<(), String> {
             && (target_view.date != target
                 || (target_view.status != "ready"
                     && now_ts - target_view.attempted_at > RETRY_SECS));
+        // Someone who has not opened Chalk for days gets no feed prepared: nobody is reading it.
+        let feed_active = now_ts - last_user < FEED_ACTIVE_WINDOW_SECS;
         let feed_due = feed_enabled
+            && feed_active
             && (feed.date != target
+                || feed.version < feed::FEED_VERSION
                 || (feed.status != "ready" && now_ts - feed.generated_at > RETRY_SECS));
         let feed_stale = feed_enabled
+            && feed_active
             && feed.status == "ready"
             && !quiet_now(&quiet_start, &quiet_end)
             && now_ts - feed.generated_at > FEED_REFRESH_SECS;
@@ -276,12 +283,38 @@ async fn prepare(
     }
 
     if feed_due {
-        let feed = build_feed(st, &data, &name, target).await;
-        let feed_for_save = feed.clone();
-        let _ = st.learners.update(username, move |d| {
-            d.feed = feed_for_save.clone();
-            Ok(())
-        });
+        match feed::build(st, &data, target).await {
+            Ok(built) => {
+                let explicit = feed::explicit_topics(&data);
+                let _ = st.learners.update(username, move |d| {
+                    // Votes made while this was being built stay on stories that are still here.
+                    let votes: std::collections::HashMap<String, String> = d
+                        .feed
+                        .items
+                        .iter()
+                        .filter(|i| !i.vote.is_empty())
+                        .map(|i| (i.url.clone(), i.vote.clone()))
+                        .collect();
+                    d.feed = built.feed.clone();
+                    for item in &mut d.feed.items {
+                        if let Some(v) = votes.get(&item.url) {
+                            item.vote = v.clone();
+                        }
+                    }
+                    feed::absorb(&mut d.feed_taste, &explicit, &built);
+                    Ok(())
+                });
+            }
+            Err(e) => {
+                eprintln!("feed {username}: {e}");
+                let _ = st.learners.update(username, |d| {
+                    // Keep what the person already has; just say the refresh did not finish.
+                    d.feed.status = if d.feed.items.is_empty() { "failed" } else { "ready" }.into();
+                    d.feed.generated_at = now();
+                    Ok(())
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -814,182 +847,6 @@ fn fallback_today(data: &LearnerData, date: &str) -> TodayView {
     }
 }
 
-async fn build_feed(st: &Arc<AppState>, data: &LearnerData, name: &str, date: &str) -> FeedState {
-    let topics = feed_topics(data);
-    let mut items: Vec<FeedItem> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let year = Local::now().format("%Y").to_string();
-    for (index, topic) in topics.iter().take(4).enumerate() {
-        let mut hits: Vec<(String, String, String, String)> = Vec::new();
-        // Google News RSS is the dependable base: a publisher and a real headline. The
-        // HTML search is a second pass for topics that are not in the news.
-        if let Ok(items) = web::news(&st.http, topic, 4).await {
-            for item in items {
-                hits.push((item.title, item.url, item.summary, item.source));
-            }
-        }
-        if hits.is_empty() {
-            let query = format!("{topic} {year}");
-            if let Ok(items) = web::search(&st.http, &query, 3).await {
-                for hit in items {
-                    let source = reqwest::Url::parse(&hit.url)
-                        .ok()
-                        .and_then(|u| u.host_str().map(str::to_string))
-                        .unwrap_or_else(|| "web".into())
-                        .trim_start_matches("www.")
-                        .to_string();
-                    hits.push((hit.title, hit.url, hit.snippet, source));
-                }
-            }
-        }
-        for (title, url, summary, source) in hits {
-            if url.trim().is_empty() || !seen.insert(url.clone()) {
-                continue;
-            }
-            let title: String = title.chars().take(160).collect();
-            // Google News often repeats the headline as its description. A card with the
-            // same sentence twice reads worse than a card with just the headline.
-            let summary = summary.trim();
-            let summary = if summary.len() < 12
-                || summary
-                    .to_lowercase()
-                    .starts_with(&title.to_lowercase().chars().take(48).collect::<String>())
-            {
-                String::new()
-            } else {
-                summary.chars().take(320).collect()
-            };
-            items.push(FeedItem {
-                id: new_id("feed"),
-                title,
-                summary,
-                url,
-                source: source.chars().take(60).collect(),
-                topic: topic.clone(),
-                kind: "article".into(),
-                accent: ["mint", "coral", "lilac", "sun"][index % 4].into(),
-                why: format!("Because you follow {topic}"),
-                action: String::new(),
-                created_at: now(),
-            });
-        }
-    }
-    let today = today_local();
-    let agenda = agenda_lines(data, &today);
-    if !agenda.is_empty() {
-        items.push(FeedItem {
-            id: new_id("feed"),
-            title: "Your day at a glance".into(),
-            summary: agenda
-                .iter()
-                .take(4)
-                .map(|l| {
-                    let parts: Vec<&str> = l.split('|').map(str::trim).collect();
-                    match parts.as_slice() {
-                        [time, title, ..] if !time.is_empty() => {
-                            format!("{time} · {title}")
-                        }
-                        [title, ..] => (*title).to_string(),
-                        _ => l.clone(),
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("  ·  "),
-            url: String::new(),
-            source: "Chalk".into(),
-            topic: "your day".into(),
-            kind: "calendar".into(),
-            accent: "mint".into(),
-            why: "From your calendar".into(),
-            action: "What’s on my calendar today?".into(),
-            created_at: now(),
-        });
-    }
-    let open: Vec<String> = task_lines(data, &today);
-    if !open.is_empty() {
-        items.push(FeedItem {
-            id: new_id("feed"),
-            title: "A few open loops".into(),
-            summary: format!(
-                "{} task{} still open. Want to clear one?",
-                open.len(),
-                if open.len() == 1 { "" } else { "s" }
-            ),
-            url: String::new(),
-            source: "Chalk".into(),
-            topic: "getting things done".into(),
-            kind: "memory".into(),
-            accent: "lilac".into(),
-            why: "From your calendar".into(),
-            action: "Help me clear one open task today.".into(),
-            created_at: now(),
-        });
-    }
-    if let Some(goal) = data
-        .profile
-        .goals
-        .iter()
-        .find(|g| g.status == "active" && !g.text.trim().is_empty())
-    {
-        items.push(FeedItem {
-            id: new_id("feed"),
-            title: "Still on your mind".into(),
-            summary: goal.text.chars().take(220).collect(),
-            url: String::new(),
-            source: "Chalk".into(),
-            topic: "your goals".into(),
-            kind: "memory".into(),
-            accent: "coral".into(),
-            why: format!("A goal you set, {name}"),
-            action: format!("Help me make progress on: {}", goal.text),
-            created_at: now(),
-        });
-    }
-    if items.is_empty() {
-        items.push(FeedItem {
-            id: new_id("feed"),
-            title: "A quiet feed".into(),
-            summary: "No fresh reads came back today. Add a few interests in Settings and Chalk will fill this in.".into(),
-            url: String::new(),
-            source: "Chalk".into(),
-            topic: "notes".into(),
-            kind: "idea".into(),
-            accent: "mint".into(),
-            why: "Chalk".into(),
-            action: "Help me pick a few interests for my feed.".into(),
-            created_at: now(),
-        });
-    }
-    FeedState {
-        date: date.to_string(),
-        generated_at: now(),
-        status: "ready".into(),
-        topics,
-        items: items.into_iter().take(22).collect(),
-    }
-}
-
-fn feed_topics(data: &LearnerData) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for raw in &data.settings.interests {
-        let topic: String = raw
-            .trim()
-            .chars()
-            .filter(|c| c.is_alphanumeric() || c.is_whitespace() || matches!(c, '-' | '&' | '\''))
-            .take(40)
-            .collect();
-        let topic = topic.trim().to_string();
-        if !topic.is_empty() && !out.iter().any(|t| t.eq_ignore_ascii_case(&topic)) {
-            out.push(topic);
-        }
-    }
-    if out.is_empty() {
-        out = DEFAULT_TOPICS.iter().map(|s| s.to_string()).collect();
-    }
-    out.truncate(6);
-    out
-}
-
 /// A compact, deterministic deck for tests and for a view that cannot be generated.
 pub fn fallback_for(data: &LearnerData, date: &str) -> TodayView {
     fallback_today(data, date)
@@ -1015,13 +872,6 @@ mod tests {
         assert_eq!(widgets[0].rows.len(), 2);
         assert_eq!(widgets[0].rows[0].kind, "agenda");
         assert_eq!(widgets[1].rows[0].kind, "note");
-    }
-
-    #[test]
-    fn feed_topics_do_not_carry_private_memory() {
-        let mut data = LearnerData::fresh("x");
-        data.settings.interests = vec!["design".into(), "cooking".into()];
-        assert_eq!(feed_topics(&data), vec!["design", "cooking"]);
     }
 
     #[test]

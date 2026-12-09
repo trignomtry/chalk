@@ -243,18 +243,30 @@ early. After quiet hours end it sends one phone notification when the view is re
 
 ## Feed
 
-- `GET /api/feed` → `{ feed: FeedState, enabled, interests, serverNow }`
-- `POST /api/feed/refresh` → `{ ok, status:"refreshing" }`
+Current events picked for the person: fresh headlines for their interests, one model call to
+choose and caption about a dozen, and a Chalk-written rundown per story that is generated the
+first time it is opened and cached. Thumbs teach `FeedTaste`.
+
+- `GET /api/feed` → `{ feed: FeedState, enabled, interests, learnedTopics, serverNow }`
+- `POST /api/feed/refresh` → `{ ok, status:"refreshing" }`, or `{ ok, status:"ready", message }`
+  when the feed is already fresh (the call is rate-limited)
+- `POST /api/feed/items/{id}/vote` `{ vote:"up"|"down"|"none" }` → `{ ok, item }`
+- `GET /api/feed/items/{id}/story` → `{ item, story }`, `404` when the item is gone
 
 `FeedState`:
-`{ date, generatedAt, status:"ready|refreshing|failed", topics:[string],
-   items:[FeedItem] }`
+`{ date, generatedAt, status:"ready|refreshing|failed", topics:[string], note,
+   items:[FeedItem], version }`
 
 `FeedItem`:
-`{ id, title, summary, url, source, topic, kind:"article|read|idea|memory|calendar",
-   accent, why, action, createdAt }`
-Cards with an `action` are local Chalk cards: tapping sends that prompt in the
-main chat. Cards with `url` open the link externally.
+`{ id, title, summary, url, source, topic, kind:"story", accent, why, action, createdAt,
+   publishedAt, image, vote:"up|down|" }`
+Tapping a story opens the in-app reader; `url` is only the link to the original article at the
+bottom of it.
+
+`story`:
+`{ tldr, sections:[{ title, paragraphs:[string], bullets:[string] }], limited, sources:[string],
+   readMinutes, generatedAt }`. `limited` is true when only the headline and snippet were
+available, so the rundown is short.
 
 ## Native sign-in (no pairing code)
 
@@ -265,7 +277,8 @@ main chat. Cards with `url` open the link externally.
    `chalkmac://auth?code=…`).
 3. `POST /api/auth/app/claim` `{ code, deviceName }` →
    `{ ok, session, username, displayName, expiresAt }`.
-4. Store `session` in the Keychain and send
+4. Store `session` (Keychain on iOS; an owner-only file in Application Support on macOS, so rebuilds
+   never prompt) and send
    `Authorization: Bearer <session>` on every request.
 
 The web app keeps using the normal HttpOnly session cookie.

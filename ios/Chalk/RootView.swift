@@ -131,7 +131,11 @@ struct MainView: View {
             BuildHubView()
                 .tag(ChalkTab.apps)
                 .tabItem {
-                    Label("Apps", systemImage: "square.grid.2x2")
+                    Label {
+                        Text("Bits")
+                    } icon: {
+                        Image(uiImage: BitsTabIcon.image)
+                    }
                 }
                 .badge(store.buildNeedsAttention ? 1 : 0)
 
@@ -157,7 +161,7 @@ struct MainView: View {
     }
 }
 
-/// The Apps tab: Chalk's small apps, and Build Pro beside them. The tab bar already holds five
+/// The Bits tab: the little tools Chalk builds for you, and Build Pro beside them. The tab bar already holds five
 /// tabs, so Build lives here rather than pushing Settings into "More".
 struct BuildHubView: View {
     @EnvironmentObject private var store: AppStore
@@ -165,7 +169,7 @@ struct BuildHubView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                chip("Apps", section: .apps, attention: false)
+                chip("Bits", section: .apps, attention: false)
                 chip("Build", section: .build, attention: store.buildNeedsAttention)
                 Spacer(minLength: 0)
             }

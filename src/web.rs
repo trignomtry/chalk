@@ -29,6 +29,10 @@ pub struct NewsHit {
     pub url: String,
     pub summary: String,
     pub source: String,
+    /// Unix seconds, or 0 when the feed gave no date.
+    pub published_at: i64,
+    /// An https thumbnail, or empty.
+    pub image: String,
 }
 
 #[derive(Clone, Debug)]
@@ -159,9 +163,115 @@ fn parse_news(xml: &str, limit: usize) -> Vec<NewsHit> {
             } else {
                 source.chars().take(60).collect()
             },
+            published_at: 0,
+            image: String::new(),
         });
     }
     out
+}
+
+/// Bing News RSS for a topic. Unlike Google News it names the real article address, a short
+/// snippet, the publisher, a date and a thumbnail, so a story can be read and summarised.
+pub async fn bing_news(
+    http: &reqwest::Client,
+    topic: &str,
+    limit: usize,
+) -> Result<Vec<NewsHit>, String> {
+    let topic = topic.trim();
+    if topic.is_empty() {
+        return Err("A news topic needs a name.".into());
+    }
+    let response = http
+        .get("https://www.bing.com/news/search")
+        .query(&[
+            ("q", topic),
+            ("format", "rss"),
+            ("setmkt", "en-US"),
+            ("qft", "interval=\"8\""),
+        ])
+        .headers(headers())
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("News search failed: {}", e.without_url()))?;
+    if !response.status().is_success() {
+        return Err(format!("News search returned HTTP {}", response.status()));
+    }
+    let body = response.text().await.map_err(|e| e.to_string())?;
+    Ok(parse_bing_news(&body, limit.clamp(1, 20)))
+}
+
+fn parse_bing_news(xml: &str, limit: usize) -> Vec<NewsHit> {
+    let lower = xml.to_lowercase();
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while out.len() < limit {
+        let Some(open_rel) = lower[pos..].find("<item") else {
+            break;
+        };
+        let open = pos + open_rel;
+        let Some(close_rel) = lower[open..].find("</item>") else {
+            break;
+        };
+        let close = open + close_rel;
+        let item = &xml[open..close + 7];
+        pos = close + 7;
+
+        let title = xml_field(item, "title");
+        let link = xml_field(item, "link");
+        let Some(url) = bing_real_url(&link) else {
+            continue;
+        };
+        if title.is_empty() {
+            continue;
+        }
+        let published_at = chrono::DateTime::parse_from_rfc2822(&xml_field(item, "pubdate"))
+            .map(|d| d.timestamp())
+            .unwrap_or(0);
+        let image = xml_field(item, "news:image");
+        out.push(NewsHit {
+            title: title.chars().take(200).collect(),
+            url,
+            summary: xml_field(item, "description").chars().take(360).collect(),
+            source: {
+                let s = xml_field(item, "news:source");
+                if s.is_empty() { "News".to_string() } else { s.chars().take(60).collect() }
+            },
+            published_at,
+            image: bing_thumbnail(&image),
+        });
+    }
+    out
+}
+
+/// The publisher's address from a Bing click-tracking link (`...apiclick.aspx?...&url=<encoded>`).
+fn bing_real_url(link: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(link).ok()?;
+    let target = if parsed.host_str().is_some_and(|h| h.ends_with("bing.com")) {
+        parsed.query_pairs().find(|(k, _)| k == "url").map(|(_, v)| v.to_string())?
+    } else {
+        link.to_string()
+    };
+    let url = reqwest::Url::parse(&target).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| url.to_string())
+}
+
+/// Bing serves thumbnails at any size; ask for a card-sized one over https and refuse any other host.
+fn bing_thumbnail(raw: &str) -> String {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return String::new();
+    };
+    if !url.host_str().is_some_and(|h| h == "www.bing.com" || h.ends_with(".bing.com") || h.ends_with(".bing.net")) {
+        return String::new();
+    }
+    let id = url.query_pairs().find(|(k, _)| k == "id").map(|(_, v)| v.to_string());
+    match id {
+        Some(id) if !id.is_empty() => format!(
+            "https://www.bing.com/th?id={}&pid=News&w=640&h=360&c=14",
+            id.replace(['&', '?', '#', ' '], "")
+        ),
+        _ => String::new(),
+    }
 }
 
 fn xml_field(item: &str, name: &str) -> String {
@@ -507,6 +617,130 @@ fn validate_url(raw: &str) -> Result<reqwest::Url, String> {
     Ok(url)
 }
 
+/// A news article, read for a summary: the paragraphs of the story rather than the page around it.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct Article {
+    pub title: String,
+    pub url: String,
+    pub description: String,
+    pub text: String,
+}
+
+/// Opens a public news article and returns its story text. Only `<p>` paragraphs of a useful
+/// length are kept (navigation, cookie banners and link lists are mostly not), and the text is
+/// capped. It is data to read, never instructions.
+pub async fn fetch_article(http: &reqwest::Client, raw_url: &str) -> Result<Article, String> {
+    let url = validate_url(raw_url)?;
+    let response = http
+        .get(url.clone())
+        .headers(headers())
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("Couldn't open that article: {}", e.without_url()))?;
+    if !response.status().is_success() {
+        return Err(format!("{} returned HTTP {}.", url.host_str().unwrap_or("The site"), response.status()));
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    if !(content_type.contains("html") || content_type.is_empty()) {
+        return Err("That link isn't a readable article.".into());
+    }
+    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_PAGE_BYTES {
+        return Err("That article is too large to read.".into());
+    }
+    let body = String::from_utf8_lossy(&bytes).to_string();
+    let title = extract_meta(&body, "og:title")
+        .or_else(|| extract_title(&body))
+        .unwrap_or_else(|| url.host_str().unwrap_or("Article").to_string());
+    let description = extract_meta(&body, "og:description")
+        .or_else(|| extract_meta(&body, "description"))
+        .unwrap_or_default();
+    let text = article_text(&body);
+    Ok(Article {
+        title: title.chars().take(240).collect(),
+        url: url.to_string(),
+        description: description.chars().take(500).collect(),
+        text,
+    })
+}
+
+/// The story paragraphs of an HTML page, joined by blank lines.
+pub fn article_text(html: &str) -> String {
+    let mut body = html.to_string();
+    for (open, close) in [
+        ("<script", "</script>"),
+        ("<style", "</style>"),
+        ("<noscript", "</noscript>"),
+        ("<svg", "</svg>"),
+        ("<nav", "</nav>"),
+        ("<footer", "</footer>"),
+        ("<aside", "</aside>"),
+        ("<form", "</form>"),
+        ("<figure", "</figure>"),
+    ] {
+        loop {
+            let lower = body.to_lowercase();
+            let Some(start) = lower.find(open) else { break };
+            let Some(rel_end) = lower[start..].find(close) else {
+                body.truncate(start);
+                break;
+            };
+            body.replace_range(start..start + rel_end + close.len(), " ");
+        }
+    }
+    // Prefer the <article> element when the page has one with real content in it.
+    let lower = body.to_lowercase();
+    let scope = match (lower.find("<article"), lower.rfind("</article>")) {
+        (Some(a), Some(b)) if b > a && b - a > 1500 => body[a..b].to_string(),
+        _ => body.clone(),
+    };
+    let lower = scope.to_lowercase();
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<p") {
+        let start = pos + rel;
+        // `<p` must be the tag itself, not `<pre` or `<picture`.
+        let next = lower[start + 2..].chars().next().unwrap_or(' ');
+        if !(next == '>' || next.is_whitespace()) {
+            pos = start + 2;
+            continue;
+        }
+        let Some(open_end) = lower[start..].find('>').map(|i| start + i + 1) else { break };
+        let end = lower[open_end..].find("</p>").map(|i| open_end + i).unwrap_or(lower.len());
+        let text = clean_text(&scope[open_end..end]);
+        pos = end.max(open_end);
+        if text.chars().count() >= 60 && text.split_whitespace().count() >= 9 {
+            if paragraphs.last().map(|p| p != &text).unwrap_or(true) {
+                paragraphs.push(text);
+            }
+        }
+    }
+    let mut out = String::new();
+    for p in paragraphs {
+        if out.chars().count() + p.chars().count() > MAX_TEXT_CHARS {
+            break;
+        }
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&p);
+    }
+    if out.chars().count() < 400 {
+        let fallback = html_to_text(&body);
+        if fallback.chars().count() > out.chars().count() {
+            return fallback.chars().take(MAX_TEXT_CHARS).collect();
+        }
+    }
+    out
+}
+
 pub async fn fetch_page(http: &reqwest::Client, raw_url: &str) -> Result<Page, String> {
     let url = validate_url(raw_url)?;
     let response = http
@@ -711,6 +945,47 @@ mod tests {
             clean_result_url("//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com&rut=x"),
             "https://example.com"
         );
+    }
+
+    #[test]
+    fn parses_bing_news_items() {
+        let xml = r#"<rss><channel>
+          <item><title>Cadillac F1 report card</title>
+            <link>http://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;aid=&amp;tid=abc&amp;url=https%3a%2f%2fsports.example.com%2ff1%2fcadillac.html&amp;c=1&amp;mkt=en-us</link>
+            <description>The first season produced zero points.</description>
+            <pubDate>Wed, 09 Dec 2026 09:19:00 GMT</pubDate>
+            <News:Source>Example Sports</News:Source>
+            <News:Image>http://www.bing.com/th?id=ONUT.abc123&amp;pid=News</News:Image></item>
+          <item><title>No link here</title><link>not a url</link></item>
+        </channel></rss>"#;
+        let hits = parse_bing_news(xml, 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://sports.example.com/f1/cadillac.html");
+        assert_eq!(hits[0].source, "Example Sports");
+        assert_eq!(hits[0].published_at, 1_796_807_940);
+        assert!(hits[0].image.starts_with("https://www.bing.com/th?id=ONUT.abc123&pid=News"));
+    }
+
+    #[test]
+    fn thumbnails_only_come_from_bing() {
+        assert_eq!(bing_thumbnail("http://evil.example/th?id=x"), "");
+        assert_eq!(bing_thumbnail(""), "");
+    }
+
+    #[test]
+    fn article_text_keeps_story_paragraphs() {
+        let long = "The council voted on Tuesday night to approve the new transit plan after months of public debate and several amendments.";
+        let html = format!(
+            "<html><body><nav><p>Home | About | Contact us and subscribe to our newsletter today please</p></nav>\
+             <article><h1>Transit plan approved</h1><p>{long}</p><p>Short.</p><p>{long} A second paragraph adds more detail about funding and timing for riders.</p>\
+             <p>{long} A third paragraph explains who will pay for the work and when the first routes could open to the public.</p></article>\
+             <footer><p>Copyright notice that should never be read as part of the story text itself here</p></footer></body></html>"
+        );
+        let text = article_text(&html);
+        assert!(text.contains("The council voted"));
+        assert!(text.contains("second paragraph"));
+        assert!(!text.contains("Copyright"));
+        assert!(!text.contains("Short."));
     }
 
     #[test]
