@@ -91,8 +91,6 @@ struct SettingsView: View {
                 Task { await store.logout() }
             }
             Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Signing out ends this session. Your memory, threads and briefing stay on your server.")
         }
     }
 
@@ -100,19 +98,10 @@ struct SettingsView: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 18) {
-            ChalkBrandBar(subtitle: "Preferences") {
-                ChalkEyebrow(text: "Settings", tint: ChalkTheme.mint)
-            }
-            VStack(alignment: .leading, spacing: 7) {
-                Text("Settings")
-                    .font(.chalkSerif(34, weight: .medium))
-                    .tracking(-0.9)
-                    .foregroundStyle(ChalkTheme.ink)
-                Text("How Chalk looks after you, and how it looks after your data.")
-                    .font(.system(size: 13))
-                    .foregroundStyle(ChalkTheme.muted)
-                    .lineSpacing(2.6)
-            }
+            Text("Settings")
+                .font(.chalkSerif(34, weight: .medium))
+                .tracking(-0.9)
+                .foregroundStyle(ChalkTheme.ink)
         }
     }
 
@@ -201,7 +190,7 @@ struct SettingsView: View {
     // MARK: - Chat
 
     private var chatSection: some View {
-        section("chat", title: "Chat", subtitle: "How Chalk sounds, and how much it shows.") {
+        section("chat", title: "Chat") {
             VStack(alignment: .leading, spacing: 9) {
                 ChalkEyebrow(text: "Reply style")
                 HStack(spacing: 3) {
@@ -222,7 +211,7 @@ struct SettingsView: View {
 
             toggleRow(
                 "Chalk Canvas cards",
-                "Let Chalk add small, quiet cards to answers when they genuinely help.",
+                "Add small cards to answers when they help.",
                 isOn: $draft.adaptiveUi
             )
         }
@@ -248,12 +237,12 @@ struct SettingsView: View {
     // MARK: - Today & Feed
 
     private var todayFeedSection: some View {
-        section("today", title: "Today & Feed", subtitle: "Your morning briefing and the little things worth reading.") {
-            toggleRow("Today", "Prepare a personal briefing during quiet hours and open Chalk on it.", isOn: $draft.todayEnabled)
+        section("today", title: "Today & Feed") {
+            toggleRow("Today", "Prepare a daily briefing.", isOn: $draft.todayEnabled)
             settingsDivider
-            toggleRow("Phone notification", "Send one quiet notification when the briefing is ready.", isOn: $draft.todayNotify)
+            toggleRow("Phone notification", "Notify me when it is ready.", isOn: $draft.todayNotify)
             settingsDivider
-            toggleRow("Feed", "A considered set of links and local cards, chosen from your interests.", isOn: $draft.feedEnabled)
+            toggleRow("Feed", "Links and cards chosen from your interests.", isOn: $draft.feedEnabled)
 
             settingsDivider
 
@@ -267,7 +256,7 @@ struct SettingsView: View {
                 }
 
                 if draft.interests.isEmpty {
-                    Text("No interests yet — Chalk will use a calm general mix.")
+                    Text("No interests yet.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(ChalkTheme.muted)
                         .padding(.vertical, 2)
@@ -280,7 +269,7 @@ struct SettingsView: View {
                 }
 
                 HStack(spacing: 7) {
-                    TextField("Add an interest, like typography or climate", text: $interestInput)
+                    TextField("Add an interest", text: $interestInput)
                         .font(.system(size: 12.5))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -309,9 +298,6 @@ struct SettingsView: View {
                     .disabled(draft.interests.count >= 12 || interestInput.trimmingCharacters(in: .whitespaces).isEmpty)
                     .opacity(draft.interests.count >= 12 ? 0.45 : 1)
                 }
-                Text("Chalk uses these to choose feed topics. Up to 12.")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(ChalkTheme.faint)
             }
             .padding(.top, 10)
 
@@ -319,13 +305,9 @@ struct SettingsView: View {
 
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Fresh start")
+                    Text("Refresh Today and Feed")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(ChalkTheme.ink)
-                    Text("Regenerate today's briefing and the feed in the background.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(ChalkTheme.muted)
-                        .lineSpacing(2)
                 }
                 Spacer(minLength: 4)
                 Button("Refresh now") {
@@ -371,23 +353,18 @@ struct SettingsView: View {
     // MARK: - Proactive
 
     private var proactiveSection: some View {
-        section("proactive", title: "Proactive", subtitle: "Chalk can start a conversation when it has something genuinely useful.") {
+        section("proactive", title: "Proactive") {
             toggleRow(
                 "Proactive messages",
-                "Allow quiet follow-through and occasional notes from Chalk.",
+                "Let Chalk start a message when it has something useful.",
                 isOn: $draft.proactiveEnabled
             )
             settingsDivider
             HStack(spacing: 10) {
-                timeField("Quiet from", binding: timeBinding(get: { draft.quietStart }, set: { draft.quietStart = $0 }))
-                timeField("Quiet until", binding: timeBinding(get: { draft.quietEnd }, set: { draft.quietEnd = $0 }))
+                timeField("Do not disturb from", binding: timeBinding(get: { draft.quietStart }, set: { draft.quietStart = $0 }))
+                timeField("Do not disturb until", binding: timeBinding(get: { draft.quietEnd }, set: { draft.quietEnd = $0 }))
             }
             .padding(.top, 10)
-            Text("During quiet hours Chalk works on your briefing and feed without interrupting you.")
-                .font(.system(size: 10.5))
-                .foregroundStyle(ChalkTheme.faint)
-                .lineSpacing(2)
-                .padding(.top, 9)
         }
     }
 
@@ -415,10 +392,10 @@ struct SettingsView: View {
     // MARK: - Calendar
 
     private var calendarSection: some View {
-        section("calendar", title: "Calendar", subtitle: "Calendar data lives inside Today and the conversation. There is no separate calendar screen.") {
+        section("calendar", title: "Calendar") {
             toggleRow(
                 "Let Chalk write directly",
-                "Add and change events without asking first. Every change is still visible as an artifact in chat.",
+                "Add and change events without asking first.",
                 isOn: $draft.aiCalendarWrite
             )
             settingsDivider
@@ -459,10 +436,12 @@ struct SettingsView: View {
                 }
                 .padding(.top, 2)
 
-                Text(calendarDetail)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(ChalkTheme.faint)
-                    .lineSpacing(2)
+                if !calendarDetail.isEmpty {
+                    Text(calendarDetail)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(ChalkTheme.faint)
+                        .lineSpacing(2)
+                }
             }
             .padding(.top, 10)
         }
@@ -470,18 +449,18 @@ struct SettingsView: View {
 
     private var calendarDetail: String {
         if calendarFeedText.trimmingCharacters(in: .whitespaces).isEmpty {
-            return "Read-only subscription. Google, Apple and Outlook all offer a secret iCal address under calendar settings."
+            return ""
         }
         if let last = store.calendarFeedLastSync, last > 0 {
-            return "Read-only subscription. Last sync \(chalkAgo(last)) · \(store.calendarFeedStatus)."
+            return "Last sync \(chalkAgo(last)) · \(store.calendarFeedStatus)."
         }
-        return "Read-only subscription. \(store.calendarFeedStatus.isEmpty ? "Save to sync it with Chalk." : store.calendarFeedStatus)."
+        return store.calendarFeedStatus
     }
 
     // MARK: - Memory
 
     private var memorySection: some View {
-        section("memory", title: "Memory", subtitle: "The one file Chalk reads at the start of every new context window. Each thread keeps its own.") {
+        section("memory", title: "Memory") {
             HStack(spacing: 10) {
                 Menu {
                     ForEach(memoryThreads) { thread in
@@ -537,13 +516,13 @@ struct SettingsView: View {
                 if memoryLoading {
                     HStack(spacing: 7) {
                         ProgressView().controlSize(.mini).tint(ChalkTheme.mint)
-                        Text("Loading memory…")
+                        Text("Loading…")
                             .font(.system(size: 11))
                             .foregroundStyle(ChalkTheme.muted)
                     }
                     .padding(14)
                 } else if memoryContent.isEmpty {
-                    Text("Nothing in this thread's memory yet. Chalk will add facts as you talk.")
+                    Text("Nothing yet.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(ChalkTheme.muted)
                         .padding(14)
@@ -587,12 +566,6 @@ struct SettingsView: View {
                 .disabled(memoryLoading || memorySaving)
             }
             .padding(.top, 9)
-
-            Text("Facts are the lines beginning with a dash. Edit them by hand if Chalk gets something wrong.")
-                .font(.system(size: 10.5))
-                .foregroundStyle(ChalkTheme.faint)
-                .lineSpacing(2)
-                .padding(.top, 6)
         }
     }
 
@@ -606,7 +579,7 @@ struct SettingsView: View {
                 )
             ]
         }
-        return store.threads
+        return store.threads.filter { !$0.isBuild }
     }
 
     private var memoryThreadTitle: String {
@@ -623,7 +596,7 @@ struct SettingsView: View {
     // MARK: - Model
 
     private var modelSection: some View {
-        section("model", title: "Model", subtitle: "The engine behind Chalk. Switch providers and choose a model without leaving settings.") {
+        section("model", title: "Model") {
             if let models {
                 modelContent(models)
             } else if modelsLoading {
@@ -916,13 +889,13 @@ struct SettingsView: View {
     // MARK: - Notifications
 
     private var usageSection: some View {
-        section("usage", title: "Usage", subtitle: "What you've used today, the same on the web, iPhone and Mac.") {
+        section("usage", title: "Usage") {
             UsageSection()
         }
     }
 
     private var notificationSection: some View {
-        section("notifications", title: "Notifications", subtitle: "One quiet note when your day is ready, and occasional notes when something genuinely matters.") {
+        section("notifications", title: "Notifications") {
             HStack(spacing: 10) {
                 ZStack {
                     Circle()
@@ -959,8 +932,8 @@ struct SettingsView: View {
                     .fill(store.pushConfigured ? ChalkTheme.mint : ChalkTheme.faint)
                     .frame(width: 5, height: 5)
                 Text(store.pushConfigured
-                     ? "Push is configured · \(store.pushDevices) \(store.pushDevices == 1 ? "device" : "devices")"
-                     : "Push is not configured on this server")
+                     ? "Notifications ready · \(store.pushDevices) \(store.pushDevices == 1 ? "device" : "devices")"
+                     : "Notifications are not set up on this server")
                     .font(.system(size: 10))
                     .foregroundStyle(ChalkTheme.muted)
             }
@@ -971,12 +944,12 @@ struct SettingsView: View {
 
     private var notificationDetail: String {
         if !store.pushConfigured {
-            return "Everything still syncs when you open the app. Push notes are simply unavailable right now."
+            return "Unavailable on this server."
         }
         if store.pushDevices > 0 {
-            return "A quiet note can reach this iPhone when Chalk has something worth saying. Notes respect your proactive and quiet-hours settings."
+            return "This iPhone can receive notifications."
         }
-        return "Notifications still need to reach the server once. Open the app again after turning them on."
+        return "Open the app again after turning them on."
     }
 
     // MARK: - Footer + save
@@ -1051,11 +1024,10 @@ struct SettingsView: View {
     private func section<Content: View>(
         _ id: String,
         title: String,
-        subtitle: String,
         @ViewBuilder content: () -> Content
     ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            ChalkSectionHeading(title: title, subtitle: subtitle)
+            ChalkSectionHeading(title: title)
             ChalkCard(padding: 16, cornerRadius: 20) {
                 VStack(alignment: .leading, spacing: 0) {
                     content()

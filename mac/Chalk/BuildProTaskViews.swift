@@ -34,7 +34,7 @@ struct BuildProTaskPage: View {
             } else {
                 VStack(alignment: .leading, spacing: 10) {
                     ProgressView().tint(ChalkTheme.mint)
-                    Text("Loading the task…").font(.system(size: 13)).foregroundStyle(ChalkTheme.muted)
+                    Text("Loading…").font(.system(size: 13)).foregroundStyle(ChalkTheme.muted)
                 }
                 .bpSurface()
             }
@@ -51,7 +51,7 @@ struct BuildProTaskPage: View {
             BPApprovalSheet(session: session, approval: approval).environmentObject(store)
         }
         .confirmationDialog(
-            "Stop this task? Chalk stops as soon as it safely can. Changes made so far stay on your computer — nothing is reset, deleted or undone.",
+            "Stop this task? Changes made so far stay on your computer.",
             isPresented: $confirmStop,
             titleVisibility: .visible
         ) {
@@ -82,7 +82,7 @@ struct BuildProTaskPage: View {
         return VStack(alignment: .leading, spacing: 10) {
             Text(pro ? "Build Pro isn't available on your account" : (error.status == 404 ? "That task isn't available" : "Couldn't load this task"))
                 .font(.system(size: 16, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-            Text(error.status == 404 ? "It may belong to a different account, or it may have been removed." : error.message)
+            Text(error.status == 404 ? "It may have been removed." : error.message)
                 .font(.system(size: 13)).foregroundStyle(ChalkTheme.inkSoft).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
                 Button("Back to Build") { store.goHome() }.buttonStyle(BPButtonStyle())
@@ -117,12 +117,7 @@ struct BuildProTaskPage: View {
                 metaRow("laptopcomputer", task.deviceName.isEmpty ? "Computer" : task.deviceName)
                 HStack(spacing: 6) {
                     Image(systemName: "folder").font(.system(size: 11)).foregroundStyle(ChalkTheme.faint).frame(width: 14)
-                    if !task.projectId.isEmpty {
-                        Button(task.projectName) { store.open(project: task.projectId) }
-                            .buttonStyle(.plain).font(.system(size: 12.5, weight: .medium)).foregroundStyle(ChalkTheme.inkSoft)
-                    } else {
-                        Text(task.projectName).font(.system(size: 12.5)).foregroundStyle(ChalkTheme.muted)
-                    }
+                    Text(task.projectName).font(.system(size: 12.5)).foregroundStyle(ChalkTheme.muted)
                 }
                 if let line = branchLine(task) { metaRow("arrow.triangle.branch", line) }
                 metaRow("hand.raised", task.isInspect ? "Inspect only" : "Can change files")
@@ -144,7 +139,7 @@ struct BuildProTaskPage: View {
                         .buttonStyle(BPButtonStyle(kind: .danger, compact: true))
                         .disabled(task.state == "cancelling" || session.cancelRequested)
                 }
-                Button { talk(task) } label: { Label("Talk about this in chat", systemImage: "bubble.left") }
+                Button { talk(task) } label: { Label("Ask Build", systemImage: "bubble.left") }
                     .buttonStyle(BPButtonStyle(compact: true))
             }
         }
@@ -179,8 +174,8 @@ struct BuildProTaskPage: View {
     }
 
     private func talk(_ task: BPTask) {
-        let what = BPFormat.clip(BPFormat.oneLine(task.instruction), 140)
-        store.askInChat("Tell me about my Build Pro task \"\(what)\" on \(task.projectName) (task id \(task.id)). It is currently: \(task.label). Check its status, explain in plain words what happened, and tell me what to do next.")
+        let what = BPFormat.clip(BPFormat.oneLine(task.instruction), 60)
+        store.messageBuild(task.projectId, "About “\(what)” (task \(task.id)): ")
     }
 
     // MARK: Right now
@@ -192,15 +187,15 @@ struct BuildProTaskPage: View {
         var tone = BPTone.mint
         switch task.state {
         case "queued":
-            text = task.offlineNote ?? "Waiting for your computer to pick this up. It starts by itself when the agent is ready."
+            text = task.offlineNote ?? "Waiting for your computer."
             tone = .sun
-        case "preflight": text = "Checking the repository before touching anything…"
+        case "preflight": text = "Checking the repository…"
         case "running": text = act.map { $0 + (tool.map { " · \($0)" } ?? "") } ?? "Working…"
         case "waiting_approval":
-            text = "Waiting for your OK. Nothing else happens until you answer."
+            text = "Waiting for your OK."
             tone = .sun
         case "paused":
-            text = "Paused. The repository changed underneath the task, so Chalk stopped to let you decide."
+            text = "Paused. The repository changed underneath it."
             tone = .sun
         case "cancelling": text = "Stopping…"; tone = .muted
         default: text = nil
@@ -227,7 +222,7 @@ struct BuildProTaskPage: View {
             BPNote(tone: .sun, text: note)
         }
         if task.state == "paused", session.pending.isEmpty {
-            BPNote(tone: .sun, title: "The repository changed underneath this task.", text: "Chalk stopped and has not overwritten anything. It will wait here for you.")
+            BPNote(tone: .sun, text: "The repository changed underneath this task. Nothing was overwritten.")
         }
     }
 
@@ -270,23 +265,23 @@ struct BuildProTaskPage: View {
         switch state {
         case "succeeded":
             if task.isInspect {
-                return Frame(symbol: "checkmark.circle", title: "Inspection finished", blurb: "Chalk read the project and wrote nothing. There was nothing to build or test.", tone: .mint)
+                return Frame(symbol: "checkmark.circle", title: "Inspection finished", blurb: "Nothing was changed.", tone: .mint)
             }
             if verification != nil && !ranAndPassed {
                 // Never say "checks passed" unless one did.
-                return Frame(symbol: "exclamationmark.triangle", title: "Succeeded — verified", blurb: "Chalk reports it finished, but no build or test result is attached to confirm it. Review the changes yourself before you rely on them.", tone: .sun)
+                return Frame(symbol: "exclamationmark.triangle", title: "Succeeded — verified", blurb: "No build or test result confirms it. Review the changes.", tone: .sun)
             }
-            return Frame(symbol: "checkmark.circle", title: "Succeeded — verified", blurb: "Chalk finished, and the checks that could be run on your computer passed.", tone: .mint)
+            return Frame(symbol: "checkmark.circle", title: "Succeeded — verified", blurb: "The checks that ran passed.", tone: .mint)
         case "completed_unverified":
-            return Frame(symbol: "exclamationmark.triangle", title: "Completed — not verified", blurb: "Chalk finished, but nothing could confirm the result: there was no build or test to run, or none could be run. Please review the changes yourself before you rely on them.", tone: .sun)
+            return Frame(symbol: "exclamationmark.triangle", title: "Completed — not verified", blurb: "Nothing could confirm the result. Review the changes.", tone: .sun)
         case "failed":
-            return Frame(symbol: "xmark.octagon", title: "Failed", blurb: "Something went wrong. The details are below.", tone: .coral)
+            return Frame(symbol: "xmark.octagon", title: "Failed", blurb: "Details below.", tone: .coral)
         case "interrupted":
-            return Frame(symbol: "pause.circle", title: "Interrupted", blurb: "Your computer or the connection went away before this finished. Everything done so far is preserved on your computer, and nothing was reset or undone.", tone: .coral)
+            return Frame(symbol: "pause.circle", title: "Interrupted", blurb: "The connection dropped. Work so far is kept on your computer.", tone: .coral)
         case "cancelled":
-            return Frame(symbol: "stop.circle", title: "Cancelled", blurb: "You stopped this task. Changes made before you stopped were kept. Nothing was reset or undone.", tone: .muted)
+            return Frame(symbol: "stop.circle", title: "Cancelled", blurb: "You stopped it. Changes so far were kept.", tone: .muted)
         case "rejected":
-            return Frame(symbol: "lock.shield", title: "Rejected", blurb: "Chalk refused to start this task, so nothing was changed.", tone: .coral)
+            return Frame(symbol: "lock.shield", title: "Rejected", blurb: "Nothing was changed.", tone: .coral)
         default:
             return Frame(symbol: "info.circle", title: task.label, blurb: "", tone: .muted)
         }
@@ -341,7 +336,7 @@ struct BuildProTaskPage: View {
                     }
                 }
                 if !v.externalChanges.isEmpty {
-                    BPNote(tone: .sun, title: "Something changed outside this task", text: v.externalChanges.joined(separator: ", ") + ". These changed while the task ran but not because of it, so review them before committing.")
+                    BPNote(tone: .sun, title: "Changed outside this task", text: v.externalChanges.joined(separator: ", "))
                 }
                 if !v.undeclaredChanges.isEmpty {
                     BPNote(tone: .sun, title: "Also changed beyond the files you listed", text: v.undeclaredChanges.joined(separator: ", "))
@@ -398,9 +393,9 @@ struct BuildProTaskPage: View {
                     Text(command).font(.chalkMono(11.5)).foregroundStyle(ChalkTheme.muted).textSelection(.enabled)
                 }
                 if check.status == "not_available" {
-                    Text("Chalk couldn't find a \(label.lowercased()) command for this project.").font(.system(size: 12)).foregroundStyle(ChalkTheme.faint)
+                    Text("No \(label.lowercased()) command found.").font(.system(size: 12)).foregroundStyle(ChalkTheme.faint)
                 } else if check.status == "not_run" {
-                    Text("Chalk didn't run the \(label.lowercased()).").font(.system(size: 12)).foregroundStyle(ChalkTheme.faint)
+                    Text("Not run.").font(.system(size: 12)).foregroundStyle(ChalkTheme.faint)
                 }
                 if let tail = check.outputTail {
                     BPDisclosure(title: "Last lines of output", initiallyOpen: check.status == "failed") {
@@ -472,7 +467,7 @@ struct BuildProTaskPage: View {
                             }
                         }
                         if file.redacted {
-                            Text("This looks like a file that may hold secrets, such as .env. Its contents stay on your computer and are never shown here.")
+                            Text("May hold secrets. Its contents stay on your computer.")
                                 .font(.system(size: 11.5)).foregroundStyle(ChalkTheme.faint).fixedSize(horizontal: false, vertical: true)
                         }
                         if file.hadPriorChanges {
@@ -516,15 +511,12 @@ struct BuildProTaskPage: View {
                 .accessibilityElement(children: .combine)
             }
             if items.isEmpty {
-                Text(session.isFinal || session.connection == .live ? "No steps were recorded for this task." : "Waiting for the first update from your computer…")
+                Text(session.isFinal || session.connection == .live ? "No steps recorded." : "Waiting for your computer…")
                     .font(.system(size: 12.5)).foregroundStyle(ChalkTheme.muted)
             } else {
                 if items.count > visible.count || session.trimmed {
                     Button(showAllSteps ? "Show only the latest steps" : "Show earlier steps (\(items.count - visible.count))") { showAllSteps.toggle() }
                         .buttonStyle(BPButtonStyle(compact: true))
-                    if session.trimmed {
-                        Text("Older steps are hidden to keep this screen fast.").font(.system(size: 11.5)).foregroundStyle(ChalkTheme.faint)
-                    }
                 }
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(visible) { item in BPTimelineRow(item: item) }
@@ -539,16 +531,12 @@ struct BuildProTaskPage: View {
     @ViewBuilder
     private func keepGoing(_ task: BPTask) -> some View {
         if let project = store.project(task.projectId) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Keep going").font(.system(size: 15, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-                Text("Start a follow-up task in the same project. It remembers this one.").font(.system(size: 12.5)).foregroundStyle(ChalkTheme.muted)
-                Button { store.sheet = .composer(projectId: project.id, parentTaskId: task.id, prefillKind: "edit") } label: { Label("Follow up", systemImage: "arrow.turn.down.right") }
-                    .buttonStyle(BPButtonStyle(kind: .primary, compact: true))
-                    .disabled(project.isUnavailable)
-            }
-            .bpSurface()
-        } else {
-            Text("This project isn't connected any more, so you can't continue from here.").font(.system(size: 12.5)).foregroundStyle(ChalkTheme.muted)
+            Button {
+                let what = BPFormat.clip(BPFormat.oneLine(task.instruction), 60)
+                store.messageBuild(project.id, "Follow up on “\(what)” (task \(task.id)): ")
+            } label: { Label("Follow up", systemImage: "arrow.turn.down.right") }
+                .buttonStyle(BPButtonStyle(kind: .primary, compact: true))
+                .disabled(project.isUnavailable)
         }
     }
 }
@@ -707,7 +695,7 @@ struct BPApprovalSheet: View {
                     BPNote(tone: .coral, text: warning)
                 }
                 if approval.isExternalChange {
-                    BPNote(tone: .lilac, title: "Nothing was overwritten.", text: "Something in the repository changed while this task was running, such as a branch switch or edits to files it was using. Approve to continue from the repository as it is now. Deny to stop the task.")
+                    BPNote(tone: .lilac, title: "Nothing was overwritten.", text: "The repository changed while this ran. Approve to continue from its current state, or deny to stop.")
                 }
                 if let command = approval.command {
                     VStack(alignment: .leading, spacing: 5) {
@@ -727,7 +715,7 @@ struct BPApprovalSheet: View {
                     }
                 }
                 if !approval.canAlwaysAllow, BPApprovalKind.neverAlways.contains(approval.kind), !approval.isExternalChange {
-                    Text("Chalk always asks about this kind of action. It can't be allowed in advance.")
+                    Text("Always asks first.")
                         .font(.system(size: 12)).foregroundStyle(ChalkTheme.faint).fixedSize(horizontal: false, vertical: true)
                 }
                 VStack(alignment: .leading, spacing: 8) {
@@ -884,10 +872,10 @@ struct BPDiffSection: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Changes").font(.system(size: 15, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
             if diff.truncated {
-                BPNote(tone: .sun, title: "This diff was shortened because it was large.", text: "The files below are only part of what changed. The complete changes are in your repository.")
+                BPNote(tone: .sun, text: "Shortened because it was large. The full changes are in your repository.")
             }
             if !diff.omittedPaths.isEmpty {
-                BPNote(title: "Not shown", text: diff.omittedPaths.joined(separator: ", ") + ". They were left out because they are sensitive or too large.")
+                BPNote(title: "Not shown", text: diff.omittedPaths.joined(separator: ", "))
             }
             if let files {
                 ForEach(files) { file in BPDiffFileView(file: file, startOpen: files.count == 1) }
@@ -931,7 +919,7 @@ private struct BPDiffFileView: View {
             if open {
                 Rectangle().fill(ChalkTheme.line).frame(height: 1)
                 if file.binary {
-                    Text("This is a binary file, so there's no text to show.").font(.system(size: 12)).foregroundStyle(ChalkTheme.muted).padding(10)
+                    Text("Binary file.").font(.system(size: 12)).foregroundStyle(ChalkTheme.muted).padding(10)
                 } else if file.rows.isEmpty {
                     Text(file.status == "renamed" ? "Renamed without other changes." : "No line changes to show.").font(.system(size: 12)).foregroundStyle(ChalkTheme.muted).padding(10)
                 } else {

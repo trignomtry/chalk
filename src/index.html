@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#0a0b0c">
-<title>Chalk · your life, handled</title>
+<title>Chalk</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="stylesheet" href="/style.css">
@@ -25,16 +25,8 @@
       <span class="brand-word">Chalk</span>
     </div>
     <div class="auth-copy">
-      <p class="eyebrow">A calmer way to run your days</p>
-      <h1>Your life,<br>handled.</h1>
-      <p class="auth-blurb">Chalk keeps the long story, prepares a quiet briefing for your day, and quietly follows through while you get on with it.</p>
-      <ul class="auth-points">
-        <li><span class="dot mint"></span>A personal briefing, ready when you wake</li>
-        <li><span class="dot coral"></span>One long conversation, with room for side threads</li>
-        <li><span class="dot lilac"></span>Background follow-through, even when the app is closed</li>
-      </ul>
+      <h1>Chalk</h1>
     </div>
-    <div class="auth-foot">Runs on your machine. Your life stays yours.</div>
   </div>
 
   <div class="auth-form-wrap">
@@ -43,14 +35,12 @@
         <img src="/logo-mark.svg" alt="" width="30" height="30">
         <span class="brand-word">Chalk</span>
       </div>
-      <h2>Welcome back</h2>
-      <p class="auth-sub">Sign in with your Vortice account to pick up where you left off.</p>
+      <h2>Sign in</h2>
       <a id="auth-vortice" class="btn primary block auth-vortice" href="/auth/vortice">
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>
         Sign in with Vortice
       </a>
       <p id="auth-msg" class="form-error" role="alert"></p>
-      <p class="auth-note">Chalk has no password of its own. You’ll sign in at <strong>vortice.app</strong>, then come straight back here.</p>
     </div>
   </div>
 </section>
@@ -76,11 +66,11 @@
         <span>Feed</span>
       </button>
       <button type="button" class="rail-btn" data-go-view="apps" aria-label="Bits" title="Bits">
-        <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.19 4.42 L17.1 11.37 L17.23 13.64 L14.91 13.85 L15.11 16.03 L13.32 16.54 L4.25 9.46 Q2.52 8.1 3.87 6.37 L5.11 4.79 Q6.46 3.06 8.19 4.42 Z"/><path d="M20.31 17.73 L18.47 18.31 L17.69 17.07 L19.53 16.49 Z" fill="currentColor" stroke-width="1"/><path d="M16.32 20.89 L14.92 20.59 L14.88 19.51 L16.28 19.81 Z" fill="currentColor" stroke-width="1"/></svg>
+        <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><path d="M17 13.5v7M13.5 17h7"/></svg>
         <span>Bits</span>
       </button>
-      <button type="button" class="rail-btn" data-go-view="build" aria-label="Build" title="Build">
-        <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 12-8.37 8.37a1.06 1.06 0 1 1-3-3L12 9"/><path d="m18 15 4-4"/><path d="m21.5 11.5-1.91-1.91A2 2 0 0 1 19 8.17V7l-2.26-2.26a6 6 0 0 0-4.2-1.76L9 2.96l.92.82A6.18 6.18 0 0 1 12 8.4V10l2 2h1.17a2 2 0 0 1 1.42.59L18.5 14.5"/></svg>
+      <button type="button" class="rail-btn" data-go-view="build" id="build-rail-btn" aria-label="Build" title="Build" hidden>
+        <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 5l-3 14"/></svg>
         <span>Build</span>
         <i class="nav-dot" id="build-dot" hidden></i>
       </button>
@@ -149,6 +139,8 @@
             </div>
           </div>
 
+          <div class="build-bar" id="build-bar" hidden></div>
+
           <div class="feed-wrap" id="feed-wrap">
             <div class="feed" id="feed" role="log" aria-live="polite" aria-relevant="additions text"></div>
           </div>
@@ -177,7 +169,7 @@
             </form>
           </div>
         </div>
-        <div class="drop-veil" id="drop-veil" hidden><div class="drop-card"><span class="drop-icon">＋</span><strong>Drop images to show Chalk</strong><span>They stay on your machine.</span></div></div>
+        <div class="drop-veil" id="drop-veil" hidden><div class="drop-card"><span class="drop-icon">＋</span><strong>Drop images</strong></div></div>
       </section>
 
       <!-- Feed -->
@@ -193,17 +185,17 @@
         </div>
       </section>
 
-      <!-- Bits (Chalk Build) -->
+      <!-- Bits -->
       <section class="view view-apps" id="view-apps" data-view="apps" aria-label="Bits" hidden>
         <div class="view-scroll" id="apps-scroll">
-          <div class="apps-wrap" id="apps-content"></div>
+        <div class="apps-wrap" id="apps-content"></div>
         </div>
       </section>
 
-      <!-- Build Pro (coding agent on your own computer) -->
-      <section class="view view-build" id="view-build" data-view="build" aria-label="Build Pro" hidden>
+      <!-- Build -->
+      <section class="view view-build" id="view-build" data-view="build" aria-label="Build" hidden>
         <div class="view-scroll" id="bp-scroll">
-          <div class="bp-wrap" id="bp-content"></div>
+        <div class="bp-wrap" id="bp-content"></div>
         </div>
       </section>
     </main>
@@ -229,6 +221,7 @@
 
 <script src="/canvas.js"></script>
 <script src="/memory_ui.js"></script>
+<script src="/today_live.js"></script>
 <script src="/apps.js"></script>
 <script src="/pro.js"></script>
 <script src="/buildpro.js"></script>

@@ -11,6 +11,7 @@ struct ChatView: View {
     @State private var editingThread: ThreadMeta?
     @State private var archiveTarget: ThreadMeta?
 
+    private var isBuild: Bool { store.selectedThread == AppStore.buildThreadID }
     private var state: ThreadState { store.selectedState }
     private var messages: [ChatMessage] { store.selectedState.messages }
     private var busy: Bool { store.selectedState.busy }
@@ -35,6 +36,18 @@ struct ChatView: View {
                     showingThreadEditor = true
                 }
             )
+
+            if isBuild {
+                BPChatBar(
+                    build: store.buildPro,
+                    picked: store.buildProjectID,
+                    onPick: { id in Task { await store.setBuildProject(id) } },
+                    onTasks: { store.selectSection(.build) }
+                )
+                .frame(maxWidth: 900)
+                .padding(.horizontal, 8)
+                .frame(maxWidth: .infinity)
+            }
 
             ScrollViewReader { proxy in
                 ScrollView {
@@ -123,6 +136,17 @@ struct ChatView: View {
         .onChange(of: store.canAttachImages) { allowed in
             if !allowed { attachments = [] }
         }
+        .onChange(of: store.composerPrefill) { value in
+            guard let value else { return }
+            draft = value
+            store.composerPrefill = nil
+        }
+        .onAppear {
+            if let value = store.composerPrefill {
+                draft = value
+                store.composerPrefill = nil
+            }
+        }
         .sheet(isPresented: $showingThreadEditor) {
             ThreadEditorSheet(thread: editingThread)
                 .environmentObject(store)
@@ -140,8 +164,6 @@ struct ChatView: View {
                 archiveTarget = nil
             }
             Button("Cancel", role: .cancel) { archiveTarget = nil }
-        } message: { _ in
-            Text("Its history is kept on the server, but it leaves the thread switcher.")
         }
     }
 
@@ -158,7 +180,7 @@ struct ChatView: View {
 
     private var composer: some View {
         VStack(spacing: 8) {
-            if messages.isEmpty && !busy {
+            if messages.isEmpty && !busy && !isBuild {
                 SuggestionsRow { suggestion in
                     draft = suggestion
                 }
@@ -231,7 +253,7 @@ struct ChatView: View {
                         send()
                     }
                     if draft.isEmpty {
-                        Text("Message Chalk…")
+                        Text(isBuild ? "Message Build…" : "Message Chalk…")
                             .font(.chalkSans(14.5))
                             .foregroundStyle(ChalkTheme.faint)
                             .padding(.leading, 3)
@@ -357,17 +379,18 @@ private struct ThreadBarView: View {
 
             Spacer(minLength: 6)
 
-            Button {
-                Task { await store.newTopic() }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.system(size: 10.5, weight: .semibold))
-                    Text("New topic")
+            if store.selectedThread == "general" || store.selectedThread == AppStore.buildThreadID {
+                Button {
+                    Task { await store.newTopic() }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("New topic")
+                    }
                 }
+                .buttonStyle(ChalkButtonStyle(.ghost, compact: true))
             }
-            .buttonStyle(ChalkButtonStyle(.ghost, compact: true))
-            .help("Start a fresh model context and add a divider")
 
             Button(action: onNewThread) {
                 Image(systemName: "plus")
@@ -412,9 +435,15 @@ private struct ThreadChipView: View {
         HStack(spacing: 1) {
             Button(action: onSelect) {
                 HStack(spacing: 7) {
-                    Circle()
-                        .fill(accent.color)
-                        .frame(width: 6, height: 6)
+                    if thread.kind == "build" {
+                        Image(systemName: "hammer")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(accent.color)
+                    } else {
+                        Circle()
+                            .fill(accent.color)
+                            .frame(width: 6, height: 6)
+                    }
                     Text(thread.displayTitle)
                         .font(.chalkSans(12, weight: .semibold))
                         .foregroundStyle(active ? ChalkTheme.ink : ChalkTheme.muted)
@@ -427,7 +456,7 @@ private struct ThreadChipView: View {
             }
             .buttonStyle(.plain)
 
-            if active && thread.main != true {
+            if active && thread.main != true && thread.kind != "build" {
                 Menu {
                     Button("Edit thread…", action: onEdit)
                     Button("Archive thread", role: .destructive, action: onArchive)
@@ -454,7 +483,7 @@ private struct ThreadChipView: View {
         )
         .onHover { hovering = $0 }
         .contextMenu {
-            if thread.main != true {
+            if thread.main != true && thread.kind != "build" {
                 Button("Edit thread…", action: onEdit)
                 Divider()
                 Button("Archive thread", role: .destructive, action: onArchive)
@@ -470,26 +499,20 @@ private struct EmptyChatView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ChalkMarkView(size: 42)
+            ChalkMarkView(size: 54)
                 .padding(.bottom, 22)
-            EyebrowText(text: thread.main == true ? "One long conversation" : "A thread of its own")
-                .padding(.bottom, 9)
             Text(thread.main == true ? "What’s on your mind?" : thread.displayTitle)
                 .font(.chalkSerif(40, weight: .semibold))
                 .tracking(-1.3)
                 .foregroundStyle(ChalkTheme.ink)
-                .padding(.bottom, 12)
-            Text(thread.main == true
-                 ? "Tell me what’s going on, ask me to plan around a date, or give me something to remember. The long story stays here."
-                 : (thread.purpose?.nilIfEmpty ?? "A quieter place for this part of your life. Chalk keeps its own memory and context here."))
-                .font(.chalkSans(14))
-                .lineSpacing(4)
-                .foregroundStyle(ChalkTheme.muted)
-                .frame(maxWidth: 560, alignment: .leading)
-            Text(thread.main == true ? "Today lives in its own quiet view. This is where we talk." : "The main conversation is still one tap away.")
-                .font(.chalkSans(11.5))
-                .foregroundStyle(ChalkTheme.faint)
-                .padding(.top, 12)
+            if thread.main != true, thread.kind != "build", let purpose = thread.purpose?.nilIfEmpty {
+                Text(purpose)
+                    .font(.chalkSans(14))
+                    .lineSpacing(4)
+                    .foregroundStyle(ChalkTheme.muted)
+                    .frame(maxWidth: 560, alignment: .leading)
+                    .padding(.top, 12)
+            }
         }
         .frame(maxWidth: 700, alignment: .leading)
         .padding(.leading, 4)
@@ -587,7 +610,7 @@ private struct ChatMessageRow: View {
 
     private var assistantRow: some View {
         HStack(alignment: .top, spacing: 10) {
-            ChalkMarkView(size: 20)
+            ChalkMarkView(size: 26)
                 .padding(.top, 21)
                 .opacity(0.92)
 
@@ -657,7 +680,9 @@ private struct ChatMessageRow: View {
         if let segments = message.segments, !segments.isEmpty {
             VStack(alignment: .leading, spacing: 14) {
                 ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
-                    if segment.type == "panel", let panel = segment.panel {
+                    if segment.type == "today" {
+                        TodayChatCard(segment: segment)
+                    } else if segment.type == "panel", let panel = segment.panel {
                         PanelCardView(panel: panel, onAction: onAction)
                     } else if let text = segment.text?.nilIfEmpty {
                         MarkdownView(raw: text)
@@ -818,20 +843,10 @@ private struct ThreadEditorSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 5) {
-                    EyebrowText(text: editing ? "Conversation" : "New thread")
-                    Text(editing ? "Edit thread" : "A thread of its own")
-                        .font(.chalkSerif(30, weight: .semibold))
-                        .tracking(-0.9)
-                        .foregroundStyle(ChalkTheme.ink)
-                    Text(editing
-                         ? "Give this corner a name that makes sense later."
-                         : "Keep a project, a subject, or a season of life separate from the main conversation.")
-                        .font(.chalkSans(12))
-                        .lineSpacing(3)
-                        .foregroundStyle(ChalkTheme.muted)
-                        .frame(maxWidth: 420, alignment: .leading)
-                }
+                Text(editing ? "Edit thread" : "New thread")
+                    .font(.chalkSerif(30, weight: .semibold))
+                    .tracking(-0.9)
+                    .foregroundStyle(ChalkTheme.ink)
                 Spacer()
                 Button {
                     dismiss()
@@ -853,14 +868,14 @@ private struct ThreadEditorSheet: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 EyebrowText(text: "Name")
-                TextField("Kitchen renovation", text: $title)
+                TextField("Name", text: $title)
                     .textFieldStyle(.plain)
                     .chalkField()
             }
             .padding(.bottom, 16)
 
             VStack(alignment: .leading, spacing: 6) {
-                EyebrowText(text: "What is it for?")
+                EyebrowText(text: "Purpose")
                 TextEditor(text: $purpose)
                     .font(.chalkSans(13))
                     .foregroundStyle(ChalkTheme.ink)

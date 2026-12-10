@@ -38,12 +38,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.store.selectSection(section)
             }
         }
-        if let raw = env["CHALK_DEBUG_BUILD_TAB"], let tab = BPTab(rawValue: raw) {
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 2_200_000_000)
-                self?.store.buildPro.tab = tab
-            }
-        }
         if let taskId = env["CHALK_DEBUG_BUILD_TASK"], !taskId.isEmpty {
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 2_600_000_000)

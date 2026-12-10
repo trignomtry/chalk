@@ -162,7 +162,7 @@
     return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON[name] || ICON.spark}</svg>`;
   }
   function widgetIcon(kind) {
-    const map = { agenda: 'clock', focus: 'focus', tasks: 'tasks', note: 'note', stat: 'stat', links: 'links', idea: 'idea', routine: 'routine' };
+    const map = { agenda: 'clock', focus: 'focus', tasks: 'tasks', memory: 'note', note: 'note', stat: 'stat', links: 'links', idea: 'idea', routine: 'routine' };
     return icon(map[kind] || 'spark', 17);
   }
 
@@ -196,6 +196,15 @@
     isOwner: () => !!S.isOwner,
     switchView: (...a) => switchView(...a),
     askChalk: (...a) => askChalkMain(...a),
+    openBuild: (...a) => openBuild(...a),
+    activeThread: () => S.activeThread,
+    buildProject: () => buildMeta()?.project || '',
+    setBuildProject: (...a) => setBuildProject(...a),
+    renderRows: (...a) => renderRows(...a),
+    widgetIcon: (...a) => widgetIcon(...a),
+    reloadToday: () => loadToday({ quiet: true }),
+    refreshToday: () => refreshToday(),
+    rerenderToday: () => { if (S.view === 'today') renderToday(); },
   };
 
   // ───────────────────────── markdown ─────────────────────────
@@ -394,7 +403,7 @@
   function renderSuggestions() {
     const box = $('suggestions');
     if (!box) return;
-    if (S.busy || S.messages.some((m) => m.role !== 'divider')) { box.innerHTML = ''; return; }
+    if (S.busy || S.activeThread === 'build' || S.messages.some((m) => m.role !== 'divider')) { box.innerHTML = ''; return; }
     const items = [
       ['Plan my day', 'Plan my day'],
       ['What’s on this week?', 'What’s on this week?'],
@@ -445,7 +454,8 @@
     const active = thread.id === S.activeThread;
     const color = ['mint', 'coral', 'lilac', 'sun'].includes(thread.color) ? thread.color : 'mint';
     const title = thread.title || (thread.main ? 'Chalk' : 'Untitled');
-    return `<div class="thread-chip-wrap${active ? ' active' : ''}">
+    const build = thread.kind === 'build';
+    return `<div class="thread-chip-wrap${active ? ' active' : ''}${build ? ' build' : ''}">
       <button type="button" class="thread-select" aria-pressed="${active}" data-select-thread="${esc(thread.id)}" title="${esc(thread.purpose || title)}">
         <span class="thread-dot ${color}" aria-hidden="true"></span>
         <span class="thread-name">${esc(title)}</span>
@@ -461,6 +471,42 @@
     box.innerHTML = threads.map(threadChip).join('');
     const active = box.querySelector('.thread-chip-wrap.active');
     if (active) active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    const build = S.activeThread === 'build';
+    $('view-chat')?.classList.toggle('is-build', build);
+    const input = $('composer-input');
+    if (input) {
+      input.placeholder = build ? 'Message Build' : 'Message Chalk';
+      input.setAttribute('aria-label', input.placeholder);
+    }
+    window.ChalkBuildPro?.renderBar();
+  }
+
+  const buildMeta = () => S.threads.find((t) => t.id === 'build');
+
+  async function setBuildProject(id) {
+    try {
+      const data = await api('/api/threads/build', { method: 'PATCH', body: { project: id || '' } });
+      const meta = buildMeta();
+      if (meta && data?.thread) Object.assign(meta, data.thread);
+      window.ChalkBuildPro?.renderBar();
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  }
+
+  /** Opens the Build thread in chat, optionally on a project, optionally with a message typed for the person. */
+  async function openBuild({ project = '', prefill = '' } = {}) {
+    switchView('chat');
+    if (!buildMeta()) await loadThreads();
+    if (!buildMeta()) { toast('Build isn’t on your account.', 'info'); return; }
+    if (S.activeThread !== 'build') await selectThread('build');
+    if (project) await setBuildProject(project);
+    const input = $('composer-input');
+    if (input && prefill) {
+      input.value = prefill;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    input?.focus();
   }
 
   async function selectThread(id) {
@@ -488,10 +534,13 @@
 
   function emptyWelcome() {
     const thread = currentThreadMeta();
-    if (thread.main) {
-      return el(`<div class="empty-welcome"><p class="eyebrow">One long conversation</p><h2>What’s on your mind?</h2><p>Tell me what’s going on, ask me to plan around a date, or give me something to remember. The long story stays here.</p><p class="empty-small">Today lives in its own quiet view. This is where we talk.</p></div>`);
+    if (thread.kind === 'build') {
+      return el(`<div class="empty-welcome"><h2>Build</h2><p>Say what to change. I’ll hand it to the build agent on your computer.</p></div>`);
     }
-    return el(`<div class="empty-welcome"><p class="eyebrow">A thread of its own</p><h2>${esc(thread.title || 'A new thread')}</h2><p>${esc(thread.purpose || 'A quieter place for this part of your life. Chalk keeps its own memory and context here.')}</p><p class="empty-small">The main conversation is still one tap away.</p></div>`);
+    if (thread.main) {
+      return el(`<div class="empty-welcome"><h2>What’s on your mind?</h2></div>`);
+    }
+    return el(`<div class="empty-welcome"><h2>${esc(thread.title || 'New thread')}</h2>${thread.purpose ? `<p>${esc(thread.purpose)}</p>` : ''}</div>`);
   }
 
   function deleteThread(thread) {
@@ -517,10 +566,10 @@
     const body = $('thread-body');
     const colors = ['mint', 'coral', 'lilac', 'sun'];
     const color = editing?.color || 'mint';
-    body.innerHTML = `<div class="dlg-head"><div><p class="eyebrow">${editing ? 'Conversation' : 'New thread'}</p><h2>${editing ? 'Edit thread' : 'A thread of its own'}</h2><p>${editing ? 'Give this corner a name that makes sense later.' : 'Keep a project, a subject, or a season of life separate from the main conversation.'}</p></div><button class="dlg-close" type="button" data-close aria-label="Close">${icon('close', 15)}</button></div>
+    body.innerHTML = `<div class="dlg-head"><div><h2>${editing ? 'Edit thread' : 'New thread'}</h2></div><button class="dlg-close" type="button" data-close aria-label="Close">${icon('close', 15)}</button></div>
       <form id="thread-form" class="thread-form">
         <label class="field"><span>Name</span><input name="title" maxlength="60" required value="${esc(editing?.title || '')}" placeholder="Kitchen renovation"></label>
-        <label class="field"><span>What is it for?</span><textarea name="purpose" rows="3" maxlength="500" placeholder="Optional. A sentence Chalk can keep in mind.">${esc(editing?.purpose || '')}</textarea></label>
+        <label class="field"><span>Description</span><textarea name="purpose" rows="3" maxlength="500" placeholder="Optional">${esc(editing?.purpose || '')}</textarea></label>
         <fieldset class="color-field"><legend>Accent</legend><div class="color-swatches">${colors.map((c) => `<label class="color-swatch ${c}"><input type="radio" name="color" value="${c}" ${color === c ? 'checked' : ''}><span aria-hidden="true"></span><em>${titleCase(c)}</em></label>`).join('')}</div></fieldset>
         <div class="dlg-actions">${editing ? '<button type="button" class="btn danger" id="thread-archive">Archive</button>' : ''}<span class="actions-spacer"></span><button type="button" class="btn ghost" data-close>Cancel</button><button type="submit" class="btn primary">${editing ? 'Save thread' : 'Create thread'}</button></div>
       </form>`;
@@ -545,7 +594,7 @@
           : await api('/api/threads', { method: 'POST', body: payload });
         $('thread-dialog').close();
         await loadThreads();
-        toast(editing ? 'Thread updated' : 'Thread created', 'success');
+        toast(editing ? 'Saved' : 'Thread created', 'success');
         if (!editing && data?.thread?.id) await selectThread(data.thread.id);
       } catch (e) {
         toast(e.message, 'error');
@@ -1131,7 +1180,7 @@
     if (!active && !S.streamTurnId && last && last !== S.lastMessageId) {
       if (syncThread) {
         await loadThread(thread, { preserve: true });
-        if (data?.lastMessage?.proactive) toast('A quiet note from Chalk', 'info');
+        if (data?.lastMessage?.proactive) toast('New message from Chalk', 'info');
       } else {
         S.lastMessageId = last;
       }
@@ -1372,6 +1421,7 @@
       const data = await api('/api/today');
       S.today = data || null;
       S.todayLoadedAt = Date.now();
+      window.ChalkToday?.attach(S.today);
       if (S.view === 'today') renderToday();
       const status = data?.view?.status || '';
       if (status === 'generating' || status === 'preparing' || data?.ready === false) {
@@ -1391,6 +1441,8 @@
     if (S.todayRefreshing || view.status === 'generating') return { text: 'Preparing your briefing', tone: 'busy' };
     if (view.status === 'preparing') return { text: 'Chalk is shaping the rest of your day', tone: 'busy' };
     if (view.status === 'failed') return { text: 'Preparing a simpler view', tone: 'warn' };
+    const live = window.ChalkToday?.status(S.today);
+    if (live) return live;
     if (view.readyAt) return { text: `Ready at ${fmtTimeShort(view.readyAt)}`, tone: 'ready' };
     if (S.today?.ready) return { text: 'Your briefing is ready', tone: 'ready' };
     return { text: 'Chalk is preparing your day', tone: 'busy' };
@@ -1406,6 +1458,7 @@
         const data = await api('/api/today');
         S.today = data || null;
         S.todayLoadedAt = Date.now();
+        window.ChalkToday?.attach(S.today);
         if (S.view === 'today') renderToday();
         const status = data?.view?.status;
         if (data?.ready || status === 'ready' || status === 'failed' || tries > 30) {
@@ -1452,6 +1505,8 @@
     const layout = widgetLayoutClass(widget, index, hasHero);
     const rows = Array.isArray(widget.rows) ? widget.rows : [];
     const widgetId = layout === 'hero' ? ' id="today-agenda"' : '';
+    const custom = window.ChalkToday?.widget({ ...widget, rows }, layout, extraClass, widgetId);
+    if (custom) return custom;
     return `<section class="widget ${layout}${extraClass} accent-${accent} kind-${esc(widget.kind || 'note')}"${widgetId}>
       <header class="widget-head">
         <span class="widget-icon" aria-hidden="true">${widgetIcon(widget.kind)}</span>
@@ -1474,7 +1529,7 @@
     const box = $('today-content');
     if (!box) return;
     if (!S.today) {
-      box.innerHTML = `<div class="view-error"><p class="eyebrow">Today</p><h1>Taking a moment.</h1><p>Chalk is gathering your day.</p><button type="button" class="btn" id="today-retry">Try again</button></div>`;
+      box.innerHTML = `<div class="view-error"><h1>Couldn’t load Today.</h1><button type="button" class="btn" id="today-retry">Try again</button></div>`;
       $('today-retry')?.addEventListener('click', () => loadToday());
       return;
     }
@@ -1510,20 +1565,15 @@
     } else {
       const rows = fallbackAgendaRows(data.agenda || []);
       const failed = data.error || view.status === 'failed';
-      const preparingCopy = failed
-        ? 'The full briefing could not be prepared this time. Your calendar is still here.'
-        : 'Your calendar is ready now. Chalk is preparing the rest of your briefing in the background.';
-      const heading = failed ? 'A simpler view for now' : (view.status === 'preparing' ? 'The rest is on its way' : 'Chalk is shaping your day');
+      const heading = failed ? 'Couldn’t prepare Today' : 'Preparing Today';
       body = `<div class="today-grid is-fallback">
         <section class="widget hero kind-agenda accent-mint" id="today-agenda">
-          <header class="widget-head"><span class="widget-icon" aria-hidden="true">${widgetIcon('agenda')}</span><div class="widget-title-wrap"><h2>Your day</h2><p>${esc(fmtDateLong(data.date || todayISO()) || 'Today')}</p></div></header>
-          ${rows.length ? renderRows(rows) : `<div class="widget-empty-state"><span class="empty-sun">${icon('sun', 20)}</span><p>A clear day. Nothing on the calendar yet.</p><span>Ask Chalk to add something when you’re ready.</span></div>`}
+          <header class="widget-head"><span class="widget-icon" aria-hidden="true">${widgetIcon('agenda')}</span><div class="widget-title-wrap"><h2>Today</h2><p>${esc(fmtDateLong(data.date || todayISO()) || '')}</p></div></header>
+          ${rows.length ? (window.ChalkToday?.fallbackAgenda ? window.ChalkToday.fallbackAgenda(data.agenda) : renderRows(rows)) : `<div class="widget-empty-state"><span class="empty-sun">${icon('sun', 20)}</span><p>Nothing on the calendar.</p></div>`}
         </section>
         <aside class="preparing-card${failed ? ' failed' : ''}">
           <span class="preparing-orbit" aria-hidden="true"><span></span></span>
-          <p class="eyebrow">${failed ? 'Not this time' : 'Preparing'}</p>
           <h2>${esc(heading)}</h2>
-          <p>${esc(preparingCopy)}</p>
           <div class="preparing-lines" aria-hidden="true"><span></span><span></span><span></span></div>
           <button type="button" class="btn small" id="today-prepare-refresh">${refreshIcon} ${refreshLabel}</button>
         </aside>
@@ -1536,17 +1586,17 @@
       <div class="today-heading">
         <p class="today-date">${esc(dateLabel)}</p>
         <h1>${esc(greet)}</h1>
-        ${summary ? `<p class="today-summary">${esc(summary)}</p>` : `<p class="today-summary">${ready ? 'A quiet look at what matters today.' : 'Here is where today will take shape.'}</p>`}
+        ${summary ? `<p class="today-summary">${esc(summary)}</p>` : ''}
         <div class="today-meta">
-          <span class="today-status ${status.tone}"><span class="status-dot" aria-hidden="true"></span>${esc(status.text)}</span>
-          ${agendaCount ? `<span class="meta-sep" aria-hidden="true"></span><span>${agendaCount} ${agendaCount === 1 ? 'event' : 'events'}</span>` : ''}
-          ${facts ? `<span class="meta-sep" aria-hidden="true"></span><span>${facts} ${facts === 1 ? 'thing' : 'things'} remembered</span>` : ''}
+          <span class="today-status ${status.tone}"${status.title ? ` title="${esc(status.title)}"` : ''}><span class="status-dot" aria-hidden="true"></span>${status.since ? `<span data-tick="since" data-at="${status.since}">${esc(status.text)}</span>` : esc(status.text)}</span>
+          ${(window.ChalkToday?.metaHTML(data) || '') ? `<span class="meta-sep" aria-hidden="true"></span>${window.ChalkToday.metaHTML(data)}` : ''}
         </div>
       </div>
       <button type="button" class="refresh-btn" id="today-refresh" ${S.todayRefreshing || view.status === 'generating' ? 'disabled' : ''}>${refreshIcon}<span>${refreshLabel}</span></button>
     </div>
     ${body}`;
     $('today-refresh')?.addEventListener('click', refreshToday);
+    window.ChalkToday?.afterRender();
     $('today-prepare-refresh')?.addEventListener('click', refreshToday);
   }
 
@@ -1638,7 +1688,7 @@
     if (!box) return;
     if (S.reader) { renderReader(); return; }
     if (!S.feed) {
-      box.innerHTML = `<div class="view-error"><p class="eyebrow">Feed</p><h1>Gathering a few good things.</h1><button type="button" class="btn" id="feed-retry">Try again</button></div>`;
+      box.innerHTML = `<div class="view-error"><h1>Couldn’t load the feed.</h1><button type="button" class="btn" id="feed-retry">Try again</button></div>`;
       $('feed-retry')?.addEventListener('click', () => loadFeed());
       return;
     }
@@ -1656,17 +1706,17 @@
     const statusText = !enabled ? 'Feed is off'
       : refreshing ? 'Finding stories'
       : failed ? 'The last refresh didn’t finish'
-      : feed.generatedAt ? `Updated ${ago(feed.generatedAt)}` : 'Made for you';
+      : feed.generatedAt ? `Updated ${ago(feed.generatedAt)}` : '';
 
     let content;
     if (!enabled) {
-      content = `<div class="feed-state-card"><span class="state-icon">${icon('inbox', 22)}</span><p class="eyebrow">Quiet by choice</p><h2>Your feed is off.</h2><p>You can turn it back on, and choose the topics you care about, in Settings.</p><button type="button" class="btn primary" data-open-settings-section="today">Open Today &amp; Feed settings</button></div>`;
+      content = `<div class="feed-state-card"><span class="state-icon">${icon('inbox', 22)}</span><h2>Feed is off.</h2><button type="button" class="btn primary" data-open-settings-section="today">Open settings</button></div>`;
     } else if (refreshing && !items.length) {
       content = feedSkeleton();
     } else if (!items.length) {
-      content = `<div class="feed-state-card"><span class="state-icon">${icon('sun', 22)}</span><p class="eyebrow">A quiet feed</p><h2>No stories yet.</h2><p>${failed ? 'The last refresh didn’t finish. Try again when you’re ready.' : 'Chalk will bring in a few stories as soon as there is news about what you follow.'}</p><button type="button" class="btn primary" id="feed-refresh">Find stories</button></div>`;
+      content = `<div class="feed-state-card"><span class="state-icon">${icon('sun', 22)}</span><h2>No stories yet.</h2><button type="button" class="btn primary" id="feed-refresh">Find stories</button></div>`;
     } else if (!filtered.length) {
-      content = `<div class="feed-state-card"><span class="state-icon">${icon('search', 22)}</span><h2>Nothing in “${esc(S.feedTopic)}” yet.</h2><p>Try another topic, or see everything Chalk found.</p><button type="button" class="btn" data-feed-topic="all">Show all</button></div>`;
+      content = `<div class="feed-state-card"><span class="state-icon">${icon('search', 22)}</span><h2>Nothing in “${esc(S.feedTopic)}”.</h2><button type="button" class="btn" data-feed-topic="all">Show all</button></div>`;
     } else {
       content = `<div class="story-list">${filtered.map(storyCard).join('')}</div>`;
     }
@@ -1675,9 +1725,7 @@
 
     box.innerHTML = `<div class="feed-head">
       <div>
-        <p class="eyebrow">Current events</p>
-        <h1>For you.</h1>
-        <p class="feed-sub">The stories behind what you follow, written up by Chalk. Give one a thumbs up or down and your feed learns.</p>
+        <h1>Feed</h1>
       </div>
       <div class="feed-head-actions">
         <span class="feed-status${refreshing ? ' busy' : ''}"><span class="status-dot" aria-hidden="true"></span>${esc(statusText)}</span>
@@ -1856,8 +1904,8 @@
     await loadNotifications();
     const body = $('notifications-body');
     const items = S.notifications || [];
-    body.innerHTML = `<div class="dlg-head"><div><p class="eyebrow">From Chalk</p><h2>Notes</h2><p>Reminders and things worth knowing.</p></div><button class="dlg-close" type="button" data-close aria-label="Close">${icon('close', 15)}</button></div>
-      ${items.length ? items.map((n) => `<div class="note-item ${n.read ? '' : 'unread'}"><span class="note-ic">${icon('spark', 14)}</span><span class="note-main"><span class="note-title"></span><span class="note-body"></span><span class="note-time">${esc(ago(n.createdAt))}</span></span></div>`).join('') : '<div class="agenda-empty">No notes yet. Chalk will leave one when something matters.</div>'}
+    body.innerHTML = `<div class="dlg-head"><div><h2>Notifications</h2></div><button class="dlg-close" type="button" data-close aria-label="Close">${icon('close', 15)}</button></div>
+      ${items.length ? items.map((n) => `<div class="note-item ${n.read ? '' : 'unread'}"><span class="note-ic">${icon('spark', 14)}</span><span class="note-main"><span class="note-title"></span><span class="note-body"></span><span class="note-time">${esc(ago(n.createdAt))}</span></span></div>`).join('') : '<div class="agenda-empty">Nothing yet.</div>'}
       <div class="dlg-actions">${items.some((n) => !n.read) ? '<button type="button" class="btn small" id="notes-read-all">Mark all read</button>' : ''}<button type="button" class="btn small primary" data-close>Done</button></div>`;
     Array.from(body.querySelectorAll('.note-item')).forEach((node, i) => {
       const n = items[i];
@@ -1922,9 +1970,7 @@
     const calendarFeed = life.calendarFeed || settings.calendarFeedUrl || '';
     return `<div class="sheet-head">
       <div class="sheet-title">
-        <p class="eyebrow">Preferences</p>
         <h2>Settings</h2>
-        <p>How Chalk looks after you, and how it looks after your data.</p>
       </div>
       <button class="dlg-close" type="button" data-close aria-label="Close settings">${icon('close', 16)}</button>
     </div>
@@ -1935,16 +1981,16 @@
       <div class="settings-scroll" id="settings-scroll">
         <form class="settings-form" id="settings-form">
           <section class="settings-section" id="settings-chat">
-            <div class="section-head"><h2>Chat</h2><p>How Chalk sounds, and how much it shows.</p></div>
+            <div class="section-head"><h2>Chat</h2></div>
             <label class="field compact-field"><span>Reply style</span><select name="tutorStyle">${[['concise', 'Short and direct'], ['balanced', 'Balanced'], ['detailed', 'More detail']].map(([v, l]) => `<option value="${v}" ${(settings.tutorStyle || 'concise') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
-            ${switchMarkup('adaptiveUi', settings.adaptiveUi !== false, 'Chalk Canvas cards', 'Let Chalk add small, quiet cards to answers when they genuinely help.')}
+            ${switchMarkup('adaptiveUi', settings.adaptiveUi !== false, 'Cards in answers', '')}
           </section>
 
           <section class="settings-section" id="settings-today">
-            <div class="section-head"><h2>Today &amp; Feed</h2><p>Your morning briefing and the little things worth reading.</p></div>
-            ${switchMarkup('todayEnabled', settings.todayEnabled !== false, 'Today', 'Prepare a personal briefing during quiet hours and open Chalk on it.')}
-            ${switchMarkup('todayNotify', settings.todayNotify !== false, 'Phone notification', 'Send one notification when the briefing is ready and quiet hours end.')}
-            ${switchMarkup('feedEnabled', settings.feedEnabled !== false, 'Feed', 'A considered set of links and local cards, chosen from your interests.')}
+            <div class="section-head"><h2>Today &amp; Feed</h2></div>
+            ${switchMarkup('todayEnabled', settings.todayEnabled !== false, 'Daily briefing', '')}
+            ${switchMarkup('todayNotify', settings.todayNotify !== false, 'Notify me when it’s ready', '')}
+            ${switchMarkup('feedEnabled', settings.feedEnabled !== false, 'Feed', '')}
             <div class="interest-editor">
               <div class="field-label">Interests</div>
               <div class="interest-chips" id="interest-chips"></div>
@@ -1952,34 +1998,32 @@
                 <input id="interest-input" type="text" maxlength="40" placeholder="Add an interest, like typography or climate" aria-label="Add an interest">
                 <button type="button" class="btn small" id="interest-add">Add</button>
               </div>
-              <p class="settings-note">Chalk uses these to choose feed topics. Up to 12.</p>
             </div>
             <div class="setting-inline">
-              <span class="setting-copy"><span class="setting-title">Fresh start</span><span class="setting-desc">Regenerate today’s briefing and the feed in the background.</span></span>
+              <span class="setting-copy"><span class="setting-title">Refresh Today and Feed</span></span>
               <button type="button" class="btn small" id="settings-refresh-daily">Refresh now</button>
             </div>
           </section>
 
           <section class="settings-section" id="settings-proactive">
-            <div class="section-head"><h2>Proactive</h2><p>Chalk can start a conversation when it has something genuinely useful.</p></div>
-            ${switchMarkup('proactiveEnabled', settings.proactiveEnabled !== false, 'Proactive messages', 'Allow quiet follow-through and occasional notes from Chalk.')}
+            <div class="section-head"><h2>Proactive</h2></div>
+            ${switchMarkup('proactiveEnabled', settings.proactiveEnabled !== false, 'Let Chalk message me first', '')}
             <div class="row-2 quiet-row">
-              <label class="field compact-field"><span>Quiet from</span><input type="time" name="quietStart" value="${esc(settings.quietStart || '22:00')}"></label>
-              <label class="field compact-field"><span>Quiet until</span><input type="time" name="quietEnd" value="${esc(settings.quietEnd || '07:00')}"></label>
+              <label class="field compact-field"><span>Do not disturb from</span><input type="time" name="quietStart" value="${esc(settings.quietStart || '22:00')}"></label>
+              <label class="field compact-field"><span>Do not disturb until</span><input type="time" name="quietEnd" value="${esc(settings.quietEnd || '07:00')}"></label>
             </div>
-            <p class="settings-note">During quiet hours Chalk works on your briefing and feed without interrupting you.</p>
           </section>
 
           <section class="settings-section" id="settings-calendar">
-            <div class="section-head"><h2>Calendar</h2><p>Calendar data lives inside Today and the conversation. There is no separate calendar screen.</p></div>
-            ${switchMarkup('aiCalendarWrite', settings.aiCalendarWrite !== false, 'Let Chalk write directly', 'Add and change events without asking first. Every change is still visible as an artifact in chat.')}
+            <div class="section-head"><h2>Calendar</h2></div>
+            ${switchMarkup('aiCalendarWrite', settings.aiCalendarWrite !== false, 'Let Chalk edit my calendar', '')}
             <label class="field compact-field"><span>Private iCal feed</span><input id="calendar-feed-url" type="url" placeholder="https://calendar.google.com/calendar/ical/…/basic.ics" value="${esc(calendarFeed)}"></label>
-            <p class="settings-note">Read-only subscription. Google, Apple and Outlook all offer a secret iCal address under calendar settings. ${life.calendarFeedLastSync ? `Last sync ${esc(ago(life.calendarFeedLastSync))} · ${esc(life.calendarFeedStatus || '')}` : ''}</p>
+            <p class="settings-note">${life.calendarFeedLastSync ? `Last sync ${esc(ago(life.calendarFeedLastSync))} · ${esc(life.calendarFeedStatus || '')}` : ''}</p>
             <div class="setting-actions"><button type="button" class="btn small" id="calendar-feed-save">Save &amp; sync</button><a class="btn small ghost" href="/api/calendar/export.ics">Export .ics</a></div>
           </section>
 
           <section class="settings-section" id="settings-memory">
-            <div class="section-head"><h2>Memory</h2><p>What Chalk remembers about you, kept in small labelled notes. Each thread keeps its own, and Chalk looks up only what is relevant.</p></div>
+            <div class="section-head"><h2>Memory</h2></div>
             <div class="memory-toolbar">
               <label class="field compact-field"><span>Thread</span><select id="memory-thread">${threadOptions}</select></label>
               <span class="memory-stats" id="memory-stats">Loading…</span>
@@ -1989,43 +2033,41 @@
               <code class="memory-path" id="memory-path">memory.md</code>
               <button type="button" class="btn small primary" id="memory-save">Save memory</button>
             </div>
-            <p class="settings-note">Facts are the lines beginning with a dash, grouped under their headings. Edit them by hand if Chalk gets something wrong, or use the list below.</p>
             <div id="memory-panel"></div>
           </section>
 
           <section class="settings-section" id="settings-model">
-            <div class="section-head"><h2>Model</h2><p>The engine behind Chalk. Switch providers and choose the model without leaving settings.</p></div>
+            <div class="section-head"><h2>Model</h2></div>
             <div class="model-panel" id="model-panel"><div class="loading-block" style="height:80px"></div></div>
           </section>
 
           <section class="settings-section" id="settings-usage">
-            <div class="section-head"><h2>Usage</h2><p>What you've used today, across the web, iPhone and Mac apps.</p></div>
+            <div class="section-head"><h2>Usage</h2></div>
             <div id="usage-meters"></div>
           </section>
 
           <section class="settings-section" id="settings-plan">
-            <div class="section-head"><h2>Plan</h2><p>Which Chalk you have, and what it includes.</p></div>
+            <div class="section-head"><h2>Plan</h2></div>
             <div id="plan-panel"><div class="loading-block" style="height:80px"></div></div>
           </section>
 
           <section class="settings-section" id="settings-devices">
-            <div class="section-head"><h2>Devices</h2><p>Chalk on your phone uses the same account and the same quiet briefing.</p></div>
+            <div class="section-head"><h2>Devices</h2></div>
             <div class="devices-panel" id="devices-panel"><div class="loading-block" style="height:80px"></div></div>
           </section>
 
           <section class="settings-section" id="settings-data">
-            <div class="section-head"><h2>Data</h2><p>Everything Chalk knows is yours. Take it with you or start fresh.</p></div>
+            <div class="section-head"><h2>Data</h2></div>
             <div class="data-actions">
               <a class="btn" href="/api/export">Export all data</a>
               <button type="button" class="btn danger" id="settings-sign-out">Sign out</button>
             </div>
-            <p class="settings-note">Signing out ends this browser session. Your memory, threads and briefing stay on this machine.</p>
           </section>
         </form>
       </div>
     </div>
     <div class="sheet-foot">
-      <span class="foot-note">${owner ? 'Signed in as the owner. OpenCode keys live under Model.' : 'Changes apply to this Chalk server.'}</span>
+      <span class="foot-note"></span>
       <button type="submit" form="settings-form" class="btn primary" id="settings-save">Save changes</button>
     </div>`;
   }
@@ -2039,7 +2081,7 @@
     const box = $('interest-chips');
     if (!box) return;
     if (!S.interestDraft.length) {
-      box.innerHTML = '<span class="interest-empty">No interests yet — Chalk will use a calm general mix.</span>';
+      box.innerHTML = '<span class="interest-empty">No interests yet.</span>';
       return;
     }
     box.innerHTML = S.interestDraft.map((topic) => `<span class="interest-chip">${esc(topic)}<button type="button" data-interest-remove="${esc(topic)}" aria-label="Remove ${esc(topic)}">${icon('x', 11)}</button></span>`).join('');
@@ -2555,19 +2597,18 @@
     const status = S.pushStatus || {};
     const devices = status.devices || [];
     panel.innerHTML = `<div class="device-summary">
-        <span class="device-status ${status.configured ? 'ok' : 'quiet'}"><span class="status-dot" aria-hidden="true"></span>${status.configured ? 'Push is configured' : 'Push is not configured on this server'}</span>
+        <span class="device-status ${status.configured ? 'ok' : 'quiet'}"><span class="status-dot" aria-hidden="true"></span>${status.configured ? 'Notifications are on' : 'Notifications are off on this server'}</span>
         <span class="device-count">${devices.length} ${devices.length === 1 ? 'device' : 'devices'} connected</span>
       </div>
       <div class="device-card">
         <div class="device-card-icon" aria-hidden="true">${icon('inbox', 20)}</div>
         <div>
-          <h3>Chalk on your devices</h3>
-          <p>Sign in with Vortice in the Chalk app — no pairing code. Open the app, choose Sign in with Vortice, and approve the sign-in. The app gets one quiet notification when your day is ready. The Mac app is the same Chalk in its own window.</p>
+          <h3>Chalk for Mac</h3>
           <div class="device-actions"><a class="btn small primary" href="/download/chalk-mac.zip" download>${icon('download', 14)} Download Chalk for Mac</a><button type="button" class="btn small ghost" id="devices-refresh">Refresh status</button></div>
         </div>
       </div>
       ${devices.length ? `<div class="device-list">${devices.map((d) => `<div class="device-row"><span class="device-name">${esc(d.deviceName || 'iPhone')}</span><span class="device-env">${esc(d.environment || '')}</span><span class="device-last">${d.lastOk ? `Last seen ${esc(ago(d.lastOk))}` : 'Not seen yet'}${d.lastError ? ` · ${esc(d.lastError)}` : ''}</span></div>`).join('')}</div>` : ''}
-      <p class="settings-note">Notifications are a convenience, never a promise. The app still works when push is unavailable.</p>`;
+`;
     $('devices-refresh')?.addEventListener('click', loadDevices);
   }
 
@@ -2685,10 +2726,9 @@
   function openThreadMenu(anchor, threadId) {
     const thread = S.threads.find((t) => t.id === threadId);
     if (!thread) return;
-    const items = thread.main
+    const items = thread.main || thread.kind === 'build'
       ? [
-          { label: 'Main conversation' },
-          { text: 'New topic', action: () => newTopic('general') },
+          { text: 'New topic', action: () => newTopic(thread.id) },
         ]
       : [
           { label: thread.title || 'Thread' },
@@ -2751,6 +2791,7 @@
       syncVision();
       showApp();
       window.ChalkBuildPro?.init();
+      window.ChalkToday?.init();
       const initials = $('avatar-initials');
       if (initials) initials.textContent = (S.user.name || 'C').slice(0, 1).toUpperCase();
       renderThreadBar();

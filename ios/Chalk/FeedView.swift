@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The feed: stories Chalk found for what the person follows, in a quiet list like a news app,
+/// The feed: stories Chalk found for what the person follows, in a list like a news app,
 /// with a reader inside Chalk instead of a trip to the browser. Thumbs teach it what to bring next.
 struct FeedView: View {
     @EnvironmentObject private var store: AppStore
@@ -22,9 +22,9 @@ struct FeedView: View {
                     } else {
                         StateCard(
                             icon: "wifi.exclamationmark",
-                            eyebrow: "Feed",
-                            title: "Gathering a few good things.",
-                            message: store.feedError ?? "Your stories are on their way.",
+                            eyebrow: "",
+                            title: "Couldn't load your feed",
+                            message: store.feedError ?? "",
                             actionTitle: "Try again"
                         ) {
                             Task { await store.loadFeed() }
@@ -96,10 +96,10 @@ struct FeedView: View {
         if payload.enabled == false {
             StateCard(
                 icon: "tray",
-                eyebrow: "Quiet by choice",
+                eyebrow: "",
                 title: "Your feed is off.",
-                message: "You can turn it back on, and choose the topics you care about, in Settings.",
-                actionTitle: "Open Today & Feed settings"
+                message: "",
+                actionTitle: "Open settings"
             ) {
                 store.openSettings(section: "today")
             }
@@ -136,19 +136,10 @@ struct FeedView: View {
 
     private var heading: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ChalkEyebrow(text: "Current events")
-                .padding(.bottom, 9)
-            Text("For you.")
+            Text("Feed")
                 .font(.chalkSerif(37, weight: .medium))
                 .tracking(-1.2)
                 .foregroundStyle(ChalkTheme.ink)
-            Text("The stories behind what you follow, written up by Chalk. Give one a thumbs up or down and your feed learns.")
-                .font(.system(size: 14))
-                .foregroundStyle(ChalkTheme.muted)
-                .lineSpacing(3.4)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 9)
-                .frame(maxWidth: 520, alignment: .leading)
         }
     }
 
@@ -242,13 +233,9 @@ struct FeedView: View {
         let failed = payload.feed.status == "failed" || store.feedError != nil
         return StateCard(
             icon: selectedTopic == "all" ? "sun.max" : "magnifyingglass",
-            eyebrow: failed ? "Not this time" : "A quiet feed",
+            eyebrow: "",
             title: selectedTopic == "all" ? "No stories yet." : "Nothing in “\(selectedTopic)” yet.",
-            message: selectedTopic != "all"
-                ? "Try another topic, or see everything Chalk found."
-                : (failed
-                   ? "The last refresh didn't finish. Try again when you're ready."
-                   : "Chalk will bring in a few stories as soon as there is news about what you follow."),
+            message: selectedTopic == "all" && failed ? "The last refresh didn't finish." : "",
             actionTitle: selectedTopic != "all" ? "Show all" : "Find stories"
         ) {
             if selectedTopic != "all" {

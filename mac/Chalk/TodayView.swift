@@ -24,6 +24,9 @@ struct TodayView: View {
             .frame(maxWidth: .infinity)
         }
         .background(TodayBackground())
+        .sheet(item: $store.todaySheet) { sheet in
+            TodaySheetView(sheet: sheet).environmentObject(store)
+        }
         .task {
             if store.today == nil {
                 await store.loadToday()
@@ -35,7 +38,7 @@ struct TodayView: View {
 
     private func header(_ data: TodayData) -> some View {
         let status = statusLine(data)
-        let events = data.agenda?.count ?? 0
+        let events = (data.agenda ?? []).filter { !($0.startTime == nil && ["task", "reminder", "deadline", "assignment"].contains($0.kind ?? "")) }.count
         let facts = data.memoryFacts ?? 0
         let dateLabel = data.dateLabel?.nilIfEmpty
             ?? ChalkFormat.longDate(data.date).nilIfEmpty
@@ -54,13 +57,14 @@ struct TodayView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.bottom, 15)
 
-                Text((data.view?.summary?.nilIfEmpty)
-                    ?? (data.ready == true ? "A quiet look at what matters today." : "Here is where today will take shape."))
-                    .font(.chalkSans(15))
-                    .lineSpacing(4)
-                    .foregroundStyle(ChalkTheme.inkSoft)
-                    .frame(maxWidth: 640, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
+                if let summary = data.view?.summary?.nilIfEmpty {
+                    Text(summary)
+                        .font(.chalkSans(15))
+                        .lineSpacing(4)
+                        .foregroundStyle(ChalkTheme.inkSoft)
+                        .frame(maxWidth: 640, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
                 HStack(spacing: 10) {
                     HStack(spacing: 7) {
@@ -81,9 +85,20 @@ struct TodayView: View {
                     }
                     if facts > 0 {
                         MetaDot()
-                        Text("\(facts) \(facts == 1 ? "thing" : "things") remembered")
-                            .font(.chalkSans(11.5))
-                            .foregroundStyle(ChalkTheme.muted)
+                        Button {
+                            store.todaySheet = .memory(nil)
+                        } label: {
+                            Text("\(facts) \(facts == 1 ? "thing" : "things") remembered")
+                                .font(.chalkSans(11.5))
+                                .foregroundStyle(ChalkTheme.lilac)
+                                .underline(true, color: ChalkTheme.lineStrong)
+                        }
+                        .buttonStyle(.plain)
+                        .help("What Chalk remembers")
+                    }
+                    if let m = data.live?.focus?.todayMinutes, m > 0 {
+                        MetaDot()
+                        Text("\(m) min focused").font(.chalkSans(11.5)).foregroundStyle(ChalkTheme.muted)
                     }
                 }
                 .padding(.top, 19)
@@ -157,8 +172,7 @@ struct TodayView: View {
 
     private func errorState(_ message: String) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            EyebrowText(text: "Today")
-            Text("Taking a moment.")
+            Text("Couldn’t load Today")
                 .font(.chalkSerif(44, weight: .semibold))
                 .tracking(-1.5)
                 .foregroundStyle(ChalkTheme.ink)
@@ -197,6 +211,15 @@ struct TodayView: View {
         }
         if status == "failed" {
             return StatusLine(text: "Preparing a simpler view", color: ChalkTheme.coral, busy: false, ready: false)
+        }
+        if data.ready == true, let live = data.live {
+            if live.suggestion?.kind == "changed", let b = live.briefingAt, b > 0 {
+                return StatusLine(text: "Calendar changed since \(LiveFormat.time(b))", color: ChalkTheme.sun, busy: false, ready: false)
+            }
+            if let at = live.refreshedAt, at > 0 {
+                let age = store.serverSeconds() - at
+                return StatusLine(text: "Refreshed \(LiveFormat.ago(age))", color: age > 6 * 3600 ? ChalkTheme.sun : ChalkTheme.mint, busy: false, ready: age <= 6 * 3600)
+            }
         }
         if data.ready == true, let readyAt = data.view?.readyAt, readyAt > 0 {
             return StatusLine(text: "Ready at \(ChalkFormat.shortTime(epoch: readyAt))", color: ChalkTheme.mint, busy: false, ready: true)
@@ -302,6 +325,8 @@ private struct TodayWidgetCard: View {
                         .foregroundStyle(ChalkTheme.muted)
                     Spacer(minLength: 0)
                 }
+            } else if LiveCardBody.handles(widget.kind) {
+                LiveCardBody(widget: widget, hero: hero, onAction: onAction)
             } else {
                 CardRowsView(rows: rows, accent: accent, emphasized: hero, onAction: onAction)
             }
@@ -332,7 +357,9 @@ private struct AgendaFallbackCard: View {
                 url: nil,
                 done: item.completed,
                 progress: nil,
-                action: nil
+                action: nil,
+                id: item.id,
+                ref: "event"
             )
         }
     }
@@ -362,10 +389,10 @@ private struct AgendaFallbackCard: View {
                         .frame(width: 38, height: 38)
                         .background(ChalkTheme.sunSoft)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    Text("A clear day.")
+                    Text("Nothing scheduled")
                         .font(.chalkSerif(22, weight: .semibold))
                         .foregroundStyle(ChalkTheme.ink)
-                    Text("Nothing is on the calendar yet. Ask Chalk to add something when you’re ready.")
+                    Text("Ask Chalk to add something.")
                         .font(.chalkSans(12.5))
                         .lineSpacing(2)
                         .foregroundStyle(ChalkTheme.muted)
@@ -412,19 +439,14 @@ private struct PreparingCard: View {
             .padding(.bottom, 22)
             .onAppear { pulse = true }
 
-            EyebrowText(text: failed ? "Not this time" : "Preparing", color: accent.color)
-                .padding(.bottom, 7)
-
-            Text(failed ? "A simpler view for now" : "Chalk is shaping your day")
+            Text(failed ? "Couldn’t prepare your briefing" : "Preparing your day")
                 .font(.chalkSerif(27, weight: .semibold))
                 .tracking(-0.7)
                 .foregroundStyle(ChalkTheme.ink)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.bottom, 10)
 
-            Text(failed
-                 ? "The full briefing could not be prepared this time. Your calendar is still here."
-                 : "Your calendar is ready now. Chalk is preparing the rest of your briefing in the background.")
+            Text(failed ? "Your calendar is still here." : "Your calendar is ready.")
                 .font(.chalkSans(13))
                 .lineSpacing(4)
                 .foregroundStyle(ChalkTheme.inkSoft)

@@ -64,6 +64,8 @@ pub struct AgentCtx {
     pub model: ModelClient,
     /// Shown to the person, e.g. "Using Gemma while Qwen installs".
     pub model_note: Option<String>,
+    /// True while the person is on a voice call: the reply is read aloud, not displayed.
+    pub voice: bool,
 }
 
 type Tx = Arc<Turn>;
@@ -150,6 +152,15 @@ fn display_name(data: &LearnerData, fallback: &str) -> String {
         fallback.to_string()
     }
 }
+
+/// Added to the system prompt during a call. Everything the model writes is spoken by the
+/// phone's own voice, so anything that only makes sense on a screen has to go.
+const VOICE_RULES: &str = "VOICE CALL\n\
+    - The person is talking to you on a phone call and your reply will be read aloud. Speak the way a friend does on the phone.\n\
+    - One to three short sentences. Ask at most one question, and stop after it so they can answer.\n\
+    - No markdown, headings, bullet points, tables, code, links, emoji or `<ui>` cards. Say dates, times and numbers the way you would say them out loud.\n\
+    - Do the work with your tools first, then say what you did in a sentence. If something takes a moment, you may say so briefly. If a long answer is really needed, give the headline and offer to put the rest in chat.\n\
+    - If they interrupt you, drop what you were saying and respond to the interruption.\n\n";
 
 fn style_line(style: &str) -> &'static str {
     match style {
@@ -270,6 +281,9 @@ fn system_prompt(
              - Never write a scheduled item into memory. Birthdays and anniversaries are durable facts; appointments and events are calendar data.\n\n",
             style_line(&data.settings.tutor_style),
         ));
+        if ctx.voice {
+            s.push_str(VOICE_RULES);
+        }
         if data.settings.adaptive_ui {
             s.push_str(
                 "CHALK CANVAS CARDS (optional)\n\
@@ -325,7 +339,7 @@ fn system_prompt(
         format!("on, every {} minutes", data.settings.heartbeat_minutes)
     };
     s.push_str(&format!(
-        "Background heartbeat: {heartbeat_state}. Quiet hours: {}–{}. Calendar editing by Chalk: {}.\n",
+        "Background heartbeat: {heartbeat_state}. Do-not-disturb hours: {}–{}. Calendar editing by Chalk: {}.\n",
         data.settings.quiet_start,
         data.settings.quiet_end,
         if data.settings.ai_calendar_write { "on" } else { "off (propose instead)" }
@@ -696,22 +710,29 @@ async fn run(ctx: AgentCtx, message: String, images: Vec<crate::learner::StoredI
         .learners
         .read(&ctx.username, |d| d.clone())
         .unwrap_or_else(|_| LearnerData::fresh(&ctx.username));
-    let memory_block = memory::chat_context(
-        &ctx.st.learners,
-        &ctx.username,
-        &data,
-        &ctx.thread_id,
-        &message,
-    );
-    let system = system_prompt(
-        &ctx,
-        &data,
-        &memory_block,
-        prep.include_summary,
-        false,
-        None,
-        false,
-    );
+    // The Build thread is a go-between for the build agent: its own short prompt and only the
+    // Build tools, with none of the life-assistant memory or calendar.
+    let build_thread = ctx.thread_id == crate::learner::BUILD_THREAD;
+    let system = if build_thread {
+        crate::buildpro::tools::manager_prompt(&ctx.st, &ctx.username, &display_name(&data, &ctx.display_name))
+    } else {
+        let memory_block = memory::chat_context(
+            &ctx.st.learners,
+            &ctx.username,
+            &data,
+            &ctx.thread_id,
+            &message,
+        );
+        system_prompt(
+            &ctx,
+            &data,
+            &memory_block,
+            prep.include_summary,
+            false,
+            None,
+            false,
+        )
+    };
     let tool_ctx = ToolCtx {
         st: ctx.st.clone(),
         username: ctx.username.clone(),
@@ -720,7 +741,11 @@ async fn run(ctx: AgentCtx, message: String, images: Vec<crate::learner::StoredI
         internal: false,
         notify_allowed: false,
     };
-    let tools = select_tools(life_tools::definitions(&tool_ctx), true);
+    let tools = if build_thread {
+        select_tools(crate::buildpro::tools::definitions(&tool_ctx), false)
+    } else {
+        select_tools(life_tools::definitions(&tool_ctx), true)
+    };
     if std::env::var("CHALK_DEBUG_PROMPT").is_ok() {
         eprintln!(
             "--- chat ({} chars system, {} tools, reset={}, summary={})\n{}\n---",
@@ -1798,7 +1823,10 @@ fn prepare(
     if context_reset && !old_summary.trim().is_empty() {
         memory::fold_session_scoped(&ctx.st.learners, &ctx.username, scope, &old_summary);
     }
-    memory::capture_user_message_scoped(&ctx.st.learners, &ctx.username, scope, message);
+    // What someone tells the Build thread is an instruction for the build agent, not a fact about them.
+    if thread_id != crate::learner::BUILD_THREAD {
+        memory::capture_user_message_scoped(&ctx.st.learners, &ctx.username, scope, message);
+    }
 
     let start_at = data_snapshot
         .thread_for_chat(&thread_id)

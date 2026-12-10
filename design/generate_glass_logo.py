@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """Generate the Chalk mark and every app icon: a chalk-white c, a stick of mint
-chalk, and the dust it leaves, as a layered Liquid Glass icon.
+chalk, and the swipe it leaves, as a layered Liquid Glass icon.
 
 The c is the original Chalk letterform (the tapered bowl in generate_logo.py,
 reused here with the hand wobble switched off so the glass edge stays clean).
 The mint check arm that used to hand off from its foot is now a real stick of
-chalk, leaning at the same angle across the same deliberate gap, and the chalk
-has drawn a short trail of dust underneath.
+chalk: a cylinder seen slightly end-on (round white face, pale lit edge, shaded far
+edge) tucked against the c's foot behind a board-black outline. Under the c it has
+drawn an arched dry-brush swipe, with a few loose grains thrown off to the right.
+
+The composition is sized and centred by its optical centre (see measure()), not by a
+box that includes near-invisible dust: a c that is mathematically centred but carries
+its chalk and swipe on one side looks pushed off-centre.
 
 One geometry feeds everything:
 
@@ -28,7 +33,7 @@ One geometry feeds everything:
     src/apple-touch-icon.png        180, full-bleed, no alpha
     src/favicon.svg, logo-mark.svg  web icon and mark
 
-Requirements: Xcode 26 or newer (ictool lives inside Icon Composer.app), Pillow.
+Requirements: Xcode 26 or newer (ictool lives inside Icon Composer.app), Pillow, numpy.
 
     python3 design/generate_glass_logo.py
     python3 design/generate_glass_logo.py --icon-only   # just rewrite AppIcon.icon
@@ -61,21 +66,30 @@ _spec.loader.exec_module(gl)
 gl._chalk = lambda u: (0.0, 1.0)  # Liquid Glass wants clean edges: no wobble
 
 # ---- palette --------------------------------------------------------------
-INK = "#F2F1ED"
-INK_LOW = "#E0DFDA"
-MINT = "#8FCBB4"
-MINT_LIGHT = "#BFE9D8"
-MINT_DARK = "#6BB297"
-FACE = "#E9F7F0"
+INK = "#F8F5F0"
+INK_LOW = "#EDEAE4"
+FACE = "#F7FBF8"
+HALO = "#050505"
+# The stick is a soft, slightly dusty mint with a pale lit edge and a deeper shaded edge,
+# sampled from the reference drawing (upper-left edge -> lower-right edge).
+STICK_STOPS = ((0.00, "#E0F3E8"), (0.16, "#CDE9D5"), (0.50, "#A5D3B8"),
+               (0.78, "#78B898"), (1.00, "#69A98A"))
+MINT = "#A5D3B8"     # the stick's mid tone, for flat fallbacks
+# Liquid Glass adds its own light on top of a layer, so the stick layer itself is drawn a
+# step deeper than the flat versions to land on the same colours once it is rendered.
+GLASS_STOPS = ((0.00, "#D6EEDF"), (0.16, "#BDE2C9"), (0.50, "#8EC4A4"),
+               (0.78, "#5FA37F"), (1.00, "#4C9170"))
 
 # ---- layout ---------------------------------------------------------------
 CANVAS = 1024
-BOX = 690            # c + chalk + dust fit this square on the 1024 icon
-MARK_FILL = 0.84     # on the transparent 512 mark
-CHALK_ANGLE = 38     # degrees above horizontal: the old check arm's lean
-CHALK_LEN = 215
-CHALK_R = 29
-GAP = 13             # the deliberate gap between the c's foot and the chalk
+BOX = 770            # c + chalk + swipe fit this square on the 1024 icon (was 650)
+MARK_FILL = 0.95     # on the transparent 512 mark (was 0.84, and counted invisible dust)
+FOCUS_PULL = 0.5     # 0 = centre the box around everything, 1 = centre the ink's weight
+CHALK_ANGLE = 41     # degrees above horizontal
+CHALK_LEN = 172      # lit end face to the far end, centre to centre
+CHALK_R = 29         # half the stick's width
+FACE_K = 0.76        # end ellipse minor/major: how far the stick is turned towards us
+HALO_W = 12          # the board-black outline that separates the stick from the c
 
 ICTOOL = ("/Applications/Xcode.app/Contents/Applications/Icon Composer.app"
           "/Contents/Executables/ictool")
@@ -86,8 +100,124 @@ DESIGN_GENERATION = 26   # the Liquid Glass look; the OS draws the live one itse
 # geometry (unit space, y down)
 # ===========================================================================
 
+class _Noise:
+    """Smooth 2D value noise on a wrapped lattice (for the dry-brush grain)."""
+
+    def __init__(self, seed, w=128, h=32):
+        r = random.Random(seed)
+        self.w, self.h = w, h
+        self.g = [[r.random() for _ in range(w)] for _ in range(h)]
+
+    def __call__(self, x, y):
+        xi, yi = math.floor(x), math.floor(y)
+        fx, fy = x - xi, y - yi
+        fx, fy = fx * fx * (3 - 2 * fx), fy * fy * (3 - 2 * fy)
+        v = lambda i, j: self.g[j % self.h][i % self.w]
+        return ((v(xi, yi) * (1 - fx) + v(xi + 1, yi) * fx) * (1 - fy)
+                + (v(xi, yi + 1) * (1 - fx) + v(xi + 1, yi + 1) * fx) * fy)
+
+
+def cylinder(A, d, nrm, length, rmaj, rmin, steps=48):
+    """Outline of a stick seen from slightly in front of its lit end: the straight sides
+    plus an elliptical end at each tip (the near one bulges back, the far one forward)."""
+    B = (A[0] + d[0] * length, A[1] + d[1] * length)
+
+    def ell(P, th):
+        c, s = math.cos(th), math.sin(th)
+        return (P[0] + nrm[0] * rmaj * c + d[0] * rmin * s,
+                P[1] + nrm[1] * rmaj * c + d[1] * rmin * s)
+
+    pts = [ell(A, -math.pi * i / steps) for i in range(steps + 1)]          # +n -> -d -> -n
+    pts += [ell(B, math.pi - math.pi * i / steps) for i in range(steps + 1)]  # -n -> +d -> +n
+    return pts
+
+
+def ellipse(P, d, nrm, rmaj, rmin, steps=72):
+    return [(P[0] + nrm[0] * rmaj * math.cos(2 * math.pi * i / steps) + d[0] * rmin * math.sin(2 * math.pi * i / steps),
+             P[1] + nrm[1] * rmaj * math.cos(2 * math.pi * i / steps) + d[1] * rmin * math.sin(2 * math.pi * i / steps))
+            for i in range(steps)]
+
+
+def clip_halfplane(poly, p0, n, limit):
+    """Sutherland-Hodgman against the half-plane {p : (p - p0) . n <= limit}."""
+    side = lambda p: (p[0] - p0[0]) * n[0] + (p[1] - p0[1]) * n[1] - limit
+    out = []
+    for i, a in enumerate(poly):
+        b = poly[(i + 1) % len(poly)]
+        sa, sb = side(a), side(b)
+        if sa <= 0:
+            out.append(a)
+        if (sa < 0 < sb) or (sb < 0 < sa):
+            t = sa / (sa - sb)
+            out.append((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t))
+    return out
+
+
+def swipe(rnd):
+    """The chalk's swipe: an arched dry-brush streak that starts under the stick, runs left
+    under the c and thins to a point, with coarse torn grain and a few loose specks."""
+    P0, P1, P2, P3 = (92, 216), (0, 196), (-172, 198), (-252, 246)
+
+    def bez(t):
+        u = 1 - t
+        return (u ** 3 * P0[0] + 3 * u * u * t * P1[0] + 3 * u * t * t * P2[0] + t ** 3 * P3[0],
+                u ** 3 * P0[1] + 3 * u * u * t * P1[1] + 3 * u * t * t * P2[1] + t ** 3 * P3[1])
+
+    def tangent(t):
+        a, b = bez(max(0.0, t - 0.01)), bez(min(1.0, t + 0.01))
+        L = math.hypot(b[0] - a[0], b[1] - a[1]) or 1.0
+        return (b[0] - a[0]) / L, (b[1] - a[1]) / L
+
+    def half_width(t):                       # blunt at the stick, pointed at the far tip
+        ramp = 0.6 + 0.4 * min(1.0, t / 0.14)
+        fall = 1.0 if t < 0.36 else max(0.0, 1.0 - ((t - 0.36) / 0.64) ** 1.3)
+        return 13.0 * ramp * fall
+
+    n1, n2 = _Noise(5), _Noise(17)
+    grains = []
+    for _ in range(5200):
+        t = rnd.random()
+        hw = half_width(t)
+        if hw < 0.4:
+            continue
+        u = rnd.uniform(-1, 1)
+        if rnd.random() > 1 - abs(u) ** 2.6:              # soft-cored across the stroke
+            continue
+        # dry brush: gaps that run along the stroke (long cells along t, thin across it)
+        n = 0.55 * n1(t * 15, u * 3.6) + 0.45 * n2(t * 38, u * 8.5)
+        thr = (0.33 + 0.24 * (abs(2 * t - 0.70) ** 2)       # more broken near both ends,
+               + 0.30 * max(0.0, 1 - t / 0.16))             # and fraying out where it meets the stick
+        if n < thr:
+            continue
+        x, y = bez(t)
+        tx, ty = tangent(t)
+        x += -ty * u * hw + rnd.gauss(0, 0.5)
+        y += tx * u * hw + rnd.gauss(0, 0.5)
+        r = rnd.uniform(1.0, 1.9)
+        core = 1 - abs(u) ** 2
+        op = min(1.0, 0.72 + 0.28 * core + 0.12 * rnd.random())
+        for k in range(rnd.choice((1, 2, 2, 3))):          # short dashes, not round dots
+            grains.append((x + tx * r * 1.15 * k, y + ty * r * 1.15 * k, r * rnd.uniform(0.8, 1.0), op))
+    return grains
+
+
+def specks(rnd, A, d, B, keep_out):
+    """Loose grains thrown up to the right of the stick's base, and a few strays on the left."""
+    out = []
+    while len(out) < 46:
+        x = 96 + 108 * rnd.random() ** 1.4
+        y = 220 - 92 * rnd.random() ** 1.3 + rnd.gauss(0, 5) * (x - 96) / 108
+        if keep_out(x, y):
+            continue
+        out.append((x, y, rnd.uniform(0.7, 1.6), rnd.uniform(0.45, 0.95)))
+    for _ in range(7):
+        out.append((rnd.uniform(-246, -196), rnd.uniform(232, 250), rnd.uniform(0.7, 1.3), rnd.uniform(0.4, 0.8)))
+    return out
+
+
 def build() -> dict:
-    c_pts, c_w = gl._build_c(gl.MARK, 88)
+    cfg = dict(gl.MARK, n=2.0, rx=142, ry=142, a0=-33, w_top=78, w_belly=88, w_end=80, peak=0.6)
+    c_pts, c_w = gl._build_c(cfg, 80)
     c = gl.stroke_polygon(c_pts, c_w, cap0=8, cap1=0, round_start=0)
     n = len(c_pts)
     for idx in sorted([0, n - 1, n, 2 * n - 1], reverse=True):
@@ -97,69 +227,70 @@ def build() -> dict:
     a = math.radians(CHALK_ANGLE)
     d = (math.cos(a), -math.sin(a))          # stick axis: up and to the right
     nrm = (-d[1], d[0])                      # across the stick, down-right
-    A = (ex + GAP + CHALK_R * 0.80, ey + 9)  # centre of the lit end face
+    A = (ex + 22, ey + 27)                   # centre of the lit end face
     B = (A[0] + d[0] * CHALK_LEN, A[1] + d[1] * CHALK_LEN)
+    rmin = CHALK_R * FACE_K
 
-    def rrect(p0, p1, half, shift, corner):
-        ox, oy = nrm[0] * shift, nrm[1] * shift
-        poly = [(p[0] + ox + nrm[0] * half * side, p[1] + oy + nrm[1] * half * side)
-                for p, side in ((p0, -1), (p1, -1), (p1, 1), (p0, 1))]
-        for i in range(len(poly) - 1, -1, -1):
-            poly = gl._round_corner(poly, i, corner, steps=8)
-        return poly
+    body = cylinder(A, d, nrm, CHALK_LEN, CHALK_R, rmin)
+    halo = cylinder(A, d, nrm, CHALK_LEN, CHALK_R + HALO_W, rmin + HALO_W)
+    face = ellipse(A, d, nrm, CHALK_R * 0.99, rmin * 0.99)
 
-    body = rrect(A, B, CHALK_R, 0, 10)
-    lit = rrect(A, B, CHALK_R * 0.74, -CHALK_R * 0.20, 8)
-    spec = rrect((A[0] + d[0] * 22, A[1] + d[1] * 22),
-                 (B[0] - d[0] * 16, B[1] - d[1] * 16), CHALK_R * 0.15, -CHALK_R * 0.52, 3)
-    face = dict(c=A, rmaj=CHALK_R * 0.97, rmin=CHALK_R * 0.34, rot=math.degrees(a))
+    def near_stick(x, y):                    # keep loose grains off the stick itself
+        t = max(0.0, min(CHALK_LEN, (x - A[0]) * d[0] + (y - A[1]) * d[1]))
+        px, py = A[0] + d[0] * t, A[1] + d[1] * t
+        return math.hypot(x - px, y - py) < CHALK_R + HALO_W + 4
 
-    # The dust: a powdery trail that starts at the chalk's lower edge and thins out
-    # to the left under the c, plus a few specks lifted off the board at the tip.
     rnd = random.Random(11)
-    p0 = (A[0] + 2, A[1] + CHALK_R + 5)
-    p1 = (ex - 120, ey + 104)
-    p2 = (ex - 225, ey + 48)
+    streak = swipe(rnd)
+    loose = specks(rnd, A, d, B, near_stick)
 
-    def bez(t):
-        u = 1 - t
-        return (u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0],
-                u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1])
+    # The outline only exists to part the white stick from the c's white foot. It is trimmed
+    # to the stretch that crosses the c (the c's side of the stick, near the foot), so it
+    # never reads as a sticker outline on a background that isn't pure black.
+    halo_near = clip_halfplane(clip_halfplane(halo, A, nrm, 8), A, d, 45)
 
-    dust = []
-    for _ in range(300):
-        t = rnd.random() ** 1.5
-        x, y = bez(t)
-        spread = 2.6 + 12.0 * t
-        x += rnd.gauss(0, spread * 0.9)
-        y += rnd.gauss(0, spread * 0.5)
-        r = max(0.7, (2.3 - 1.5 * t) * (0.5 + rnd.random() * 0.9))
-        op = max(0.22, 1.0 - 0.72 * t - rnd.random() * 0.18)
-        dust.append((x, y, r, op))
-    for _ in range(10):  # crumbs at the tip
-        x, y = bez(rnd.random() * 0.12)
-        dust.append((x + rnd.gauss(0, 3), y + rnd.gauss(0, 2.5), rnd.uniform(2.4, 3.6), 0.95))
-    for _ in range(28):  # specks in the air
-        ang = rnd.uniform(-0.5, 1.2)
-        dist = rnd.uniform(18, 95)
-        dust.append((p0[0] + 10 + math.cos(ang) * dist, p0[1] - 6 + math.sin(ang) * dist * 0.75,
-                     rnd.uniform(0.9, 2.2), rnd.uniform(0.3, 0.85)))
+    g = dict(c=c, halo=halo, halo_near=halo_near, body=body, face=face, swipe=streak,
+             dust=streak + loose, axis=(A, B), nrm=nrm)
+    g["core"], g["focus"] = measure(g)
+    return g
 
-    return dict(c=c, body=body, lit=lit, spec=spec, face=face, dust=dust, axis=(A, B),
-                nrm=nrm)
+
+def measure(g):
+    """The composition's core box (c, stick, swipe; the loose specks don't count) and its
+    optical centre. A box that includes near-invisible dust, or a centre that ignores where
+    the white actually is, is what made the old mark look pushed up and to the right."""
+    pts = list(g["c"]) + list(g["body"]) + list(g["halo_near"])
+    xs = [p[0] for p in pts] + [x - r for x, _, r, _ in g["swipe"]]
+    ys = [p[1] for p in pts] + [y - r for _, y, r, _ in g["swipe"]]
+    xe = [p[0] for p in pts] + [x + r for x, _, r, _ in g["swipe"]]
+    ye = [p[1] for p in pts] + [y + r for _, y, r, _ in g["swipe"]]
+    core = (min(xs), min(ys), max(xe), max(ye))
+
+    import numpy as np
+    ox, oy, W, H = 400, 400, 900, 900          # 1 px per unit, origin at the c's centre
+    im = Image.new("L", (W, H), 0)
+    dr = ImageDraw.Draw(im)
+    sh = lambda poly: [(x + ox, y + oy) for x, y in poly]
+    dr.polygon(sh(g["c"]), fill=255)
+    dr.polygon(sh(g["body"]), fill=190)        # tinted chalk reads dimmer than white
+    dr.polygon(sh(g["face"]), fill=255)
+    for x, y, r, op in g["swipe"]:
+        dr.ellipse((x + ox - r, y + oy - r, x + ox + r, y + oy + r), fill=int(255 * op))
+    w = np.asarray(im, dtype=float)
+    yy, xx = np.mgrid[0:H, 0:W]
+    ink = ((w * xx).sum() / w.sum() - ox, (w * yy).sum() / w.sum() - oy)
+
+    mid = ((core[0] + core[2]) / 2, (core[1] + core[3]) / 2)
+    focus = tuple(mid[i] + FOCUS_PULL * (ink[i] - mid[i]) for i in range(2))
+    return core, focus
 
 
 def fitter(g, box, canvas):
-    """Uniform fit of the whole composition to a square box centred on the canvas."""
-    pts = list(g["c"]) + list(g["body"])
-    xs = [p[0] for p in pts]
-    ys = [p[1] for p in pts]
-    x0 = min(min(xs), min(x - r for x, _, r, _ in g["dust"]))
-    x1 = max(xs)
-    y0 = min(ys)
-    y1 = max(max(ys), max(y + r for _, y, r, _ in g["dust"]))
-    s = box / max(x1 - x0, y1 - y0)
-    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    """Centre the composition's optical focus on the canvas and scale it until the farthest
+    edge of the core box reaches `box`/2 from that focus, so nothing is cropped."""
+    x0, y0, x1, y1 = g["core"]
+    cx, cy = g["focus"]
+    s = (box / 2) / max(cx - x0, x1 - cx, cy - y0, y1 - cy)
     return (lambda p: ((p[0] - cx) * s + canvas / 2, (p[1] - cy) * s + canvas / 2)), s
 
 
@@ -176,27 +307,51 @@ def svg_wrap(inner, title, size=CANVAS):
             f'width="{size}" height="{size}"><title>{title}</title>{inner}</svg>\n')
 
 
+def stops_svg(stops=STICK_STOPS):
+    return "".join(f'<stop offset="{o}" stop-color="{c}"/>' for o, c in stops)
+
+
+def chalk_gradient(g, T, s, uid="c", stops=STICK_STOPS):
+    """Lit upper-left edge to shaded lower-right edge, across the stick."""
+    A, B = g["axis"]
+    a0, a1 = T(A), T(B)
+    nx, ny = g["nrm"]
+    mid = ((a0[0] + a1[0]) / 2, (a0[1] + a1[1]) / 2)
+    h = CHALK_R * s
+    return (f'<linearGradient id="{uid}g" gradientUnits="userSpaceOnUse" '
+            f'x1="{mid[0] - nx * h:.1f}" y1="{mid[1] - ny * h:.1f}" x2="{mid[0] + nx * h:.1f}" y2="{mid[1] + ny * h:.1f}">'
+            f'{stops_svg(stops)}</linearGradient>')
+
+
 def chalk_shapes(g, T, s):
-    """The stick as flat shapes in canvas space: SVG fragments in paint order."""
+    """The stick itself: one shaded cylinder and one round white end face. The board-black
+    outline that separates it from the c is a separate, flat layer (halo.svg)."""
     tp = lambda poly: [T(p) for p in poly]
-    f = g["face"]
-    fx, fy = T(f["c"])
     return (
-        f'<path d="{path_d(tp(g["body"]))}" fill="{MINT_DARK}"/>'
-        f'<path d="{path_d(tp(g["lit"]))}" fill="{MINT}"/>'
-        f'<path d="{path_d(tp(g["spec"]))}" fill="{MINT_LIGHT}"/>'
-        f'<ellipse cx="{fx:.2f}" cy="{fy:.2f}" rx="{f["rmin"] * s:.2f}" ry="{f["rmaj"] * s:.2f}" '
-        f'transform="rotate({-f["rot"]:.2f} {fx:.2f} {fy:.2f})" fill="{FACE}"/>'
+        f'<defs>{chalk_gradient(g, T, s, stops=GLASS_STOPS)}</defs>'
+        f'<path d="{path_d(tp(g["body"]))}" fill="url(#cg)"/>'
+        f'<path d="{path_d(tp(g["face"]))}" fill="{FACE}"/>'
     )
 
 
-def dust_shapes(g, T, s, boost=1.0, extra=""):
-    out = []
-    for x, y, r, op in g["dust"]:
+def dust_shapes(g, T, s, boost=1.0, extra="", lite=False):
+    """The swipe and loose grains as circles, grouped by opacity so the file stays small.
+    `lite` keeps a fifth of the swipe's grains at a larger radius: the web marks are drawn at
+    30 px, where the full grain only costs bytes."""
+    grains = list(g["dust"])
+    grow = 1.0
+    if lite:
+        n = len(g["swipe"])
+        grains = grains[:n:5] + grains[n:]
+        grow = 2.0
+    buckets = {}
+    for x, y, r, op in grains:
         X, Y = T((x, y))
-        out.append(f'<circle cx="{X:.2f}" cy="{Y:.2f}" r="{r * s * boost:.2f}" '
-                   f'fill="{INK}" fill-opacity="{op:.2f}"{extra}/>')
-    return "".join(out)
+        key = max(1, min(4, round(op * 4))) / 4
+        buckets.setdefault(key, []).append(
+            f'<circle cx="{X:.1f}" cy="{Y:.1f}" r="{r * s * boost * (grow if r > 0.95 else 1):.2f}"/>')
+    return "".join(f'<g fill="{INK}" fill-opacity="{k}"{extra}>' + "".join(c) + '</g>'
+                   for k, c in sorted(buckets.items()))
 
 
 def glow_svg():
@@ -216,13 +371,13 @@ def layer_svgs(g):
     return {
         "c.svg": svg_wrap(f'<path d="{path_d([T(p) for p in g["c"]])}" fill="{INK}"/>', "c"),
         "chalk.svg": svg_wrap(chalk_shapes(g, T, s), "chalk"),
+        "halo.svg": svg_wrap(f'<path d="{path_d([T(p) for p in g["halo_near"]])}" fill="{HALO}"/>', "halo"),
         "dust.svg": svg_wrap(dust_shapes(g, T, s), "dust"),
-        "glow.svg": glow_svg(),
     }
 
 
 def icon_json():
-    def group(name, glass, trans=None, shadow=0.5):
+    def group(name, glass, trans=None, shadow=0.5, specular=True):
         gr = {
             "layers": [{
                 "glass": glass,
@@ -231,7 +386,7 @@ def icon_json():
                 "position": {"scale": 1, "translation-in-points": [0, 0]},
             }],
             "shadow": {"kind": "neutral", "opacity": shadow},
-            "specular": True,
+            "specular": specular,
         }
         if trans is not None:
             gr["translucency"] = {"enabled": trans > 0, "value": trans}
@@ -239,16 +394,17 @@ def icon_json():
 
     return {
         "fill": {
-            "linear-gradient": ["srgb:0.07843,0.09020,0.09020,1.00000",
-                                "srgb:0.02745,0.03137,0.03137,1.00000"],
+            "linear-gradient": ["srgb:0.02745,0.02745,0.02745,1.00000",
+                                "srgb:0.01961,0.01961,0.01961,1.00000"],
             "orientation": {"start": {"x": 0.5, "y": 0}, "stop": {"x": 0.5, "y": 1}},
         },
-        # first group is the front: chalk over c over dust over the glow
+        # first group is the front: the stick, then the swipe, the outline that parts the
+        # stick from the c's foot, and the c at the back
         "groups": [
-            group("chalk", True, 0.45),
-            group("c", True, 0.12),
+            group("chalk", True, 0.0),
             group("dust", False, None, 0.0),
-            group("glow", False, None, 0.0),
+            group("halo", False, None, 0.0, specular=False),
+            group("c", True, 0.0),
         ],
         "supported-platforms": {"circles": ["watchOS"], "squares": "shared"},
     }
@@ -360,15 +516,18 @@ def _bevel(canvas, mask, k, hi=0.65, lo=0.20):
         canvas.alpha_composite(layer)
 
 
-def ellipse_poly(cx, cy, rmaj, rmin, rot_deg, n=96):
-    """Ellipse whose long axis is perpendicular to the stick (see chalk_shapes)."""
-    a = math.radians(-rot_deg)
-    pts = []
-    for i in range(n):
-        t = 2 * math.pi * i / n
-        x, y = rmin * math.cos(t), rmaj * math.sin(t)
-        pts.append((cx + x * math.cos(a) - y * math.sin(a), cy + x * math.sin(a) + y * math.cos(a)))
-    return pts
+def _stick_gradient(W, T, g, s):
+    """The stick's shading as an RGBA image: lit upper-left edge to shaded lower-right edge."""
+    import numpy as np
+    A, B = g["axis"]
+    a0, a1 = T(A), T(B)
+    nx, ny = g["nrm"]
+    mid = ((a0[0] + a1[0]) / 2, (a0[1] + a1[1]) / 2)
+    yy, xx = np.mgrid[0:W, 0:W].astype(np.float32)
+    u = np.clip(((xx - mid[0]) * nx + (yy - mid[1]) * ny) / (CHALK_R * s) * 0.5 + 0.5, 0, 1)
+    offs = [o for o, _ in STICK_STOPS]
+    chans = [np.interp(u, offs, [_hex(c)[i] for _, c in STICK_STOPS]) for i in range(3)]
+    return Image.fromarray(np.stack(chans + [np.full_like(u, 255)], axis=-1).astype(np.uint8), "RGBA")
 
 
 def raster_mark(g, size, fill=MARK_FILL, ss=4, dust_boost=1.35):
@@ -386,21 +545,18 @@ def raster_mark(g, size, fill=MARK_FILL, ss=4, dust_boost=1.35):
     canvas.alpha_composite(ink)
     _bevel(canvas, cm, k)
 
-    # chalk: dark body, lit side, glint, end face
+    # chalk: board-black outline, shaded cylinder, round white end face
     bm = _mask((W, W), [tp(g["body"])])
-    layers = ((tp(g["body"]), MINT_DARK), (tp(g["lit"]), MINT), (tp(g["spec"]), MINT_LIGHT))
-    for poly, colour in layers:
-        m = _mask((W, W), [poly])
-        fillc = Image.new("RGBA", (W, W), _hex(colour) + (255,))
-        fillc.putalpha(m)
-        canvas.alpha_composite(fillc)
-    f = g["face"]
-    fx, fy = T(f["c"])
-    fm = _mask((W, W), [ellipse_poly(fx, fy, f["rmaj"] * s, f["rmin"] * s, f["rot"])])
+    halo = Image.new("RGBA", (W, W), _hex("#0B0C0D") + (255,))
+    halo.putalpha(_mask((W, W), [tp(g["halo_near"])]))
+    canvas.alpha_composite(halo)
+    stick = _stick_gradient(W, T, g, s)
+    stick.putalpha(bm)
+    canvas.alpha_composite(stick)
     face = Image.new("RGBA", (W, W), _hex(FACE) + (255,))
-    face.putalpha(fm)
+    face.putalpha(_mask((W, W), [tp(g["face"])]))
     canvas.alpha_composite(face)
-    _bevel(canvas, bm, k * 0.9, hi=0.55, lo=0.22)
+    _bevel(canvas, bm, k * 0.9, hi=0.32, lo=0.14)
 
     # dust
     dl = Image.new("RGBA", (W, W), (0, 0, 0, 0))
@@ -418,11 +574,6 @@ def raster_mark(g, size, fill=MARK_FILL, ss=4, dust_boost=1.35):
 # ===========================================================================
 
 def _defs(g, T, s, uid):
-    A, B = g["axis"]
-    a0, a1 = T(A), T(B)
-    nx, ny = g["nrm"]
-    mid = ((a0[0] + a1[0]) / 2, (a0[1] + a1[1]) / 2)
-    half = CHALK_R * s
     return (
         f'<linearGradient id="{uid}ink" x1="0" y1="0" x2="0" y2="1">'
         f'<stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="{INK_LOW}"/></linearGradient>'
@@ -430,11 +581,7 @@ def _defs(g, T, s, uid):
         f'<stop offset="0" stop-color="#FFFFFF" stop-opacity="0.95"/>'
         f'<stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0.0"/>'
         f'<stop offset="1" stop-color="#000000" stop-opacity="0.35"/></linearGradient>'
-        f'<linearGradient id="{uid}ch" gradientUnits="userSpaceOnUse" '
-        f'x1="{mid[0] - nx * half:.1f}" y1="{mid[1] - ny * half:.1f}" '
-        f'x2="{mid[0] + nx * half:.1f}" y2="{mid[1] + ny * half:.1f}">'
-        f'<stop offset="0" stop-color="#CFEFE1"/><stop offset="0.35" stop-color="{MINT}"/>'
-        f'<stop offset="1" stop-color="#5E9F87"/></linearGradient>'
+        + chalk_gradient(g, T, s, uid + "c")
     )
 
 
@@ -442,22 +589,16 @@ def _mark_body(g, T, s, uid, dust_boost):
     tp = lambda poly: [T(p) for p in poly]
     cd = path_d(tp(g["c"]))
     bd = path_d(tp(g["body"]))
-    f = g["face"]
-    fx, fy = T(f["c"])
     rim = max(2.0, 7.0 * s / 1.5)
     return (
         f'<clipPath id="{uid}cc"><path d="{cd}"/></clipPath>'
-        f'<clipPath id="{uid}bc"><path d="{bd}"/></clipPath>'
         f'<path d="{cd}" fill="url(#{uid}ink)"/>'
         f'<path d="{cd}" fill="none" stroke="url(#{uid}rim)" stroke-width="{rim * 2:.1f}" '
         f'clip-path="url(#{uid}cc)"/>'
-        f'<path d="{bd}" fill="url(#{uid}ch)"/>'
-        f'<path d="{path_d(tp(g["spec"]))}" fill="{MINT_LIGHT}" fill-opacity="0.8"/>'
-        f'<path d="{bd}" fill="none" stroke="url(#{uid}rim)" stroke-width="{rim * 1.6:.1f}" '
-        f'clip-path="url(#{uid}bc)"/>'
-        f'<ellipse cx="{fx:.2f}" cy="{fy:.2f}" rx="{f["rmin"] * s:.2f}" ry="{f["rmaj"] * s:.2f}" '
-        f'transform="rotate({-f["rot"]:.2f} {fx:.2f} {fy:.2f})" fill="{FACE}"/>'
-        + dust_shapes(g, T, s, dust_boost)
+        f'<path d="{path_d(tp(g["halo_near"]))}" fill="#0B0C0D"/>'
+        f'<path d="{bd}" fill="url(#{uid}cg)"/>'
+        f'<path d="{path_d(tp(g["face"]))}" fill="{FACE}"/>'
+        + dust_shapes(g, T, s, dust_boost, lite=True)
     )
 
 
@@ -466,7 +607,7 @@ def svg_mark(g):
     T, s = fitter(g, MARK_FILL * size, size)
     return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" '
             f'width="{size}" height="{size}"><title>Chalk</title>'
-            f'<desc>A chalk-white c, a stick of mint chalk and the dust it leaves.</desc>'
+            f'<desc>A chalk-white c, a stick of mint chalk and the swipe it leaves.</desc>'
             f'<defs>{_defs(g, T, s, "m")}</defs>{_mark_body(g, T, s, "m", 1.35)}</svg>\n')
 
 
@@ -476,7 +617,7 @@ def svg_icon(g):
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {CANVAS} {CANVAS}" '
         f'width="{CANVAS}" height="{CANVAS}"><title>Chalk</title>'
-        f'<desc>A chalk-white c, a stick of mint chalk and the dust it leaves, on glass.</desc>'
+        f'<desc>A chalk-white c, a stick of mint chalk and the swipe it leaves, on glass.</desc>'
         f'<defs><clipPath id="tile"><rect width="{CANVAS}" height="{CANVAS}" rx="{r}" ry="{r}"/></clipPath>'
         f'<linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#141717"/>'
         f'<stop offset="1" stop-color="#070808"/></linearGradient>'
@@ -522,7 +663,7 @@ def contact_sheet(icon, path, tmp):
     sheet = Image.new("RGB", (W, H), grey)
     d = ImageDraw.Draw(sheet)
     d.text((40, 24), "Chalk: Liquid Glass icon", font=font(30), fill=(24, 26, 25))
-    d.text((40, 66), "The original c, a stick of mint chalk and its dust. Rendered by ictool "
+    d.text((40, 66), "The original c, a stick of mint chalk and its swipe. Rendered by ictool "
                      "from design/AppIcon.icon.", font=font(15), fill=(48, 50, 49))
     x = 40
     for label, rendition in (("Default", "Default"), ("Dark", "Dark"),

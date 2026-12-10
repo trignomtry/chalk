@@ -275,6 +275,20 @@ pub struct Effects {
     /// `(username, title, body)`
     pub push: Vec<(String, String, String)>,
     pub notes: Vec<MemoryNote>,
+    /// Updates for the person's Build thread.
+    pub thread: Vec<ThreadNote>,
+}
+
+/// One line the Build thread shows when something happens to a task: it ended, or it needs an
+/// answer.
+pub struct ThreadNote {
+    pub user: String,
+    pub task_id: String,
+    /// What the person asked for, for the card.
+    pub title: String,
+    pub text: String,
+    /// The state label for the card's subtitle.
+    pub subtitle: String,
 }
 
 pub struct MemoryNote {

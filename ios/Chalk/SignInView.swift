@@ -43,18 +43,10 @@ struct SignInView: View {
                 brand
                     .padding(.top, 30)
 
-                hero
-                    .padding(.top, 30)
-
-                features
-                    .padding(.top, 24)
-
                 authCard
-                    .padding(.top, 30)
+                    .padding(.top, 40)
 
-                footer
-                    .padding(.top, 24)
-                    .padding(.bottom, 24)
+                Spacer(minLength: 24)
             }
             .frame(maxWidth: 560, alignment: .leading)
             .padding(.horizontal, 24)
@@ -93,70 +85,26 @@ struct SignInView: View {
             ZStack {
                 Circle()
                     .fill(ChalkTheme.mint.opacity(0.08))
-                    .frame(width: 70, height: 70)
+                    .frame(width: 84, height: 84)
                     .blur(radius: 12)
-                ChalkLogo(size: 58)
+                ChalkLogo(size: 70)
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text("Chalk")
                     .font(.chalkSerif(34, weight: .semibold))
                     .foregroundStyle(ChalkTheme.ink)
-                ChalkEyebrow(text: "A calmer way to run your days", tint: ChalkTheme.mint)
             }
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Chalk")
     }
 
-    private var hero: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Your life,\nhandled.")
-                .font(.chalkSerif(43, weight: .medium))
-                .tracking(-1.4)
-                .lineSpacing(-2)
-                .foregroundStyle(ChalkTheme.ink)
-            Text("Chalk keeps the long story, prepares a quiet briefing for your day, and follows through while you get on with it.")
-                .font(.system(size: 15))
-                .foregroundStyle(ChalkTheme.inkSoft)
-                .lineSpacing(4)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 2)
-        }
-    }
-
-    private var features: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            feature(.mint, "A personal briefing, ready when you wake")
-            feature(.coral, "One long conversation, with room for side threads")
-            feature(.lilac, "Background follow-through, even when the app is closed")
-        }
-        .padding(.top, 2)
-    }
-
-    private func feature(_ accent: AccentName, _ text: String) -> some View {
-        HStack(spacing: 10) {
-            Circle()
-                .fill(ChalkTheme.accent(accent))
-                .frame(width: 5, height: 5)
-                .padding(.leading, 2)
-            Text(text)
-                .font(.system(size: 12.5))
-                .foregroundStyle(ChalkTheme.inkSoft)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
     private var authCard: some View {
         ChalkCard(padding: 20, cornerRadius: 24) {
             VStack(alignment: .leading, spacing: 0) {
-                Text("Welcome back")
+                Text("Sign in")
                     .font(.chalkSerif(28, weight: .medium))
                     .foregroundStyle(ChalkTheme.ink)
-                Text("Sign in with your Vortice account to pick up where you left off.")
-                    .font(.system(size: 13))
-                    .foregroundStyle(ChalkTheme.muted)
-                    .lineSpacing(2.5)
-                    .padding(.top, 5)
                     .padding(.bottom, 19)
 
                 Button(action: beginSignIn) {
@@ -202,24 +150,7 @@ struct SignInView: View {
                     .padding(.top, 13)
                     .transition(.opacity)
                 }
-
-                Text("Chalk has no password of its own. You'll sign in at vortice.app, then come straight back here.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(ChalkTheme.muted)
-                    .lineSpacing(2.3)
-                    .padding(.top, 17)
             }
-        }
-    }
-
-    private var footer: some View {
-        HStack {
-            Text("Runs on your machine. Your life stays yours.")
-                .font(.system(size: 10.5))
-                .foregroundStyle(ChalkTheme.faint)
-            Spacer()
-            ChalkLogo(size: 18)
-                .opacity(0.5)
         }
     }
 
@@ -237,7 +168,7 @@ struct SignInView: View {
                             let ns = authError as NSError
                             if ns.domain == ASWebAuthenticationSessionErrorDomain,
                                ns.code == ASWebAuthenticationSessionError.canceledLogin.rawValue {
-                                error = "Sign-in was cancelled. Take your time — you can try again whenever you're ready."
+                                error = "Sign-in was cancelled."
                             } else {
                                 error = "The Vortice page couldn't finish signing in. Try once more."
                             }

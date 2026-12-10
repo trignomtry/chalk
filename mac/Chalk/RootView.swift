@@ -45,15 +45,12 @@ private struct LaunchView: View {
 
     var body: some View {
         VStack(spacing: 20) {
-            ChalkMarkView(size: 86)
+            ChalkMarkView(size: 104)
                 .shadow(color: ChalkTheme.mint.opacity(0.16), radius: 26)
             VStack(spacing: 5) {
                 Text("Chalk")
                     .font(.chalkSerif(34, weight: .semibold))
                     .foregroundStyle(ChalkTheme.ink)
-                Text(store.isBootstrapping ? "Opening your day…" : "One quiet moment…")
-                    .font(.chalkSans(12.5))
-                    .foregroundStyle(ChalkTheme.muted)
             }
             ChalkSpinner(size: 16)
                 .padding(.top, 6)
@@ -118,7 +115,7 @@ private struct AuthView: View {
 
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 11) {
-                    ChalkMarkView(size: 34)
+                    ChalkMarkView(size: 42)
                     Text("Chalk")
                         .font(.chalkSerif(25, weight: .semibold))
                         .foregroundStyle(ChalkTheme.ink)
@@ -126,33 +123,14 @@ private struct AuthView: View {
 
                 Spacer()
 
-                VStack(alignment: .leading, spacing: 24) {
-                    EyebrowText(text: "A quieter kind of assistant", color: ChalkTheme.mint)
-                    Text("A place for your days,\nnot another feed.")
-                        .font(.chalkSerif(62, weight: .medium))
-                        .tracking(-2.1)
-                        .lineSpacing(-3)
-                        .foregroundStyle(ChalkTheme.ink)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Text("Chalk keeps the thread of your life in one long conversation, prepares a considered briefing for the day, and brings back only the few things worth reading.")
-                        .font(.chalkSans(15.5))
-                        .lineSpacing(4.5)
-                        .foregroundStyle(ChalkTheme.inkSoft)
-                        .frame(maxWidth: 480, alignment: .leading)
-                }
-                .offset(y: appeared ? 0 : 8)
-                .opacity(appeared ? 1 : 0)
+                Text("Chalk")
+                    .font(.chalkSerif(62, weight: .medium))
+                    .tracking(-2.1)
+                    .foregroundStyle(ChalkTheme.ink)
+                    .offset(y: appeared ? 0 : 8)
+                    .opacity(appeared ? 1 : 0)
 
                 Spacer()
-
-                HStack(spacing: 18) {
-                    Label("Native on macOS", systemImage: "macbook")
-                    Label("Private memory", systemImage: "lock")
-                    Label("Nothing to scroll", systemImage: "leaf")
-                }
-                .font(.chalkSans(10.5, weight: .medium))
-                .foregroundStyle(ChalkTheme.muted)
             }
             .padding(.horizontal, 58)
             .padding(.vertical, 52)
@@ -164,21 +142,13 @@ private struct AuthView: View {
         VStack {
             Spacer()
             VStack(alignment: .leading, spacing: 0) {
-                ChalkMarkView(size: 64)
+                ChalkMarkView(size: 78)
                     .padding(.bottom, 24)
 
-                EyebrowText(text: "Welcome back")
-                    .padding(.bottom, 9)
-                Text("Sign in to Chalk")
+                Text("Sign in")
                     .font(.chalkSerif(38, weight: .semibold))
                     .tracking(-1.2)
                     .foregroundStyle(ChalkTheme.ink)
-                    .padding(.bottom, 8)
-                Text("Use your Vortice account. The sign-in sheet is handled by macOS, so Chalk never sees your password.")
-                    .font(.chalkSans(13))
-                    .lineSpacing(3)
-                    .foregroundStyle(ChalkTheme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.bottom, 24)
 
                 Button(action: signIn) {
@@ -210,12 +180,6 @@ private struct AuthView: View {
                     .foregroundStyle(ChalkTheme.coral)
                     .padding(.top, 15)
                 }
-
-                Text("This Mac stays signed in until you sign out. You can also revoke it from Chalk like any other device.")
-                    .font(.chalkSans(10.5))
-                    .lineSpacing(2)
-                    .foregroundStyle(ChalkTheme.faint)
-                    .padding(.top, 20)
             }
             .frame(maxWidth: 382)
             Spacer()
@@ -265,9 +229,8 @@ private struct UnreachableView: View {
         VStack(spacing: 0) {
             Spacer()
             VStack(spacing: 18) {
-                ChalkMarkView(size: 72)
-                EyebrowText(text: "No connection", color: ChalkTheme.coral)
-                Text("Chalk is out of reach.")
+                ChalkMarkView(size: 86)
+                Text("Can't reach Chalk")
                     .font(.chalkSerif(42, weight: .semibold))
                     .tracking(-1.4)
                     .foregroundStyle(ChalkTheme.ink)
@@ -285,10 +248,6 @@ private struct UnreachableView: View {
                 .padding(.top, 10)
             }
             Spacer()
-            Text("Your Chalk data stays on the server. Nothing is lost while the connection is down.")
-                .font(.chalkSans(10.5))
-                .foregroundStyle(ChalkTheme.faint)
-                .padding(.bottom, 30)
         }
         .background(
             RadialGradient(
@@ -318,6 +277,12 @@ private struct MainShellView: View {
         .background(ChalkTheme.bg)
         .ignoresSafeArea(.container, edges: .top)
         .frame(minWidth: 980, minHeight: 680)
+        .sheet(isPresented: $store.showToday) {
+            TodayPopup().environmentObject(store)
+        }
+        .sheet(isPresented: $store.callActive) {
+            CallView().environmentObject(store)
+        }
     }
 
     @ViewBuilder
@@ -334,12 +299,10 @@ private struct MainShellView: View {
                 FeedView()
                     .transition(.opacity)
             case .apps:
-                AppsView()
-                    .environmentObject(store.build)
+                AppsView().environmentObject(store.build)
                     .transition(.opacity)
             case .build:
-                BuildProView()
-                    .environmentObject(store.buildPro)
+                BuildProView().environmentObject(store.buildPro)
                     .transition(.opacity)
             case .settings:
                 SettingsView()
@@ -359,9 +322,9 @@ private struct RailView: View {
     var body: some View {
         VStack(spacing: 0) {
             Button {
-                store.selectSection(.today)
+                store.selectSection(.chat)
             } label: {
-                ChalkMarkView(size: 29)
+                ChalkMarkView(size: 36)
                     .frame(width: 42, height: 42)
                     .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
@@ -371,11 +334,10 @@ private struct RailView: View {
             .padding(.bottom, 20)
 
             VStack(spacing: 5) {
-                RailButton(section: .today)
                 RailButton(section: .chat)
                 RailButton(section: .feed)
                 RailButton(section: .apps)
-                RailButton(section: .build)
+                if store.hasBuild { RailButton(section: .build) }
             }
 
             Spacer(minLength: 12)
@@ -421,6 +383,7 @@ private struct RailButton: View {
     @State private var hovering = false
 
     private var active: Bool { store.section == section }
+    private var label: String { section.title }
 
     var body: some View {
         Button {
@@ -430,7 +393,7 @@ private struct RailButton: View {
                 SectionIcon(section: section, size: 17, active: active)
                     .foregroundStyle(active ? ChalkTheme.mint : (hovering ? ChalkTheme.inkSoft : ChalkTheme.muted))
                     .frame(height: 22)
-                Text(section.title)
+                Text(label)
                     .font(.chalkSans(9, weight: .semibold))
                     .foregroundStyle(active ? ChalkTheme.ink : (hovering ? ChalkTheme.inkSoft : ChalkTheme.muted))
             }
@@ -465,7 +428,7 @@ private struct RailButton: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .help(section.title)
-        .accessibilityLabel(section.title)
+        .accessibilityLabel(label)
     }
 }
 
@@ -514,6 +477,33 @@ private struct TopBarView: View {
                     Label("Retry", systemImage: "arrow.clockwise")
                 }
                 .buttonStyle(ChalkButtonStyle(.secondary, compact: true))
+            }
+
+            if store.isAuthenticated && store.section == .chat {
+                Button {
+                    store.selectSection(.today)
+                } label: {
+                    Image(systemName: "sun.max")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(ChalkTheme.sun)
+                        .frame(width: 31, height: 31)
+                        .background(ChalkTheme.sunSoft, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Open today")
+
+                Button {
+                    store.callActive = true
+                } label: {
+                    Image(systemName: "phone.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(ChalkTheme.mintDeep)
+                        .frame(width: 31, height: 31)
+                        .background(ChalkTheme.mint.opacity(0.14), in: Circle())
+                        .overlay(Circle().strokeBorder(ChalkTheme.mint.opacity(0.28), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .help("Call Chalk")
             }
 
             if store.isAuthenticated {

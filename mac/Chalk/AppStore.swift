@@ -100,7 +100,14 @@ final class AppStore: ObservableObject {
     @Published var memoryInfo: ChalkMemory?
 
     // Shell
-    @Published var section: AppSection = .today
+    /// Chat is where Chalk starts. Today is a popup over it, opened from the card Chalk posts.
+    @Published var section: AppSection = .chat
+    @Published var showToday = false
+    /// A Chalk call is on screen.
+    @Published var callActive = false
+    /// Set while a call is live: the call hears each streamed piece of the reply as it arrives.
+    var spokenTextHandler: ((_ thread: String, _ text: String) -> Void)?
+    var turnFinishedHandler: ((_ thread: String) -> Void)?
     @Published var requestedSettingsSection: String?
     @Published var isOnline = true
     @Published var isBootstrapping = false
@@ -109,9 +116,15 @@ final class AppStore: ObservableObject {
     @Published var toast: ChalkToast?
     /// A Build Pro task is waiting on the person (an approval, a paused task).
     @Published var buildNeedsAttention = false
+    /// Text for the chat box, set when something sends the person to a thread with a start typed.
+    @Published var composerPrefill: String?
 
     // Today and feed
-    @Published var today: TodayData?
+    @Published var today: TodayData? {
+        didSet { todayLoadedAt = Date() }
+    }
+    @Published var todaySheet: TodaySheet?
+    private(set) var todayLoadedAt = Date()
     @Published var todayError: String?
     @Published var refreshingToday = false
     @Published var feedData: FeedData?
@@ -208,6 +221,14 @@ final class AppStore: ObservableObject {
     var statusBusy: Bool {
         isOnline && (threadStates[selectedThread]?.busy ?? false)
     }
+
+    static let buildThreadID = "build"
+
+    /// The Build thread. The server only lists it for people with Chalk Pro.
+    var buildThread: ThreadMeta? { threads.first { $0.kind == "build" } }
+    var hasBuild: Bool { buildThread != nil }
+    /// The project picked in the Build thread ("" for none).
+    var buildProjectID: String { buildThread?.project ?? "" }
 
     var currentThread: ThreadMeta {
         threads.first(where: { $0.id == selectedThread })
@@ -410,7 +431,8 @@ final class AppStore: ObservableObject {
         profile = nil
         authError = nil
         phase = .signedOut
-        section = .today
+        section = .chat
+        showToday = false
         today = nil
         feedData = nil
         readerItemID = nil
@@ -469,7 +491,7 @@ final class AppStore: ObservableObject {
         )
         let store = BuildProStore(transport: transport)
         store.notify = { [unowned self] text in self.showToast(text) }
-        store.askInChat = { [unowned self] prompt in self.askInChat(prompt) }
+        store.messageBuild = { [unowned self] project, prefill in self.openBuildThread(project: project, prefill: prefill) }
         store.onAttentionChange = { [unowned self] needs in self.buildNeedsAttention = needs }
         store.serverURLProvider = { [unowned self] in self.baseURLString }
         return store
@@ -621,6 +643,10 @@ final class AppStore: ObservableObject {
         return data
     }
 
+    func todayRequest(_ path: String, _ method: String, _ body: Any?) async throws -> Data {
+        try await requestData(path, method: method, body: body)
+    }
+
     private func get<T: Decodable>(_ path: String) async throws -> T {
         let data = try await requestData(path)
         return try decoder.decode(T.self, from: data)
@@ -647,10 +673,16 @@ final class AppStore: ObservableObject {
     // MARK: - Navigation
 
     func selectSection(_ value: AppSection) {
+        if value == .today {
+            // Today is a popup over chat, not a place of its own.
+            showToday = true
+            if today == nil { Task { await loadToday() } }
+            return
+        }
         section = value
         switch value {
         case .today:
-            if today == nil { Task { await loadToday() } }
+            break
         case .feed:
             if feedData == nil { Task { await loadFeed() } }
         case .chat:
@@ -695,6 +727,41 @@ final class AppStore: ObservableObject {
                 await loadModels()
                 await loadPushStatus()
             }
+        }
+    }
+
+    /// Opens the Build thread in chat. `project` picks the project there; `prefill` is typed into
+    /// the message box for the person and never sent.
+    func openBuildThread(project: String = "", prefill: String = "") {
+        section = .chat
+        selectThread(Self.buildThreadID)
+        if !project.isEmpty && project != buildProjectID {
+            Task { await setBuildProject(project) }
+        }
+        if !prefill.isEmpty { composerPrefill = prefill }
+    }
+
+    /// Opens one Build task on the Build page (from a card in the Build thread).
+    func openBuildTask(_ id: String) {
+        guard !id.isEmpty else { return }
+        buildPro.goHome()
+        selectSection(.build)
+        buildPro.open(task: id)
+    }
+
+    func setBuildProject(_ id: String) async {
+        do {
+            let data = try await requestData(
+                "/api/threads/\(Self.buildThreadID)",
+                method: "PATCH",
+                body: ["project": id]
+            )
+            let response = try decoder.decode(ThreadCreateResponse.self, from: data)
+            if let thread = response.thread, let index = threads.firstIndex(where: { $0.id == thread.id }) {
+                threads[index] = thread
+            }
+        } catch {
+            showToast(error.localizedDescription, tone: .error)
         }
     }
 
@@ -948,7 +1015,7 @@ final class AppStore: ObservableObject {
 
     // MARK: - Chat sending and streaming
 
-    func send(text: String, images: [PendingImage]) {
+    func send(text: String, images: [PendingImage], voice: Bool = false) {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty || !images.isEmpty else { return }
         guard images.count <= 4 else {
@@ -967,7 +1034,7 @@ final class AppStore: ObservableObject {
                     return
                 }
                 if self.selectedThread == thread {
-                    self.send(text: text, images: images)
+                    self.send(text: text, images: images, voice: voice)
                 }
             }
             return
@@ -1000,6 +1067,7 @@ final class AppStore: ObservableObject {
             "thread": thread,
             "images": images.map { ["mime": $0.mime, "data": $0.data, "name": $0.name] },
             "turnId": turnId,
+            "voice": voice,
         ]
 
         Task { @MainActor [weak self] in
@@ -1139,6 +1207,7 @@ final class AppStore: ObservableObject {
                 }
                 message.segments = segments
                 state.messages[index] = message
+                spokenTextHandler?(thread, text)
             case "panel":
                 guard let panel = event.panel else { break }
                 let index = assistantIndex()
@@ -1197,7 +1266,33 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// A call ended: leave "Call · 4:12" in the conversation and reload it so the spoken turns show.
+    func callEnded(thread: String, seconds: Int) async {
+        _ = try? await requestData("/api/call/end", method: "POST", body: ["thread": thread, "seconds": seconds])
+        await loadThread(thread, quiet: true, force: true)
+    }
+
+    /// Stop the reply in `thread` (a call being interrupted or hung up), without touching the
+    /// visible conversation the way the chat's Stop button does.
+    func stopTurn(thread: String) async {
+        guard let turn = state(for: thread).activeTurnId ?? streamTurnIds[thread] else { return }
+        streamTasks[thread]?.cancel()
+        streamTasks[thread] = nil
+        streamTurnIds[thread] = nil
+        pollTasks[thread]?.cancel()
+        pollTasks[thread] = nil
+        _ = try? await requestData("/api/chat/stop", method: "POST", body: ["turn": turn])
+        try? await Task.sleep(nanoseconds: 550_000_000)
+        await loadThread(thread, quiet: true, force: true)
+        mutateState(thread) { state in
+            state.busy = false
+            state.activity = nil
+            state.activeTurnId = nil
+        }
+    }
+
     private func finishStream(thread: String, turnId: String) async {
+        defer { turnFinishedHandler?(thread) }
         streamTurnIds[thread] = nil
         let errored = state(for: thread).didError
         mutateState(thread) { state in
@@ -1707,5 +1802,120 @@ private final class AuthPresenter: NSObject, ASWebAuthenticationPresentationCont
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
         if let window { return window }
         return NSApp.windows.first ?? NSWindow()
+    }
+}
+
+
+// MARK: - Today actions
+
+enum TodaySheet: Identifiable, Equatable {
+    case event(String)
+    case memory(String?)
+    case chooser
+
+    var id: String {
+        switch self {
+        case .event(let id): return "event-\(id)"
+        case .memory(let id): return "memory-\(id ?? "")"
+        case .chooser: return "chooser"
+        }
+    }
+}
+
+extension AppStore {
+    /// Seconds on the server's clock right now, from the snapshot in the last /api/today.
+    func serverSeconds(at date: Date = Date()) -> Double {
+        (today?.live?.serverNow ?? Date().timeIntervalSince1970) + date.timeIntervalSince(todayLoadedAt)
+    }
+
+    /// Sends a change and reloads Today so every card is true again. Returns whether it worked.
+    @discardableResult
+    func todayAction(_ path: String, method: String = "POST", body: [String: Any] = [:]) async -> Bool {
+        do {
+            _ = try await requestDataForToday(path, method: method, body: body)
+            await loadToday(quiet: true)
+            return true
+        } catch {
+            showToast(error.localizedDescription, tone: .error)
+            await loadToday(quiet: true)
+            return false
+        }
+    }
+
+    func toggleTask(_ id: String, done: Bool) async {
+        await todayAction("/api/calendar/\(id)", method: "PATCH", body: ["completed": done])
+    }
+
+    func toggleSubtask(event: String, subtask: String) async {
+        await todayAction("/api/events/\(event)/subtasks/\(subtask)", method: "PATCH")
+    }
+
+    func saveEvent(_ id: String, fields: [String: Any]) async -> String? {
+        do {
+            _ = try await requestDataForToday("/api/calendar/\(id)", method: "PATCH", body: fields)
+            await loadToday(quiet: true)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func deleteEvent(_ id: String) async {
+        await todayAction("/api/calendar/\(id)", method: "DELETE")
+    }
+
+    func pinOne(kind: String, id: String) async {
+        await todayAction("/api/today/one", body: ["kind": kind, "id": id])
+    }
+
+    func unpinOne() async {
+        await todayAction("/api/today/one", method: "DELETE")
+    }
+
+    func startFocus(minutes: Int) async {
+        let one = today?.live?.one
+        var body: [String: Any] = ["minutes": minutes, "title": one?.title ?? "Focus"]
+        if let one, let source = one.source, source != "free", let id = one.id, !id.isEmpty {
+            body["source"] = source
+            body["sourceId"] = id
+        } else {
+            body["source"] = "free"
+        }
+        await todayAction("/api/focus", body: body)
+    }
+
+    func focusCommand(_ id: String, _ command: String, body: [String: Any] = [:]) async {
+        await todayAction("/api/focus/\(id)/\(command)", body: body)
+    }
+
+    func focusPatch(_ id: String, body: [String: Any]) async {
+        await todayAction("/api/focus/\(id)", method: "PATCH", body: body)
+    }
+
+    func loadMemoryEntries() async -> [MemoryEntry] {
+        do {
+            let data = try await requestDataForToday("/api/memory/entries?thread=all", method: "GET", body: nil)
+            return try JSONDecoder().decode(MemoryEntriesResponse.self, from: data).entries ?? []
+        } catch {
+            showToast(error.localizedDescription, tone: .error)
+            return []
+        }
+    }
+
+    func correctMemory(_ id: String, text: String) async -> Bool {
+        let ok = await todayAction("/api/memory/entries/\(id)", method: "PATCH", body: ["text": text])
+        if ok { showToast("Corrected", tone: .success) }
+        return ok
+    }
+
+    func forgetMemory(_ id: String) async -> Bool {
+        let ok = await todayAction("/api/memory/entries/\(id)", method: "DELETE")
+        if ok { showToast("Forgotten", tone: .success) }
+        return ok
+    }
+
+    /// The same request path every other call uses, exposed to this extension.
+    fileprivate func requestDataForToday(_ path: String, method: String, body: Any?) async throws -> Data {
+        try await todayRequest(path, method, body)
     }
 }

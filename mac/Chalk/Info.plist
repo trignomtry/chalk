@@ -54,6 +54,10 @@
 			</dict>
 		</dict>
 	</dict>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Chalk listens through the microphone only while you are on a call with it.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Chalk turns what you say on a call into text on your Mac, then answers out loud.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>

@@ -19,6 +19,7 @@
 use std::{io, path::Path};
 
 pub mod access;
+pub mod cues;
 pub mod api;
 pub mod index;
 pub mod interpret;

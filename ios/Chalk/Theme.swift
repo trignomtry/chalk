@@ -95,7 +95,7 @@ struct ChalkBrandBar<Trailing: View>: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            ChalkLogo(size: 27)
+            ChalkLogo(size: 34)
             VStack(alignment: .leading, spacing: 0) {
                 Text("Chalk")
                     .font(.chalkSerif(21, weight: .semibold))

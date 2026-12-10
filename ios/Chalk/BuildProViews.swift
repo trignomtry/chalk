@@ -5,11 +5,12 @@ import UIKit
 import AppKit
 #endif
 
-// Chalk Build Pro screens for the native clients.
+// Chalk Build screens for the native clients.
 //
 // This file is identical in the iPhone and Mac targets. It only uses the palette both apps share
-// (`ChalkTheme`), so the same code draws the Build entry point, the connection card, projects,
-// tasks, the pairing and composer sheets. The task screen lives in `BuildProTaskViews.swift`.
+// (`ChalkTheme`). Build is one page (your computer, what needs you, your projects and their
+// tasks) plus a bar above the Build thread in chat. The task screen lives in
+// `BuildProTaskViews.swift`.
 //
 // Rules this file keeps, as the web client does: show only what the server reports, say plainly
 // when something is offline, paused or unverified, and never offer an upgrade or a purchase —
@@ -148,14 +149,6 @@ struct BPChip: View {
     }
 }
 
-struct BPEyebrow: View {
-    let text: String
-    var color: Color = ChalkTheme.faint
-    var body: some View {
-        Text(text.uppercased()).font(.system(size: 11, weight: .semibold)).tracking(0.8).foregroundStyle(color)
-    }
-}
-
 struct BPNote: View {
     var tone: BPTone = .muted
     var title: String? = nil
@@ -211,52 +204,77 @@ struct BPSheetFrame: ViewModifier {
     }
 }
 
-/// An error that tells the person what happened and what to do next.
-struct BPErrorNote: View {
-    @EnvironmentObject private var store: BuildProStore
-    let error: BuildProError
-    var onOpenTask: (String) -> Void = { _ in }
+// MARK: - Small controls
+
+/// A ⋯ menu button.
+struct BPMoreMenu<Content: View>: View {
+    var label = "More"
+    @ViewBuilder var content: () -> Content
 
     var body: some View {
-        switch error.kind {
-        case .limit:
-            VStack(alignment: .leading, spacing: 6) {
-                BPNote(tone: .sun, title: "You've reached a usage limit", text: error.message)
-                if let r = error.resetsAt {
-                    Text("Usage resets \(BPFormat.when(r)).").font(.system(size: 12)).foregroundStyle(ChalkTheme.muted)
-                }
-            }
-        case .offline:
-            VStack(alignment: .leading, spacing: 6) {
-                BPNote(tone: .sun, title: "Your computer is offline", text: error.message)
-                Text("You can queue the task until your computer is back. Chalk starts it when the agent returns, for up to 30 minutes.")
-                    .font(.system(size: 12)).foregroundStyle(ChalkTheme.muted)
-            }
-        case .busy:
-            VStack(alignment: .leading, spacing: 8) {
-                BPNote(tone: .sun, title: "This project is busy", text: error.message)
-                Text("Wait for it to finish, or run an Inspect only task, which can run alongside.")
-                    .font(.system(size: 12)).foregroundStyle(ChalkTheme.muted)
-                if let holder = error.holderTaskId {
-                    Button("Open the task that's running") { onOpenTask(holder) }
-                        .buttonStyle(BPButtonStyle(kind: .soft, compact: true))
-                }
-            }
-        case .unavailable:
-            BPNote(tone: .coral, title: "That project isn't available", text: error.message + " Find the project again from Projects, then retry.")
-        case .missing:
-            BPNote(tone: .coral, text: "That project isn't connected any more. Go back and pick another.")
-        case .pro:
-            BPNote(tone: .sun, title: "Build Pro isn't available on your account", text: error.message)
-        case .other:
-            BPNote(tone: .coral, text: error.message)
+        Menu {
+            content()
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(ChalkTheme.muted)
+                .frame(width: 28, height: 28)
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(ChalkTheme.panel3))
+                .contentShape(Rectangle())
         }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        #endif
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel(label)
     }
+}
+
+struct BPBackButton: View {
+    @EnvironmentObject private var store: BuildProStore
+
+    var body: some View {
+        Button { store.back() } label: { Label("Build", systemImage: "chevron.left") }
+            .buttonStyle(.plain).foregroundStyle(ChalkTheme.muted).font(.system(size: 13, weight: .medium))
+    }
+}
+
+/// Adding a project. On this Mac that is "pick a folder"; anywhere else it searches the folders
+/// the computer already allows.
+@MainActor
+enum BPAdd {
+    static func label(_ store: BuildProStore) -> String {
+        #if os(macOS)
+        if thisMac(store) != nil { return "Add folder…" }
+        #endif
+        return "Add project"
+    }
+
+    static func canAdd(_ store: BuildProStore) -> Bool { store.overview?.agent.state == .online }
+
+    static func start(_ store: BuildProStore) {
+        #if os(macOS)
+        if let device = thisMac(store) {
+            guard let folder = BPLocalAgent.shared.chooseFolder() else { return }
+            store.sheet = .discover(deviceId: device.id, relocateProjectId: nil, folder: folder.path)
+            return
+        }
+        #endif
+        store.sheet = .discover(deviceId: nil, relocateProjectId: nil, folder: nil)
+    }
+
+    #if os(macOS)
+    static func thisMac(_ store: BuildProStore) -> BPDevice? {
+        guard let id = BPLocalAgent.shared.pairedDeviceID else { return nil }
+        return store.overview?.devices.first { $0.id == id }
+    }
+    #endif
 }
 
 // MARK: - Root
 
-/// The Build screen: invite-only explanation for everyone else, the real thing for Chalk Pro.
+/// The Build screen: one page. Your computer, what needs you, and your projects with their tasks.
 struct BuildProView: View {
     @EnvironmentObject private var store: BuildProStore
 
@@ -266,7 +284,7 @@ struct BuildProView: View {
             ScrollView {
                 page
                     .padding(20)
-                    .frame(maxWidth: 920, alignment: .leading)
+                    .frame(maxWidth: 760, alignment: .leading)
                     .frame(maxWidth: .infinity)
             }
             .id(store.route?.key ?? "home")
@@ -283,7 +301,6 @@ struct BuildProView: View {
     private var page: some View {
         if store.entitled, let route = store.route {
             switch route {
-            case .project(let id): BuildProProjectPage(projectId: id)
             case .task(let id): BuildProTaskPage(store: store, taskId: id)
             }
         } else {
@@ -292,60 +309,32 @@ struct BuildProView: View {
     }
 }
 
-private struct BPSheetHost: View {
+struct BPSheetHost: View {
     let sheet: BPSheet
 
     var body: some View {
         switch sheet {
         case .pairing:
             BPPairingSheet()
-        case .discover(let deviceId, let relocate):
-            BPDiscoverSheet(deviceId: deviceId, relocateProjectId: relocate)
-        case .composer(let project, let parent, let kind):
-            BPComposerSheet(projectId: project, parentTaskId: parent, initialKind: kind)
+        case .discover(let deviceId, let relocate, let folder):
+            BPDiscoverSheet(deviceId: deviceId, relocateProjectId: relocate, folder: folder)
         }
     }
 }
 
 // MARK: - Home
 
-struct BPHeader<Trailing: View>: View {
-    var eyebrow = "Chalk Build Pro"
-    let title: String
-    var subtitle: String? = nil
-    @ViewBuilder var trailing: () -> Trailing
-
-    var body: some View {
-        HStack(alignment: .bottom, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                BPEyebrow(text: eyebrow, color: ChalkTheme.mint)
-                Text(title).font(.chalkSerif(32, weight: .medium)).foregroundStyle(ChalkTheme.ink)
-                if let subtitle {
-                    Text(subtitle).font(.system(size: 13)).foregroundStyle(ChalkTheme.muted).fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer(minLength: 8)
-            trailing()
-        }
-    }
-}
-
 struct BuildProHome: View {
     @EnvironmentObject private var store: BuildProStore
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            BPHeader(
-                title: "Build",
-                subtitle: "A coding agent that works on your own computer. Describe a change; Chalk makes it there, checks it, and shows you exactly what happened."
-            ) {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .center, spacing: 12) {
+                Text("Build").font(.chalkSerif(30, weight: .medium)).foregroundStyle(ChalkTheme.ink)
+                Spacer(minLength: 8)
                 if store.entitled {
-                    Button {
-                        store.sheet = .composer(projectId: nil, parentTaskId: nil, prefillKind: "edit")
-                    } label: {
-                        Label("New task", systemImage: "plus")
-                    }
-                    .buttonStyle(BPButtonStyle(kind: .primary))
+                    Button { store.messageBuild("", "") } label: { Label("Message Build", systemImage: "bubble.left") }
+                        .buttonStyle(BPButtonStyle(kind: .primary))
                 }
             }
             if let overview = store.overview {
@@ -363,34 +352,19 @@ struct BuildProHome: View {
     }
 }
 
-/// What everyone else sees: an honest explanation, and nothing to buy.
 struct BPInviteCard: View {
     let overview: BPOverview
 
-    private static let fallback = "Chalk Pro is invite-only; it includes higher limits and advanced capabilities such as Build Pro."
+    private static let fallback = "Chalk Pro is invite-only. It includes Build."
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            BPEyebrow(text: "Chalk Pro · invite-only", color: ChalkTheme.lilac)
-            Text("Build Pro isn't on your account").font(.chalkSerif(22, weight: .medium)).foregroundStyle(ChalkTheme.ink)
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Build is part of Chalk Pro").font(.system(size: 16, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
             Text(overview.message.isEmpty ? Self.fallback : overview.message)
-                .font(.system(size: 14)).foregroundStyle(ChalkTheme.inkSoft).fixedSize(horizontal: false, vertical: true)
-            VStack(alignment: .leading, spacing: 6) {
-                point("Describe a change in plain words; a coding agent makes it on your own computer.")
-                point("It asks before anything risky, and you can review every change before you rely on it.")
-                point("It tells you honestly when it could not check its own work.")
-            }
-            Text("Your plan: \(overview.plan.label)").font(.system(size: 12)).foregroundStyle(ChalkTheme.faint)
+                .font(.system(size: 13.5)).foregroundStyle(ChalkTheme.inkSoft).fixedSize(horizontal: false, vertical: true)
         }
         .bpSurface(ChalkTheme.lilac)
         .accessibilityElement(children: .contain)
-    }
-
-    private func point(_ text: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Text("•").foregroundStyle(ChalkTheme.faint)
-            Text(text).font(.system(size: 13)).foregroundStyle(ChalkTheme.muted).fixedSize(horizontal: false, vertical: true)
-        }
     }
 }
 
@@ -401,11 +375,10 @@ struct BPLoadErrorCard: View {
     var body: some View {
         let missing = error.status == 404
         VStack(alignment: .leading, spacing: 10) {
-            Text(missing ? "Build Pro isn't available on this server" : "Couldn't load Build Pro")
+            Text(missing ? "Build isn't available on this server" : "Couldn't load Build")
                 .font(.system(size: 16, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-            Text(missing ? "This Chalk server doesn't have Build Pro turned on." : error.message)
-                .font(.system(size: 13)).foregroundStyle(ChalkTheme.inkSoft).fixedSize(horizontal: false, vertical: true)
             if !missing {
+                Text(error.message).font(.system(size: 13)).foregroundStyle(ChalkTheme.inkSoft).fixedSize(horizontal: false, vertical: true)
                 Button { Task { await store.loadOverview() } } label: { Label("Try again", systemImage: "arrow.clockwise") }
                     .buttonStyle(BPButtonStyle())
             }
@@ -419,227 +392,152 @@ private struct BPEntitledHome: View {
     let overview: BPOverview
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 16) {
             if store.stale {
-                Text("Can't reach Chalk right now. Showing what it last reported.")
+                Text("Can't reach Chalk. Showing the last update.")
                     .font(.system(size: 12.5)).foregroundStyle(ChalkTheme.sun)
             }
-            BPAgentCard(agent: overview.agent)
+            BPComputerBar(overview: overview)
             let attention = overview.tasks.filter { $0.needsAttention }
             if !attention.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    BPEyebrow(text: "Needs your attention", color: ChalkTheme.sun)
-                    ForEach(attention) { BPTaskRow(task: $0) }
+                    Text("Needs your OK").font(.system(size: 13, weight: .semibold)).foregroundStyle(ChalkTheme.sun)
+                    ForEach(attention) { BPTaskRow(task: $0, boxed: true) }
                 }
             }
-            BPTabBar(overview: overview)
-            switch store.tab {
-            case .projects: BPProjectsPanel(overview: overview)
-            case .tasks: BPTasksPanel(overview: overview)
-            case .computers: BPComputersPanel(overview: overview)
-            case .usage: BPUsagePanel(overview: overview)
-            }
+            BPProjectsSection(overview: overview)
         }
     }
 }
 
-// MARK: - Connection card
+// MARK: - Computer
 
-struct BPAgentCard: View {
+/// The computer Build works on, in one line.
+struct BPComputerBar: View {
     @EnvironmentObject private var store: BuildProStore
-    let agent: BPAgent
+    let overview: BPOverview
+    @State private var revoking: BPDevice?
+    #if os(macOS)
+    @ObservedObject private var local = BPLocalAgent.shared
+    @State private var restarting = false
+    #endif
 
-    private var name: String { agent.deviceName ?? "your computer" }
+    private var agent: BPAgent { overview.agent }
+    private var name: String { agent.deviceName ?? "Your computer" }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            switch agent.state {
-            case .online: online
-            case .offline: offline
-            case .none, .unknown: none
-            }
+    private var label: String {
+        switch agent.state {
+        case .online: return "\(name) is online"
+        case .offline: return "\(name) is offline"
+        default: return "No computer connected"
         }
-        .bpSurface(accent)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Desktop agent status")
     }
 
-    private var accent: Color {
+    private var dotColor: Color {
         switch agent.state {
         case .online: return ChalkTheme.mint
         case .offline: return ChalkTheme.sun
-        default: return ChalkTheme.muted
+        default: return ChalkTheme.faint
         }
     }
-
-    @ViewBuilder private var online: some View {
-        HStack(spacing: 8) {
-            BPPulse(tone: .mint)
-            Text("Connected to \(name)").font(.system(size: 16, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-        }
-        Text(agent.explanation.isEmpty ? "The Chalk Desktop Agent is running, so Chalk can read, change and test your connected projects." : agent.explanation)
-            .font(.system(size: 13)).foregroundStyle(ChalkTheme.inkSoft).fixedSize(horizontal: false, vertical: true)
-        Text("Last heard from \(BPFormat.ago(agent.lastSeenAt, now: store.now))").font(.system(size: 12)).foregroundStyle(ChalkTheme.faint)
-        can(
-            yes: ["Read the projects you connected", "Make changes and run tests when you ask", "Stop and ask you before anything risky"],
-            no: ["Reach folders you haven't authorised", "Give itself more permission than you set on your computer", "Push or publish anything without asking"]
-        )
-    }
-
-    @ViewBuilder private var offline: some View {
-        HStack(spacing: 8) {
-            Circle().fill(ChalkTheme.sun).frame(width: 8, height: 8)
-            Text("\(name) is offline").font(.system(size: 16, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-        }
-        Text(agent.explanation.isEmpty
-            ? "Chalk can still talk about your projects from what it last knew, but it can't read, change or test the repository until the Chalk Desktop Agent is running on \(name)."
-            : agent.explanation)
-            .font(.system(size: 13)).foregroundStyle(ChalkTheme.inkSoft).fixedSize(horizontal: false, vertical: true)
-        Text("Last heard from \(BPFormat.ago(agent.lastSeenAt, now: store.now))").font(.system(size: 12)).foregroundStyle(ChalkTheme.faint)
-        can(
-            yes: ["Discuss your projects from what it last knew", "Queue a task to start when the computer is back (up to 30 minutes)"],
-            no: ["Read, change or test the repository", "Start a task right now"]
-        )
-        Text("Chalk's helper starts by itself when that computer logs in. Make sure it is on, awake and online.")
-            .font(.system(size: 12)).foregroundStyle(ChalkTheme.muted).fixedSize(horizontal: false, vertical: true)
-        #if os(macOS)
-        BPRestartHelperButton()
-        #endif
-    }
-
-    @ViewBuilder private var none: some View {
-        Text("No computer connected yet").font(.system(size: 16, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-        Text(agent.explanation.isEmpty
-            ? "Build Pro works on the computer where your projects live. Connect it once and Chalk can read, change and test them from here. Until then Chalk can only chat."
-            : agent.explanation)
-            .font(.system(size: 13)).foregroundStyle(ChalkTheme.inkSoft).fixedSize(horizontal: false, vertical: true)
-        #if os(macOS)
-        Button { store.sheet = .pairing } label: { Label("Set up this Mac", systemImage: "laptopcomputer") }
-            .buttonStyle(BPButtonStyle(kind: .primary))
-        #else
-        Button { store.sheet = .pairing } label: { Label("Connect your computer", systemImage: "laptopcomputer") }
-            .buttonStyle(BPButtonStyle(kind: .primary))
-        #endif
-    }
-
-    private func can(yes: [String], no: [String]) -> some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .top, spacing: 20) {
-                list("Chalk can right now", yes)
-                list("Chalk can't", no)
-            }
-            VStack(alignment: .leading, spacing: 10) {
-                list("Chalk can right now", yes)
-                list("Chalk can't", no)
-            }
-        }
-        .padding(.top, 2)
-    }
-
-    private func list(_ title: String, _ items: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.system(size: 12, weight: .semibold)).foregroundStyle(ChalkTheme.muted)
-            ForEach(items, id: \.self) { item in
-                HStack(alignment: .top, spacing: 6) {
-                    Text("•").foregroundStyle(ChalkTheme.faint)
-                    Text(item).font(.system(size: 12.5)).foregroundStyle(ChalkTheme.muted).fixedSize(horizontal: false, vertical: true)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-// MARK: - Tabs
-
-private struct BPTabBar: View {
-    @EnvironmentObject private var store: BuildProStore
-    let overview: BPOverview
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(BPTab.allCases) { tab in
-                    Button { store.tab = tab } label: {
-                        HStack(spacing: 6) {
-                            Text(tab.title)
-                            if let n = count(tab), n > 0 {
-                                Text("\(n)").font(.system(size: 11, weight: .semibold)).foregroundStyle(ChalkTheme.faint)
-                            }
-                        }
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(store.tab == tab ? ChalkTheme.ink : ChalkTheme.muted)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Capsule().fill(store.tab == tab ? ChalkTheme.panel3 : Color.clear))
-                        .overlay(Capsule().strokeBorder(store.tab == tab ? ChalkTheme.lineStrong : ChalkTheme.line, lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(store.tab == tab ? .isSelected : [])
-                }
-            }
-        }
-    }
-
-    private func count(_ tab: BPTab) -> Int? {
-        switch tab {
-        case .projects: return overview.projects.count
-        case .computers: return overview.devices.count
-        default: return nil
-        }
-    }
-}
-
-// MARK: - Projects
-
-private struct BPProjectsPanel: View {
-    @EnvironmentObject private var store: BuildProStore
-    let overview: BPOverview
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Your projects").font(.system(size: 15, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-                Spacer()
-                if !overview.devices.isEmpty {
-                    Button { store.sheet = .discover(deviceId: nil, relocateProjectId: nil) } label: {
-                        Label("Find projects", systemImage: "magnifyingglass")
-                    }
+        HStack(spacing: 10) {
+            if agent.state == .online { BPPulse(tone: .mint) } else { Circle().fill(dotColor).frame(width: 7, height: 7) }
+            Text(label).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(ChalkTheme.ink).lineLimit(1)
+            Spacer(minLength: 8)
+            if agent.state == .none {
+                Button { store.sheet = .pairing } label: { Label(BPSetupCopy.connectButton, systemImage: "laptopcomputer") }
+                    .buttonStyle(BPButtonStyle(kind: .primary, compact: true))
+            } else {
+                Button { BPAdd.start(store) } label: { Label(BPAdd.label(store), systemImage: "plus") }
                     .buttonStyle(BPButtonStyle(compact: true))
-                }
+                    .disabled(!BPAdd.canAdd(store))
             }
-            if overview.projects.isEmpty {
-                empty
-            } else {
-                ForEach(overview.projects) { BPProjectCard(project: $0) }
+            if !overview.devices.isEmpty { moreMenu }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(ChalkTheme.panel))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(ChalkTheme.line, lineWidth: 1))
+        .accessibilityElement(children: .contain)
+        .confirmationDialog(
+            "Disconnect \(revoking?.name ?? "this computer")? Tasks running there stop. Nothing on the computer is deleted.",
+            isPresented: Binding(get: { revoking != nil }, set: { if !$0 { revoking = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("Disconnect", role: .destructive) {
+                if let device = revoking { Task { _ = await store.revoke(device: device) } }
+                revoking = nil
+            }
+            Button("Cancel", role: .cancel) { revoking = nil }
+        }
+    }
+
+    private var moreMenu: some View {
+        BPMoreMenu(label: "Computer options") {
+            Button("Connect another computer") { store.sheet = .pairing }
+            #if os(macOS)
+            if local.isAvailable && local.serviceInstalled {
+                Button(restarting ? "Restarting…" : "Restart helper") { restartHelper() }.disabled(restarting)
+            }
+            #endif
+            Divider()
+            ForEach(overview.devices) { device in
+                Button(overview.devices.count > 1 ? "Disconnect \(device.name)" : "Disconnect", role: .destructive) { revoking = device }
             }
         }
     }
 
-    private var empty: some View {
-        let noComputer = overview.agent.state == .none
-        return VStack(spacing: 10) {
-            Text(noComputer ? "Connect a computer to begin" : "No projects connected yet")
-                .font(.system(size: 16, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-            Text(noComputer
-                ? "Chalk works inside project folders on your own computer. Connect the computer first, then choose which projects Chalk may work in."
-                : "A project is a folder of code on your computer. Chalk can look inside the folders you've authorised and offer the ones it finds.")
-                .font(.system(size: 13)).foregroundStyle(ChalkTheme.muted).multilineTextAlignment(.center)
-            if noComputer {
-                Button { store.sheet = .pairing } label: { Label("Connect your computer", systemImage: "laptopcomputer") }
-                    .buttonStyle(BPButtonStyle(kind: .primary))
-            } else {
-                Button { store.sheet = .discover(deviceId: nil, relocateProjectId: nil) } label: { Label("Find projects on this computer", systemImage: "magnifyingglass") }
-                    .buttonStyle(BPButtonStyle(kind: .primary))
+    #if os(macOS)
+    private func restartHelper() {
+        restarting = true
+        Task {
+            do {
+                try await local.restartService()
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                await store.loadOverview(quiet: true)
+            } catch {
+                store.notify(error.localizedDescription)
+            }
+            restarting = false
+        }
+    }
+    #endif
+}
+
+// MARK: - Projects, each with its tasks
+
+private struct BPProjectsSection: View {
+    @EnvironmentObject private var store: BuildProStore
+    let overview: BPOverview
+
+    var body: some View {
+        if overview.projects.isEmpty {
+            VStack(spacing: 10) {
+                Text("No projects yet").font(.system(size: 15, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
+                if overview.agent.state != .none {
+                    Button { BPAdd.start(store) } label: { Label(BPAdd.label(store), systemImage: "plus") }
+                        .buttonStyle(BPButtonStyle(kind: .primary))
+                        .disabled(!BPAdd.canAdd(store))
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 28)
+        } else {
+            let byProject = Dictionary(grouping: overview.tasks, by: \.projectId)
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Projects").font(.system(size: 13, weight: .semibold)).foregroundStyle(ChalkTheme.muted)
+                ForEach(overview.projects) { project in
+                    BPProjectCard(project: project, tasks: byProject[project.id] ?? [])
+                }
             }
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 28)
-        .padding(.horizontal, 12)
     }
 }
 
-/// The git line: branch and whether there are uncommitted changes.
+/// The git line: branch, and a mark when there are uncommitted changes.
 private func bpGitLine(_ project: BPProject) -> String? {
     guard let git = project.git else { return nil }
     var bits: [String] = []
@@ -648,82 +546,61 @@ private func bpGitLine(_ project: BPProject) -> String? {
     } else if let branch = git.branch {
         bits.append(branch)
     }
-    if git.dirty {
-        bits.append(BPFormat.plural(git.changedFiles, "file", "files") + " with uncommitted changes")
-    } else if git.branch != nil {
-        bits.append("no uncommitted changes")
-    }
+    if git.dirty { bits.append(BPFormat.plural(git.changedFiles, "changed file", "changed files")) }
     return bits.isEmpty ? nil : bits.joined(separator: " · ")
-}
-
-struct BPFreshnessChip: View {
-    let freshness: String
-    var body: some View {
-        let f = BPFreshness.describe(freshness)
-        BPChip(text: f.label, tone: f.tone, live: freshness == "refreshing")
-            .accessibilityLabel("Freshness: \(f.label). \(f.note)")
-    }
 }
 
 struct BPProjectCard: View {
     @EnvironmentObject private var store: BuildProStore
     let project: BPProject
+    let tasks: [BPTaskSummary]
+    @State private var confirmRemove = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Button { store.open(project: project.id) } label: {
-                    Text(project.name).font(.system(size: 16, weight: .semibold)).foregroundStyle(ChalkTheme.ink).multilineTextAlignment(.leading)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Open project \(project.name)")
-                Spacer(minLength: 6)
-                BPFreshnessChip(freshness: project.freshness)
-            }
-            meta("folder", project.displayPath, mono: true)
-            if !project.stack.isEmpty { meta(nil, project.stack) }
-            if let git = bpGitLine(project) { meta("arrow.triangle.branch", git) }
-            meta("laptopcomputer", project.deviceName + (project.online == false ? " (offline)" : ""))
-            meta("clock", checkedLine)
-            if let active = project.activeTaskId {
-                Button("A task is running — open it") { store.open(task: active) }
-                    .buttonStyle(BPButtonStyle(compact: true))
-            }
             HStack(spacing: 8) {
-                Button("New task") { store.sheet = .composer(projectId: project.id, parentTaskId: nil, prefillKind: "edit") }
-                    .buttonStyle(BPButtonStyle(kind: .primary, compact: true))
-                    .disabled(project.isUnavailable)
-                if project.isUnavailable {
-                    Button { store.sheet = .discover(deviceId: nil, relocateProjectId: project.id) } label: { Label("Find it again", systemImage: "magnifyingglass") }
-                        .buttonStyle(BPButtonStyle(compact: true))
-                } else {
-                    Button { Task { await store.refresh(project: project) } } label: { Label("Refresh", systemImage: "arrow.clockwise") }
-                        .buttonStyle(BPButtonStyle(compact: true))
-                        .disabled(project.isRefreshing)
+                Text(project.name).font(.system(size: 15, weight: .semibold)).foregroundStyle(ChalkTheme.ink).lineLimit(1)
+                if !project.freshness.isEmpty && project.freshness != "current" {
+                    let f = BPFreshness.describe(project.freshness)
+                    BPChip(text: f.label, tone: f.tone, live: project.isRefreshing)
                 }
-                Button("Details") { store.open(project: project.id) }
-                    .buttonStyle(BPButtonStyle(kind: .ghost, compact: true))
+                Spacer(minLength: 6)
+                Button { store.messageBuild(project.id, "") } label: { Label("Message", systemImage: "bubble.left") }
+                    .buttonStyle(BPButtonStyle(compact: true))
+                    .disabled(project.isUnavailable)
+                BPMoreMenu(label: "Options for \(project.name)") {
+                    if project.isUnavailable {
+                        Button("Find it again") { store.sheet = .discover(deviceId: nil, relocateProjectId: project.id, folder: nil) }
+                    } else {
+                        Button("Refresh") { Task { await store.refresh(project: project) } }.disabled(project.isRefreshing)
+                    }
+                    Button("Remove", role: .destructive) { confirmRemove = true }
+                }
             }
-            .padding(.top, 2)
+            HStack(spacing: 10) {
+                Text(project.displayPath).font(.chalkMono(11.5)).lineLimit(1).truncationMode(.middle)
+                if let git = bpGitLine(project) { Text(git).lineLimit(1) }
+            }
+            .font(.system(size: 12)).foregroundStyle(ChalkTheme.faint)
+            let shown = Array(tasks.prefix(3))
+            if !shown.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(Array(shown.enumerated()), id: \.element.id) { index, task in
+                        if index > 0 { Divider().overlay(ChalkTheme.line) }
+                        BPTaskRow(task: task, showProject: false)
+                    }
+                }
+                .padding(.top, 2)
+            }
         }
         .bpSurface()
-    }
-
-    private var checkedLine: String {
-        var line = "Checked \(BPFormat.ago(project.updatedAt, now: store.now))"
-        if let active = project.lastActivityAt { line += " · active \(BPFormat.ago(active, now: store.now))" }
-        return line
-    }
-
-    private func meta(_ symbol: String?, _ text: String, mono: Bool = false) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            if let symbol {
-                Image(systemName: symbol).font(.system(size: 11)).foregroundStyle(ChalkTheme.faint).frame(width: 14)
-            }
-            Text(text)
-                .font(mono ? .chalkMono(12) : .system(size: 12.5))
-                .foregroundStyle(ChalkTheme.muted)
-                .fixedSize(horizontal: false, vertical: true)
+        .confirmationDialog(
+            "Remove \(project.name)? Chalk stops working in it. Your files aren't touched.",
+            isPresented: $confirmRemove,
+            titleVisibility: .visible
+        ) {
+            Button("Remove", role: .destructive) { Task { _ = await store.disconnect(project: project) } }
+            Button("Cancel", role: .cancel) {}
         }
     }
 }
@@ -734,571 +611,121 @@ struct BPTaskRow: View {
     @EnvironmentObject private var store: BuildProStore
     let task: BPTaskSummary
     var showProject = true
+    var boxed = false
 
     var body: some View {
         Button { store.open(task: task.id) } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    BPChip(text: task.label, tone: task.tone, live: BPState.info(task.state)?.live ?? false)
-                    if task.isInspect { BPChip(text: "Inspect only", tone: .muted) }
-                    Spacer(minLength: 0)
-                }
-                Text(BPFormat.oneLine(task.instruction).isEmpty ? "Task" : BPFormat.oneLine(task.instruction))
-                    .font(.system(size: 14)).foregroundStyle(ChalkTheme.ink).lineLimit(2).multilineTextAlignment(.leading)
-                HStack(spacing: 10) {
-                    if showProject { Text(task.projectName) }
-                    if !task.deviceName.isEmpty { Text(task.deviceName) }
-                    Text(BPFormat.ago(task.updatedAt > 0 ? task.updatedAt : task.createdAt, now: store.now))
-                    if !task.isInspect && (task.isFinal || task.changedFileCount > 0) {
-                        Text(BPFormat.plural(task.changedFileCount, "file changed", "files changed"))
-                    }
-                }
-                .font(.system(size: 12)).foregroundStyle(ChalkTheme.faint).lineLimit(1)
+            if boxed {
+                rowContent.bpSurface(task.needsAttention ? ChalkTheme.sun : nil)
+            } else {
+                rowContent.padding(.vertical, 8)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .bpSurface(task.needsAttention ? ChalkTheme.sun : nil)
         }
         .buttonStyle(.plain)
     }
-}
 
-private struct BPTasksPanel: View {
-    @EnvironmentObject private var store: BuildProStore
-    let overview: BPOverview
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("History").font(.system(size: 15, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-                Spacer()
-                if overview.projects.count > 1 {
-                    Picker("Project", selection: $store.historyFilter) {
-                        Text("All projects").tag("")
-                        ForEach(overview.projects) { Text($0.name).tag($0.id) }
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    .tint(ChalkTheme.mint)
-                }
-            }
-            let tasks = store.visibleTasks
-            if tasks.isEmpty {
-                VStack(spacing: 10) {
-                    Text("No tasks yet").font(.system(size: 16, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-                    Text("When you ask Chalk to do something in a project, it shows up here, and you can reopen it any time.")
-                        .font(.system(size: 13)).foregroundStyle(ChalkTheme.muted).multilineTextAlignment(.center)
-                    if !overview.projects.isEmpty {
-                        Button { store.sheet = .composer(projectId: nil, parentTaskId: nil, prefillKind: "edit") } label: { Label("New task", systemImage: "plus") }
-                            .buttonStyle(BPButtonStyle(kind: .primary))
-                    }
-                }
-                .frame(maxWidth: .infinity).padding(.vertical, 28)
-            } else {
-                ForEach(tasks) { BPTaskRow(task: $0) }
-            }
-            if store.canShowOlder && !tasks.isEmpty {
-                Button(store.loadingOlder ? "Loading…" : "Show older tasks") { Task { await store.loadOlderTasks() } }
-                    .buttonStyle(BPButtonStyle())
-                    .disabled(store.loadingOlder)
-            }
-        }
-    }
-}
-
-// MARK: - Computers and access
-
-private struct BPComputersPanel: View {
-    @EnvironmentObject private var store: BuildProStore
-    let overview: BPOverview
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Your computers").font(.system(size: 15, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-                Spacer()
-                Button { store.sheet = .pairing } label: { Label(BPSetupCopy.connectButton, systemImage: "laptopcomputer") }
-                    .buttonStyle(BPButtonStyle(compact: true))
-            }
-            if overview.devices.isEmpty {
-                Text("No computers connected.").font(.system(size: 13)).foregroundStyle(ChalkTheme.muted)
-            }
-            ForEach(overview.devices) { BPDeviceCard(device: $0) }
-            access
-        }
-    }
-
-    @ViewBuilder private var access: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("What the agent can access").font(.system(size: 15, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-            Text("Chalk can only do what these permissions allow, and only inside folders you chose on your computer. To allow more, you change it on the computer itself, so nobody can widen access remotely.")
-                .font(.system(size: 12.5)).foregroundStyle(ChalkTheme.muted).fixedSize(horizontal: false, vertical: true)
-            if overview.capabilities.isEmpty {
-                Text("The server didn't list any permissions.").font(.system(size: 12.5)).foregroundStyle(ChalkTheme.faint)
-            }
-            ForEach(overview.capabilities) { cap in
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(cap.label).font(.system(size: 13, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-                    if !cap.description.isEmpty {
-                        Text(cap.description).font(.system(size: 12.5)).foregroundStyle(ChalkTheme.muted).fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-        }
-        .bpSurface()
-        .padding(.top, 6)
-    }
-}
-
-private struct BPDeviceCard: View {
-    @EnvironmentObject private var store: BuildProStore
-    let device: BPDevice
-    @State private var confirmRevoke = false
-    @State private var revoking = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(device.name).font(.system(size: 16, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-                Spacer(minLength: 6)
-                BPChip(text: device.online ? "Online" : "Offline", tone: device.online ? .mint : .muted, live: device.online)
-            }
-            let system = [device.platform, device.agentVersion.isEmpty ? nil : "agent \(device.agentVersion)"].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-            Text(system.isEmpty ? "Unknown system" : system).font(.system(size: 12.5)).foregroundStyle(ChalkTheme.muted)
-            Text((device.online ? "Online now" : "Last seen \(BPFormat.ago(device.lastSeenAt, now: store.now))") + (device.createdAt.map { " · connected \(BPFormat.day($0))" } ?? ""))
-                .font(.system(size: 12)).foregroundStyle(ChalkTheme.faint)
-            ForEach(device.engines) { engine in
-                Text("\(engine.name)\(engine.version.map { " \($0)" } ?? ""): \(engine.available ? "ready" : (engine.note ?? "not available"))")
-                    .font(.system(size: 12)).foregroundStyle(engine.available ? ChalkTheme.muted : ChalkTheme.sun)
-            }
-            if device.authorizedRoots.isEmpty {
-                Text("No folders yet. Chalk can only look inside folders you choose on the computer itself.")
-                    .font(.system(size: 12)).foregroundStyle(ChalkTheme.faint).fixedSize(horizontal: false, vertical: true)
-            } else {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Folders Chalk may look in (set on the computer):").font(.system(size: 12)).foregroundStyle(ChalkTheme.faint)
-                    ForEach(device.authorizedRoots, id: \.self) { Text($0).font(.chalkMono(11.5)).foregroundStyle(ChalkTheme.muted) }
-                }
-            }
-            HStack(spacing: 8) {
-                #if os(macOS)
-                BPAddFolderButton(deviceID: device.id)
-                #endif
-                Button { store.sheet = .discover(deviceId: device.id, relocateProjectId: nil) } label: { Label("Find projects", systemImage: "magnifyingglass") }
-                    .buttonStyle(BPButtonStyle(compact: true))
-                    .disabled(!device.online)
-                Button("Revoke") { confirmRevoke = true }
-                    .buttonStyle(BPButtonStyle(kind: .danger, compact: true))
-                    .disabled(revoking)
-            }
-            .padding(.top, 2)
-        }
-        .bpSurface()
-        .confirmationDialog(
-            "Revoke \(device.name)? Any task running there stops and is marked Interrupted. Chalk can't reach this computer until you pair it again. Nothing on the computer is deleted.",
-            isPresented: $confirmRevoke,
-            titleVisibility: .visible
-        ) {
-            Button("Revoke this computer", role: .destructive) {
-                revoking = true
-                Task {
-                    _ = await store.revoke(device: device)
-                    revoking = false
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        }
-    }
-}
-
-// MARK: - Usage
-
-private struct BPUsagePanel: View {
-    let overview: BPOverview
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Build Pro usage").font(.system(size: 15, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-            if overview.usage.isEmpty {
-                Text("Nothing used yet this period.").font(.system(size: 13)).foregroundStyle(ChalkTheme.muted)
-            }
-            ForEach(overview.usage) { meter in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(meter.label).font(.system(size: 13)).foregroundStyle(ChalkTheme.ink)
-                        Spacer()
-                        Text(meter.limit.map { "\(BPFormat.count(meter.used)) of \(BPFormat.count($0))" } ?? BPFormat.count(meter.used))
-                            .font(.system(size: 12.5)).monospacedDigit().foregroundStyle(ChalkTheme.muted)
-                    }
-                    GeometryReader { geo in
-                        let pct = meter.limit.map { min(1, Double(meter.used) / Double(max($0, 1))) } ?? 0
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(ChalkTheme.panel3)
-                            Capsule().fill(pct >= 0.9 ? ChalkTheme.coral : ChalkTheme.mint).frame(width: geo.size.width * pct)
-                        }
-                    }
-                    .frame(height: 6)
-                    if meter.limit != nil, let r = meter.resetsAt {
-                        Text("Resets \(BPFormat.day(r))").font(.system(size: 11.5)).foregroundStyle(ChalkTheme.faint)
-                    }
-                }
-            }
-            Text("These limits exist to prevent runaway use, not to ration it. Model usage is counted when a task asks the model to work.")
-                .font(.system(size: 11.5)).foregroundStyle(ChalkTheme.faint)
-        }
-    }
-}
-
-// MARK: - Project page
-
-struct BPBackButton: View {
-    @EnvironmentObject private var store: BuildProStore
-
-    var body: some View {
-        let previous: String = {
-            guard store.path.count >= 2 else { return "Build" }
-            if case .project = store.path[store.path.count - 2] { return "Project" }
-            return "Task"
-        }()
-        Button { store.back() } label: { Label(previous, systemImage: "chevron.left") }
-            .buttonStyle(.plain).foregroundStyle(ChalkTheme.muted).font(.system(size: 13, weight: .medium))
-    }
-}
-
-struct BuildProProjectPage: View {
-    @EnvironmentObject private var store: BuildProStore
-    let projectId: String
-    @State private var detail: BPProjectDetail?
-    @State private var failure: BuildProError?
-    @State private var confirmDisconnect = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            BPBackButton()
-            if let detail {
-                content(detail)
-            } else if let failure {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(failure.status == 404 ? "That project isn't connected" : "Couldn't load this project")
-                        .font(.system(size: 16, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-                    Text(failure.message).font(.system(size: 13)).foregroundStyle(ChalkTheme.inkSoft)
-                    Button("Try again") { Task { await load() } }.buttonStyle(BPButtonStyle())
-                }
-                .bpSurface(ChalkTheme.coral)
-            } else {
-                ProgressView().tint(ChalkTheme.mint).frame(maxWidth: .infinity).padding(.top, 30)
-            }
-        }
-        .task(id: projectId) {
-            await load()
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 12_000_000_000)
-                if Task.isCancelled { break }
-                await load()
-            }
-        }
-    }
-
-    private func load() async {
-        do {
-            let next = try await store.loadProject(projectId)
-            detail = next
-            failure = nil
-        } catch let error as BuildProError {
-            if error.cancelled { return }
-            if detail == nil { failure = error }
-        } catch {
-            if detail == nil { failure = BuildProError(status: 0, message: error.localizedDescription) }
-        }
-    }
-
-    @ViewBuilder
-    private func content(_ detail: BPProjectDetail) -> some View {
-        let p = store.project(projectId) ?? detail.project
-        let fresh = BPFreshness.describe(p.freshness)
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 6) {
-                BPEyebrow(text: "Project", color: ChalkTheme.mint)
-                Text(p.name).font(.chalkSerif(28, weight: .medium)).foregroundStyle(ChalkTheme.ink)
-                Text(p.displayPath).font(.chalkMono(12)).foregroundStyle(ChalkTheme.muted)
-                if !p.stack.isEmpty { Text(p.stack).font(.system(size: 12.5)).foregroundStyle(ChalkTheme.muted) }
-                if let git = bpGitLine(p) { Text(git).font(.system(size: 12.5)).foregroundStyle(ChalkTheme.muted) }
-                HStack(spacing: 8) {
-                    BPFreshnessChip(freshness: p.freshness)
-                    Text("Checked \(BPFormat.ago(p.updatedAt, now: store.now))").font(.system(size: 12)).foregroundStyle(ChalkTheme.faint)
-                }
-            }
-            BPNote(
-                tone: p.freshness == "current" ? .muted : (p.isUnavailable || p.freshness == "needs_attention" ? .coral : .sun),
-                title: fresh.label,
-                text: (p.freshnessNote ?? fresh.note) + (p.online == false ? " The computer this project lives on is offline." : "")
-            )
-            HStack(spacing: 8) {
-                Button { store.sheet = .composer(projectId: p.id, parentTaskId: nil, prefillKind: "edit") } label: { Label("Ask Chalk to do something", systemImage: "plus") }
-                    .buttonStyle(BPButtonStyle(kind: .primary))
-                    .disabled(p.isUnavailable)
-                if p.isUnavailable {
-                    Button { store.sheet = .discover(deviceId: nil, relocateProjectId: p.id) } label: { Label("Find it again", systemImage: "magnifyingglass") }
-                        .buttonStyle(BPButtonStyle())
-                } else {
-                    Button { Task { await store.refresh(project: p) } } label: { Label("Refresh", systemImage: "arrow.clockwise") }
-                        .buttonStyle(BPButtonStyle())
-                        .disabled(p.isRefreshing)
-                }
-            }
-            if p.isUnavailable {
-                Text("Reconnect the project first. It can't run tasks while its folder is unavailable.").font(.system(size: 12)).foregroundStyle(ChalkTheme.muted)
-            }
-            about(p)
-            checks(p)
-            recent(detail)
-            if !detail.memory.isEmpty { memory(detail) }
-            Button("Disconnect this project") { confirmDisconnect = true }
-                .buttonStyle(BPButtonStyle(kind: .danger, compact: true))
-        }
-        .confirmationDialog(
-            "Disconnect \(p.name)? Chalk will stop working in this project and forget its notes. Your files, git history and folders on the computer are not touched. You can connect it again by searching for projects.",
-            isPresented: $confirmDisconnect,
-            titleVisibility: .visible
-        ) {
-            Button("Disconnect", role: .destructive) {
-                Task {
-                    if await store.disconnect(project: p) { store.goHome(tab: .projects) }
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        }
-    }
-
-    private func about(_ p: BPProject) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("About this project").font(.system(size: 15, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-            if let summary = p.summary {
-                Text(summary).font(.system(size: 13.5)).foregroundStyle(ChalkTheme.inkSoft).fixedSize(horizontal: false, vertical: true)
-            } else {
-                Text("Chalk hasn't written a summary of this project yet. Run a refresh, or ask it to look around with an Inspect only task.")
-                    .font(.system(size: 12.5)).foregroundStyle(ChalkTheme.muted)
-            }
-            if !p.description.isEmpty { Text(p.description).font(.system(size: 12.5)).foregroundStyle(ChalkTheme.muted) }
-            if !p.entryPoints.isEmpty {
-                Text("Where the project starts").font(.system(size: 12)).foregroundStyle(ChalkTheme.faint)
-                ForEach(p.entryPoints, id: \.self) { Text($0).font(.chalkMono(12)).foregroundStyle(ChalkTheme.muted) }
-            }
-        }
-        .bpSurface()
-    }
-
-    private func checks(_ p: BPProject) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("How Chalk checks its work").font(.system(size: 15, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-            Text("Chalk only calls a task \"verified\" when one of these actually ran and passed.").font(.system(size: 12.5)).foregroundStyle(ChalkTheme.muted)
-            commandGroup("Build", p.buildCommands, empty: "No build command found.")
-            commandGroup("Tests", p.testCommands, empty: "No test command found. Tasks here can finish, but only as \"not verified\".")
-        }
-        .bpSurface()
-    }
-
-    private func commandGroup(_ title: String, _ list: [BPCommand], empty: String) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(title).font(.system(size: 12)).foregroundStyle(ChalkTheme.faint)
-            if list.isEmpty {
-                Text(empty).font(.system(size: 12.5)).foregroundStyle(ChalkTheme.muted)
-            }
-            ForEach(list) { c in
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(c.label).font(.system(size: 13, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-                        if c.lastOk == true { Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(ChalkTheme.mint).accessibilityLabel("The last run passed") }
-                        if c.lastOk == false { Image(systemName: "xmark").font(.system(size: 11, weight: .bold)).foregroundStyle(ChalkTheme.coral).accessibilityLabel("The last run failed") }
-                        Text(c.verifiedAt.map { "Verified \(BPFormat.ago($0, now: store.now))" } ?? "Not verified yet").font(.system(size: 11.5)).foregroundStyle(ChalkTheme.faint)
-                    }
-                    Text(c.command).font(.chalkMono(12)).foregroundStyle(ChalkTheme.muted).textSelection(.enabled)
-                }
-            }
-        }
-    }
-
-    private func recent(_ detail: BPProjectDetail) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Recent tasks").font(.system(size: 15, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-            if detail.tasks.isEmpty {
-                Text("No tasks in this project yet.").font(.system(size: 12.5)).foregroundStyle(ChalkTheme.muted)
-            }
-            ForEach(detail.tasks) { BPTaskRow(task: $0, showProject: false) }
-        }
-    }
-
-    private func memory(_ detail: BPProjectDetail) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("What Chalk remembers").font(.system(size: 15, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-            ForEach(detail.memory) { note in
-                HStack(alignment: .top, spacing: 8) {
-                    Text("•").foregroundStyle(ChalkTheme.faint)
-                    Text(note.text).font(.system(size: 13)).foregroundStyle(ChalkTheme.inkSoft).fixedSize(horizontal: false, vertical: true)
-                }
-            }
-        }
-        .bpSurface()
-    }
-}
-
-// MARK: - Composer
-
-struct BPComposerSheet: View {
-    @EnvironmentObject private var store: BuildProStore
-    @Environment(\.dismiss) private var dismiss
-    let projectId: String?
-    let parentTaskId: String?
-    let initialKind: String
-
-    @State private var choice = ""
-    @State private var kind = "edit"
-    @State private var text = ""
-    @State private var queue = false
-    @State private var busy = false
-    @State private var error: BuildProError?
-    @State private var forcedOffline = false
-
-    private let maxLength = 8000
-
-    private var selected: BPProject? { store.project(choice) }
-    private var offline: Bool {
-        if forcedOffline { return true }
-        if let p = selected { return p.online == false }
-        return store.overview?.agent.state == .offline
-    }
-    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Text(parentTaskId == nil ? "New task" : "Keep going").font(.chalkSerif(26, weight: .medium)).foregroundStyle(ChalkTheme.ink)
-                Text(parentTaskId == nil
-                    ? "Say what you want in your own words. Chalk will check your project first, then work on your computer."
-                    : "Start a follow-up in the same project. It remembers the earlier task.")
-                    .font(.system(size: 13)).foregroundStyle(ChalkTheme.muted).fixedSize(horizontal: false, vertical: true)
-                if store.projects.isEmpty {
-                    BPNote(tone: .sun, text: store.overview?.agent.state == BPAgent.State.none
-                        ? "Connect your computer first, then choose a project for Chalk to work in."
-                        : "Chalk needs a project to work in. Find the ones on your computer first.")
-                } else {
-                    projectPicker
-                    kindPicker
-                    Text("What should Chalk do?").font(.system(size: 12)).foregroundStyle(ChalkTheme.faint)
-                    TextField("e.g. Fix the login button so it works on phones, then run the tests.", text: $text, axis: .vertical)
-                        .lineLimit(5...12)
-                        .textFieldStyle(.roundedBorder)
-                    if text.count > maxLength - 500 {
-                        Text("\(text.count) of \(maxLength) characters").font(.system(size: 11.5)).foregroundStyle(text.count > maxLength ? ChalkTheme.coral : ChalkTheme.faint)
-                    }
-                    if offline {
-                        Toggle(isOn: $queue) {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text("Queue it until my computer is back").font(.system(size: 13.5))
-                                Text("It waits up to 30 minutes for the agent to come online, then starts by itself.").font(.system(size: 11.5)).foregroundStyle(ChalkTheme.faint)
-                            }
-                        }
-                        .tint(ChalkTheme.mint)
-                    }
-                    if let error {
-                        BPErrorNote(error: error) { holder in
-                            dismiss()
-                            store.open(task: holder)
-                        }
-                    }
-                }
-                HStack {
-                    Spacer()
-                    Button("Cancel") { dismiss() }.buttonStyle(BPButtonStyle())
-                    Button(busy ? "Starting…" : (parentTaskId == nil ? "Start task" : "Continue")) { Task { await submit() } }
-                        .buttonStyle(BPButtonStyle(kind: .primary))
-                        .disabled(busy || selected == nil || trimmed.isEmpty || text.count > maxLength || selected?.isUnavailable == true)
-                }
-            }
-            .padding(22)
-        }
-        .background(ChalkTheme.bg)
-        .modifier(BPSheetFrame())
-        .onAppear {
-            kind = initialKind == "inspect" ? "inspect" : "edit"
-            if choice.isEmpty {
-                let usable = store.projects.filter { !$0.isUnavailable }
-                choice = usable.first(where: { $0.id == projectId })?.id ?? usable.first?.id ?? ""
-            }
-        }
-    }
-
-    @ViewBuilder private var projectPicker: some View {
-        if parentTaskId != nil || projectId != nil && store.projects.count == 1 {
-            if let p = selected {
-                Text("In \(p.name)").font(.system(size: 13, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-            }
-        } else {
-            Text("Project").font(.system(size: 12)).foregroundStyle(ChalkTheme.faint)
-            Picker("Project", selection: $choice) {
-                ForEach(store.projects) { p in
-                    Text(p.name + (p.isUnavailable ? " (unavailable)" : "")).tag(p.id)
-                }
-            }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .tint(ChalkTheme.mint)
-        }
-    }
-
-    private var kindPicker: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("What may Chalk do?").font(.system(size: 12)).foregroundStyle(ChalkTheme.faint)
-            option("edit", "Make changes", "Chalk may edit files and run commands. Anything risky asks you first.")
-            option("inspect", "Inspect only (no changes)", "Chalk reads and explains. It never writes.")
-        }
-    }
-
-    private func option(_ value: String, _ title: String, _ detail: String) -> some View {
-        Button { kind = value } label: {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: kind == value ? "largecircle.fill.circle" : "circle")
-                    .foregroundStyle(kind == value ? ChalkTheme.mint : ChalkTheme.faint)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-                    Text(detail).font(.system(size: 12)).foregroundStyle(ChalkTheme.muted).fixedSize(horizontal: false, vertical: true)
-                }
+    private var rowContent: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                BPChip(text: task.label, tone: task.tone, live: BPState.info(task.state)?.live ?? false)
                 Spacer(minLength: 0)
             }
-            .padding(12)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(kind == value ? ChalkTheme.mintSoft : ChalkTheme.bg2))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(kind == value ? ChalkTheme.mint.opacity(0.4) : ChalkTheme.line, lineWidth: 1))
+            Text(BPFormat.oneLine(task.instruction).isEmpty ? "Task" : BPFormat.oneLine(task.instruction))
+                .font(.system(size: 13.5)).foregroundStyle(ChalkTheme.ink).lineLimit(2).multilineTextAlignment(.leading)
+            HStack(spacing: 10) {
+                if showProject { Text(task.projectName) }
+                Text(BPFormat.ago(task.updatedAt > 0 ? task.updatedAt : task.createdAt, now: store.now))
+                if !task.isInspect && (task.isFinal || task.changedFileCount > 0) {
+                    Text(BPFormat.plural(task.changedFileCount, "file changed", "files changed"))
+                }
+            }
+            .font(.system(size: 12)).foregroundStyle(ChalkTheme.faint).lineLimit(1)
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(kind == value ? .isSelected : [])
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+}
+
+// MARK: - The Build bar above the Build thread in chat
+
+/// Computer status, project picker and a Tasks button. Shown above the Build thread.
+struct BPChatBar: View {
+    @ObservedObject var build: BuildProStore
+    let picked: String
+    let onPick: (String) -> Void
+    let onTasks: () -> Void
+
+    var body: some View {
+        Group {
+            if let overview = build.overview, overview.entitled {
+                content(overview)
+            }
+        }
+        // Keeps the overview fresh while the Build thread is on screen.
+        .task { await build.pollOverview() }
+        .sheet(item: $build.sheet) { sheet in
+            BPSheetHost(sheet: sheet).environmentObject(build)
+        }
     }
 
-    private func submit() async {
-        guard let p = selected, !busy else { return }
-        busy = true
-        error = nil
-        defer { busy = false }
-        do {
-            let task = try await store.startTask(
-                projectId: p.id,
-                instruction: trimmed,
-                kind: kind,
-                parentTaskId: parentTaskId,
-                queueIfOffline: offline && queue
-            )
-            dismiss()
-            store.open(task: task.id)
-        } catch let failure as BuildProError {
-            if failure.cancelled { return }
-            error = failure
-            if failure.kind == .offline { forcedOffline = true }
-        } catch {
-            self.error = BuildProError(status: 0, message: error.localizedDescription)
+    private func content(_ overview: BPOverview) -> some View {
+        let usable = overview.projects.filter { !$0.isUnavailable }
+        let current = usable.first { $0.id == picked }
+        let attention = overview.tasks.filter { $0.needsAttention }.count
+        return HStack(spacing: 8) {
+            Menu {
+                ForEach(usable) { project in
+                    Button {
+                        onPick(project.id)
+                    } label: {
+                        if project.id == picked { Label(project.name, systemImage: "checkmark") } else { Text(project.name) }
+                    }
+                }
+                if !picked.isEmpty { Button("No project") { onPick("") } }
+                if !usable.isEmpty { Divider() }
+                if overview.agent.state == .none {
+                    Button(BPSetupCopy.connectButton) { build.sheet = .pairing }
+                } else {
+                    Button(BPAdd.label(build)) { BPAdd.start(build) }.disabled(!BPAdd.canAdd(build))
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    Circle().fill(dot(overview.agent.state)).frame(width: 7, height: 7)
+                    Text(current?.name ?? (usable.isEmpty ? "Add a project" : "Pick a project"))
+                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(ChalkTheme.ink).lineLimit(1)
+                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold)).foregroundStyle(ChalkTheme.faint)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(Capsule().fill(ChalkTheme.panel3))
+                .overlay(Capsule().strokeBorder(ChalkTheme.line, lineWidth: 1))
+            }
+            #if os(macOS)
+            .menuStyle(.borderlessButton)
+            #endif
+            .menuIndicator(.hidden)
+            .fixedSize()
+            if overview.agent.state == .offline {
+                Text("Offline").font(.system(size: 12)).foregroundStyle(ChalkTheme.sun)
+            }
+            Spacer(minLength: 6)
+            Button(action: onTasks) { Text(attention > 0 ? "Tasks · \(attention)" : "Tasks") }
+                .buttonStyle(BPButtonStyle(kind: attention > 0 ? .primary : .soft, compact: true))
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+    }
+
+    private func dot(_ state: BPAgent.State) -> Color {
+        switch state {
+        case .online: return ChalkTheme.mint
+        case .offline: return ChalkTheme.sun
+        default: return ChalkTheme.faint
         }
     }
 }
 
-// MARK: - Pairing
+// MARK: - Connect a computer
 
 /// Words that differ between a Mac (everything is included) and any other device.
 enum BPSetupCopy {
@@ -1308,69 +735,6 @@ enum BPSetupCopy {
     static let connectButton = "Connect a computer"
     #endif
 }
-
-#if os(macOS)
-/// "Restart the helper", shown when this Mac already has Chalk's helper installed.
-struct BPRestartHelperButton: View {
-    @EnvironmentObject private var store: BuildProStore
-    @ObservedObject private var local = BPLocalAgent.shared
-    @State private var working = false
-
-    var body: some View {
-        if local.isAvailable && local.serviceInstalled {
-            Button {
-                working = true
-                Task {
-                    do {
-                        try await local.restartService()
-                        store.notify("Restarted Chalk's helper on this Mac.")
-                        try? await Task.sleep(nanoseconds: 2_500_000_000)
-                        await store.loadOverview(quiet: true)
-                    } catch {
-                        store.notify(error.localizedDescription)
-                    }
-                    working = false
-                }
-            } label: {
-                Label(working ? "Restarting…" : "Restart the helper on this Mac", systemImage: "arrow.clockwise")
-            }
-            .buttonStyle(BPButtonStyle(compact: true))
-            .disabled(working)
-        }
-    }
-}
-
-/// Lets Chalk look in one more folder on this Mac. Only shown on this Mac's own card.
-struct BPAddFolderButton: View {
-    @EnvironmentObject private var store: BuildProStore
-    @ObservedObject private var local = BPLocalAgent.shared
-    let deviceID: String
-    @State private var working = false
-
-    var body: some View {
-        if local.pairedDeviceID == deviceID {
-            Button {
-                guard let folder = local.chooseFolder() else { return }
-                working = true
-                Task {
-                    do {
-                        try await local.addFolder(folder)
-                        store.notify("Chalk can now look in \(folder.lastPathComponent).")
-                        await store.loadOverview(quiet: true)
-                    } catch {
-                        store.notify(error.localizedDescription)
-                    }
-                    working = false
-                }
-            } label: {
-                Label(working ? "Adding…" : "Add a folder…", systemImage: "folder.badge.plus")
-            }
-            .buttonStyle(BPButtonStyle(compact: true))
-            .disabled(working)
-        }
-    }
-}
-#endif
 
 struct BPPairingSheet: View {
     @EnvironmentObject private var store: BuildProStore
@@ -1393,7 +757,6 @@ struct BPPairingSheet: View {
     private enum MacPhase: Equatable {
         case ready
         case working
-        case done(deviceID: String?)
         case failed(String)
     }
     @ObservedObject private var local = BPLocalAgent.shared
@@ -1417,40 +780,38 @@ struct BPPairingSheet: View {
         .modifier(BPSheetFrame())
     }
 
-    // MARK: This Mac: a few clicks
+    // MARK: This Mac
 
     #if os(macOS)
     @ViewBuilder private var macContent: some View {
-        Text("Set up Build Pro on this Mac").font(.chalkSerif(26, weight: .medium)).foregroundStyle(ChalkTheme.ink)
+        Text("Set up this Mac").font(.chalkSerif(26, weight: .medium)).foregroundStyle(ChalkTheme.ink)
         if !local.isAvailable {
-            Text("This copy of Chalk doesn't include Chalk's helper, so it can't set itself up. Download the latest Chalk for Mac from the Chalk website, or connect this Mac with a code below.")
+            Text("This copy of Chalk doesn't include the helper. Get the latest Chalk for Mac, or connect with a code.")
                 .font(.system(size: 13)).foregroundStyle(ChalkTheme.muted).fixedSize(horizontal: false, vertical: true)
-            otherComputer(open: true)
+            codeFlow
         } else {
-            Text("Chalk for Mac includes everything it needs: the Chalk Desktop Agent and the OpenCode coding engine. There's nothing to install and no Terminal.")
-                .font(.system(size: 13)).foregroundStyle(ChalkTheme.muted).fixedSize(horizontal: false, vertical: true)
             switch macPhase {
             case .ready: macReady
             case .working: macWorking
-            case .done(let id): macDone(deviceID: id)
-            case .failed(let message): macFailed(message)
+            case .failed(let message):
+                VStack(alignment: .leading, spacing: 10) {
+                    BPNote(tone: .coral, text: message)
+                    Button("Try again") { macPhase = .ready }.buttonStyle(BPButtonStyle())
+                }
             }
-            if case .ready = macPhase { otherComputer(open: false) }
+            if case .ready = macPhase { otherComputer }
         }
     }
 
     private var macReady: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 10) {
-                macStep(1, "You choose the folder where your projects live", "Chalk only ever looks inside it, and asks before anything risky.")
-                macStep(2, "Chalk connects this Mac and starts its helper", "It runs quietly in the background and starts when you log in.")
-                macStep(3, "Chalk finds your projects", "Pick the ones you want it to work on.")
-            }
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Choose the folder where your projects live. Chalk looks only inside it.")
+                .font(.system(size: 13.5)).foregroundStyle(ChalkTheme.inkSoft).fixedSize(horizontal: false, vertical: true)
             if !hasGit {
-                BPNote(tone: .sun, title: "Apple's developer tools are missing.", text: "Chalk reads projects with git, which comes with Apple's developer tools. You can set up now and install them after.")
+                BPNote(tone: .sun, text: "git isn't installed yet. You can set up now and install Apple's developer tools after.")
                 Button("Install developer tools") { local.installDeveloperTools() }.buttonStyle(BPButtonStyle(compact: true))
             }
-            Button { Task { await runMacSetup() } } label: { Label("Set up this Mac", systemImage: "laptopcomputer") }
+            Button { Task { await runMacSetup() } } label: { Label("Choose folder…", systemImage: "folder") }
                 .buttonStyle(BPButtonStyle(kind: .primary))
         }
         .task { hasGit = local.hasGit }
@@ -1463,39 +824,14 @@ struct BPPairingSheet: View {
         }
     }
 
-    private func macDone(deviceID: String?) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            let device = store.overview?.devices.first { $0.id == deviceID }
-            if device?.online == true || deviceID == nil {
-                BPNote(tone: .mint, title: "This Mac is connected.", text: "Next, let Chalk look for the projects in your folder.")
-            } else {
-                BPNote(tone: .sun, title: "This Mac is set up.", text: "Its helper is still starting. Find your projects in a moment; if it doesn't come online, restart it from Your computers.")
-            }
-            HStack(spacing: 8) {
-                Button { openDiscovery(deviceID: deviceID) } label: { Label("Find my projects", systemImage: "magnifyingglass") }
-                    .buttonStyle(BPButtonStyle(kind: .primary))
-                Button("Done") { dismiss() }.buttonStyle(BPButtonStyle())
-            }
-        }
-    }
-
-    private func macFailed(_ message: String) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            BPNote(tone: .coral, text: message)
-            Button("Try again") { macPhase = .ready }.buttonStyle(BPButtonStyle())
-        }
-    }
-
-    private func macStep(_ n: Int, _ text: String, _ hint: String) -> some View {
-        step(n, text, hint)
-    }
-
     private func runMacSetup() async {
         guard let folder = local.chooseFolder() else { return }
         macPhase = .working
         do {
             let id = try await local.setUp(with: store, folder: folder)
-            macPhase = .done(deviceID: id)
+            dismiss()
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            store.sheet = .discover(deviceId: id, relocateProjectId: nil, folder: nil)
         } catch let error as BuildProError {
             macPhase = error.cancelled ? .ready : .failed(error.message)
         } catch {
@@ -1503,11 +839,11 @@ struct BPPairingSheet: View {
         }
     }
 
-    private func otherComputer(open: Bool) -> some View {
-        DisclosureGroup(isExpanded: open ? .constant(true) : $showOtherComputer) {
+    private var otherComputer: some View {
+        DisclosureGroup(isExpanded: $showOtherComputer) {
             VStack(alignment: .leading, spacing: 14) { codeFlow }.padding(.top, 10)
         } label: {
-            Text("Set up a different computer").font(.system(size: 13, weight: .semibold)).foregroundStyle(ChalkTheme.muted)
+            Text("Use a different computer").font(.system(size: 13, weight: .semibold)).foregroundStyle(ChalkTheme.muted)
         }
         .tint(ChalkTheme.muted)
         .padding(.top, 4)
@@ -1515,12 +851,12 @@ struct BPPairingSheet: View {
     #else
     @ViewBuilder private var phoneContent: some View {
         Text("Connect a computer").font(.chalkSerif(26, weight: .medium)).foregroundStyle(ChalkTheme.ink)
-        Text("Build Pro works on a computer, not on your phone. The easy way is Chalk for Mac: open it, go to Build, and choose Set up this Mac. It includes everything it needs.")
+        Text("Build runs on a computer, not your phone. On a Mac, open Chalk and choose Set up this Mac in Build.")
             .font(.system(size: 13)).foregroundStyle(ChalkTheme.muted).fixedSize(horizontal: false, vertical: true)
         DisclosureGroup(isExpanded: $showOtherComputer) {
             VStack(alignment: .leading, spacing: 14) { codeFlow }.padding(.top, 10)
         } label: {
-            Text("Connect a Linux or Windows computer").font(.system(size: 13, weight: .semibold)).foregroundStyle(ChalkTheme.muted)
+            Text("Linux or Windows").font(.system(size: 13, weight: .semibold)).foregroundStyle(ChalkTheme.muted)
         }
         .tint(ChalkTheme.muted)
     }
@@ -1531,7 +867,7 @@ struct BPPairingSheet: View {
     @ViewBuilder private var codeFlow: some View {
         switch phase {
         case .intro: intro
-        case .creating: HStack(spacing: 10) { ProgressView().tint(ChalkTheme.mint); Text("Creating your code…").font(.system(size: 13)).foregroundStyle(ChalkTheme.muted) }
+        case .creating: HStack(spacing: 10) { ProgressView().tint(ChalkTheme.mint); Text("Creating a code…").font(.system(size: 13)).foregroundStyle(ChalkTheme.muted) }
         case .code(let pairing): code(pairing)
         case .expired: expired
         case .connected(let device): connected(device)
@@ -1541,64 +877,40 @@ struct BPPairingSheet: View {
 
     private var intro: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("For a Linux or Windows computer, or a Mac without Chalk installed. Chalk gives you a one-time code, you paste a single line into a terminal on that computer, and the two connect. The code works once and expires after 10 minutes.")
+            Text("Create a one-time code, then run one line on that computer.")
                 .font(.system(size: 13.5)).foregroundStyle(ChalkTheme.inkSoft).fixedSize(horizontal: false, vertical: true)
             Button("Create a code") { Task { await create() } }.buttonStyle(BPButtonStyle(kind: .primary))
         }
     }
 
     private func code(_ pairing: BPPairing) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            step(1, "On the computer you want Chalk to work on, open a terminal window.", "On Windows: open the Start menu and search for \"PowerShell\".")
-            step(2, "Make sure the Chalk Desktop Agent and OpenCode are installed there. If you're not sure, step 3 will tell you.", nil)
-            VStack(alignment: .leading, spacing: 6) {
-                step(3, "Paste this line into the terminal and press Return:", nil)
-                BPCommandBox(text: pairing.command)
-            }
-            HStack(spacing: 10) {
-                Text("Your code").font(.system(size: 12)).foregroundStyle(ChalkTheme.faint)
-                Text(pairing.code).font(.chalkMono(18, weight: .semibold)).foregroundStyle(ChalkTheme.ink).textSelection(.enabled)
-                Button { bpCopy(pairing.code); store.notify("Copied") } label: { Label("Copy code", systemImage: "doc.on.doc") }
-                    .buttonStyle(BPButtonStyle(compact: true))
-            }
-            TimelineView(.periodic(from: .now, by: 1)) { _ in
-                let left = max(0, pairing.expiresAt - Int(store.now))
-                Text("Expires in \(left / 60):\(String(format: "%02d", left % 60))").font(.system(size: 12)).monospacedDigit().foregroundStyle(left < 60 ? ChalkTheme.sun : ChalkTheme.faint)
-            }
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Run this in a terminal on that computer:").font(.system(size: 13.5)).foregroundStyle(ChalkTheme.ink)
+            BPCommandBox(text: pairing.command)
             HStack(spacing: 10) {
                 ProgressView().controlSize(.small).tint(ChalkTheme.mint)
-                Text("Keep this window open. It notices as soon as your computer connects.").font(.system(size: 12.5)).foregroundStyle(ChalkTheme.muted)
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    let left = max(0, pairing.expiresAt - Int(store.now))
+                    Text("Waiting · expires in \(left / 60):\(String(format: "%02d", left % 60))")
+                        .font(.system(size: 12.5)).monospacedDigit().foregroundStyle(left < 60 ? ChalkTheme.sun : ChalkTheme.muted)
+                }
             }
         }
         .task(id: pairing.code) { await watch(pairing) }
     }
 
-    private func step(_ n: Int, _ text: String, _ hint: String?) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Text("\(n)").font(.system(size: 12, weight: .bold)).foregroundStyle(ChalkTheme.bg)
-                .frame(width: 22, height: 22).background(Circle().fill(ChalkTheme.mint))
-            VStack(alignment: .leading, spacing: 3) {
-                Text(text).font(.system(size: 13.5)).foregroundStyle(ChalkTheme.ink).fixedSize(horizontal: false, vertical: true)
-                if let hint { Text(hint).font(.system(size: 12)).foregroundStyle(ChalkTheme.faint).fixedSize(horizontal: false, vertical: true) }
-            }
-        }
-    }
-
     private var expired: some View {
         VStack(alignment: .leading, spacing: 10) {
-            BPNote(tone: .sun, text: "This code has expired. Codes only work for 10 minutes.")
+            BPNote(tone: .sun, text: "That code expired.")
             Button("Make a new code") { Task { await create() } }.buttonStyle(BPButtonStyle(kind: .primary))
         }
     }
 
     private func connected(_ device: BPDevice) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            BPNote(tone: .mint, title: "\(device.name) is connected.", text: "Next, let Chalk look for the projects on it.")
-            HStack(spacing: 8) {
-                Button { openDiscovery(deviceID: device.id) } label: { Label("Find my projects", systemImage: "magnifyingglass") }
-                    .buttonStyle(BPButtonStyle(kind: .primary))
-                Button("Done") { dismiss() }.buttonStyle(BPButtonStyle())
-            }
+            BPNote(tone: .mint, text: "\(device.name) is connected.")
+            Button { openDiscovery(deviceID: device.id) } label: { Label("Find projects", systemImage: "magnifyingglass") }
+                .buttonStyle(BPButtonStyle(kind: .primary))
         }
     }
 
@@ -1644,28 +956,30 @@ struct BPPairingSheet: View {
         dismiss()
         Task {
             try? await Task.sleep(nanoseconds: 450_000_000)
-            store.sheet = .discover(deviceId: deviceID, relocateProjectId: nil)
+            store.sheet = .discover(deviceId: deviceID, relocateProjectId: nil, folder: nil)
         }
     }
 }
 
-// MARK: - Discovery
+// MARK: - Add a project
 
 struct BPDiscoverSheet: View {
     @EnvironmentObject private var store: BuildProStore
     @Environment(\.dismiss) private var dismiss
     let deviceId: String?
     let relocateProjectId: String?
+    /// Mac: a folder the person just chose. It is allowed first, then searched.
+    let folder: String?
 
     private enum Phase {
         case choose([BPDevice])
         case noneOnline
-        case scanning
+        case working(String)
         case results([BPCandidate], deviceId: String)
         case failed(String, deviceId: String?)
     }
 
-    @State private var phase: Phase = .scanning
+    @State private var phase: Phase = .working("Looking…")
     @State private var pick = ""
     @State private var connecting: Set<String> = []
     @State private var connected: Set<String> = []
@@ -1675,16 +989,12 @@ struct BPDiscoverSheet: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Text(relocating.map { "Find \($0.name) again" } ?? "Find projects on this computer")
+                Text(relocating.map { "Find \($0.name)" } ?? "Add a project")
                     .font(.chalkSerif(26, weight: .medium)).foregroundStyle(ChalkTheme.ink)
-                Text(relocating != nil
-                    ? "Chalk looks inside the folders you authorised for the project's new home."
-                    : "Chalk only looks inside the folders you authorised on your computer, and only for code projects.")
-                    .font(.system(size: 13)).foregroundStyle(ChalkTheme.muted).fixedSize(horizontal: false, vertical: true)
                 switch phase {
                 case .choose(let devices): choose(devices)
                 case .noneOnline: noneOnline
-                case .scanning: HStack(spacing: 10) { ProgressView().tint(ChalkTheme.mint); Text("Asking your computer to look…").font(.system(size: 13)).foregroundStyle(ChalkTheme.muted) }
+                case .working(let text): HStack(spacing: 10) { ProgressView().tint(ChalkTheme.mint); Text(text).font(.system(size: 13)).foregroundStyle(ChalkTheme.muted) }
                 case .results(let list, let id): results(list, deviceId: id)
                 case .failed(let message, let id): failed(message, deviceId: id)
                 }
@@ -1701,7 +1011,6 @@ struct BPDiscoverSheet: View {
 
     private func choose(_ devices: [BPDevice]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Which computer?").font(.system(size: 12)).foregroundStyle(ChalkTheme.faint)
             Picker("Computer", selection: $pick) {
                 ForEach(devices) { Text($0.name).tag($0.id) }
             }
@@ -1712,10 +1021,7 @@ struct BPDiscoverSheet: View {
 
     private var noneOnline: some View {
         VStack(alignment: .leading, spacing: 10) {
-            BPNote(tone: .sun, text: "Your computer needs to be on and online so Chalk's helper can look. It starts by itself when the computer logs in.")
-            #if os(macOS)
-            BPRestartHelperButton()
-            #endif
+            BPNote(tone: .sun, text: "Your computer is offline.")
             Button("Check again") { Task { await store.loadOverview(quiet: true); await begin() } }.buttonStyle(BPButtonStyle())
         }
     }
@@ -1729,22 +1035,23 @@ struct BPDiscoverSheet: View {
 
     @ViewBuilder
     private func results(_ list: [BPCandidate], deviceId: String) -> some View {
-        let device = store.overview?.devices.first { $0.id == deviceId }
-        let roots = device?.authorizedRoots ?? []
         let sorted = relocating == nil ? list : list.sorted { ($0.matchesProject == relocateProjectId ? 0 : 1) < ($1.matchesProject == relocateProjectId ? 0 : 1) }
         VStack(alignment: .leading, spacing: 10) {
             if sorted.isEmpty {
-                BPNote(text: relocating != nil
-                    ? "Chalk didn't find a project to replace this one in the folders you authorised. If it moved somewhere else, add that folder from Your computers (Build, then Computers), then try again."
-                    : "Chalk didn't find any projects\(roots.isEmpty ? "" : " in \(roots.joined(separator: ", "))"). To let it look somewhere else, add a folder from Your computers (Build, then Computers), then search again.")
+                Text(relocating != nil ? "No match found." : "No projects found.")
+                    .font(.system(size: 13.5)).foregroundStyle(ChalkTheme.muted)
             }
             ForEach(sorted) { candidate in row(candidate, deviceId: deviceId) }
-            if !roots.isEmpty {
-                Text("Searched: \(roots.joined(separator: ", ")). To search another folder, add it from Your computers (Build, then Computers).")
-                    .font(.system(size: 12)).foregroundStyle(ChalkTheme.faint).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button { Task { await scan(deviceId) } } label: { Label("Search again", systemImage: "arrow.clockwise") }
+                    .buttonStyle(BPButtonStyle(compact: true))
+                #if os(macOS)
+                if BPAdd.thisMac(store)?.id == deviceId {
+                    Button { Task { await pickAnotherFolder(deviceId) } } label: { Label("Add folder…", systemImage: "folder.badge.plus") }
+                        .buttonStyle(BPButtonStyle(compact: true))
+                }
+                #endif
             }
-            Button { Task { await scan(deviceId) } } label: { Label("Search again", systemImage: "arrow.clockwise") }
-                .buttonStyle(BPButtonStyle(compact: true))
         }
     }
 
@@ -1754,8 +1061,7 @@ struct BPDiscoverSheet: View {
         return HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(c.name).font(.system(size: 14, weight: .semibold)).foregroundStyle(ChalkTheme.ink)
-                Text(c.displayPath).font(.chalkMono(11.5)).foregroundStyle(ChalkTheme.muted)
-                Text([c.language, c.remote].compactMap { $0 }.joined(separator: " · ").nonEmptyOr("Git repository")).font(.system(size: 12)).foregroundStyle(ChalkTheme.faint)
+                Text(c.displayPath).font(.chalkMono(11.5)).foregroundStyle(ChalkTheme.muted).lineLimit(1).truncationMode(.middle)
                 if isMatch { BPChip(text: "Looks like the same project", tone: .mint) }
             }
             Spacer(minLength: 6)
@@ -1764,9 +1070,9 @@ struct BPDiscoverSheet: View {
                     .buttonStyle(BPButtonStyle(kind: isMatch ? .primary : .soft, compact: true))
                     .disabled(connecting.contains(c.id))
             } else if already {
-                Label("Connected", systemImage: "checkmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(ChalkTheme.mint)
+                Label("Added", systemImage: "checkmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(ChalkTheme.mint)
             } else {
-                Button(connecting.contains(c.id) ? "Connecting…" : "Connect") { Task { await connect(c, deviceId: deviceId) } }
+                Button(connecting.contains(c.id) ? "Adding…" : "Add") { Task { await connect(c, deviceId: deviceId) } }
                     .buttonStyle(BPButtonStyle(kind: .primary, compact: true))
                     .disabled(connecting.contains(c.id))
             }
@@ -1779,10 +1085,21 @@ struct BPDiscoverSheet: View {
     // MARK: Actions
 
     private func begin() async {
+        #if os(macOS)
+        if let folder, let deviceId {
+            phase = .working("Allowing Chalk in \(URL(fileURLWithPath: folder).lastPathComponent)…")
+            do {
+                try await BPLocalAgent.shared.addFolder(URL(fileURLWithPath: folder, isDirectory: true))
+            } catch {
+                phase = .failed(error.localizedDescription, deviceId: deviceId)
+                return
+            }
+        }
+        #endif
         let online = (store.overview?.devices ?? []).filter { $0.online }
         if let relocating {
             guard let device = store.overview?.devices.first(where: { $0.id == relocating.deviceId }), device.online else {
-                phase = .failed("\(relocating.deviceName) is offline, so Chalk can't look for the project. Make sure it is on and online (Chalk's helper starts when it logs in), then try again.", deviceId: nil)
+                phase = .failed("\(relocating.deviceName) is offline.", deviceId: nil)
                 return
             }
             await scan(relocating.deviceId)
@@ -1798,8 +1115,22 @@ struct BPDiscoverSheet: View {
         }
     }
 
+    #if os(macOS)
+    private func pickAnotherFolder(_ id: String) async {
+        guard let url = BPLocalAgent.shared.chooseFolder() else { return }
+        phase = .working("Allowing Chalk in \(url.lastPathComponent)…")
+        do {
+            try await BPLocalAgent.shared.addFolder(url)
+        } catch {
+            phase = .failed(error.localizedDescription, deviceId: id)
+            return
+        }
+        await scan(id)
+    }
+    #endif
+
     private func scan(_ id: String) async {
-        phase = .scanning
+        phase = .working("Looking for projects…")
         let started = store.now
         do {
             try await store.startDiscovery(deviceId: id)
@@ -1825,7 +1156,7 @@ struct BPDiscoverSheet: View {
                 if attempt > 3 { phase = .failed(error.localizedDescription, deviceId: id); return }
             }
         }
-        phase = .failed("The scan is taking longer than expected. Make sure the Chalk Desktop Agent is running on your computer.", deviceId: id)
+        phase = .failed("The search is taking too long. Check that your computer is online.", deviceId: id)
     }
 
     private func connect(_ c: BPCandidate, deviceId: String) async {
@@ -1850,7 +1181,7 @@ struct BPDiscoverSheet: View {
                 return
             }
         }
-        store.notify("Still waiting for your computer to confirm. Check Projects in a moment.")
+        store.notify("Still waiting for your computer to confirm.")
     }
 
     private func relocate(_ c: BPCandidate) async {
@@ -1859,7 +1190,7 @@ struct BPDiscoverSheet: View {
         defer { connecting.remove(c.id) }
         do {
             try await store.relocate(projectId: id, candidateId: c.id)
-            store.notify("Reconnecting the project…")
+            store.notify("Reconnecting…")
             dismiss()
         } catch let error as BuildProError {
             if !error.cancelled { store.notify(error.message) }
@@ -1867,8 +1198,4 @@ struct BPDiscoverSheet: View {
             store.notify(error.localizedDescription)
         }
     }
-}
-
-private extension String {
-    func nonEmptyOr(_ fallback: String) -> String { isEmpty ? fallback : self }
 }

@@ -65,6 +65,8 @@ async fn tick(st: Arc<AppState>) -> Result<(), String> {
             promote_today(d, &day);
             Ok(())
         });
+        // Chat is where people start, so the finished briefing arrives there as a card.
+        post_today_note(&st, &username);
         let snapshot = match st.learners.read(&username, |d| {
             (
                 d.settings.today_enabled,
@@ -147,6 +149,58 @@ async fn tick(st: Arc<AppState>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Put today's finished briefing into the main chat as a prominent card, once per day.
+/// The card carries only a title and the summary; opening it fetches the full custom view
+/// from `/api/today`, so the message never goes stale. Safe to call every tick.
+pub fn post_today_note(st: &Arc<AppState>, username: &str) {
+    let day = today_local();
+    let key = format!("today:{day}");
+    let _ = st.learners.update(username, move |d| {
+        if d.today.date != day || d.today.status != "ready" || d.today.widgets.is_empty() {
+            return Ok(());
+        }
+        let already = d.thread(None).is_some_and(|t| {
+            t.messages
+                .iter()
+                .rev()
+                .take(80)
+                .any(|m| m.context_key.as_deref() == Some(key.as_str()))
+        });
+        if already {
+            return Ok(());
+        }
+        let summary = d.today.summary.trim().to_string();
+        let text = if summary.is_empty() {
+            "Your day is ready.".to_string()
+        } else {
+            summary
+        };
+        let t = now();
+        // One segment: the card. `text` is there so an older client that doesn't know the
+        // card still shows the summary as a plain message.
+        let segments = vec![json!({
+            "type": "today",
+            "text": text,
+            "date": day,
+            "title": "Your day",
+            "cards": d.today.widgets.len(),
+        })];
+        let thread = d.thread_mut(None);
+        thread.messages.push(crate::learner::StoredMessage {
+            id: new_id("msg"),
+            role: "assistant".into(),
+            content: text,
+            at: t,
+            proactive: true,
+            context_key: Some(key.clone()),
+            segments,
+            ..Default::default()
+        });
+        thread.updated_at = t;
+        Ok(())
+    });
 }
 
 /// If the view for today is ready and it is no longer quiet, send one phone notification.
@@ -469,7 +523,7 @@ note | short sentence\n\
 action | label | message to send\n\
 ::card Next Title | kind | accent\n\
 …\n\
-Kinds: agenda, focus, tasks, note, stat, links, idea, routine. Accents: mint, coral, lilac, sun. Use only real facts from the data. Never invent events, weather, news, prices, deadlines, people or tasks. Do not use Markdown headings, tables or code. Keep every card to 6 lines or fewer. Prefer a kind, specific, low-pressure tone. If the day is open, say so without filling it with invented plans.";
+Kinds: agenda, focus, tasks, memory, note, stat, links, idea, routine. Use a `memory` card titled Keep in mind for facts from MEMORY that matter today. Accents carry meaning: mint = time (agenda, routine), coral = the one thing, lilac = memory, sun = open loops, links and ideas. Calendar, tasks and the one thing are kept live by the app, so keep those cards short. Use only real facts from the data. Never invent events, weather, news, prices, deadlines, people or tasks. Do not use Markdown headings, tables or code. Keep every card to 6 lines or fewer. Prefer a kind, specific, low-pressure tone. If the day is open, say so without filling it with invented plans.";
     let user = format!(
         "Person: {name}\nDay: {date_label} ({target})\n\nCALENDAR\n{}\n\nOPEN TASKS\n{}\n\nFOLLOW-UPS\n{}\n\nACTIVE GOALS\n{}\n\nRECENT CONVERSATION (for context only)\n{}\n\nMEMORY (durable facts)\n{}\n\nMake the briefing now. Choose cards that would genuinely help {name} today.",
         if agenda.is_empty() {
@@ -698,7 +752,7 @@ fn parse_today(reply: &str) -> (String, Vec<TodayWidget>) {
         summary = widgets
             .first()
             .map(|w| w.title.clone())
-            .unwrap_or_else(|| "A quiet day, ready when you are.".into());
+            .unwrap_or_else(|| "Nothing scheduled.".into());
     }
     (summary, widgets)
 }
@@ -804,20 +858,19 @@ fn fallback_today(data: &LearnerData, date: &str) -> TodayView {
         widgets.push(TodayWidget {
             id: new_id("tw"),
             kind: "note".into(),
-            title: "A quiet day".into(),
+            title: "Nothing scheduled".into(),
             subtitle: String::new(),
             accent: "mint".into(),
             size: "wide".into(),
             rows: vec![TodayWidgetRow {
                 kind: "note".into(),
-                text: "Nothing is on the calendar. Ask Chalk to plan something, or leave the space open."
-                    .into(),
+                text: "Nothing is on the calendar.".into(),
                 ..Default::default()
             }],
         });
     }
     let summary = if agenda_lines(data, date).is_empty() && task_lines(data, date).is_empty() {
-        "A quiet day with nothing scheduled.".to_string()
+        "Nothing scheduled.".to_string()
     } else {
         format!(
             "{} thing{} on your calendar and {} open loop{}.",

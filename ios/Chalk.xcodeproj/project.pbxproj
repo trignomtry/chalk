@@ -7,6 +7,9 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		5E6F7A8B9C00000000000003 /* TodayChat.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D5E6F7A8B00000000000003 /* TodayChat.swift */; };
+		5E6F7A8B9C00000000000002 /* CallSpeech.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D5E6F7A8B00000000000002 /* CallSpeech.swift */; };
+		5E6F7A8B9C00000000000001 /* CallChalk.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D5E6F7A8B00000000000001 /* CallChalk.swift */; };
 		3C4D5E6F0000000000000001 /* ChalkApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6F0000000000000001 /* ChalkApp.swift */; };
 		3C4D5E6F0000000000000002 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6F0000000000000002 /* AppDelegate.swift */; };
 		3C4D5E6F0000000000000003 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6F0000000000000003 /* Theme.swift */; };
@@ -26,9 +29,14 @@
 		3C4D5E6F000000000000000B /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6F000000000000000B /* SettingsView.swift */; };
 		3C4D5E6F000000000000000C /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6F000000000000000E /* Assets.xcassets */; };
 		3C4D5E6F0000000000000AC1 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6F0000000000000AC1 /* AppIcon.icon */; };
+		3C4D5E6FAA00000000000001 /* TodayLive.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6FAA00000000000001 /* TodayLive.swift */; };
+		3C4D5E6FAA00000000000002 /* TodayLiveModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6FAA00000000000002 /* TodayLiveModels.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		4D5E6F7A8B00000000000003 /* TodayChat.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TodayChat.swift; sourceTree = "<group>"; };
+		4D5E6F7A8B00000000000002 /* CallSpeech.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallSpeech.swift; sourceTree = "<group>"; };
+		4D5E6F7A8B00000000000001 /* CallChalk.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallChalk.swift; sourceTree = "<group>"; };
 		1A2B3C4D5E6F000000000003 /* Chalk.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Chalk.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		2B3C4D5E6F0000000000000001 /* ChalkApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChalkApp.swift; sourceTree = "<group>"; };
 		2B3C4D5E6F0000000000000002 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
@@ -51,6 +59,8 @@
 		2B3C4D5E6F000000000000000D /* Chalk.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Chalk.entitlements; sourceTree = "<group>"; };
 		2B3C4D5E6F000000000000000E /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		2B3C4D5E6F0000000000000AC1 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; name = AppIcon.icon; path = ../design/AppIcon.icon; sourceTree = SOURCE_ROOT; };
+		2B3C4D5E6FAA00000000000001 /* TodayLive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TodayLive.swift; sourceTree = "<group>"; };
+		2B3C4D5E6FAA00000000000002 /* TodayLiveModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TodayLiveModels.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -93,6 +103,11 @@
 				2B3C4D5E6F000000000000000F /* SignInView.swift */,
 				2B3C4D5E6F0000000000000009 /* ChatView.swift */,
 				2B3C4D5E6F0000000000000011 /* TodayView.swift */,
+				2B3C4D5E6FAA00000000000002 /* TodayLiveModels.swift */,
+				2B3C4D5E6FAA00000000000001 /* TodayLive.swift */,
+				4D5E6F7A8B00000000000003 /* TodayChat.swift */,
+				4D5E6F7A8B00000000000002 /* CallSpeech.swift */,
+				4D5E6F7A8B00000000000001 /* CallChalk.swift */,
 				2B3C4D5E6F0000000000000012 /* FeedView.swift */,
 				2B3C4D5E6F0000000000000010 /* Components.swift */,
 				2B3C4D5E6F0000000000000AA2 /* ChalkBuild.swift */,
@@ -188,6 +203,11 @@
 				3C4D5E6F000000000000000D /* SignInView.swift in Sources */,
 				3C4D5E6F0000000000000009 /* ChatView.swift in Sources */,
 				3C4D5E6F000000000000000F /* TodayView.swift in Sources */,
+				3C4D5E6FAA00000000000002 /* TodayLiveModels.swift in Sources */,
+				3C4D5E6FAA00000000000001 /* TodayLive.swift in Sources */,
+				5E6F7A8B9C00000000000003 /* TodayChat.swift in Sources */,
+				5E6F7A8B9C00000000000002 /* CallSpeech.swift in Sources */,
+				5E6F7A8B9C00000000000001 /* CallChalk.swift in Sources */,
 				3C4D5E6F0000000000000010 /* FeedView.swift in Sources */,
 				3C4D5E6F000000000000000E /* Components.swift in Sources */,
 				3C4D5E6F0000000000000AA1 /* ChalkBuild.swift in Sources */,

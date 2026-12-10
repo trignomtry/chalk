@@ -504,8 +504,12 @@ struct MessageActionsView: View {
     var body: some View {
         let asks = actions.filter { $0.type == "ask" && ($0.question?.isEmpty == false) }
         let sources = actions.compactMap { $0.type == "sources" ? $0.items : nil }.flatMap { $0 }
+        let tasks = actions.filter { $0.type == "artifact" && $0.kind == "buildpro_task" && ($0.id?.isEmpty == false) }
 
         VStack(alignment: .leading, spacing: 12) {
+            ForEach(Array(tasks.enumerated()), id: \.offset) { _, task in
+                BuildTaskCard(action: task)
+            }
             if !sources.isEmpty {
                 FlowLayout(spacing: 6, lineSpacing: 6) {
                     ForEach(Array(sources.enumerated()), id: \.offset) { _, item in
@@ -567,6 +571,47 @@ struct MessageActionsView: View {
                 }
             }
         }
+    }
+}
+
+/// A Build task mentioned in the Build thread. Tap to open it.
+struct BuildTaskCard: View {
+    @EnvironmentObject private var store: AppStore
+    let action: ChatAction
+
+    var body: some View {
+        Button {
+            store.openBuildTask(action.id ?? "")
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "hammer")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(ChalkTheme.mint)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(action.title?.nilIfEmpty ?? "Task")
+                        .font(.chalkSans(13, weight: .semibold))
+                        .foregroundStyle(ChalkTheme.ink)
+                        .lineLimit(1)
+                    if let sub = action.subtitle?.nilIfEmpty {
+                        Text(sub)
+                            .font(.chalkSans(11.5))
+                            .foregroundStyle(ChalkTheme.muted)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(ChalkTheme.faint)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .frame(maxWidth: 420, alignment: .leading)
+            .background(ChalkTheme.panel)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(ChalkTheme.line, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
     }
 }
 

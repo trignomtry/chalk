@@ -112,8 +112,13 @@ struct ChalkThread: Codable, Identifiable, Hashable {
     let updatedAt: Int?
     let messageCount: Int?
     let preview: String?
+    /// "build" for the Build thread (Chalk Pro); empty for ordinary threads.
+    var kind: String? = nil
+    /// The project picked in the Build thread.
+    var project: String? = nil
 
     var isMain: Bool { main == true }
+    var isBuild: Bool { kind == "build" }
     var displayTitle: String {
         let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if !clean.isEmpty { return clean }
@@ -176,6 +181,10 @@ struct ChatSegment: Decodable {
     let type: String
     let text: String?
     let panel: ChatPanel?
+    /// A `today` segment: the card that opens the day's custom view.
+    let title: String?
+    let date: String?
+    let cards: Int?
 }
 
 struct ChatPanel: Decodable {
@@ -210,9 +219,12 @@ struct PanelRow: Decodable, Hashable {
     let done: Bool
     let progress: Double
     let action: String
+    let id: String
+    let ref: String
+    let learned: String
 
     enum CodingKeys: String, CodingKey {
-        case kind, text, value, detail, url, done, progress, action
+        case kind, text, value, detail, url, done, progress, action, id, ref, learned
     }
 
     init(
@@ -223,7 +235,10 @@ struct PanelRow: Decodable, Hashable {
         url: String = "",
         done: Bool = false,
         progress: Double = 0,
-        action: String = ""
+        action: String = "",
+        id: String = "",
+        ref: String = "",
+        learned: String = ""
     ) {
         self.kind = kind
         self.text = text
@@ -233,10 +248,16 @@ struct PanelRow: Decodable, Hashable {
         self.done = done
         self.progress = progress
         self.action = action
+        self.id = id
+        self.ref = ref
+        self.learned = learned
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
+        ref = (try? c.decodeIfPresent(String.self, forKey: .ref)) ?? ""
+        learned = (try? c.decodeIfPresent(String.self, forKey: .learned)) ?? ""
         kind = (try? c.decodeIfPresent(String.self, forKey: .kind)) ?? "bullet"
         text = (try? c.decodeIfPresent(String.self, forKey: .text)) ?? ""
         value = (try? c.decodeIfPresent(String.self, forKey: .value)) ?? ""
@@ -338,10 +359,11 @@ struct TodayPayload: Decodable {
     let memoryFacts: Int?
     let feedEnabled: Bool?
     let serverNow: Int?
+    let live: TodayLive?
 
     enum CodingKeys: String, CodingKey {
         case greeting, name, dateLabel, date, ready, view, agenda
-        case pendingProposals, memoryFacts, feedEnabled, serverNow
+        case pendingProposals, memoryFacts, feedEnabled, serverNow, live
     }
 
     init(from decoder: Decoder) throws {
@@ -357,6 +379,7 @@ struct TodayPayload: Decodable {
         memoryFacts = try? c.decodeIfPresent(Int.self, forKey: .memoryFacts)
         feedEnabled = try? c.decodeIfPresent(Bool.self, forKey: .feedEnabled)
         serverNow = try? c.decodeIfPresent(Int.self, forKey: .serverNow)
+        live = try? c.decodeIfPresent(TodayLive.self, forKey: .live)
     }
 }
 
@@ -420,9 +443,12 @@ struct TodayAgendaItem: Decodable, Identifiable {
     let location: String?
     let completed: Bool?
     let recurrence: String?
+    let notes: String?
+    let reminderMinutes: Int?
+    let subtasks: [AgendaSubtask]
 
     enum CodingKeys: String, CodingKey {
-        case id, title, date, startTime, endTime, kind, location, completed, recurrence
+        case id, title, date, startTime, endTime, kind, location, completed, recurrence, notes, reminderMinutes, subtasks
     }
 
     init(from decoder: Decoder) throws {
@@ -436,6 +462,9 @@ struct TodayAgendaItem: Decodable, Identifiable {
         location = try? c.decodeIfPresent(String.self, forKey: .location)
         completed = try? c.decodeIfPresent(Bool.self, forKey: .completed)
         recurrence = try? c.decodeIfPresent(String.self, forKey: .recurrence)
+        notes = try? c.decodeIfPresent(String.self, forKey: .notes)
+        reminderMinutes = try? c.decodeIfPresent(Int.self, forKey: .reminderMinutes)
+        subtasks = (try? c.decodeIfPresent([AgendaSubtask].self, forKey: .subtasks)) ?? []
     }
 }
 

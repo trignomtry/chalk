@@ -80,20 +80,15 @@ struct LaunchView: View {
                 ZStack {
                     Circle()
                         .fill(ChalkTheme.mint.opacity(0.07))
-                        .frame(width: 108, height: 108)
+                        .frame(width: 128, height: 128)
                         .blur(radius: 18)
-                    ChalkLogo(size: 70)
+                    ChalkLogo(size: 86)
                 }
                 Text("Chalk")
                     .font(.chalkSerif(33, weight: .semibold))
                     .foregroundStyle(ChalkTheme.ink)
-                HStack(spacing: 8) {
-                    ActivityPulse()
-                    Text("Opening your day…")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(ChalkTheme.muted)
-                }
-                .padding(.top, 3)
+                ActivityPulse()
+                    .padding(.top, 3)
             }
             .opacity(settled ? 1 : 0)
             .scaleEffect(settled ? 1 : 0.97)
@@ -110,12 +105,6 @@ struct MainView: View {
 
     var body: some View {
         TabView(selection: $store.selectedTab) {
-            TodayView()
-                .tag(ChalkTab.today)
-                .tabItem {
-                    Label("Today", systemImage: "sun.max")
-                }
-
             ChatView()
                 .tag(ChalkTab.chat)
                 .tabItem {
@@ -128,7 +117,8 @@ struct MainView: View {
                     Label("Feed", systemImage: "newspaper")
                 }
 
-            BuildHubView()
+            AppsView()
+                .environmentObject(store.build)
                 .tag(ChalkTab.apps)
                 .tabItem {
                     Label {
@@ -137,7 +127,16 @@ struct MainView: View {
                         Image(uiImage: BitsTabIcon.image)
                     }
                 }
-                .badge(store.buildNeedsAttention ? 1 : 0)
+
+            if store.hasBuild {
+                BuildProView()
+                    .environmentObject(store.buildPro)
+                    .tag(ChalkTab.build)
+                    .tabItem {
+                        Label("Build", systemImage: "hammer")
+                    }
+                    .badge(store.buildNeedsAttention ? 1 : 0)
+            }
 
             SettingsView()
                 .environmentObject(store.build)
@@ -148,6 +147,17 @@ struct MainView: View {
         }
         .tint(ChalkTheme.mint)
         .modifier(ChalkTabBarStyle())
+        .sheet(isPresented: $store.showToday) {
+            TodayPopup()
+                .environmentObject(store)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+                .presentationBackground(ChalkTheme.bg)
+        }
+        .fullScreenCover(isPresented: $store.callActive) {
+            CallView()
+                .environmentObject(store)
+        }
         .overlay(alignment: .top) {
             if let toast = store.toast {
                 ChalkToastView(text: toast)
@@ -158,58 +168,5 @@ struct MainView: View {
             }
         }
         .animation(.spring(response: 0.36, dampingFraction: 0.86), value: store.toast)
-    }
-}
-
-/// The Bits tab: the little tools Chalk builds for you, and Build Pro beside them. The tab bar already holds five
-/// tabs, so Build lives here rather than pushing Settings into "More".
-struct BuildHubView: View {
-    @EnvironmentObject private var store: AppStore
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                chip("Bits", section: .apps, attention: false)
-                chip("Build", section: .build, attention: store.buildNeedsAttention)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 10)
-            .padding(.bottom, 2)
-
-            switch store.buildHub {
-            case .apps:
-                AppsView()
-                    .environmentObject(store.build)
-            case .build:
-                BuildProView()
-                    .environmentObject(store.buildPro)
-            }
-        }
-        .background(ChalkTheme.bg.ignoresSafeArea())
-    }
-
-    private func chip(_ title: String, section: BuildHubSection, attention: Bool) -> some View {
-        let selected = store.buildHub == section
-        return Button {
-            store.buildHub = section
-            Haptics.tap()
-        } label: {
-            HStack(spacing: 6) {
-                Text(title)
-                if attention {
-                    Circle().fill(ChalkTheme.sun).frame(width: 7, height: 7)
-                        .accessibilityLabel("A task needs your attention")
-                }
-            }
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(selected ? ChalkTheme.ink : ChalkTheme.muted)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-            .background(Capsule().fill(selected ? ChalkTheme.panel3 : Color.clear))
-            .overlay(Capsule().strokeBorder(selected ? ChalkTheme.lineStrong : ChalkTheme.line, lineWidth: 1))
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

@@ -36,8 +36,10 @@ top bar and floating composer.
   `POST /api/feed/refresh` and polls while the server refreshes. There is deliberately no
   infinite scroll.
 - **Bits** — the small tools Chalk builds for you (formerly Apps), with a chalk-piece icon.
-- **Build** — Chalk Build Pro. *Set up this Mac* installs and starts everything it needs from
-  inside the app; see `docs/BUILD_PRO.md`.
+- **Build** — Chalk Build Pro, for Chalk Pro accounts only. One page: the computer, what needs
+  your OK, and your projects with their latest tasks. *Set up this Mac* installs and starts
+  everything it needs from inside the app, and *Add folder…* picks a folder for Chalk to search.
+  Messaging Build happens in the **Build** thread in Chat; see `docs/BUILD_PRO.md`.
 - **Settings** — one native Settings screen with an inner section rail:
   - account/server and sign out (`POST /api/logout`, then the stored session is removed);
   - reply style and adaptive UI;

@@ -13,6 +13,7 @@ struct ChatView: View {
     @FocusState private var composerFocused: Bool
 
     private var threadID: String { store.activeThreadID }
+    private var isBuild: Bool { store.activeThreadID == AppStore.buildThreadID }
     private var state: ThreadChatState { store.chat(threadID) }
     private var live: LiveReply? { store.liveReplies[threadID] }
 
@@ -20,6 +21,15 @@ struct ChatView: View {
         VStack(spacing: 0) {
             header
             threadBar
+
+            if isBuild {
+                BPChatBar(
+                    build: store.buildPro,
+                    picked: store.buildProjectID,
+                    onPick: { id in Task { await store.setBuildProject(id) } },
+                    onTasks: { store.selectedTab = .build }
+                )
+            }
 
             messageScroll
 
@@ -36,6 +46,18 @@ struct ChatView: View {
         .background(ChalkTheme.bg.ignoresSafeArea())
         .task(id: threadID) {
             await store.ensureThreadLoaded(threadID)
+        }
+        .onChange(of: store.composerPrefill) { _, value in
+            guard let value else { return }
+            draft = value
+            store.composerPrefill = nil
+            composerFocused = true
+        }
+        .onAppear {
+            if let value = store.composerPrefill {
+                draft = value
+                store.composerPrefill = nil
+            }
         }
         .sheet(item: $editorMode) { mode in
             ThreadEditorSheet(mode: mode)
@@ -54,8 +76,6 @@ struct ChatView: View {
                 Task { await store.archiveThread(thread.id) }
             }
             Button("Cancel", role: .cancel) {}
-        } message: { _ in
-            Text("Its history is kept, but it leaves the thread switcher. The main conversation is untouched.")
         }
     }
 
@@ -63,9 +83,9 @@ struct ChatView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            ChalkLogo(size: 27)
+            ChalkLogo(size: 34)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Chalk")
+                Text(isBuild ? "Build" : "Chalk")
                     .font(.chalkSerif(21, weight: .semibold))
                     .foregroundStyle(ChalkTheme.ink)
                 HStack(spacing: 5) {
@@ -96,13 +116,42 @@ struct ChatView: View {
                 .accessibilityLabel("Stop this reply")
             }
 
+            Button {
+                Haptics.tap()
+                store.showToday = true
+            } label: {
+                Image(systemName: "sun.max")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(ChalkTheme.sun)
+                    .frame(width: 34, height: 34)
+                    .background(ChalkTheme.sunSoft, in: Circle())
+            }
+            .buttonStyle(ChalkPlainButtonStyle())
+            .accessibilityLabel("Open today")
+
+            Button {
+                Haptics.tap()
+                store.callActive = true
+            } label: {
+                Image(systemName: "phone.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(ChalkTheme.mintDeep)
+                    .frame(width: 34, height: 34)
+                    .background(ChalkTheme.mint.opacity(0.14), in: Circle())
+                    .overlay(Circle().stroke(ChalkTheme.mint.opacity(0.28), lineWidth: 1))
+            }
+            .buttonStyle(ChalkPlainButtonStyle())
+            .accessibilityLabel("Call Chalk")
+
             Menu {
-                Button {
-                    Task { await store.startNewTopic() }
-                } label: {
-                    Label("New topic", systemImage: "sparkles")
+                if store.activeThread?.isMain != false || isBuild {
+                    Button {
+                        Task { await store.startNewTopic() }
+                    } label: {
+                        Label("New topic", systemImage: "sparkles")
+                    }
+                    .disabled(state.busy)
                 }
-                .disabled(state.busy)
 
                 Button {
                     editorMode = .create
@@ -110,7 +159,7 @@ struct ChatView: View {
                     Label("New thread", systemImage: "plus.bubble")
                 }
 
-                if let thread = store.activeThread, !thread.isMain {
+                if let thread = store.activeThread, !thread.isMain, !thread.isBuild {
                     Divider()
                     Button {
                         editorMode = .edit(thread)
@@ -208,6 +257,10 @@ struct ChatView: View {
             HStack(spacing: 6) {
                 if busy && !active {
                     ActivityPulse()
+                } else if thread.isBuild {
+                    Image(systemName: "hammer")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(ChalkTheme.accent(accent))
                 } else {
                     Circle()
                         .fill(ChalkTheme.accent(accent))
@@ -230,19 +283,21 @@ struct ChatView: View {
         }
         .buttonStyle(ChalkPlainButtonStyle())
         .contextMenu {
-            if !thread.isMain {
+            if !thread.isMain && !thread.isBuild {
                 Button {
                     editorMode = .edit(thread)
                 } label: {
                     Label("Edit thread", systemImage: "pencil")
                 }
             }
-            Button {
-                Task { await store.startNewTopic(thread: thread.id) }
-            } label: {
-                Label("New topic", systemImage: "sparkles")
+            if thread.isMain || thread.isBuild {
+                Button {
+                    Task { await store.startNewTopic(thread: thread.id) }
+                } label: {
+                    Label("New topic", systemImage: "sparkles")
+                }
             }
-            if !thread.isMain {
+            if !thread.isMain && !thread.isBuild {
                 Button(role: .destructive) {
                     archiveCandidate = thread
                     showArchive = true
@@ -333,44 +388,35 @@ struct ChatView: View {
     private var welcome: some View {
         let thread = store.activeThread
         let main = thread?.isMain ?? true
-        let title = main ? "What's on your mind?" : (thread?.displayTitle ?? "A thread of its own")
+        let title = main ? "What's on your mind?" : (thread?.displayTitle ?? "Thread")
         let purpose = (thread?.purpose ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let body = main
-            ? "Tell me what's going on, ask me to plan around a date, or give me something to remember. The long story stays here."
-            : (purpose.isEmpty
-               ? "A quieter place for this part of your life. Chalk keeps its own memory and context here."
-               : purpose)
 
         return VStack(alignment: .leading, spacing: 0) {
-            ChalkLogo(size: 44)
+            ChalkLogo(size: 56)
                 .padding(.bottom, 18)
-            ChalkEyebrow(text: main ? "One long conversation" : "A thread of its own", tint: main ? ChalkTheme.mint : ChalkTheme.muted)
-                .padding(.bottom, 9)
             Text(title)
                 .font(.chalkSerif(33, weight: .medium))
                 .tracking(-0.9)
                 .foregroundStyle(ChalkTheme.ink)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.bottom, 10)
-            Text(body)
-                .font(.system(size: 14))
-                .foregroundStyle(ChalkTheme.muted)
-                .lineSpacing(3.4)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 520, alignment: .leading)
-                .padding(.bottom, 8)
-            Text(main
-                 ? "Today lives in its own quiet view. This is where we talk."
-                 : "The main conversation is still one tap away.")
-                .font(.system(size: 11))
-                .foregroundStyle(ChalkTheme.faint)
-                .padding(.bottom, 20)
+            if !main && !isBuild && !purpose.isEmpty {
+                Text(purpose)
+                    .font(.system(size: 14))
+                    .foregroundStyle(ChalkTheme.muted)
+                    .lineSpacing(3.4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 520, alignment: .leading)
+                    .padding(.bottom, 14)
+            }
 
-            FlowLayout(spacing: 7, lineSpacing: 7) {
-                ForEach(Array(Self.suggestions.enumerated()), id: \.offset) { pair in
-                    SuggestionChip(title: pair.element.0) {
-                        draft = pair.element.1
-                        composerFocused = true
+            if !isBuild {
+                FlowLayout(spacing: 7, lineSpacing: 7) {
+                    ForEach(Array(Self.suggestions.enumerated()), id: \.offset) { pair in
+                        SuggestionChip(title: pair.element.0) {
+                            draft = pair.element.1
+                            composerFocused = true
+                        }
                     }
                 }
             }
@@ -516,7 +562,7 @@ struct ChatView: View {
                 .accessibilityLabel("Attach a photo")
             }
 
-            TextField("Message", text: $draft, axis: .vertical)
+            TextField(isBuild ? "Message Build" : "Message", text: $draft, axis: .vertical)
                 .lineLimit(1...5)
                 .font(.system(size: 15.5))
                 .foregroundStyle(ChalkTheme.ink)
@@ -640,7 +686,7 @@ private struct MessageRow: View {
 
     private var assistantRow: some View {
         HStack(alignment: .top, spacing: 9) {
-            ChalkLogo(size: 19)
+            ChalkLogo(size: 24)
                 .padding(.top, 3)
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 7) {
@@ -654,22 +700,24 @@ private struct MessageRow: View {
                             .font(.system(size: 9))
                             .foregroundStyle(ChalkTheme.faint)
                     }
-                    if message.proactive == true {
-                        Text("A note from Chalk")
-                            .font(.system(size: 8.5, weight: .bold))
-                            .textCase(.uppercase)
-                            .tracking(0.8)
-                            .foregroundStyle(ChalkTheme.mint)
-                    }
                 }
 
                 content
                 proposalCards
+                buildTaskCards
             }
             Spacer(minLength: 18)
         }
         .padding(.trailing, 6)
         .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder
+    private var buildTaskCards: some View {
+        let tasks = (message.actions ?? []).filter { $0.type == "artifact" && $0.kind == "buildpro_task" && ($0.id?.isEmpty == false) }
+        ForEach(Array(tasks.enumerated()), id: \.offset) { _, task in
+            BuildTaskCard(action: task)
+        }
     }
 
     @ViewBuilder
@@ -688,7 +736,7 @@ private struct MessageRow: View {
                     segmentView(pair.element)
                 }
             }
-            .modifier(ProactiveBackdrop(active: message.proactive == true))
+            .modifier(ProactiveBackdrop(active: message.proactive == true && !segments.contains { $0.type == "today" }))
         } else if !message.content.isEmpty {
             VStack(alignment: .leading, spacing: 9) {
                 MarkdownText(raw: message.content)
@@ -700,7 +748,9 @@ private struct MessageRow: View {
 
     @ViewBuilder
     private func segmentView(_ segment: ChatSegment) -> some View {
-        if segment.type == "panel", let panel = segment.panel {
+        if segment.type == "today" {
+            TodayChatCard(segment: segment)
+        } else if segment.type == "panel", let panel = segment.panel {
             PanelCardView(panel: panel, compact: true) { prompt in
                 onAction(prompt)
             }
@@ -785,11 +835,11 @@ private struct LiveReplyRow: View {
     var body: some View {
         HStack(alignment: .top, spacing: 9) {
             ZStack {
-                ChalkLogo(size: 19)
+                ChalkLogo(size: 24)
                 if !reply.hasContent {
                     Circle()
                         .fill(ChalkTheme.mint.opacity(0.18))
-                        .frame(width: 26, height: 26)
+                        .frame(width: 32, height: 32)
                         .blur(radius: 7)
                 }
             }
@@ -881,12 +931,9 @@ private struct ThreadEditorSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 4) {
-                    ChalkEyebrow(text: mode.thread == nil ? "New thread" : "Conversation")
-                    Text(mode.thread == nil ? "A thread of its own" : "Edit thread")
-                        .font(.chalkSerif(28, weight: .medium))
-                        .foregroundStyle(ChalkTheme.ink)
-                }
+                Text(mode.thread == nil ? "New thread" : "Edit thread")
+                    .font(.chalkSerif(28, weight: .medium))
+                    .foregroundStyle(ChalkTheme.ink)
                 Spacer()
                 Button {
                     dismiss()
@@ -902,18 +949,10 @@ private struct ThreadEditorSheet: View {
             }
             .padding(.bottom, 5)
 
-            Text(mode.thread == nil
-                 ? "Keep a project, a subject, or a season of life separate from the main conversation."
-                 : "Give this corner a name that makes sense later.")
-                .font(.system(size: 12.5))
-                .foregroundStyle(ChalkTheme.muted)
-                .lineSpacing(2.5)
-                .fixedSize(horizontal: false, vertical: true)
-
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     field("Name") {
-                        TextField("Kitchen renovation", text: $title)
+                        TextField("Name", text: $title)
                             .font(.system(size: 15))
                             .textInputAutocapitalization(.sentences)
                             .padding(12)
@@ -921,7 +960,7 @@ private struct ThreadEditorSheet: View {
                             .overlay(RoundedRectangle(cornerRadius: 12).stroke(ChalkTheme.lineStrong))
                     }
 
-                    field("What is it for?") {
+                    field("Purpose") {
                         TextEditor(text: $purpose)
                             .font(.system(size: 14))
                             .foregroundStyle(ChalkTheme.ink)
@@ -1016,8 +1055,6 @@ private struct ThreadEditorSheet: View {
                 }
             }
             Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Its history is kept, but it leaves the thread switcher.")
         }
     }
 

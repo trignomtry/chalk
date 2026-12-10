@@ -137,6 +137,7 @@ async fn wake_user_inner(st: Arc<AppState>, username: &str, force: bool) -> Resu
         thread_id: learner::GENERAL_THREAD.to_string(),
         model,
         model_note: None,
+        voice: false,
     };
     let quiet = st
         .learners
@@ -429,6 +430,7 @@ async fn wake_followup(
         thread_id: learner::GENERAL_THREAD.to_string(),
         model,
         model_note: None,
+        voice: false,
     };
     let quiet = st
         .learners

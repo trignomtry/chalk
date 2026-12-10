@@ -22,16 +22,12 @@
     ov: null, sig: '', skew: 0, loading: false, stale: false, lastLoad: 0, loadError: null,
     visible: false, started: false,
     route: { page: 'home' },
-    tab: 'projects',
-    hist: { filter: '', items: null, extended: false, more: false, loading: false },
-    proj: null,
     T: null,
     poll: null,
     timers: new Set(),
-    lastProject: '',
   };
 
-  const INVITE = 'Chalk Pro is invite-only. It adds much higher usage limits, more capable models, and Build Pro — a coding agent that works on your own computer.';
+  const INVITE = 'Build is part of Chalk Pro, which is invite-only.';
 
   // ───────────────────────── tiny DOM helpers ─────────────────────────
   /** Element builder. Text is only ever set with textContent / text nodes, so server text cannot inject markup. */
@@ -251,10 +247,10 @@
         if (sig !== B.sig || !quiet) {
           B.sig = sig;
           if (B.route.page === 'home') renderHome();
-          else if (B.route.page === 'project') renderProjectPage({ keepComposer: true });
           else if (B.route.page === 'task') refreshTaskLinks();
         }
       }
+      renderBar();
     } catch (e) {
       if (B.ov) { B.stale = true; if (B.visible && B.route.page === 'home') renderHome(); }
       else { B.loadError = e; if (B.visible && B.route.page === 'home') renderHome(); }
@@ -265,10 +261,13 @@
 
   function updateRailDot() {
     const need = !!(B.ov?.entitled && (B.ov.tasks || []).some((t) => t.needsAttention));
+    // Build only appears for people who have it.
+    const rail = $('build-rail-btn');
+    if (rail) rail.hidden = !B.ov?.entitled;
     const dot = $('build-dot');
     if (dot) dot.hidden = !need;
     const b = document.querySelector('.rail-btn[data-go-view="build"]');
-    if (b) b.setAttribute('aria-label', need ? 'Build — a task needs your attention' : 'Build');
+    if (b) b.setAttribute('aria-label', need ? 'Build — a task needs your OK' : 'Build');
   }
 
   const projects = () => B.ov?.projects || [];
@@ -280,7 +279,6 @@
     B.visible = true;
     renderCurrent();
     if (B.route.page === 'task' && B.T) startTask(B.T);
-    if (B.route.page === 'project') loadProject({ quiet: !!B.proj?.data });
     loadOverview({ quiet: !!B.ov });
     startPoll();
   }
@@ -300,7 +298,6 @@
     B.poll = setInterval(() => {
       if (document.hidden || !B.visible || B.route.page === 'task') return;
       loadOverview({ quiet: true });
-      if (B.route.page === 'project') loadProject({ quiet: true });
     }, 12000);
   }
   function stopPoll() { if (B.poll) clearInterval(B.poll); B.poll = null; }
@@ -320,43 +317,32 @@
     if (B.visible) { renderCurrent(); window.requestAnimationFrame(() => { const s = $('bp-scroll'); if (s) s.scrollTop = 0; }); }
     else shell().switchView('build');
   }
-  const goHome = (tab) => { if (tab) B.tab = tab; stopTaskActivity(); go({ page: 'home' }); if (B.visible) loadOverview(); };
-  function openProject(id) {
-    stopTaskActivity();
-    if (!B.proj || B.proj.id !== id) B.proj = { id, data: null, err: null, composer: null };
-    go({ page: 'project', id });
-    if (B.visible) loadProject({ quiet: false });
-  }
-  function openTask(id, { back } = {}) {
+  const goHome = () => { stopTaskActivity(); go({ page: 'home' }); if (B.visible) loadOverview(); };
+  function openTask(id) {
     if (!id) return;
-    const prev = B.route.page === 'task' ? B.route.back : B.route;
     if (!B.T || B.T.id !== id) { teardownTask(); B.T = newTask(id); }
-    go({ page: 'task', id, back: back || prev || { page: 'home' } });
+    go({ page: 'task', id });
     if (B.visible) startTask(B.T);
   }
-  function goBack() {
-    const r = B.route.back || { page: 'home' };
-    stopTaskActivity();
-    if (r.page === 'project') openProject(r.id);
-    else goHome();
-  }
+  const goBack = () => goHome();
 
   function renderCurrent() {
     const host = $('bp-content');
     if (!host) return;
     if (B.route.page === 'task') renderTaskPage(host);
-    else if (B.route.page === 'project') renderProjectPage({});
     else renderHome();
   }
 
-  // ───────────────────────── home ─────────────────────────
-  function pageHead(actions) {
+  // ───────────────────────── Build page: one page, no tabs ─────────────────────────
+  function pageHead() {
     return h('header', { class: 'bp-head' },
-      h('div', null,
-        h('p', { class: 'eyebrow' }, 'Chalk Build Pro'),
-        h('h2', null, 'Build'),
-        h('p', { class: 'bp-sub' }, 'A coding agent that works on your own computer. Describe a change; Chalk makes it there, checks it, and shows you exactly what happened.')),
-      actions);
+      h('h2', null, 'Build'),
+      B.ov?.entitled ? btn('Message Build', { cls: 'primary', icon: 'chat', onclick: () => openBuildThread() }) : null);
+  }
+
+  /** Chat with the Build thread. `project` picks it there; `prefill` is typed for the person, never sent. */
+  function openBuildThread({ project = '', prefill = '' } = {}) {
+    if (shell().openBuild) shell().openBuild({ project, prefill });
   }
 
   function renderHome() {
@@ -364,446 +350,194 @@
     if (!host) return;
     const ov = B.ov;
     if (!ov) {
-      host.replaceChildren(pageHead(null), B.loadError ? loadErrorCard() : h('div', { class: 'bp-card', 'aria-busy': 'true' }, h('div', { class: 'skeleton skeleton-line wide' }), h('div', { class: 'skeleton skeleton-line medium' })));
+      host.replaceChildren(pageHead(), B.loadError ? loadErrorCard() : h('div', { class: 'bp-card', 'aria-busy': 'true' }, h('div', { class: 'skeleton skeleton-line wide' }), h('div', { class: 'skeleton skeleton-line medium' })));
       return;
     }
-    if (!ov.entitled) { host.replaceChildren(pageHead(null), inviteCard(ov)); return; }
-    const actions = h('div', { class: 'bp-row' },
-      btn('Start from an idea', { cls: 'ghost', onclick: () => openGuided() }),
-      btn('New task', { cls: 'primary', icon: 'plus', onclick: () => openNewTask() }));
-    const kids = [pageHead(actions)];
-    if (B.stale) kids.push(h('p', { class: 'bp-stale', role: 'status' }, 'Can’t reach Chalk right now. Showing what it last reported.'));
-    kids.push(statusBanner(ov));
+    if (!ov.entitled) { host.replaceChildren(pageHead(), inviteCard(ov)); return; }
+    const kids = [pageHead()];
+    if (B.stale) kids.push(h('p', { class: 'bp-stale', role: 'status' }, 'Can’t reach Chalk. Showing the last update.'));
+    kids.push(computerBar(ov));
     const need = (ov.tasks || []).filter((t) => t.needsAttention);
     if (need.length) {
       kids.push(h('section', { class: 'bp-attn', 'aria-label': 'Needs your attention' },
-        h('h3', { class: 'bp-h3' }, 'Needs your attention'),
+        h('h3', { class: 'bp-h3' }, 'Needs your OK'),
         need.map((t) => taskRow(t))));
     }
-    kids.push(tabsBar(ov), h('div', { class: 'bp-panel', id: 'bp-panel', role: 'tabpanel', 'aria-labelledby': `bp-tab-${B.tab}` }));
+    kids.push(projectsSection(ov));
     host.replaceChildren(...kids);
-    renderTabPanel();
   }
 
   function loadErrorCard() {
     const e = B.loadError;
     const missing = e?.status === 404;
     return h('div', { class: 'bp-card bp-stack', role: 'alert' },
-      h('h3', null, missing ? 'Build Pro isn’t available on this server' : 'Couldn’t load Build Pro'),
-      h('p', { class: 'bp-lede' }, missing ? 'This Chalk server doesn’t have Build Pro turned on.' : errText(e)),
+      h('h3', null, missing ? 'Build isn’t available on this server' : 'Couldn’t load Build'),
+      missing ? null : h('p', { class: 'bp-lede' }, errText(e)),
       missing ? null : h('div', { class: 'bp-actions left' }, btn('Try again', { icon: 'refresh', onclick: () => { B.loadError = null; renderHome(); loadOverview(); } })));
   }
 
   function inviteCard(ov) {
-    return h('section', { class: 'bp-card bp-invite', 'aria-label': 'About Build Pro' },
-      h('span', { class: 'bp-kicker' }, 'Chalk Pro · invite-only'),
-      h('h3', null, 'Build Pro isn’t on your account'),
-      h('p', { class: 'bp-lede' }, ov.message || INVITE),
-      h('ul', { class: 'bp-points' },
-        h('li', null, 'Describe a change in plain words; a coding agent makes it on your own computer.'),
-        h('li', null, 'It asks before anything risky, and you can review every change before you rely on it.'),
-        h('li', null, 'It tells you honestly when it could not check its own work.')),
-      h('p', { class: 'bp-small' }, `Your plan: ${ov.plan?.label || 'Free'}`));
+    return h('section', { class: 'bp-card bp-invite', 'aria-label': 'Build' },
+      h('h3', null, 'Build is part of Chalk Pro'),
+      h('p', { class: 'bp-lede' }, ov.message || INVITE));
   }
 
-  function statusBanner(ov) {
+  /** The computer Build works on, in one line. */
+  function computerBar(ov) {
     const a = ov.agent || { state: 'none' };
-    const name = a.deviceName || 'your computer';
-    const wrap = h('section', { class: `bp-banner ${a.state === 'online' ? 'ok' : a.state === 'offline' ? 'warn' : 'none'}`, 'aria-label': 'Desktop agent status' });
-    const main = h('div', { class: 'bp-banner-main' });
-    wrap.append(h('div', { class: 'bp-banner-top' }, h('i', { class: 'bp-banner-dot', 'aria-hidden': 'true' }), main));
-    const can = (yes, no) => h('div', { class: 'bp-can' },
-      h('div', null, h('h4', null, 'Chalk can right now'), h('ul', null, yes.map((x) => h('li', null, x)))),
-      h('div', null, h('h4', null, 'Chalk can’t'), h('ul', null, no.map((x) => h('li', null, x)))));
-    if (a.state === 'online') {
-      main.append(
-        h('h3', null, `Connected to ${name}`),
-        h('p', null, a.explanation || 'The Chalk Desktop Agent is running, so Chalk can read, change and test your connected projects.'),
-        h('p', { class: 'bp-small' }, `Last heard from ${ago(a.lastSeenAt)}`));
-      wrap.append(can(
-        ['Read the projects you connected', 'Make changes and run tests when you ask', 'Stop and ask you before anything risky'],
-        ['Reach folders you haven’t authorised', 'Give itself more permission than you set on your computer', 'Push or publish anything without asking']));
-    } else if (a.state === 'offline') {
-      main.append(
-        h('h3', null, `${name} is offline`),
-        h('p', null, a.explanation || `Chalk can still talk about your projects from what it last knew, but it can’t read, change or test the repository until the Chalk Desktop Agent is running on ${name}.`),
-        h('p', { class: 'bp-small' }, `Last heard from ${ago(a.lastSeenAt)}`));
-      wrap.append(
-        can(['Discuss your projects from what it last knew', 'Queue a task to start when the computer is back (up to 30 minutes)'], ['Read, change or test the repository', 'Start a task right now']),
-        h('div', { class: 'bp-stack' }, h('p', { class: 'bp-small' }, 'Chalk’s helper starts by itself when that computer logs in. Make sure it is on, awake and online.'), h('p', { class: 'bp-small' }, 'On Linux or Windows, start it from a terminal with: ', h('code', null, 'chalk-agent run'))));
-    } else {
-      main.append(
-        h('h3', null, 'No computer connected yet'),
-        h('p', null, a.explanation || 'Build Pro works on the computer where your projects live. Connect it once and Chalk can read, change and test them from here. Until then Chalk can only chat.'));
-      wrap.append(h('div', { class: 'bp-actions left' }, btn('Connect your computer', { cls: 'primary', icon: 'laptop', onclick: () => openPairing() })));
+    const devices = (ov.devices || []).filter((d) => !d.revokedAt);
+    const name = a.deviceName || 'Your computer';
+    const row = h('section', { class: `bp-computer ${a.state}`, 'aria-label': 'Computer' });
+    const label = a.state === 'online' ? `${name} is online`
+      : a.state === 'offline' ? `${name} is offline`
+        : 'No computer connected';
+    const actions = h('div', { class: 'bp-row' });
+    if (a.state === 'none') actions.append(btn('Connect a computer', { cls: 'primary small', icon: 'laptop', onclick: () => openPairing() }));
+    else actions.append(btn('Add project', { cls: 'small', icon: 'plus', disabled: a.state !== 'online', title: a.state === 'online' ? undefined : 'Your computer must be online', onclick: () => openDiscover({}) }));
+    if (devices.length) {
+      actions.append(menu('Computer options', [
+        ...devices.map((d) => ({ text: devices.length > 1 ? `Rename ${d.name}` : 'Rename', onclick: () => renameDevice(d) })),
+        { text: 'Connect another computer', onclick: () => openPairing() },
+        ...devices.map((d) => ({ text: devices.length > 1 ? `Disconnect ${d.name}` : 'Disconnect', danger: true, onclick: () => revokeDevice(d) })),
+      ]));
     }
-    return wrap;
+    row.append(h('span', { class: 'bp-computer-label' }, h('i', { class: 'bp-banner-dot', 'aria-hidden': 'true' }), label), actions);
+    return row;
   }
 
-  // ───────────────────────── tabs ─────────────────────────
-  const TABS = [['projects', 'Projects'], ['tasks', 'Tasks'], ['access', 'Computers & access'], ['usage', 'Usage']];
-
-  function tabsBar(ov) {
-    const counts = { projects: (ov.projects || []).length, tasks: null, access: (ov.devices || []).filter((d) => !d.revokedAt).length, usage: null };
-    const bar = h('div', { class: 'bp-tabs', role: 'tablist', 'aria-label': 'Build sections' });
-    TABS.forEach(([id, label]) => {
-      const b = h('button', {
-        type: 'button', class: 'bp-tab', role: 'tab', id: `bp-tab-${id}`, 'aria-selected': B.tab === id ? 'true' : 'false', tabindex: B.tab === id ? '0' : '-1',
-        'aria-controls': 'bp-panel', onclick: () => setTab(id),
-      }, label, counts[id] ? h('span', { class: 'bp-count' }, counts[id]) : null);
-      bar.append(b);
-    });
-    bar.addEventListener('keydown', (e) => {
-      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
-      const ids = TABS.map((t) => t[0]);
-      let i = ids.indexOf(B.tab);
-      if (e.key === 'ArrowRight') i = (i + 1) % ids.length;
-      else if (e.key === 'ArrowLeft') i = (i - 1 + ids.length) % ids.length;
-      else if (e.key === 'Home') i = 0; else i = ids.length - 1;
-      e.preventDefault();
-      setTab(ids[i]);
-      $(`bp-tab-${ids[i]}`)?.focus();
-    });
-    return bar;
+  /** A small ⋯ menu. Closes on any choice or an outside click. */
+  function menu(label, items) {
+    const d = h('details', { class: 'bp-menu' },
+      h('summary', { 'aria-label': label, title: label }, '⋯'),
+      h('div', { class: 'bp-menu-list', role: 'menu' }, items.map((it) => h('button', {
+        type: 'button', role: 'menuitem', class: it.danger ? 'danger' : '',
+        onclick: () => { d.open = false; it.onclick(); },
+      }, it.text))));
+    const away = (e) => { if (!d.isConnected) { document.removeEventListener('click', away); return; } if (!d.contains(e.target)) d.open = false; };
+    document.addEventListener('click', away);
+    return d;
   }
 
-  function setTab(id) {
-    B.tab = id;
-    document.querySelectorAll('.bp-tab').forEach((t) => {
-      const on = t.id === `bp-tab-${id}`;
-      t.setAttribute('aria-selected', on ? 'true' : 'false');
-      t.tabIndex = on ? 0 : -1;
-    });
-    const panel = $('bp-panel');
-    if (panel) panel.setAttribute('aria-labelledby', `bp-tab-${id}`);
-    renderTabPanel();
-  }
-
-  function renderTabPanel() {
-    const panel = $('bp-panel');
-    const ov = B.ov;
-    if (!panel || !ov) return;
-    const fn = { projects: projectsPanel, tasks: tasksPanel, access: accessPanel, usage: usagePanel }[B.tab] || projectsPanel;
-    panel.replaceChildren(...[].concat(fn(ov)));
-    if (B.tab === 'tasks' && B.hist.items === null && B.hist.filter) loadHistory();
-  }
-
-  // ───────────────────────── projects panel ─────────────────────────
+  // ───────────────────────── projects, each with its tasks ─────────────────────────
   function gitLine(p) {
     const g = p.git;
     if (!g) return null;
     const bits = [];
-    if (g.branch || g.detached) bits.push(h('span', { title: 'Current branch' }, ic('branch', 13), g.detached ? `detached at ${short(g.head)}` : g.branch));
-    if (g.dirty) bits.push(h('span', { class: 'bp-dirty', title: 'Files with changes that haven’t been committed' }, plural(g.changedFiles || 0, 'file', 'files') + ' with uncommitted changes'));
-    else if (g.branch) bits.push(h('span', null, 'no uncommitted changes'));
+    if (g.branch || g.detached) bits.push(h('span', { title: 'Branch' }, ic('branch', 13), g.detached ? `detached at ${short(g.head)}` : g.branch));
+    if (g.dirty) bits.push(h('span', { class: 'bp-dirty' }, plural(g.changedFiles || 0, 'changed file', 'changed files')));
     return bits;
   }
 
-  function projectCard(p) {
-    const stack = [p.language, p.framework].filter(Boolean).join(' · ');
+  function projectCard(p, tasks) {
     const unavailable = p.freshness === 'unavailable';
-    const card = h('article', { class: 'bp-card bp-project' },
+    const items = [{ text: 'Refresh', onclick: (e) => refreshProject(p) }];
+    if (unavailable) items.unshift({ text: 'Find it again', onclick: () => openDiscover({ relocate: p }) });
+    items.push({ text: 'Remove', danger: true, onclick: () => disconnectProject(p) });
+    const shown = tasks.slice(0, 3);
+    return h('article', { class: 'bp-card bp-project' },
       h('div', { class: 'bp-project-top' },
-        h('button', { type: 'button', class: 'bp-link', onclick: () => openProject(p.id), 'aria-label': `Open project ${p.name}` }, p.name),
-        freshChip(p)),
-      h('div', { class: 'bp-meta' }, h('span', { class: 'bp-path' }, ic('folder', 13), p.displayPath)),
-      stack ? h('div', { class: 'bp-meta' }, h('span', null, stack)) : null,
-      h('div', { class: 'bp-meta' }, gitLine(p)),
-      h('div', { class: 'bp-meta' },
-        h('span', null, ic('laptop', 13), `${p.deviceName || 'Computer'}${p.online === false ? ' (offline)' : ''}`),
-        h('span', null, ic('clock', 13), p.lastActivityAt ? `Active ${ago(p.lastActivityAt)}` : 'No activity yet')),
-      p.activeTaskId ? h('div', { class: 'bp-meta' }, h('button', { type: 'button', class: 'btn small', onclick: () => openTask(p.activeTaskId) }, 'A task is running — open it')) : null,
-      h('div', { class: 'bp-actions' },
-        btn('New task', { cls: 'small primary', disabled: unavailable, title: unavailable ? 'Reconnect this project first' : undefined, onclick: () => openNewTask({ projectId: p.id }) }),
-        unavailable
-          ? btn('Find it again', { cls: 'small', icon: 'search', onclick: () => openDiscover({ relocate: p }) })
-          : btn('Refresh', { cls: 'small', icon: 'refresh', disabled: p.freshness === 'refreshing', onclick: (e) => refreshProject(p, e.currentTarget) }),
-        btn('Details', { cls: 'small ghost', onclick: () => openProject(p.id) })));
-    return card;
+        h('strong', { class: 'bp-project-name' }, p.name),
+        p.freshness && p.freshness !== 'current' ? freshChip(p) : null,
+        h('span', { class: 'bp-spacer' }),
+        btn('Message', { cls: 'small', icon: 'chat', disabled: unavailable, title: unavailable ? 'Find this project again first' : undefined, onclick: () => openBuildThread({ project: p.id }) }),
+        menu(`Options for ${p.name}`, items)),
+      h('div', { class: 'bp-meta' }, h('span', { class: 'bp-path' }, ic('folder', 13), p.displayPath), gitLine(p)),
+      shown.length ? h('div', { class: 'bp-tasks' }, shown.map((t) => taskRow(t, { showProject: false }))) : null);
   }
 
-  function projectsPanel(ov) {
+  function projectsSection(ov) {
     const list = ov.projects || [];
-    const head = h('div', { class: 'bp-spread' },
-      h('h3', { class: 'bp-h3' }, 'Your projects'),
-      (ov.devices || []).some((d) => !d.revokedAt)
-        ? h('div', { class: 'bp-row' }, btn('Find projects on this computer', { cls: 'small', icon: 'search', onclick: () => openDiscover({}) })) : null);
-    if (!list.length) return [head, emptyProjects(ov)];
-    return [head, h('div', { class: 'bp-grid' }, list.map(projectCard))];
+    const byProject = new Map();
+    (ov.tasks || []).forEach((t) => { if (!byProject.has(t.projectId)) byProject.set(t.projectId, []); byProject.get(t.projectId).push(t); });
+    if (!list.length) {
+      const none = (ov.agent?.state || 'none') === 'none';
+      return h('div', { class: 'bp-empty' },
+        h('h3', null, 'No projects yet'),
+        none ? null : h('div', { class: 'bp-row', style: 'justify-content:center' }, btn('Add project', { cls: 'primary', icon: 'plus', disabled: ov.agent?.state !== 'online', onclick: () => openDiscover({}) })));
+    }
+    return h('section', { class: 'bp-stack', 'aria-label': 'Projects' },
+      h('h3', { class: 'bp-h3' }, 'Projects'),
+      list.map((p) => projectCard(p, byProject.get(p.id) || [])));
   }
 
-  function emptyProjects(ov) {
-    const a = ov.agent?.state || 'none';
-    const dev = a === 'none';
-    return h('div', { class: 'bp-empty' },
-      h('h3', null, dev ? 'Connect a computer to begin' : 'No projects connected yet'),
-      h('p', null, dev
-        ? 'Chalk works inside project folders on your own computer. Connect the computer first, then choose which projects Chalk may work in.'
-        : 'A project is a folder of code on your computer. Chalk can look inside the folders you’ve authorised and offer the ones it finds.'),
-      h('div', { class: 'bp-row', style: 'justify-content:center' },
-        dev ? btn('Connect your computer', { cls: 'primary', icon: 'laptop', onclick: () => openPairing() })
-          : btn('Find projects on this computer', { cls: 'primary', icon: 'search', onclick: () => openDiscover({}) }),
-        btn('I’m starting from an idea', { onclick: () => openGuided() })));
-  }
-
-  async function refreshProject(p, button) {
-    if (button) button.disabled = true;
+  async function refreshProject(p) {
     try {
       await api(`${BASE}/projects/${enc(p.id)}/refresh`, { method: 'POST', body: {} });
-      toast('Refreshing. This takes a moment.', 'info', 2200);
-      later(() => { loadOverview(); if (B.route.page === 'project') loadProject({ quiet: true }); }, 1500);
-      later(() => { loadOverview({ quiet: true }); if (B.route.page === 'project') loadProject({ quiet: true }); }, 5000);
+      toast('Refreshing…', 'info', 2000);
+      later(() => loadOverview(), 1500);
+      later(() => loadOverview({ quiet: true }), 5000);
     } catch (e) {
       toast(errText(e), 'error');
-      if (button) button.disabled = false;
     }
   }
 
-  // ───────────────────────── tasks panel (history) ─────────────────────────
   function taskRow(t, { showProject = true } = {}) {
     const files = Number(t.changedFileCount || 0);
     return h('button', { type: 'button', class: `bp-task-row${t.needsAttention ? ' attn' : ''}`, onclick: () => openTask(t.id) },
-      h('span', { class: 'bp-task-top' }, stateChip(t), t.kind === 'inspect' ? h('span', { class: 'bp-chip bp-tone-muted' }, 'Inspect only') : null),
+      h('span', { class: 'bp-task-top' }, stateChip(t)),
       h('span', { class: 'bp-task-text' }, oneLine(t.instruction) || 'Task'),
       h('span', { class: 'bp-task-meta' },
         showProject ? h('span', null, t.projectName || 'Project') : null,
-        t.deviceName ? h('span', null, t.deviceName) : null,
         h('span', null, ago(t.updatedAt || t.createdAt)),
-        t.kind !== 'inspect' ? h('span', null, isFinal(t.state) || files ? plural(files, 'file changed', 'files changed') : null) : null));
+        t.kind !== 'inspect' && (isFinal(t.state) || files) ? h('span', null, plural(files, 'file changed', 'files changed')) : null));
   }
 
-  function tasksFor(ov) {
-    const H = B.hist;
-    if (H.filter) return H.items || [];
-    if (H.items && H.extended) return H.items;
-    return ov.tasks || [];
+  // ───────────────────────── the Build bar above the Build thread in chat ─────────────────────────
+  /** Project and computer for the Build thread. Called when the thread opens and whenever the overview changes. */
+  function renderBar() {
+    const host = $('build-bar');
+    if (!host) return;
+    const on = shell().activeThread?.() === 'build';
+    host.hidden = !on;
+    if (!on) return;
+    const ov = B.ov;
+    if (!ov) { loadOverview({ quiet: true }); host.replaceChildren(); return; }
+    if (!ov.entitled) { host.replaceChildren(); return; }
+    const a = ov.agent || { state: 'none' };
+    const list = (ov.projects || []).filter((p) => p.freshness !== 'unavailable');
+    const picked = shell().buildProject?.() || '';
+    const sel = h('select', { 'aria-label': 'Project', onchange: (e) => shell().setBuildProject?.(e.target.value) },
+      h('option', { value: '' }, list.length ? 'Pick a project' : 'No projects yet'),
+      list.map((p) => h('option', { value: p.id, selected: p.id === picked }, p.name)));
+    if (picked && list.some((p) => p.id === picked)) sel.value = picked;
+    const dot = a.state === 'online' ? 'ok' : a.state === 'offline' ? 'warn' : 'none';
+    const text = a.state === 'online' ? (a.deviceName || 'Online') : a.state === 'offline' ? `${a.deviceName || 'Computer'} offline` : 'No computer';
+    const add = a.state === 'none'
+      ? btn('Connect', { cls: 'small', icon: 'laptop', onclick: () => openPairing() })
+      : btn('Add project', { cls: 'small', icon: 'plus', disabled: a.state !== 'online', onclick: () => openDiscover({}) });
+    const attention = (ov.tasks || []).filter((t) => t.needsAttention).length;
+    host.replaceChildren(
+      h('span', { class: `bp-computer-label ${dot}` }, h('i', { class: 'bp-banner-dot', 'aria-hidden': 'true' }), text),
+      sel, add,
+      h('span', { class: 'bp-spacer' }),
+      btn(attention ? `Tasks · ${attention} need you` : 'Tasks', { cls: `small${attention ? ' primary' : ''}`, onclick: () => shell().switchView('build') }));
   }
 
-  function tasksPanel(ov) {
-    const H = B.hist;
-    const out = [];
-    const sel = h('select', { 'aria-label': 'Filter by project', onchange: (e) => { H.filter = e.target.value; H.items = null; H.extended = false; H.more = false; renderTabPanel(); if (H.filter) loadHistory(); } },
-      h('option', { value: '' }, 'All projects'),
-      (ov.projects || []).map((p) => h('option', { value: p.id, selected: H.filter === p.id }, p.name)));
-    out.push(h('div', { class: 'bp-filter' }, h('h3', { class: 'bp-h3' }, 'History'), (ov.projects || []).length > 1 ? sel : null));
-    const list = tasksFor(ov);
-    if (H.filter && H.loading && !H.items) { out.push(h('p', { class: 'bp-small' }, 'Loading…')); return out; }
-    if (!list.length) {
-      out.push(h('div', { class: 'bp-empty' }, h('h3', null, 'No tasks yet'), h('p', null, 'When you ask Chalk to do something in a project, it shows up here, and you can reopen it any time.'),
-        h('div', { class: 'bp-row' }, btn('New task', { cls: 'primary', icon: 'plus', onclick: () => openNewTask() }))));
-      return out;
-    }
-    out.push(h('div', { class: 'bp-tasks' }, list.map((t) => taskRow(t))));
-    const canMore = H.filter ? H.more : (H.extended ? H.more : (ov.tasks || []).length >= 25);
-    if (canMore) out.push(h('div', { class: 'bp-actions left' }, btn(H.loading ? 'Loading…' : 'Show older tasks', { disabled: H.loading, onclick: () => loadHistory({ more: true }) })));
-    return out;
-  }
-
-  async function loadHistory({ more = false } = {}) {
-    const H = B.hist;
-    if (H.loading) return;
-    H.loading = true;
-    if (B.tab === 'tasks') renderTabPanel();
-    try {
-      const params = new URLSearchParams({ limit: '25' });
-      if (H.filter) params.set('projectId', H.filter);
-      const base = H.filter ? (H.items || []) : (H.extended ? H.items : (B.ov?.tasks || []));
-      if (more && base.length) params.set('before', String(sec(base[base.length - 1].createdAt)));
-      const r = await api(`${BASE}/tasks?${params}`);
-      const got = r.tasks || [];
-      if (more) {
-        const seen = new Set(base.map((t) => t.id));
-        H.items = [...base, ...got.filter((t) => !seen.has(t.id))];
-        H.extended = true;
-      } else {
-        H.items = got;
-        H.extended = !!H.filter;
-      }
-      H.more = got.length >= 25;
-    } catch (e) {
-      toast(errText(e), 'error');
-    } finally {
-      H.loading = false;
-      if (B.visible && B.route.page === 'home' && B.tab === 'tasks') renderTabPanel();
-    }
-  }
-
-  // ───────────────────────── usage panel ─────────────────────────
-  function fmtCount(n) {
-    if (n >= 1e6) return `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M`;
-    if (n >= 1e3) return `${(n / 1e3).toFixed(n >= 1e4 ? 0 : 1)}k`;
-    return String(Math.round(n));
-  }
-
-  function usagePanel(ov) {
-    const meters = ov.usage || [];
-    const list = h('div', { class: 'usage-list' });
-    meters.forEach((m) => {
-      const pct = m.limit ? Math.min(100, (m.used / m.limit) * 100) : 0;
-      const fill = h('i', { class: pct >= 90 ? 'hot' : '' });
-      fill.style.width = `${pct}%`;
-      list.append(h('div', { class: 'usage-row' },
-        h('div', { class: 'usage-top' }, h('span', null, m.label), h('span', { class: 'usage-num' }, m.limit ? `${fmtCount(m.used)} of ${fmtCount(m.limit)}` : fmtCount(m.used))),
-        h('div', { class: 'usage-track', role: 'img', 'aria-label': m.limit ? `${Math.round(pct)}% used` : 'No limit' }, fill),
-        m.limit && m.resetsAt ? h('span', { class: 'apps-small' }, `Resets ${dayLabel(m.resetsAt)}`) : null));
-    });
-    return [
-      h('h3', { class: 'bp-h3' }, 'Build Pro usage'),
-      meters.length ? list : h('div', { class: 'bp-empty' }, h('p', null, 'Nothing used yet this period.')),
-      h('p', { class: 'bp-small' }, 'These limits exist to prevent runaway use, not to ration it. Model usage is counted when a task asks the model to work.'),
-    ];
-  }
-
-  // ───────────────────────── access panel: capabilities, grants, devices ─────────────────────────
-  const modeChip = (m) => h('span', { class: `bp-chip bp-tone-${m === 'allow' ? 'mint' : m === 'ask' ? 'sun' : 'coral'}` }, m === 'allow' ? 'Allowed' : m === 'ask' ? 'Asks first' : 'Blocked');
-
-  function accessPanel(ov) {
-    const caps = ov.capabilities || [];
-    const out = [];
-    out.push(h('section', { class: 'bp-card bp-stack', 'aria-label': 'What the agent can access' },
-      h('h3', null, 'What the agent can access'),
-      h('p', { class: 'bp-sub' }, 'Chalk can only do what these permissions allow, and only inside folders you chose on your computer. From here you can make a permission stricter. To allow more, you change it on the computer itself — that way nobody can widen access remotely.'),
-      caps.length
-        ? h('div', { class: 'bp-caps' }, caps.map((c) => h('div', { class: 'bp-cap' }, h('span', { class: 'bp-cap-name' }, c.label), h('span', { class: 'bp-cap-desc' }, c.description))))
-        : h('p', { class: 'bp-small' }, 'The server did not list any permissions.')));
-    const ps = ov.projects || [];
-    out.push(h('div', { class: 'bp-spread' }, h('h3', { class: 'bp-h3' }, 'Permissions by project')));
-    if (!ps.length) out.push(h('p', { class: 'bp-small' }, 'Connect a project to see its permissions.'));
-    ps.forEach((p) => {
-      const modes = Object.entries(p.grants || {}).filter(([id]) => id !== 'discover_projects').map(([, m]) => m);
-      const tally = ['allow', 'ask', 'deny'].map((m) => [modes.filter((x) => x === m).length, { allow: 'allowed', ask: 'ask first', deny: 'blocked' }[m]]).filter(([n]) => n).map(([n, l]) => `${n} ${l}`).join(' · ');
-      out.push(h('details', { class: 'bp-card bp-adv-card', open: ps.length === 1 },
-        h('summary', null, h('span', { class: 'bp-cap-name' }, p.name), h('span', { class: 'bp-path' }, p.displayPath), tally ? h('span', { class: 'bp-small', style: 'margin:0' }, tally) : null),
-        h('div', { class: 'bp-stack', style: 'margin-top:10px' }, grantsTable(p, caps), h('div', { class: 'bp-actions left' }, btn('Open project', { cls: 'small ghost', onclick: () => openProject(p.id) })))));
-    });
-    out.push(h('div', { class: 'bp-spread' },
-      h('h3', { class: 'bp-h3' }, 'Your computers'),
-      btn('Connect a computer', { cls: 'small', icon: 'laptop', onclick: () => openPairing() })));
-    const devices = ov.devices || [];
-    if (!devices.length) out.push(h('p', { class: 'bp-small' }, 'No computers connected.'));
-    devices.forEach((d) => out.push(deviceCard(d)));
-    return out;
-  }
-
-  function grantsTable(p, caps) {
-    const grants = p.grants || {};
-    const rows = (caps.length ? caps : Object.keys(grants).map((id) => ({ id, label: id.replace(/_/g, ' '), description: '' })))
-      .filter((c) => c.id !== 'discover_projects' && grants[c.id]);
-    if (!rows.length) return h('p', { class: 'bp-small' }, 'The agent hasn’t reported permissions for this project yet.');
-    return h('div', { class: 'bp-caps' }, rows.map((c) => {
-      const mode = grants[c.id];
-      const ctl = h('div', { class: 'bp-cap-ctl' }, modeChip(mode));
-      if (mode === 'allow') ctl.append(btn('Ask first', { cls: 'small', aria: `Make ${c.label} ask first for ${p.name}`, onclick: (e) => setGrant(p, c, 'ask', e.currentTarget) }));
-      if (mode !== 'deny') ctl.append(btn('Block', { cls: 'small danger', aria: `Block ${c.label} for ${p.name}`, onclick: (e) => setGrant(p, c, 'deny', e.currentTarget) }));
-      return h('div', { class: 'bp-cap' }, h('span', { class: 'bp-cap-name' }, c.label), h('span', { class: 'bp-cap-desc' }, mode === 'deny' ? 'Blocked. To turn it back on, change it on your computer.' : (c.description || '')), ctl);
-    }));
-  }
-
-  async function setGrant(p, cap, mode, button) {
-    if (button) button.disabled = true;
-    try {
-      await api(`${BASE}/projects/${enc(p.id)}/grants`, { method: 'POST', body: { capability: cap.id, mode } });
-      if (p.grants) p.grants[cap.id] = mode; // optimistic; the agent confirms on its next report
-      toast(mode === 'deny' ? `${cap.label} is now blocked for ${p.name}.` : `${cap.label} will now ask first in ${p.name}.`, 'success');
-      if (B.visible && B.route.page === 'home') renderTabPanel();
-      else if (B.visible && B.route.page === 'project') renderProjectPage({ keepComposer: true });
-      later(() => { loadOverview({ quiet: true }); if (B.route.page === 'project') loadProject({ quiet: true }); }, 1800);
-    } catch (e) {
-      toast(errText(e), 'error');
-      if (button) button.disabled = false;
-    }
-  }
-
-  function deviceCard(d) {
-    const revoked = !!d.revokedAt;
-    const engines = d.engines || [];
-    const card = h('article', { class: 'bp-card bp-device', style: revoked ? 'opacity:.6' : null },
-      h('div', { class: 'bp-device-top' },
-        h('div', null,
-          h('h3', null, d.name || 'Computer'),
-          h('div', { class: 'bp-meta' },
-            h('span', null, [d.platform, d.agentVersion ? `agent ${d.agentVersion}` : null].filter(Boolean).join(' · ') || 'Unknown system'),
-            h('span', null, revoked ? `Revoked ${ago(d.revokedAt)}` : (d.online ? 'Online now' : `Last seen ${ago(d.lastSeenAt)}`)),
-            d.createdAt ? h('span', null, `Connected ${dayLabel(d.createdAt)}`) : null)),
-        revoked ? h('span', { class: 'bp-chip bp-tone-muted' }, 'Revoked')
-          : h('span', { class: `bp-chip bp-tone-${d.online ? 'mint' : 'muted'}${d.online ? ' live' : ''}` }, h('i', { class: 'bp-chip-dot' }), d.online ? 'Online' : 'Offline')),
-      engines.length ? h('div', { class: 'bp-meta' }, engines.map((e) => h('span', { title: e.note || '' }, `${e.name}${e.version ? ` ${e.version}` : ''}: ${e.available ? 'ready' : (e.note || 'not available')}`))) : null,
-      (d.authorizedRoots || []).length && revoked ? null : (d.authorizedRoots || []).length
-        ? h('div', null, h('p', { class: 'bp-small' }, 'Folders Chalk may look in (set on the computer):'), h('ul', { class: 'bp-list' }, d.authorizedRoots.map((r) => h('li', null, h('span', { class: 'bp-path' }, r)))))
-        : (revoked ? null : h('p', { class: 'bp-small' }, 'No folders yet. Open Chalk for Mac on that computer and use Build, Computers, Add a folder. On Linux or Windows, run chalk-agent roots add followed by a folder.')),
-      revoked ? null : h('div', { class: 'bp-actions left' },
-        btn('Rename', { cls: 'small', onclick: () => renameDevice(d) }),
-        btn('Find projects', { cls: 'small', icon: 'search', disabled: !d.online, title: d.online ? undefined : 'The computer must be online', onclick: () => openDiscover({ deviceId: d.id }) }),
-        btn('Revoke', { cls: 'small danger', onclick: () => revokeDevice(d) })));
-    return card;
-  }
-
-  function renameDevice(d) {
-    const dlg = dialog({ title: 'Rename this computer' });
-    const input = h('input', { type: 'text', maxlength: '60', value: d.name || '', 'aria-label': 'Computer name' });
-    const err = h('p', { class: 'bp-form-error', role: 'alert' });
-    const save = btn('Save', { cls: 'primary', type: 'submit' });
-    const form = h('form', { class: 'bp-stack', onsubmit: async (e) => {
-      e.preventDefault();
-      const name = input.value.trim();
-      if (!name) { err.textContent = 'Give it a name you will recognise.'; return; }
-      save.disabled = true;
-      try {
-        await api(`${BASE}/devices/${enc(d.id)}`, { method: 'PATCH', body: { name } });
-        dlg.close();
-        toast('Renamed.', 'success');
-        loadOverview();
-      } catch (ex) { err.textContent = errText(ex); save.disabled = false; }
-    } }, h('label', { class: 'bp-field' }, h('span', { class: 'bp-label' }, 'Name'), input), err,
-    h('div', { class: 'bp-actions' }, btn('Cancel', { cls: 'ghost', onclick: () => dlg.close() }), save));
-    dlg.body.append(form);
-    input.focus(); input.select();
-  }
-
-  async function revokeDevice(d) {
-    const ok = await confirmDialog({
-      title: `Revoke “${d.name || 'this computer'}”?`,
-      body: ['Any task running on this computer stops and is marked Interrupted. Its connection token is cancelled right away, so Chalk can no longer reach it until you pair it again.', 'Nothing on the computer is deleted, and work already done in your projects stays where it is.'],
-      confirmLabel: 'Revoke this computer', danger: true,
-    });
-    if (!ok) return;
-    try {
-      await api(`${BASE}/devices/${enc(d.id)}`, { method: 'DELETE' });
-      toast('Computer revoked.', 'success');
-      loadOverview();
-    } catch (e) { toast(errText(e), 'error'); }
-  }
-
-  // ───────────────────────── pairing ("Connect your computer") ─────────────────────────
+  // ───────────────────────── connect a computer ─────────────────────────
   function openPairing() {
     let stopCountdown = null; let stopPoll = null;
     const stopAll = () => { if (stopCountdown) stopCountdown(); if (stopPoll) stopPoll(); stopCountdown = stopPoll = null; };
-    const d = dialog({ title: 'Connect your computer', sub: 'Build Pro works on the computer where your projects live. This takes about a minute.', wide: true, onClose: stopAll });
+    const d = dialog({ title: 'Connect a computer', wide: true, onClose: stopAll });
     const known = new Set((B.ov?.devices || []).map((x) => x.id));
     const host = h('div', { class: 'bp-stack' });
     d.body.append(host);
 
     const isMac = /Mac/i.test(navigator.platform || '') || /Macintosh/i.test(navigator.userAgent || '');
     const intro = () => {
-      const codePath = h('div', { class: 'bp-stack' },
-        h('p', { class: 'bp-small' }, 'For a Linux or Windows computer, or a Mac without Chalk installed. Chalk gives you a one-time code, you paste a single line into a terminal on that computer, and the two connect. The code works once and expires after 10 minutes.'),
-        h('div', { class: 'bp-actions left' }, btn('Create a code', { cls: isMac ? '' : 'primary', onclick: create })));
       const others = h('details', { class: 'bp-more', open: isMac ? null : '' },
-        h('summary', null, isMac ? 'Linux, Windows, or a Mac without the app' : 'Connect a computer without Chalk for Mac'),
-        codePath);
+        h('summary', null, isMac ? 'Another computer' : 'Without Chalk for Mac'),
+        h('div', { class: 'bp-actions left' }, btn('Get a code', { cls: isMac ? '' : 'primary', onclick: create })));
       host.replaceChildren(
-        h('p', { class: 'bp-lede' }, 'Chalk for Mac sets Build Pro up in a few clicks. It includes the Chalk Desktop Agent and the OpenCode coding engine, so there is nothing to install and no Terminal.'),
-        h('ol', { class: 'bp-steps' },
-          h('li', null, h('div', null, h('p', null, 'Open Chalk for Mac and sign in.'), h('p', { class: 'bp-small' }, 'Don’t have it yet? Download it below.'))),
-          h('li', null, h('div', null, h('p', null, 'Go to Build and click “Set up this Mac”.'), h('p', { class: 'bp-small' }, 'You choose the folder where your projects live. Chalk only looks inside it.')))),
-        h('div', { class: 'bp-actions left' }, h('a', { class: 'btn primary', href: '/download/chalk-mac.zip', download: '' }, 'Download Chalk for Mac')),
+        isMac ? h('ol', { class: 'bp-steps' },
+          h('li', null, h('div', null, h('p', null, 'Open Chalk for Mac.'))),
+          h('li', null, h('div', null, h('p', null, 'Go to Build and choose Connect a computer.')))) : null,
+        isMac ? h('div', { class: 'bp-actions left' }, h('a', { class: 'btn primary', href: '/download/chalk-mac.zip', download: '' }, 'Download Chalk for Mac')) : null,
         others);
     };
 
     async function create() {
-      host.replaceChildren(h('div', { class: 'bp-wait' }, h('span', { class: 'bp-spin' }), 'Creating your code…'));
+      host.replaceChildren(h('div', { class: 'bp-wait' }, h('span', { class: 'bp-spin' }), 'Getting a code…'));
       try {
-        // Baseline from the server right now, not from a possibly stale overview.
         try { (await api(`${BASE}/devices`)).devices.forEach((x) => known.add(x.id)); } catch { /* the overview baseline still applies */ }
         const r = await api(`${BASE}/devices/pair`, { method: 'POST', body: {} });
         showCode(r);
@@ -815,14 +549,12 @@
     function showCode(r) {
       const expires = sec(r.expiresAt) || (nowSec() + 600);
       const left = h('span', { class: 'bp-count-down' }, '10:00');
-      const status = h('div', { class: 'bp-wait', role: 'status', 'aria-live': 'polite' }, h('span', { class: 'bp-spin' }), 'Waiting for your computer to connect…');
+      const status = h('div', { class: 'bp-wait', role: 'status', 'aria-live': 'polite' }, h('span', { class: 'bp-spin' }), 'Waiting for your computer…');
       host.replaceChildren(
-        h('ol', { class: 'bp-steps' },
-          h('li', null, h('div', null, h('p', null, 'On the computer you want Chalk to work on, open a Terminal window.'), h('p', { class: 'bp-small' }, 'On a Mac: press ⌘ Space, type “Terminal” and press Return. On Windows: open the Start menu and search for “PowerShell”.'))),
-          h('li', null, h('div', null, h('p', null, 'Make sure the Chalk Desktop Agent is installed there. If you’re not sure, step 3 will tell you.'))),
-          h('li', null, h('div', null, h('p', null, 'Paste this line into Terminal and press Return:'), commandBox(r.command || `chalk-agent pair ${r.code}`))),
-          h('li', null, h('div', null, h('p', null, 'Keep this window open. It notices as soon as your computer connects.'), status))),
-        h('p', { class: 'bp-small' }, 'Your code: ', h('code', null, r.code), ' · expires in ', left));
+        h('p', { class: 'bp-lede' }, 'Paste this into a terminal on that computer:'),
+        commandBox(r.command || `chalk-agent pair ${r.code}`),
+        h('p', { class: 'bp-small' }, 'Expires in ', left),
+        status);
       let expired = false;
       const tick = () => {
         const s = Math.max(0, Math.floor(expires - nowSec()));
@@ -831,7 +563,7 @@
           expired = true;
           if (stopPoll) stopPoll();
           status.className = 'bp-wait bad';
-          status.replaceChildren('This code has expired. Codes only work for 10 minutes. ', btn('Make a new code', { cls: 'small', onclick: create }));
+          status.replaceChildren('This code expired. ', btn('Get a new one', { cls: 'small', onclick: create }));
         }
       };
       tick();
@@ -846,7 +578,7 @@
             status.className = 'bp-wait ok';
             status.replaceChildren(ic('check', 15), `${fresh.name || 'Your computer'} is connected.`);
             host.append(h('div', { class: 'bp-actions left' },
-              btn('Find my projects', { cls: 'primary', icon: 'search', onclick: () => { d.close(); openDiscover({ deviceId: fresh.id }); } }),
+              btn('Add projects', { cls: 'primary', icon: 'plus', onclick: () => { d.close(); openDiscover({ deviceId: fresh.id }); } }),
               btn('Done', { cls: 'ghost', onclick: () => d.close() })));
             loadOverview();
           }
@@ -856,19 +588,17 @@
     intro();
   }
 
-  // ───────────────────────── discover / connect / relocate ─────────────────────────
+  // ───────────────────────── add a project / find one again ─────────────────────────
   function openDiscover({ deviceId, relocate } = {}) {
     let cancelPoll = null;
     const d = dialog({
-      title: relocate ? `Find “${relocate.name}” again` : 'Find projects on this computer',
-      sub: relocate ? 'Chalk looks inside the folders you authorised for the project’s new home.' : 'Chalk only looks inside the folders you authorised on your computer, and only for code projects.',
+      title: relocate ? `Find ${relocate.name}` : 'Add a project',
       wide: true,
       onClose: () => { if (cancelPoll) cancelPoll(); },
     });
     const host = h('div', { class: 'bp-stack' });
     d.body.append(host);
     const online = (B.ov?.devices || []).filter((x) => x.online && !x.revokedAt);
-    const target = relocate ? (B.ov?.devices || []).find((x) => x.id === relocate.deviceId) : null;
 
     function pickDevice() {
       if (relocate) return start(relocate.deviceId);
@@ -876,23 +606,23 @@
       if (online.length === 1) return start(online[0].id);
       if (!online.length) {
         host.replaceChildren(
-          h('div', { class: 'bp-note warn' }, 'Your computer needs to be on and online so Chalk’s helper can look. It starts by itself when the computer logs in.'),
+          h('div', { class: 'bp-note warn' }, 'Your computer is offline.'),
           h('div', { class: 'bp-actions' }, btn('Close', { cls: 'ghost', onclick: () => d.close() }), btn('Check again', { onclick: async () => { await loadOverview(); d.close(); openDiscover({ deviceId, relocate }); } })));
         return null;
       }
       const sel = h('select', { 'aria-label': 'Computer' }, online.map((x) => h('option', { value: x.id }, x.name)));
-      host.replaceChildren(h('label', { class: 'bp-field' }, h('span', { class: 'bp-label' }, 'Which computer?'), sel),
-        h('div', { class: 'bp-actions' }, btn('Look for projects', { cls: 'primary', onclick: () => start(sel.value) })));
+      host.replaceChildren(h('label', { class: 'bp-field' }, h('span', { class: 'bp-label' }, 'Computer'), sel),
+        h('div', { class: 'bp-actions' }, btn('Look', { cls: 'primary', onclick: () => start(sel.value) })));
       return null;
     }
 
     async function start(devId) {
       const dev = (B.ov?.devices || []).find((x) => x.id === devId);
-      if (relocate && dev && !dev.online) {
-        host.replaceChildren(h('div', { class: 'bp-note warn' }, `${dev.name || 'That computer'} is offline, so Chalk can’t look for the project. Make sure it is on and online (Chalk’s helper starts when it logs in), then try again.`));
+      if (dev && !dev.online) {
+        host.replaceChildren(h('div', { class: 'bp-note warn' }, `${dev.name || 'That computer'} is offline.`));
         return;
       }
-      host.replaceChildren(h('div', { class: 'bp-wait', role: 'status' }, h('span', { class: 'bp-spin' }), 'Asking your computer to look…'));
+      host.replaceChildren(h('div', { class: 'bp-wait', role: 'status' }, h('span', { class: 'bp-spin' }), 'Looking for projects…'));
       const startedAt = nowSec();
       try {
         await api(`${BASE}/devices/${enc(devId)}/discover`, { method: 'POST', body: {} });
@@ -906,7 +636,7 @@
           if (at && at >= startedAt - 3) return showCandidates(r.candidates || [], devId);
           if (!at && (r.candidates || []).length) return showCandidates(r.candidates, devId);
         } catch (e) { if (tries > 3) return fail(errText(e), devId); }
-        if (tries >= 30) return fail('The scan is taking longer than expected. Make sure the Chalk Desktop Agent is running on your computer.', devId);
+        if (tries >= 30) return fail('Your computer didn’t answer. Make sure Chalk is running on it.', devId);
         cancelPoll = later(poll, 1500);
       };
       cancelPoll = later(poll, 1200);
@@ -918,57 +648,51 @@
     }
 
     function showCandidates(cands, devId) {
-      const dev = (B.ov?.devices || []).find((x) => x.id === devId) || target;
-      const roots = dev?.authorizedRoots || [];
       const kids = [];
       const connected = new Set(projects().map((p) => `${p.deviceId}|${p.displayPath}`));
       if (relocate) {
         const sorted = [...cands].sort((a, b) => (b.matchesProject === relocate.id) - (a.matchesProject === relocate.id));
-        if (!sorted.length) kids.push(h('div', { class: 'bp-note' }, 'Chalk didn’t find a project to replace this one in the folders you authorised. If it moved somewhere else, add that folder from Chalk on your computer (Build, Computers, Add a folder), then try again.'));
+        if (!sorted.length) kids.push(h('div', { class: 'bp-note' }, 'Not found.'));
         sorted.forEach((c) => kids.push(candidateRow(c, {
-          match: c.matchesProject === relocate.id, label: 'Use this folder',
+          match: c.matchesProject === relocate.id, label: 'Use this',
           action: async (b) => {
             b.disabled = true;
             try {
               await api(`${BASE}/projects/${enc(relocate.id)}/relocate`, { method: 'POST', body: { candidateId: c.candidateId } });
-              toast('Reconnecting the project…', 'success');
+              toast('Reconnecting…', 'success');
               d.close();
-              later(() => { loadOverview(); if (B.route.page === 'project') loadProject({ quiet: true }); }, 1500);
-              later(() => { loadOverview({ quiet: true }); if (B.route.page === 'project') loadProject({ quiet: true }); }, 5000);
+              later(() => loadOverview(), 1500);
+              later(() => loadOverview({ quiet: true }), 5000);
             } catch (e) { toast(errText(e), 'error'); b.disabled = false; }
           },
         })));
       } else {
-        if (!cands.length) kids.push(h('div', { class: 'bp-note' }, `Chalk didn’t find any projects${roots.length ? ` in ${roots.join(', ')}` : ''}. To let it look somewhere else, add a folder from Chalk on your computer (Build, Computers, Add a folder), then search again.`));
+        if (!cands.length) kids.push(h('div', { class: 'bp-note' }, 'No projects found.'));
         cands.forEach((c) => {
           const already = connected.has(`${devId}|${c.displayPath}`);
           kids.push(candidateRow(c, {
-            label: 'Connect', done: already,
+            label: 'Add', done: already,
             action: async (b, rowEl) => {
               b.disabled = true;
               try {
                 await api(`${BASE}/devices/${enc(devId)}/connect`, { method: 'POST', body: { candidateId: c.candidateId } });
-                b.replaceChildren(h('span', { class: 'bp-spin' }), 'Connecting…');
+                b.replaceChildren(h('span', { class: 'bp-spin' }), 'Adding…');
                 waitForProject(devId, c, b, rowEl);
               } catch (e) { toast(errText(e), 'error'); b.disabled = false; }
             },
           }));
         });
       }
-      if (roots.length) kids.push(h('p', { class: 'bp-small' }, `Searched: ${roots.join(', ')}. To search another folder, add it from Chalk on your computer (Build, Computers, Add a folder).`));
       kids.push(h('div', { class: 'bp-actions' }, btn('Search again', { cls: 'ghost', icon: 'refresh', onclick: () => start(devId) }), btn('Done', { cls: 'primary', onclick: () => d.close() })));
       host.replaceChildren(...kids);
     }
 
     function candidateRow(c, { match, label, action, done }) {
-      // When reconnecting, only a folder the agent recognises as the same project is the suggested choice.
-      const b = btn(done ? 'Already connected' : label, { cls: `small ${done || (relocate && !match) ? '' : 'primary'}`, disabled: !!done });
+      const b = btn(done ? 'Added' : label, { cls: `small ${done || (relocate && !match) ? '' : 'primary'}`, disabled: !!done });
       const row = h('div', { class: `bp-cand${match ? ' match' : ''}` },
         h('div', null,
           h('strong', null, c.name),
-          h('span', { class: 'bp-path' }, c.displayPath),
-          h('span', { class: 'bp-small', style: 'margin:0' }, [c.language, c.remote].filter(Boolean).join(' · ') || 'Git repository'),
-          match ? h('span', { class: 'bp-chip bp-tone-mint', style: 'justify-self:start' }, 'Looks like the same project') : null),
+          h('span', { class: 'bp-path' }, c.displayPath)),
         b);
       if (!done) b.addEventListener('click', () => action(b, row));
       return row;
@@ -984,14 +708,14 @@
           const list = r.projects || [];
           const hit = list.find((p) => p.deviceId === devId && p.displayPath === c.displayPath) || (list.length > before ? list[list.length - 1] : null);
           if (hit) {
-            b.replaceChildren(ic('check', 14), 'Connected');
+            b.replaceChildren(ic('check', 14), 'Added');
             row.classList.add('match');
             loadOverview();
             return;
           }
         } catch { /* try again */ }
         if (tries < 12) later(check, 1500);
-        else { b.replaceChildren('Connect'); b.disabled = false; toast('Still waiting for your computer to confirm. Check Projects in a moment.', 'info'); }
+        else { b.replaceChildren('Add'); b.disabled = false; toast('Your computer hasn’t confirmed yet.', 'info'); }
       };
       later(check, 1200);
     }
@@ -999,338 +723,54 @@
     pickDevice();
   }
 
-  // ───────────────────────── composer ─────────────────────────
-  function parsePaths(text) {
-    return String(text || '').split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
-  }
-  function badPath(p) {
-    return !p || p.length > 1024 || p.includes('\0') || p.includes('\\') || p.startsWith('/') || p.startsWith('~') || p[1] === ':' || p.split('/').includes('..');
-  }
-
-  function explainError(e) {
-    const code = e?.body?.code;
-    const msg = errText(e);
-    if (e?.status === 403 && (code === 'pro_required' || code === 'pro_suspended')) return { kind: 'pro', text: msg };
-    if (e?.status === 429 || code === 'usage_limit') {
-      const r = e?.body?.resetsAt;
-      return { kind: 'limit', text: `${msg}${r ? ` It resets ${dayLabel(r)}.` : ''}` };
-    }
-    if (e?.status === 409 && code === 'agent_offline') return { kind: 'offline', text: msg };
-    if (e?.status === 409 && code === 'project_busy') return { kind: 'busy', text: msg, holder: e?.body?.holderTaskId };
-    if (e?.status === 409 && code === 'project_unavailable') return { kind: 'unavailable', text: msg };
-    if (e?.status === 404) return { kind: 'missing', text: 'That project isn’t connected any more. Refresh the page and pick another.' };
-    return { kind: 'other', text: msg };
-  }
-
-  /** The one form behind New task, a project's own box, and "Continue" on a finished task. */
-  function buildComposer(opts = {}) {
-    const { project = null, parentTaskId = null, compact = false, placeholder, submitLabel = 'Start task', onCreated, defaultKind = 'edit', prefill = '', projectId = '' } = opts;
-    const name = uid('bp-kind');
-    let forcedOffline = false;
-    const err = h('div', { class: 'bp-form-error', role: 'alert' });
-    const ta = h('textarea', { rows: compact ? '3' : '5', maxlength: '8000', placeholder: placeholder || 'What should Chalk do? e.g. “Fix the login button so it works on phones, then run the tests.”', 'aria-label': 'What should Chalk do?', required: true });
-    ta.value = prefill;
-    let select = null;
-    const projectField = project ? null : (() => {
-      const list = projects();
-      select = h('select', { 'aria-label': 'Project' });
-      list.forEach((p) => select.append(h('option', { value: p.id, disabled: p.freshness === 'unavailable' }, `${p.name} — ${p.displayPath}${p.freshness === 'unavailable' ? ' (unavailable)' : ''}`)));
-      const want = projectId || B.lastProject;
-      if (want && list.some((p) => p.id === want && p.freshness !== 'unavailable')) select.value = want;
-      else { const first = list.find((p) => p.freshness !== 'unavailable'); if (first) select.value = first.id; }
-      return h('label', { class: 'bp-field' }, h('span', { class: 'bp-label' }, 'Project'), select);
-    })();
-    const kindOpt = (v, l, dsc) => h('label', { class: 'bp-seg-opt' }, h('input', { type: 'radio', name, value: v, checked: v === defaultKind }), h('span', null, h('b', null, l), h('small', null, dsc)));
-    const seg = h('div', { class: 'bp-seg', role: 'radiogroup', 'aria-label': 'What may Chalk do?' },
-      kindOpt('edit', 'Make changes', 'Chalk may edit files and run commands. Anything risky asks you first.'),
-      kindOpt('inspect', 'Inspect only (no changes)', 'Chalk reads and explains. It never writes.'));
-    const paths = h('textarea', { rows: '3', placeholder: 'src/\nREADME.md', 'aria-label': 'Files it will touch' });
-    const adv = h('details', { class: 'bp-adv' },
-      h('summary', null, 'Advanced: files it will touch'),
-      h('p', { class: 'bp-small', style: 'margin:0 0 8px' }, 'One path per line, relative to the project (a trailing / means a whole folder). If you list them, tasks that touch different files can run side by side. If you leave this empty, Chalk treats the whole project as in use while it works.'),
-      paths);
-    const queue = h('input', { type: 'checkbox' });
-    const queueRow = h('label', { class: 'bp-check', hidden: true }, queue, h('span', null, 'Queue it until my computer is back', h('small', null, 'It waits up to 30 minutes for the agent to come online, then starts by itself.')));
-    const submit = btn(submitLabel, { cls: 'primary', type: 'submit' });
-    const form = h('form', { class: `bp-composer${compact ? ' compact' : ''}`, novalidate: true }, projectField, h('label', { class: 'bp-field' }, h('span', { class: 'bp-label' }, compact ? 'Instruction' : 'What should Chalk do?'), ta), seg, adv, queueRow, err, h('div', { class: 'bp-actions' }, submit));
-
-    const selected = () => project || projectById(select?.value);
-    const syncOffline = () => {
-      const p = selected();
-      const off = forcedOffline || (p ? p.online === false : agent().state === 'offline');
-      queueRow.hidden = !off;
-      if (!off) queue.checked = false;
-    };
-    if (select) select.addEventListener('change', syncOffline);
-    syncOffline();
-
-    form.addEventListener('submit', async (ev) => {
-      ev.preventDefault();
-      err.replaceChildren();
-      const p = selected();
-      const text = ta.value.trim();
-      if (!p) { err.textContent = projects().length ? 'Choose a project first.' : 'There’s no project yet. Connect one first.'; return; }
-      if (!text) { err.textContent = 'Tell Chalk what you’d like it to do.'; ta.focus(); return; }
-      const list = parsePaths(paths.value);
-      const bad = list.find(badPath);
-      if (bad) { adv.open = true; err.textContent = `“${clip(bad, 60)}” isn’t a path inside the project. Use relative paths such as src/ or README.md.`; return; }
-      const kind = form.querySelector(`input[name="${name}"]:checked`)?.value || 'edit';
-      const body = { projectId: p.id, instruction: text, kind };
-      if (list.length) body.intentPaths = list;
-      if (parentTaskId) body.parentTaskId = parentTaskId;
-      if (!queueRow.hidden && queue.checked) body.queueIfOffline = true;
-      submit.disabled = true;
-      const label = submit.textContent;
-      submit.replaceChildren(h('span', { class: 'bp-spin' }), 'Starting…');
+  function renameDevice(d) {
+    const dlg = dialog({ title: 'Rename computer' });
+    const input = h('input', { type: 'text', maxlength: '60', value: d.name || '', 'aria-label': 'Computer name' });
+    const err = h('p', { class: 'bp-form-error', role: 'alert' });
+    const save = btn('Save', { cls: 'primary', type: 'submit' });
+    const form = h('form', { class: 'bp-stack', onsubmit: async (e) => {
+      e.preventDefault();
+      const name = input.value.trim();
+      if (!name) { err.textContent = 'Enter a name.'; return; }
+      save.disabled = true;
       try {
-        const r = await api(`${BASE}/tasks`, { method: 'POST', body });
-        B.lastProject = p.id;
-        ta.value = '';
-        loadOverview({ quiet: true });
-        if (onCreated) onCreated(r.task || r);
-      } catch (e) {
-        const x = explainError(e);
-        err.replaceChildren(x.text);
-        if (x.kind === 'offline') {
-          forcedOffline = true; syncOffline();
-          err.append(h('span', { class: 'bp-small' }, 'You can tick “Queue it until my computer is back” above, and Chalk will start it when the agent returns.'));
-        } else if (x.kind === 'busy') {
-          err.append(h('span', { class: 'bp-small' }, 'Wait for it to finish, run an “Inspect only” task (those can run alongside), or list different files under Advanced so the two don’t overlap.'));
-          if (x.holder) err.append(btn('Open the task that’s running', { cls: 'small', onclick: () => { closeDialogs(); openTask(x.holder); } }));
-        } else if (x.kind === 'unavailable') {
-          err.append(h('span', { class: 'bp-small' }, 'Find the project again from the Projects tab, then retry.'));
-        } else if (x.kind === 'pro') {
-          loadOverview();
-        }
-      } finally {
-        submit.disabled = false;
-        submit.textContent = label;
-      }
-    });
-    return { el: form, focus: () => ta.focus(), textarea: ta };
+        await api(`${BASE}/devices/${enc(d.id)}`, { method: 'PATCH', body: { name } });
+        dlg.close();
+        loadOverview();
+      } catch (ex) { err.textContent = errText(ex); save.disabled = false; }
+    } }, h('label', { class: 'bp-field' }, h('span', { class: 'bp-label' }, 'Name'), input), err,
+    h('div', { class: 'bp-actions' }, btn('Cancel', { cls: 'ghost', onclick: () => dlg.close() }), save));
+    dlg.body.append(form);
+    input.focus(); input.select();
   }
 
-  const closeDialogs = () => document.querySelectorAll('dialog.bp-dialog[open]').forEach((d) => d.close());
-
-  function openNewTask({ projectId = '', prefill = '' } = {}) {
-    const ov = B.ov;
-    if (!ov?.entitled) return;
-    const d = dialog({ title: 'New task', sub: 'Say what you want in your own words. Chalk will check your project first, then work on your computer.', wide: true });
-    if (!projects().length) {
-      d.body.append(
-        h('div', { class: 'bp-note warn' }, agent().state === 'none' ? 'Connect your computer first, then choose a project for Chalk to work in.' : 'Chalk needs a project to work in. Find the ones on your computer, or start from an idea and Chalk will show you how.'),
-        h('div', { class: 'bp-actions' },
-          btn('Start from an idea', { onclick: () => { d.close(); openGuided(); } }),
-          agent().state === 'none'
-            ? btn('Connect your computer', { cls: 'primary', icon: 'laptop', onclick: () => { d.close(); openPairing(); } })
-            : btn('Find projects', { cls: 'primary', icon: 'search', onclick: () => { d.close(); openDiscover({}); } })));
-      return;
-    }
-    const c = buildComposer({ projectId, prefill, onCreated: (t) => { d.close(); toast('Task started.', 'success', 2000); openTask(t.id, { back: { page: 'home' } }); } });
-    d.body.append(c.el, h('p', { class: 'bp-small' }, 'New to this? ', h('button', { type: 'button', class: 'bp-link', style: 'font-size:12px;font-weight:600', onclick: () => { d.close(); openGuided(); } }, 'Start from an idea instead')));
-    c.focus();
-  }
-
-  // ───────────────────────── guided start for non-developers ─────────────────────────
-  function openGuided() {
-    const d = dialog({ title: 'Start from an idea', sub: 'No technical knowledge needed. Answer three quick questions and Chalk will turn them into a first task.', wide: true });
-    const host = h('div', { class: 'bp-stack' });
-    d.body.append(host);
-    const answers = { what: '', who: '', extras: '' };
-    const examples = ['A website for my business', 'A small app that tracks something for me', 'A script that tidies up my files'];
-
-    function stepQuestions() {
-      const what = h('textarea', { rows: '3', placeholder: 'e.g. A website for my bakery with our menu, opening hours and a map', 'aria-label': 'What would you like Chalk to build?' });
-      const who = h('input', { type: 'text', placeholder: 'e.g. Customers who find us on Google', 'aria-label': 'Who is it for?' });
-      const extras = h('input', { type: 'text', placeholder: 'e.g. A contact form, warm colours, works well on phones', 'aria-label': 'Anything it must include or look like?' });
-      what.value = answers.what; who.value = answers.who; extras.value = answers.extras;
-      const err = h('p', { class: 'bp-form-error', role: 'alert' });
-      host.replaceChildren(
-        h('div', { class: 'bp-row' }, examples.map((x) => h('button', { type: 'button', class: 'bp-chip bp-tone-muted', style: 'cursor:pointer', onclick: () => { what.value = x; what.focus(); } }, x))),
-        h('label', { class: 'bp-field' }, h('span', { class: 'bp-label' }, '1. What would you like Chalk to build?'), what),
-        h('label', { class: 'bp-field' }, h('span', { class: 'bp-label' }, '2. Who is it for?'), who),
-        h('label', { class: 'bp-field' }, h('span', { class: 'bp-label' }, '3. Anything it must include or look like? (optional)'), extras),
-        err,
-        h('div', { class: 'bp-actions' }, btn('Cancel', { cls: 'ghost', onclick: () => d.close() }), btn('Next', { cls: 'primary', onclick: () => {
-          if (!what.value.trim()) { err.textContent = 'Tell Chalk what you’d like to build first.'; what.focus(); return; }
-          answers.what = what.value.trim(); answers.who = who.value.trim(); answers.extras = extras.value.trim();
-          stepWhere();
-        } })));
-      what.focus();
-    }
-
-    function instruction() {
-      return [
-        'Build the following for me in this project.',
-        '',
-        `What I want: ${answers.what}`,
-        answers.who ? `Who it’s for: ${answers.who}` : null,
-        answers.extras ? `It should include or look like: ${answers.extras}` : null,
-        '',
-        'Start with a simple first version that works. Explain what you made in plain words and tell me how I can open it.',
-      ].filter((x) => x !== null).join('\n');
-    }
-
-    function stepWhere() {
-      const ov = B.ov;
-      const list = projects().filter((p) => p.freshness !== 'unavailable');
-      const kids = [h('p', { class: 'bp-lede' }, 'Chalk builds inside a project — a folder on your computer. That keeps everything it makes in one place that you own.')];
-      if (agent().state === 'none') {
-        kids.push(h('div', { class: 'bp-note warn' }, 'First, connect your computer so Chalk has somewhere to build.'),
-          h('div', { class: 'bp-actions' }, btn('Back', { cls: 'ghost', onclick: stepQuestions }), btn('Connect your computer', { cls: 'primary', icon: 'laptop', onclick: () => { d.close(); openPairing(); } })));
-        host.replaceChildren(...kids);
-        return;
-      }
-      const err = h('p', { class: 'bp-form-error', role: 'alert' });
-      let choice = list[0]?.id || '__new';
-      const radios = [];
-      list.forEach((p) => radios.push(h('label', { class: 'bp-seg-opt' }, h('input', { type: 'radio', name: 'bp-where', value: p.id, checked: p.id === choice, onchange: () => { choice = p.id; stepWhereRefresh(); } }), h('span', null, h('b', null, `Use “${p.name}”`), h('small', null, p.displayPath)))));
-      radios.push(h('label', { class: 'bp-seg-opt' }, h('input', { type: 'radio', name: 'bp-where', value: '__new', checked: choice === '__new', onchange: () => { choice = '__new'; stepWhereRefresh(); } }), h('span', null, h('b', null, 'Make a new project folder'), h('small', null, 'Recommended if this is something brand new.'))));
-      const newBox = h('div', { class: 'bp-stack' });
-      const go = btn('Start building', { cls: 'primary' });
-      function stepWhereRefresh() {
-        newBox.replaceChildren();
-        if (choice === '__new') {
-          const folder = h('input', { type: 'text', value: 'my-first-project', 'aria-label': 'Folder name' });
-          const cmd = h('div', null);
-          const renderCmd = () => {
-            const slug = folder.value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'my-first-project';
-            cmd.replaceChildren(commandBox(`mkdir -p ~/Projects/${slug} && chalk-agent project add ~/Projects/${slug}`));
-          };
-          folder.addEventListener('input', renderCmd);
-          renderCmd();
-          newBox.append(
-            h('p', { class: 'bp-lede' }, 'Chalk can’t create a folder on your computer by itself — that’s a safety feature. Here’s how to make one in under a minute:'),
-            h('ol', { class: 'bp-steps' },
-              h('li', null, h('div', null, h('p', null, 'Pick a name for the folder:'), folder)),
-              h('li', null, h('div', null, h('p', null, 'Open Terminal on your computer and paste this line, then press Return:'), cmd, h('p', { class: 'bp-small' }, 'If it says the folder isn’t authorised, run chalk-agent roots add ~/Projects first and try again.'))),
-              h('li', null, h('div', null, h('p', null, 'Come back here and press “Check again”.')))),
-            h('div', { class: 'bp-actions left' }, btn('Check again', { icon: 'refresh', onclick: async (e) => {
-              const b = e.currentTarget; b.disabled = true;
-              await loadOverview();
-              b.disabled = false;
-              const now = projects().filter((p) => p.freshness !== 'unavailable');
-              if (now.length > list.length) { toast('Found your new project.', 'success'); stepWhere(); } else toast('Not there yet. Make sure the line ran without errors, then try again.', 'info');
-            } }), btn('Search my folders', { icon: 'search', onclick: () => { d.close(); openDiscover({}); } })));
-          go.disabled = true;
-        } else go.disabled = false;
-      }
-      go.addEventListener('click', async () => {
-        if (choice === '__new') return;
-        err.textContent = '';
-        go.disabled = true;
-        try {
-          const r = await api(`${BASE}/tasks`, { method: 'POST', body: { projectId: choice, instruction: instruction(), kind: 'edit' } });
-          d.close();
-          loadOverview({ quiet: true });
-          openTask((r.task || r).id, { back: { page: 'home' } });
-        } catch (e) {
-          const x = explainError(e);
-          err.textContent = x.kind === 'offline' ? `${x.text} Start the agent on your computer, then try again.` : x.text;
-          go.disabled = false;
-        }
-      });
-      kids.push(h('div', { class: 'bp-seg', style: 'grid-template-columns:1fr', role: 'radiogroup', 'aria-label': 'Where to build' }, radios), newBox, err,
-        h('div', { class: 'bp-actions' }, btn('Back', { cls: 'ghost', onclick: stepQuestions }), go));
-      host.replaceChildren(...kids);
-      stepWhereRefresh();
-      void ov;
-    }
-    stepQuestions();
-  }
-
-  // ───────────────────────── project page ─────────────────────────
-  async function loadProject({ quiet = false } = {}) {
-    const P = B.proj;
-    if (!P) return;
-    try {
-      const r = await api(`${BASE}/projects/${enc(P.id)}`);
-      if (B.proj !== P) return;
-      P.data = r; P.err = null;
-    } catch (e) {
-      if (B.proj !== P) return;
-      P.err = e;
-      if (quiet && P.data) return;
-    }
-    if (B.visible && B.route.page === 'project' && B.route.id === P.id) renderProjectPage({ keepComposer: true });
-  }
-
-  function renderProjectPage({ keepComposer = false } = {}) {
-    const host = $('bp-content');
-    const P = B.proj;
-    if (!host || !P) return;
-    const back = btn('Build', { cls: 'ghost small bp-back', icon: 'back', onclick: () => goHome('projects') });
-    if (!P.data) {
-      if (P.err) {
-        host.replaceChildren(back, h('div', { class: 'bp-card bp-stack', role: 'alert' }, h('h3', null, P.err.status === 404 ? 'That project isn’t connected' : 'Couldn’t load this project'), h('p', { class: 'bp-lede' }, errText(P.err)),
-          h('div', { class: 'bp-actions left' }, btn('Try again', { icon: 'refresh', onclick: () => loadProject() }))));
-      } else {
-        host.replaceChildren(back, h('div', { class: 'bp-card', 'aria-busy': 'true' }, h('div', { class: 'skeleton skeleton-line wide' }), h('div', { class: 'skeleton skeleton-line medium' })));
-      }
-      return;
-    }
-    const { project: p, tasks = [], memory = [] } = P.data;
-    const view = projectById(p.id) || p;
-    const unavailable = p.freshness === 'unavailable';
-    if (!P.composer || !keepComposer) {
-      P.composer = buildComposer({ project: view, compact: true, placeholder: `What should Chalk do in ${p.name}?`, submitLabel: 'Start task', onCreated: (t) => openTask(t.id, { back: { page: 'project', id: p.id } }) });
-    }
-    const stack = [p.language, p.framework].filter(Boolean).join(' · ');
-    const cmds = (list, empty) => (list && list.length
-      ? list.map((c) => h('div', { class: 'bp-cmd-row' },
-        h('div', { class: 'bp-row' }, h('strong', null, c.label), c.lastOk === true ? h('span', { class: 'bp-ok', title: 'The last run passed' }, ic('check', 14)) : c.lastOk === false ? h('span', { class: 'bp-bad', title: 'The last run failed' }, ic('x', 14)) : null,
-          h('span', { class: 'bp-small', style: 'margin:0' }, c.verifiedAt ? `Verified ${ago(c.verifiedAt)}` : 'Not verified yet')),
-        h('code', null, c.command)))
-      : [h('p', { class: 'bp-small', style: 'margin:0' }, empty)]);
-    const fresh = FRESH[p.freshness] || [p.freshness, 'muted', ''];
-
-    fill(host,
-      back,
-      h('header', { class: 'bp-pagehead' },
-        h('div', null, h('p', { class: 'eyebrow' }, 'Project'), h('h2', null, p.name),
-          h('div', { class: 'bp-meta' }, h('span', { class: 'bp-path' }, ic('folder', 13), p.displayPath), stack ? h('span', null, stack) : null, gitLine(p))),
-        h('div', { class: 'bp-row' }, freshChip(p),
-          unavailable ? btn('Find it again', { icon: 'search', onclick: () => openDiscover({ relocate: view }) })
-            : btn('Refresh', { icon: 'refresh', disabled: p.freshness === 'refreshing', onclick: (e) => refreshProject(p, e.currentTarget) }),
-          btn('Disconnect', { cls: 'danger', onclick: () => disconnectProject(p) }))),
-      h('div', { class: 'bp-note' + (p.freshness === 'current' ? '' : (p.freshness === 'unavailable' || p.freshness === 'needs_attention' ? ' bad' : ' warn')) },
-        h('b', null, `${fresh[0]}. `), p.freshnessNote || fresh[2],
-        view.online === false ? ' The computer this project lives on is offline.' : ''),
-      h('section', { class: 'bp-card bp-stack', 'aria-label': 'Ask Chalk' }, h('h3', null, 'Ask Chalk to do something'),
-        unavailable ? h('p', { class: 'bp-small', style: 'margin:0' }, 'Reconnect the project first. It can’t run tasks while its folder is unavailable.') : null,
-        P.composer.el),
-      h('section', { class: 'bp-card bp-stack', 'aria-label': 'About this project' }, h('h3', null, 'About this project'),
-        p.summary ? h('p', { class: 'bp-prose' }, p.summary) : h('p', { class: 'bp-small', style: 'margin:0' }, 'Chalk hasn’t written a summary of this project yet. Run a refresh, or ask it to look around with an inspect-only task.'),
-        p.description ? h('p', { class: 'bp-small', style: 'margin:0' }, p.description) : null,
-        (p.entryPoints || []).length ? h('div', null, h('p', { class: 'bp-small' }, 'Where the project starts'), h('ul', { class: 'bp-list' }, p.entryPoints.map((e) => h('li', null, h('code', null, e))))) : null),
-      h('section', { class: 'bp-card bp-stack', 'aria-label': 'Checks' }, h('h3', null, 'How Chalk checks its work'),
-        h('p', { class: 'bp-small', style: 'margin:0' }, 'Chalk only calls a task “verified” when one of these actually ran and passed.'),
-        h('div', null, h('p', { class: 'bp-small' }, 'Build'), cmds(p.buildCommands, 'No build command found.')),
-        h('div', null, h('p', { class: 'bp-small' }, 'Tests'), cmds(p.testCommands, 'No test command found. Tasks here can finish, but only as “not verified”.'))),
-      h('section', { class: 'bp-stack', 'aria-label': 'Recent tasks' }, h('h3', { class: 'bp-h3' }, 'Recent tasks'),
-        tasks.length ? h('div', { class: 'bp-tasks' }, tasks.map((t) => taskRow(t, { showProject: false }))) : h('p', { class: 'bp-small', style: 'margin:0' }, 'No tasks in this project yet.')),
-      h('section', { class: 'bp-card bp-stack', 'aria-label': 'Permissions' }, h('h3', null, 'What Chalk may do here'),
-        h('p', { class: 'bp-small', style: 'margin:0' }, 'You can make these stricter. To allow more, change them on your computer.'),
-        grantsTable(view, B.ov?.capabilities || [])),
-      memory.length ? h('section', { class: 'bp-card bp-stack', 'aria-label': 'What Chalk remembers' }, h('h3', null, 'What Chalk remembers'),
-        h('ul', { class: 'bp-list' }, memory.map((m) => { const t = typeof m === 'string' ? m : (m?.text || m?.summary || m?.title || ''); return t ? h('li', null, t) : null; }))) : null);
-  }
-
-  async function disconnectProject(p) {
+  async function revokeDevice(d) {
     const ok = await confirmDialog({
-      title: `Disconnect “${p.name}”?`,
-      body: ['Chalk will stop working in this project and forget its notes. Your files, git history and folders on the computer are not touched.', 'You can connect it again later by searching for projects.'],
+      title: `Disconnect ${d.name || 'this computer'}?`,
+      body: ['Running tasks stop. Nothing on the computer is deleted.'],
       confirmLabel: 'Disconnect', danger: true,
     });
     if (!ok) return;
     try {
+      await api(`${BASE}/devices/${enc(d.id)}`, { method: 'DELETE' });
+      loadOverview();
+    } catch (e) { toast(errText(e), 'error'); }
+  }
+
+  async function disconnectProject(p) {
+    const ok = await confirmDialog({
+      title: `Remove ${p.name}?`,
+      body: ['Chalk stops working in this project. Your files and git history are not touched.'],
+      confirmLabel: 'Remove', danger: true,
+    });
+    if (!ok) return;
+    try {
       await api(`${BASE}/projects/${enc(p.id)}/disconnect`, { method: 'POST', body: {} });
-      toast('Disconnecting…', 'success');
-      B.proj = null;
-      goHome('projects');
       later(() => loadOverview(), 1500);
     } catch (e) { toast(errText(e), 'error'); }
   }
+
+  const closeDialogs = () => document.querySelectorAll('dialog.bp-dialog[open]').forEach((d) => d.close());
 
   // ───────────────────────── task: state + stream ─────────────────────────
   function newTask(id) {
@@ -1574,7 +1014,7 @@
   function renderTaskPage(host) {
     const T = B.T;
     if (!T) { goHome(); return; }
-    const back = btn(B.route.back?.page === 'project' ? 'Project' : 'Build', { cls: 'ghost small bp-back', icon: 'back', onclick: goBack });
+    const back = btn('Build', { cls: 'ghost small bp-back', icon: 'back', onclick: goBack });
     T.dom = {
       head: h('section', { class: 'bp-card bp-task-head', 'aria-label': 'Task' }),
       now: h('div', { role: 'status', 'aria-live': 'polite' }),
@@ -1586,14 +1026,13 @@
       conn: h('span', { class: 'bp-conn' }),
       timeline: h('ol', { class: 'bp-tl' }),
       scroll: null,
-      cont: h('div'),
     };
     T.dom.scroll = h('div', { class: 'bp-tl-scroll', tabindex: '0', role: 'region', 'aria-label': 'Activity log' }, T.dom.timeline);
     T.dom.scroll.addEventListener('scroll', () => { const s = T.dom.scroll; T.pinned = s.scrollHeight - s.scrollTop - s.clientHeight < 48; });
     T.diffKey = '';
     T.rebuild = true;
     T.dom.activity = h('section', { 'aria-label': 'Activity' }, h('div', { class: 'bp-sec-title' }, h('h3', { class: 'bp-h3' }, 'What happened'), T.dom.conn), T.dom.scroll);
-    host.replaceChildren(back, T.dom.head, T.dom.now, T.dom.notes, T.dom.approvals, T.dom.outcome, T.dom.files, T.dom.diff, T.dom.activity, T.dom.cont);
+    host.replaceChildren(back, T.dom.head, T.dom.now, T.dom.notes, T.dom.approvals, T.dom.outcome, T.dom.files, T.dom.diff, T.dom.activity);
     renderTaskParts(T);
     flushTimeline(T);
   }
@@ -1611,7 +1050,6 @@
     renderOutcome(T);
     renderFiles(T);
     renderDiff(T);
-    renderContinue(T);
     renderConn(T);
     flushTimeline(T);
   }
@@ -1622,8 +1060,8 @@
     T.dom.head.replaceChildren(
       h('h3', null, pro ? 'Build Pro isn’t available on your account' : e.status === 404 ? 'That task isn’t available' : 'Couldn’t load this task'),
       h('p', { class: 'bp-lede' }, pro ? (e.body?.error || INVITE) : e.status === 404 ? 'It may belong to a different account, or it may have been removed.' : errText(e)),
-      h('div', { class: 'bp-actions left' }, btn('Back to Build', { onclick: goBack }), pro ? null : btn('Try again', { icon: 'refresh', onclick: () => { T.loadErr = null; renderTaskPage($('bp-content')); refreshTask(T); } })));
-    for (const k of ['now', 'notes', 'approvals', 'outcome', 'files', 'diff', 'cont']) T.dom[k]?.replaceChildren();
+      h('div', { class: 'bp-actions left' }, btn('Back', { onclick: goBack }), pro ? null : btn('Try again', { icon: 'refresh', onclick: () => { T.loadErr = null; renderTaskPage($('bp-content')); refreshTask(T); } })));
+    for (const k of ['now', 'notes', 'approvals', 'outcome', 'files', 'diff']) T.dom[k]?.replaceChildren();
     T.dom.activity.hidden = true;
   }
 
@@ -1647,7 +1085,7 @@
     const instr = h('p', { class: `bp-instruction${long ? ' clamp' : ''}` }, t.instruction || '');
     const meta = h('div', { class: 'bp-meta' },
       h('span', null, ic('laptop', 13), t.deviceName || 'Computer'),
-      h('span', null, ic('folder', 13), t.projectId ? h('button', { type: 'button', class: 'bp-link', style: 'font-size:12.5px;font-weight:500;color:var(--ink-soft)', onclick: () => openProject(t.projectId) }, t.projectName || 'Project') : (t.projectName || 'Project')),
+      h('span', null, ic('folder', 13), t.projectName || 'Project'),
       (t.branch || T.outcome?.branch) ? h('span', null, ic('branch', 13), t.branch || T.outcome.branch, t.headBefore ? ` · ${short(t.headBefore)}${t.headAfter && t.headAfter !== t.headBefore ? ` → ${short(t.headAfter)}` : ''}` : '') : null,
       h('span', null, t.kind === 'inspect' ? 'Inspect only' : 'Can change files'),
       h('span', null, ic('clock', 13), h('span', { 'data-elapsed': '' }, fmtDur(elapsedNow(T)))),
@@ -1657,7 +1095,7 @@
     if (live) {
       actions.append(btn(t.state === 'cancelling' ? 'Stopping…' : 'Stop task', { cls: 'danger small', icon: 'stop', disabled: t.state === 'cancelling', onclick: () => cancelTask(T) }));
     }
-    actions.append(btn('Talk about this in chat', { cls: 'small', icon: 'chat', onclick: () => talkAboutTask(t) }));
+    actions.append(btn(live ? 'Message Build' : 'Keep going', { cls: 'small', icon: 'chat', onclick: () => talkAboutTask(t) }));
     fill(host,
       h('div', { class: 'bp-spread' }, h('div', { class: 'bp-row' }, stateChip(t), p && p.online === false && live ? h('span', { class: 'bp-chip bp-tone-sun' }, 'Computer offline') : null), actions),
       instr,
@@ -1671,11 +1109,11 @@
     const act = T.activity?.label || t.activity?.label;
     const tool = T.activity?.tool || t.activity?.tool;
     switch (t.state) {
-      case 'queued': return { text: t.offlineNote || 'Waiting for your computer to pick this up. It starts by itself when the agent is ready.', tone: 'sun' };
+      case 'queued': return { text: t.offlineNote || 'Waiting for your computer.', tone: 'sun' };
       case 'preflight': return { text: 'Checking the repository before touching anything…', tone: 'mint' };
       case 'running': return { text: act ? `${act}${tool ? ` · ${tool}` : ''}` : 'Working…', tone: 'mint' };
-      case 'waiting_approval': return { text: 'Waiting for your OK on the card below. Nothing else happens until you answer.', tone: 'sun' };
-      case 'paused': return { text: 'Paused. The repository changed underneath the task, so Chalk stopped to let you decide.', tone: 'sun' };
+      case 'waiting_approval': return { text: 'Waiting for your OK.', tone: 'sun' };
+      case 'paused': return { text: 'Paused. The repository changed underneath it.', tone: 'sun' };
       case 'cancelling': return { text: 'Stopping…', tone: 'muted' };
       default: return null;
     }
@@ -1693,7 +1131,7 @@
     const kids = [];
     if (t?.offlineNote && t.state !== 'queued') kids.push(h('div', { class: 'bp-note warn' }, t.offlineNote));
     if (t?.state === 'paused' && !T.pending.length) {
-      kids.push(h('div', { class: 'bp-note warn' }, h('b', null, 'The repository changed underneath this task. '), 'Chalk stopped and has not overwritten anything. It will wait here for you.'));
+      kids.push(h('div', { class: 'bp-note warn' }, h('b', null, 'The repository changed underneath this task. '), 'Nothing was overwritten.'));
     }
     T.dom.notes.replaceChildren(...kids);
   }
@@ -1719,7 +1157,7 @@
       h('h3', null, a.title || 'Chalk needs your OK'));
     if (a.detail) card.append(h('p', null, a.detail));
     if (meta.warn) card.append(h('p', { class: 'bp-small', style: 'margin:0;color:var(--coral)' }, meta.warn));
-    if (a.kind === 'external_change') card.append(h('div', { class: 'bp-note' }, h('b', null, 'Nothing was overwritten. '), 'Something in the repository changed while this task was running, such as a branch switch or edits to files it was using. Approve to continue from the repository as it is now. Deny to stop the task.'));
+    if (a.kind === 'external_change') card.append(h('div', { class: 'bp-note' }, h('b', null, 'Nothing was overwritten. '), 'The repository changed while this ran. Approve to continue from its current state, or deny to stop.'));
     if (a.command) card.append(h('pre', { class: 'bp-code', tabindex: '0', 'aria-label': 'Exact command' }, a.command));
     if ((a.paths || []).length) card.append(h('ul', { class: 'bp-paths', 'aria-label': 'Files involved' }, a.paths.map((p) => h('li', null, h('code', null, p)))));
     const acts = h('div', { class: 'bp-actions' });
@@ -1751,7 +1189,7 @@
   async function cancelTask(T) {
     const ok = await confirmDialog({
       title: 'Stop this task?',
-      body: ['Chalk stops as soon as it safely can. Changes made so far stay on your computer — nothing is reset, deleted or undone.'],
+      body: ['Changes made so far stay on your computer.'],
       confirmLabel: 'Stop task', danger: true, cancelLabel: 'Keep going',
     });
     if (!ok) return;
@@ -1763,10 +1201,10 @@
     } catch (e) { toast(errText(e), 'error'); }
   }
 
+  /** Continue or ask about a task in the Build thread. The Build manager reads the task id from the message. */
   function talkAboutTask(t) {
-    const what = clip(oneLine(t.instruction), 140);
-    const prompt = `Tell me about my Build Pro task "${what}"${t.projectName ? ` on ${t.projectName}` : ''} (task id ${t.id}). It is currently: ${stateLabel(t)}. Check its status, explain in plain words what happened, and tell me what to do next.`;
-    if (shell().askChalk) shell().askChalk(prompt);
+    const what = clip(oneLine(t.instruction), 80);
+    openBuildThread({ project: t.projectId, prefill: `About “${what}” (task ${t.id}): ` });
   }
 
   // ── changed files ──
@@ -1796,9 +1234,9 @@
         return h('li', { class: 'bp-file' },
           h('span', { class: `bp-file-kind bp-tone-${k[1]}`, title: k[2], 'aria-label': k[2] }, k[0]),
           path,
-          f.redacted ? h('span', { class: 'bp-chip bp-tone-muted', title: 'This looks like a file that may hold secrets, such as .env. Its contents stay on your computer and are never shown here.' }, ic('shield', 12), 'content hidden')
+          f.redacted ? h('span', { class: 'bp-chip bp-tone-muted', title: 'May hold secrets. Its contents stay on your computer.' }, ic('shield', 12), 'content hidden')
             : h('span', { class: 'bp-meta' }, h('span', { class: 'bp-add' }, `+${f.additions || 0}`), h('span', { class: 'bp-del' }, `−${f.deletions || 0}`)),
-          f.hadPriorChanges ? h('span', { class: 'bp-chip bp-tone-lilac', title: 'You already had uncommitted edits in this file when the task began. Chalk built on top of them instead of replacing them.' }, 'already had your uncommitted changes') : null);
+          f.hadPriorChanges ? h('span', { class: 'bp-chip bp-tone-lilac', title: 'You already had uncommitted edits in this file.' }, 'already had your uncommitted changes') : null);
       })));
   }
 
@@ -1889,7 +1327,7 @@
     if (!d || (!patch && !(d.omittedPaths || []).length)) { host.replaceChildren(); return; }
     const files = parsePatch(patch);
     const kids = [h('div', { class: 'bp-sec-title' }, h('h3', { class: 'bp-h3' }, 'Changes'), files.length > 1 ? h('span', { class: 'bp-small', style: 'margin:0' }, 'Tap a file to open it') : null)];
-    if (d.truncated) kids.push(h('div', { class: 'bp-note warn', style: 'margin-bottom:10px' }, h('b', null, 'This diff was shortened because it was large. '), 'The files below are only part of what changed. The complete changes are in your repository.'));
+    if (d.truncated) kids.push(h('div', { class: 'bp-note warn', style: 'margin-bottom:10px' }, 'Shortened because it was large. The full changes are in your repository.'));
     if ((d.omittedPaths || []).length) kids.push(h('div', { class: 'bp-note', style: 'margin-bottom:10px' }, h('b', null, 'Not shown: '), d.omittedPaths.join(', '), '. They were left out because they are sensitive or too large.'));
     const totalRows = files.reduce((n, f) => n + f.hunks.reduce((m, hk) => m + hk.rows.length, 0), 0);
     files.forEach((f, i) => {
@@ -1920,7 +1358,7 @@
   function checkRow(label, c) {
     if (!c) return null;
     const m = CHECK[c.status] || ['Unknown', 'muted', 'info'];
-    const detail = c.status === 'not_available' ? `Chalk couldn’t find a ${label.toLowerCase()} command for this project.` : c.status === 'not_run' ? `Chalk didn’t run the ${label.toLowerCase()}.` : null;
+    const detail = c.status === 'not_available' ? `No ${label.toLowerCase()} command found.` : c.status === 'not_run' ? 'Not run.' : null;
     const row = h('div', { class: 'bp-check-row' },
       h('span', { class: `bp-${m[1] === 'mint' ? 'ok' : m[1] === 'coral' ? 'bad' : 'muted'}` }, ic(m[2], 16)),
       h('div', null, h('strong', null, label), c.command ? h('code', null, c.command) : null, detail ? h('span', { class: 'bp-small', style: 'margin:0' }, detail) : null,
@@ -1938,21 +1376,21 @@
     const v = o?.verification || null;
     const meta = STATE[state] || { tone: 'muted', label: stateLabel(t) };
     const FRAMES = {
-      succeeded: ['check', 'Succeeded — verified', 'Chalk finished, and the checks that could be run on your computer passed.'],
-      completed_unverified: ['alert', 'Completed — not verified', 'Chalk finished, but nothing could confirm the result: there was no build or test to run, or none could be run. Please review the changes yourself before you rely on them.'],
-      failed: ['x', 'Failed', 'Something went wrong. The details are below.'],
-      interrupted: ['pause', 'Interrupted', 'Your computer or the connection went away before this finished. Everything done so far is preserved on your computer, and nothing was reset or undone.'],
-      cancelled: ['stop', 'Cancelled', 'You stopped this task. Changes made before you stopped were kept. Nothing was reset or undone.'],
-      rejected: ['shield', 'Rejected', 'Chalk refused to start this task, so nothing was changed.'],
+      succeeded: ['check', 'Succeeded — verified', 'The checks that ran passed.'],
+      completed_unverified: ['alert', 'Completed — not verified', 'Nothing could confirm the result. Review the changes.'],
+      failed: ['x', 'Failed', 'Details below.'],
+      interrupted: ['pause', 'Interrupted', 'The connection dropped. Work so far is kept on your computer.'],
+      cancelled: ['stop', 'Cancelled', 'You stopped it. Changes so far were kept.'],
+      rejected: ['shield', 'Rejected', 'Nothing was changed.'],
     };
     let [icon, title, blurb] = FRAMES[state] || ['info', stateLabel(t), ''];
     const passed = [v?.build, v?.tests].some((c) => c?.status === 'passed');
     if (state === 'succeeded' && t.kind === 'inspect') {
       title = 'Inspection finished';
-      blurb = 'Chalk read the project and wrote nothing. There was nothing to build or test.';
+      blurb = 'Nothing was changed.';
     } else if (state === 'succeeded' && v && !passed) {
       // Never say "checks passed" unless one did.
-      blurb = 'Chalk reports it finished, but no build or test result is attached to confirm it. Review the changes yourself before you rely on them.';
+      blurb = 'No build or test result confirms it. Review the changes.';
     }
     const kids = [h('div', { class: 'bp-outcome-top' }, h('span', { class: 'bp-outcome-ic' }, ic(icon, 18)), h('div', null, h('h3', null, title), blurb ? h('p', null, blurb) : null))];
     if (o?.summary) kids.push(h('div', null, h('p', { class: 'bp-small', style: 'margin:0 0 4px' }, 'What Chalk says it did'), h('p', { class: 'bp-prose' }, o.summary)));
@@ -1965,7 +1403,7 @@
       if (v.engineExitOk === false && state !== 'succeeded') kids.push(h('p', { class: 'bp-small', style: 'margin:0' }, 'The coding engine ended with an error.'));
       if ((v.notes || []).length) kids.push(h('ul', { class: 'bp-list' }, v.notes.map((n) => h('li', null, n))));
       const ext = v.externalChanges || []; const und = v.undeclaredChanges || [];
-      if (ext.length) kids.push(h('div', { class: 'bp-note warn' }, h('b', null, 'Something changed outside this task: '), ext.join(', '), '. These changed while the task ran but not because of it, so review them before committing.'));
+      if (ext.length) kids.push(h('div', { class: 'bp-note warn' }, h('b', null, 'Changed outside this task: '), ext.join(', ')));
       if (und.length) kids.push(h('div', { class: 'bp-note warn' }, h('b', null, 'Also changed beyond the files you listed: '), und.join(', '), '.'));
     }
     const stats = [];
@@ -1981,19 +1419,6 @@
     host.replaceChildren(h('section', { class: `bp-card bp-outcome bp-tone-${meta.tone}`, 'aria-label': 'Outcome' }, kids));
   }
 
-  function renderContinue(T) {
-    const t = T.task;
-    const host = T.dom.cont;
-    if (!t || !isFinal(t.state)) { host.replaceChildren(); return; }
-    const p = projectById(t.projectId);
-    if (!p) { host.replaceChildren(h('p', { class: 'bp-small' }, 'This project isn’t connected any more, so you can’t continue from here.')); return; }
-    if (!T.composer) {
-      T.composer = buildComposer({ project: p, parentTaskId: t.id, compact: true, submitLabel: 'Continue', placeholder: 'Tell Chalk what to do next — it will pick up from this task.', onCreated: (nt) => { T.composer = null; openTask(nt.id, { back: B.route.back }); } });
-    }
-    if (host.firstChild) return;
-    host.replaceChildren(h('section', { class: 'bp-card bp-stack', 'aria-label': 'Continue' }, h('h3', null, 'Keep going'), h('p', { class: 'bp-small', style: 'margin:0' }, 'Start a follow-up task in the same project. It remembers this one.'), T.composer.el));
-  }
-
   // ── timeline ──
   const STREAM_LABEL = { stdout: 'Command output', stderr: 'Warnings and errors' };
 
@@ -2001,7 +1426,7 @@
     switch (it.kind) {
       case 'accepted': {
         const e = it.ev;
-        return [h('b', null, 'Checked your repository first. '), `On ${e.branch ? `branch ${e.branch}` : 'no branch'}${e.head ? ` at ${short(e.head)}` : ''} with ${plural(e.dirtyFiles || 0, 'uncommitted file', 'uncommitted files')}. Nothing is reset, stashed or cleaned.`];
+        return [h('b', null, 'Checked the repository. '), `${e.branch ? `Branch ${e.branch}` : 'No branch'}${e.head ? ` at ${short(e.head)}` : ''}, ${plural(e.dirtyFiles || 0, 'uncommitted file', 'uncommitted files')}.`];
       }
       case 'state': return [h('b', null, (STATE[it.state]?.label || it.state)), it.message ? ` — ${it.message}` : ''];
       case 'activity': return [h('span', null, it.label, it.tool ? h('span', { class: 'bp-chip bp-tone-muted', style: 'margin-left:8px' }, it.tool) : null), it.detail ? h('span', { class: 'bp-small', style: 'margin:0' }, clip(it.detail, 300)) : null];
@@ -2084,5 +1509,5 @@
   }
 
   // ───────────────────────── public surface ─────────────────────────
-  window.ChalkBuildPro = { show, hide, init, openTask };
+  window.ChalkBuildPro = { show, hide, init, openTask, renderBar, refresh: () => loadOverview({ quiet: true }) };
 })();

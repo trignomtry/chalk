@@ -29,7 +29,7 @@ use chalk_protocol::{
 use super::{
     ALIAS, Deps, ProState, memory, pro_state, sanitize,
     devices::{CONTROL_TTL_SECS, QueueError, clip, is_online},
-    store::{Activity, Core, DeviceRec, MemoryNote, Reason, TaskRec, TaskSlot, mint_token, valid_id},
+    store::{Activity, Core, DeviceRec, MemoryNote, Reason, TaskRec, TaskSlot, ThreadNote, mint_token, valid_id},
 };
 use crate::{AppState, learner::new_id, usage::{LimitHit, Metric}};
 
@@ -489,8 +489,10 @@ impl Core {
         rec.token_expires_at = now;
         let (user, project_id, project_name, reason) = (rec.username.clone(), rec.project_id.clone(), rec.project_name.clone(), rec.reason);
         let summary = rec.outcome.as_ref().map(|o| o.summary.clone()).filter(|s| !s.is_empty());
+        let summary_for_thread = summary.clone();
         let noted = rec.memory_noted;
         let label = state_label(rec, true);
+        let instruction = rec.instruction.clone();
         if matches!(state, TaskState::Succeeded | TaskState::CompletedUnverified) && !noted {
             if let Some(text) = summary {
                 rec.memory_noted = true;
@@ -498,7 +500,13 @@ impl Core {
             }
         }
         if reason != Some(Reason::User) {
-            self.fx.push.push((user, "Build Pro".into(), format!("{project_name}: {label}")));
+            self.fx.push.push((user.clone(), "Build Pro".into(), format!("{project_name}: {label}")));
+            let mut text = format!("{project_name}: {label}.");
+            if let Some(sum) = summary_for_thread {
+                text.push(' ');
+                text.push_str(&clip(&sum, 280));
+            }
+            self.fx.thread.push(ThreadNote { user, task_id: id.to_string(), title: clip(&instruction, 80), text, subtitle: label.clone() });
         }
         self.mark_task(id);
         self.bump(id);
@@ -764,8 +772,16 @@ impl Core {
                     let fresh = !r.approvals.iter().any(|a| a.id == approval.id) && !r.decisions.contains_key(&approval.id);
                     if fresh && r.approvals.len() < MAX_APPROVALS {
                         let (user, project, title) = (r.username.clone(), r.project_name.clone(), approval.title.clone());
+                        let (task_id, instruction) = (r.id.clone(), r.instruction.clone());
                         r.approvals.push(approval);
-                        self.fx.push.push((user, "Chalk needs your OK".into(), format!("{project}: {title}")));
+                        self.fx.push.push((user.clone(), "Chalk needs your OK".into(), format!("{project}: {title}")));
+                        self.fx.thread.push(ThreadNote {
+                            user,
+                            task_id,
+                            title: clip(&instruction, 80),
+                            text: format!("{project} needs your OK: {title}"),
+                            subtitle: "Waiting for your OK".into(),
+                        });
                     }
                     let r = self.rec_mut(id).ok_or("unknown task")?;
                     if !matches!(r.state, TaskState::Paused | TaskState::Cancelling) {

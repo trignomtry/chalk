@@ -130,7 +130,7 @@
     host.replaceChildren();
     const head = node('header', 'apps-head');
     const titles = node('div', '');
-    titles.append(node('p', 'eyebrow', 'Chalk Build'), node('h2', '', 'Bits'), node('p', 'apps-sub', 'Little pieces of Chalk: small tools it builds for you. Each runs in a locked-down sandbox and keeps its own data.'));
+    titles.append(node('h2', '', 'Bits'));
     const add = node('button', 'btn primary', 'New Bit'); add.type = 'button';
     add.onclick = () => newAppSheet();
     head.append(titles, add);
@@ -157,7 +157,7 @@
       d.apps.forEach((a) => grid.appendChild(appCard(a)));
       sec.appendChild(grid);
     } else {
-      sec.appendChild(node('div', 'apps-empty', 'No Bits yet. Ask Chalk for a calculator or tracker in chat, or tap New Bit.'));
+      sec.appendChild(node('div', 'apps-empty', 'No Bits yet.'));
     }
     host.appendChild(sec);
   }
@@ -194,7 +194,7 @@
     dlg.className = 'apps-dialog';
     const form = node('form', 'apps-form'); form.method = 'dialog';
     form.appendChild(node('h2', '', 'New Bit'));
-    form.appendChild(node('p', 'apps-sub', 'Describe what it should do. Chalk writes it, checks it and tests it in a sandbox before you ever see it.'));
+    form.appendChild(node('p', 'apps-sub', 'Describe what it should do.'));
     const name = document.createElement('input'); name.placeholder = 'Name (optional)'; name.maxLength = 60; name.value = prefill.name || '';
     const desc = document.createElement('textarea'); desc.rows = 5; desc.placeholder = 'e.g. A mortgage calculator: price, down payment, rate and term → monthly payment and a chart of interest over time.'; desc.required = true;
     form.append(name, desc);
@@ -284,7 +284,7 @@
     const box = node('div', 'apps-form');
     box.append(
       node('h2', '', `${app.icon || '✨'} ${app.name} is ready`),
-      node('p', 'apps-sub', 'It can’t run until you decide what it may do. Untick anything you don’t want to allow: the Bit still opens, but that one feature won’t work. You can change this any time in Details.'),
+      node('p', 'apps-sub', 'Choose what it may do.'),
     );
     const rows = reviewRows(app);
     box.appendChild(rows.el);
@@ -306,7 +306,7 @@
   function changeSheet(app) {
     const dlg = document.createElement('dialog'); dlg.className = 'apps-dialog';
     const form = node('form', 'apps-form'); form.method = 'dialog';
-    form.append(node('h2', '', `Change ${app.name}`), node('p', 'apps-sub', 'Say what should be different. If the Bit breaks while changing, the version you have now keeps working.'));
+    form.append(node('h2', '', `Change ${app.name}`), node('p', 'apps-sub', 'Say what should change.'));
     const text = document.createElement('textarea'); text.rows = 4; text.required = true; text.placeholder = 'e.g. Add a monthly chart, or make the layout simpler.';
     const scope = document.createElement('select');
     [['both', 'Behavior and layout'], ['ui', 'Layout only (instant, no rebuild)']].forEach(([v, l]) => { const o = document.createElement('option'); o.value = v; o.textContent = l; scope.appendChild(o); });
@@ -378,7 +378,7 @@
       // The server sends the meters and limits of this person's own plan; this only labels them.
       const planLabel = u.plan?.label || u.label;
       if (planLabel) host.appendChild(node('p', 'apps-small', `${planLabel} plan${u.unlimited ? '' : ' limits'}`));
-      if (u.unlimited) host.appendChild(node('p', 'apps-sub', 'This account has no usage limits.'));
+      if (u.unlimited) host.appendChild(node('p', 'apps-sub', 'No limits.'));
       const list = node('div', 'usage-list');
       (u.meters || []).filter((m) => m.used > 0 || m.limit).forEach((m) => {
         const row = node('div', 'usage-row');

@@ -15,6 +15,7 @@ mod daily;
 mod docs;
 mod entitlements;
 mod feed;
+mod focus;
 #[allow(dead_code)]
 mod guides;
 mod heartbeat;
@@ -43,6 +44,7 @@ mod store;
 #[allow(dead_code)]
 mod study;
 #[allow(dead_code)]
+mod today_live;
 mod tools;
 mod turn;
 mod usage;
@@ -87,6 +89,7 @@ use crate::{
 const INDEX_HTML: &str = include_str!("index.html");
 const APP_JS: &str = include_str!("app.js");
 const MEMORY_UI_JS: &str = include_str!("memory_ui.js");
+const TODAY_LIVE_JS: &str = include_str!("today_live.js");
 const STYLE_CSS: &str = include_str!("style.css");
 const OVERLAYS_JS: &str = include_str!("overlays.js");
 const OVERLAYS_CSS: &str = include_str!("overlays.css");
@@ -461,6 +464,10 @@ async fn run(models_dir: PathBuf) {
             get(|| asset_response("memory_ui.js", MEMORY_UI_JS, "text/javascript; charset=utf-8")),
         )
         .route(
+            "/today_live.js",
+            get(|| asset_response("today_live.js", TODAY_LIVE_JS, "text/javascript; charset=utf-8")),
+        )
+        .route(
             "/canvas.js",
             get(|| asset_response("canvas.js", CANVAS_JS, "text/javascript; charset=utf-8")),
         )
@@ -574,6 +581,7 @@ async fn run(models_dir: PathBuf) {
         .route("/api/chat", post(chat))
         .route("/api/chat/turn/{id}", get(chat_turn))
         .route("/api/chat/stop", post(chat_stop))
+        .route("/api/call/end", post(call_end))
         .route("/api/activity", get(activity_get))
         .route("/api/calendar", get(calendar_get).post(calendar_create))
         .route("/api/calendar/sync-canvas", post(calendar_sync_canvas))
@@ -623,6 +631,13 @@ async fn run(models_dir: PathBuf) {
         .route("/api/progress", get(progress))
         .route("/api/today", get(today_view))
         .route("/api/today/refresh", post(today_refresh))
+        .route("/api/today/one", post(today_live::pin_route).delete(today_live::unpin_route))
+        .route("/api/focus", get(focus::get).post(focus::start_route))
+        .route("/api/focus/{id}", patch(focus::patch_route))
+        .route("/api/focus/{id}/pause", post(focus::pause_route))
+        .route("/api/focus/{id}/resume", post(focus::resume_route))
+        .route("/api/focus/{id}/complete", post(focus::complete_route))
+        .route("/api/focus/{id}/cancel", post(focus::cancel_route))
         .route("/api/feed", get(feed_get))
         .route("/api/feed/refresh", post(feed_refresh))
         .route("/api/feed/items/{id}/vote", post(feed_vote))
@@ -2577,6 +2592,8 @@ fn thread_meta_json(data: &LearnerData, meta: &ChatThread) -> Value {
         "emoji": meta.emoji,
         "color": meta.color,
         "main": false,
+        "kind": meta.kind,
+        "project": meta.project,
         "archived": meta.archived,
         "createdAt": meta.created_at,
         "updatedAt": thread.map(|t| t.updated_at).unwrap_or(meta.updated_at),
@@ -2602,9 +2619,19 @@ fn main_thread_json(data: &LearnerData) -> Value {
     })
 }
 
-fn threads_json(data: &LearnerData) -> Vec<Value> {
-    let mut sub: Vec<&ChatThread> = data.chat_threads.iter().filter(|t| !t.archived).collect();
+fn threads_json(data: &LearnerData, with_build: bool) -> Vec<Value> {
+    let mut sub: Vec<&ChatThread> = data
+        .chat_threads
+        .iter()
+        .filter(|t| !t.archived && (with_build || t.id != learner::BUILD_THREAD))
+        .collect();
     sub.sort_by(|a, b| {
+        // The Build thread always sits right after the main conversation.
+        let a_build = a.id == learner::BUILD_THREAD;
+        let b_build = b.id == learner::BUILD_THREAD;
+        if a_build != b_build {
+            return b_build.cmp(&a_build);
+        }
         let au = data
             .thread_for_chat(&a.id)
             .map(|t| t.updated_at)
@@ -2620,15 +2647,47 @@ fn threads_json(data: &LearnerData) -> Vec<Value> {
     out
 }
 
+/// Does this person have Build Pro right now? Only they get the Build thread.
+fn has_build_thread(st: &AppState, username: &str) -> bool {
+    buildpro::pro_state(&st.entitlements, username) == buildpro::ProState::Active
+}
+
+/// Creates the Build thread the first time a Pro person needs it.
+fn ensure_build_thread(st: &AppState, username: &str) {
+    if !has_build_thread(st, username) {
+        return;
+    }
+    let exists = st
+        .learners
+        .read(username, |d| d.chat_threads.iter().any(|t| t.id == learner::BUILD_THREAD && !t.archived))
+        .unwrap_or(true);
+    if !exists {
+        let _ = st.learners.update(username, |d| {
+            d.ensure_build_thread();
+            Ok(())
+        });
+    }
+}
+
+/// The Build thread is for Chalk Pro only; anyone else asking for it gets the usual "gone".
+fn check_build_thread(st: &AppState, username: &str, thread_id: &str) -> Result<(), String> {
+    if thread_id == learner::BUILD_THREAD && !has_build_thread(st, username) {
+        return Err("That thread no longer exists. Choose another one.".to_string());
+    }
+    Ok(())
+}
+
 async fn threads_list(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let Some((_, user)) = auth::current_user(&st, &headers) else {
         return unauthorized();
     };
+    ensure_build_thread(&st, &user.username);
     let data = match load_data(&st, &user.username) {
         Ok(d) => d,
         Err(r) => return r,
     };
-    Json(json!({ "threads": threads_json(&data) })).into_response()
+    let with_build = has_build_thread(&st, &user.username);
+    Json(json!({ "threads": threads_json(&data, with_build) })).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -2642,6 +2701,9 @@ struct ThreadInput {
     emoji: String,
     #[serde(default)]
     color: String,
+    /// The Build thread's project. Ignored by every other thread.
+    #[serde(default)]
+    project: Option<String>,
 }
 
 async fn thread_create(
@@ -2663,7 +2725,7 @@ async fn thread_create(
         );
     }
     let result = st.learners.update(&user.username, move |d| {
-        if d.chat_threads.iter().filter(|t| !t.archived).count() >= 24 {
+        if d.chat_threads.iter().filter(|t| !t.archived && t.kind != "build").count() >= 24 {
             return Err("You can have up to 24 sub-threads. Archive one first.".to_string());
         }
         let thread = d.add_chat_thread(&title, &body.purpose, &body.emoji, &body.color);
@@ -2689,6 +2751,15 @@ async fn thread_patch(
         let Some(meta) = d.chat_thread_mut(&id) else {
             return Err("No thread with that id.".to_string());
         };
+        if meta.kind == "build" {
+            // Only the project can change here.
+            if let Some(project) = &body.project {
+                meta.project = project.trim().chars().take(80).collect();
+            }
+            meta.updated_at = now();
+            let meta = meta.clone();
+            return Ok(thread_meta_json(d, &meta));
+        }
         if !body.title.trim().is_empty() {
             meta.title = body.title.trim().chars().take(60).collect();
         }
@@ -2720,6 +2791,9 @@ async fn thread_delete(
         let Some(meta) = d.chat_thread_mut(&id) else {
             return Err("No thread with that id.".to_string());
         };
+        if meta.kind == "build" {
+            return Err("The Build thread can't be archived.".to_string());
+        }
         meta.archived = true;
         meta.updated_at = now();
         Ok(())
@@ -2790,6 +2864,47 @@ async fn thread_context_reset(
     }
 }
 
+#[derive(Deserialize)]
+struct CallEndInput {
+    #[serde(default)]
+    thread: String,
+    #[serde(default)]
+    seconds: u64,
+}
+
+/// A Chalk call ended. Leave "Call · 4:12" in the conversation as a divider. This does not
+/// touch the model's context: the spoken turns are ordinary messages in the same thread.
+async fn call_end(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<CallEndInput>,
+) -> Response {
+    let Some((_, user)) = auth::current_user(&st, &headers) else {
+        return unauthorized();
+    };
+    let label = format!("Call · {}:{:02}", body.seconds / 60, body.seconds % 60);
+    let requested = body.thread.clone();
+    let result = st.learners.update(&user.username, move |d| {
+        let thread_id = d.resolve_chat_thread(Some(&requested))?;
+        let t = now();
+        let thread = d.thread_for_chat_mut(&thread_id);
+        thread.messages.push(StoredMessage {
+            id: new_id("msg"),
+            role: "divider".into(),
+            content: label.clone(),
+            at: t,
+            ..Default::default()
+        });
+        thread.updated_at = t;
+        Ok(thread_id)
+    });
+    match result {
+        Ok(thread_id) => Json(json!({ "ok": true, "thread": thread_id })).into_response(),
+        Err(e) if !e.starts_with("storage:") => json_error(StatusCode::NOT_FOUND, e),
+        Err(e) => learner_error(e),
+    }
+}
+
 async fn thread_get(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2806,6 +2921,9 @@ async fn thread_get(
         Ok(id) => id,
         Err(e) => return json_error(StatusCode::NOT_FOUND, e),
     };
+    if let Err(e) = check_build_thread(&st, &user.username, &thread_id) {
+        return json_error(StatusCode::NOT_FOUND, e);
+    }
     let limit = q.limit.unwrap_or(120).clamp(1, 300);
     let thread = data.thread_for_chat(&thread_id);
     let total = thread.map(|t| t.messages.len()).unwrap_or(0);
@@ -2892,6 +3010,9 @@ struct ChatRequest {
     /// Pictures to send with this message. Only used when the selected model can see them.
     #[serde(default)]
     images: Vec<ImageInput>,
+    /// The message was spoken on a Chalk call and the reply will be read aloud.
+    #[serde(default)]
+    voice: bool,
 }
 
 #[derive(Deserialize)]
@@ -2983,6 +3104,9 @@ async fn chat(
         Ok(id) => id,
         Err(e) => return json_error(StatusCode::NOT_FOUND, e),
     };
+    if let Err(e) = check_build_thread(&st, &user.username, &thread_id) {
+        return json_error(StatusCode::NOT_FOUND, e);
+    }
     let thread_key = LearnerData::chat_thread_key(&thread_id);
     if let Some(active) = st.turns.active(&user.username, &thread_key) {
         return (
@@ -3048,6 +3172,7 @@ async fn chat(
         thread_id,
         model,
         model_note,
+        voice: req.voice,
     };
     let turn_id = turn.id.clone();
     let started_at = turn.started;
@@ -5819,29 +5944,12 @@ async fn today_view(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         }
         fallback
     };
-    let mut agenda: Vec<Value> = Vec::new();
-    for event in &data.events {
-        if !learner::expand_dates(event, &today, &today).contains(&today) {
-            continue;
-        }
-        agenda.push(json!({
-            "id": event.id,
-            "title": event.title,
-            "date": event.date,
-            "startTime": event.start_time,
-            "endTime": event.end_time,
-            "kind": event.kind,
-            "location": event.location,
-            "completed": event.completed,
-            "recurrence": event.recurrence,
-        }));
-    }
-    agenda.sort_by(|a, b| {
-        a["startTime"]
-            .as_str()
-            .unwrap_or("")
-            .cmp(b["startTime"].as_str().unwrap_or(""))
+    let mut view = view;
+    let at = now();
+    let live = today_live::compose(&data, &mut view, &today, at, |probes| {
+        memory::day_cues(&st.learners, &user.username, &data, probes, 3)
     });
+    let agenda = today_live::agenda_json(&today_live::events_on(&data, &today));
     let pending_proposals = data
         .proposals
         .iter()
@@ -5858,8 +5966,9 @@ async fn today_view(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         "agenda": agenda,
         "pendingProposals": pending_proposals,
         "memoryFacts": facts,
+        "live": live,
         "feedEnabled": data.settings.feed_enabled,
-        "serverNow": now(),
+        "serverNow": at,
     }))
     .into_response()
 }
@@ -6818,14 +6927,14 @@ async fn settings_patch(
         }
         if let Some(v) = &body.quiet_start {
             if crate::workspace::minutes_of(v).is_none() {
-                return Err("Quiet hours start must be HH:MM.".to_string());
+                return Err("Do not disturb start must be HH:MM.".to_string());
             }
             data.agent.quiet_start = v.clone();
             data.settings.quiet_start = v.clone();
         }
         if let Some(v) = &body.quiet_end {
             if crate::workspace::minutes_of(v).is_none() {
-                return Err("Quiet hours end must be HH:MM.".to_string());
+                return Err("Do not disturb end must be HH:MM.".to_string());
             }
             data.agent.quiet_end = v.clone();
             data.settings.quiet_end = v.clone();

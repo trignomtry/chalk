@@ -127,9 +127,21 @@ the concrete model through the central routing config, meters `buildProModelToke
 key. Provider keys are never present on the computer.
 
 ### Chat integration
-Pro users' Chalk gains tools `buildpro_projects`, `buildpro_project_context`, `buildpro_start_task`,
-`buildpro_task_status`, `buildpro_cancel_task`. A started task appears in chat as an artifact
-`{type:"artifact", kind:"buildpro_task", id, title, subtitle}` that clients open in the Build Pro view. Project
+Pro users get a **Build** thread (`id: "build"`, `kind: "build"`) beside the main conversation. Its
+assistant is a relay, not a coder: it has only the Build tools below, passes what the person says to the
+desktop agent as tasks, reports what the agent did, and never writes code itself. The person picks the
+project it works in with `PATCH /api/threads/build {project}`; that choice lives on the thread so every
+client shows the same one. When a task finishes, fails or needs approval, the server posts an assistant
+message with the task artifact into the Build thread, so the person is told without asking. The thread
+stays out of memory capture.
+
+The Build page in each client is one screen (the computer, what needs the person's OK, the projects with
+their latest tasks); there are no tabs and no New task screen. Tasks are started by messaging the thread.
+
+Tools: `buildpro_projects`, `buildpro_project_context`, `buildpro_start_task` (uses the thread's picked
+project when `project` is omitted), `buildpro_task_status`, `buildpro_cancel_task`. A started task appears in
+chat as an artifact `{type:"artifact", kind:"buildpro_task", id, title, subtitle}` that clients open in the
+Build task screen. Project
 summaries and decisions are written to the `project` memory category (never source code) and retrieved on
 demand.
 

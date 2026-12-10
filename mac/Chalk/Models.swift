@@ -121,6 +121,9 @@ struct CardRow: Codable, Equatable {
     var done: Bool?
     var progress: Double?
     var action: String?
+    var id: String?
+    var ref: String?
+    var learned: String?
 
     var resolvedKind: String { kind ?? "bullet" }
 }
@@ -162,6 +165,10 @@ struct ChatSegment: Codable, Equatable {
     var type: String?
     var text: String?
     var panel: ChalkPanel?
+    /// A `today` segment: the card that opens the day's custom view.
+    var title: String?
+    var date: String?
+    var cards: Int?
 }
 
 struct StoredImage: Codable, Equatable {
@@ -258,6 +265,10 @@ struct ThreadMeta: Codable, Identifiable, Equatable {
     var updatedAt: Int?
     var messageCount: Int?
     var preview: String?
+    /// "build" for the Build thread (Chalk Pro); empty for ordinary threads.
+    var kind: String?
+    /// The project picked in the Build thread.
+    var project: String?
 
     var displayTitle: String {
         title?.isEmpty == false ? title! : (main == true ? "Chalk" : "Untitled")
@@ -328,6 +339,10 @@ struct AgendaItem: Codable, Identifiable, Equatable {
     var kind: String?
     var location: String?
     var completed: Bool?
+    var notes: String?
+    var recurrence: String?
+    var reminderMinutes: Int?
+    var subtasks: [AgendaSubtask]?
 }
 
 struct TodayWidget: Codable, Equatable {
@@ -365,6 +380,7 @@ struct TodayData: Codable, Equatable {
     var memoryFacts: Int?
     var feedEnabled: Bool?
     var serverNow: Int?
+    var live: TodayLive?
 }
 
 // MARK: - Feed
@@ -633,7 +649,7 @@ enum ChalkFormat {
         case "agenda": return "clock"
         case "focus": return "scope"
         case "tasks": return "checklist"
-        case "note": return "note.text"
+        case "note", "memory": return "note.text"
         case "stat": return "chart.bar"
         case "links": return "link"
         case "idea": return "lightbulb"

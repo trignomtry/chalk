@@ -1824,3 +1824,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// Facts that matter for today's plan, each with the reason it surfaced. See
+/// `memstore::cues`. Empty when the structured store is not active.
+pub fn day_cues(
+    store: &LearnerStore,
+    username: &str,
+    data: &LearnerData,
+    probes: &[memstore::cues::Probe],
+    limit: usize,
+) -> Vec<memstore::cues::Cue> {
+    let threads = thread_infos(data);
+    match with_store(store, username, |t| {
+        let corpus = memstore::corpus_in(t, &threads)?;
+        Ok(memstore::cues::cues_in(&corpus, t.now(), probes, limit))
+    }) {
+        Some(Ok(v)) => v,
+        _ => Vec::new(),
+    }
+}

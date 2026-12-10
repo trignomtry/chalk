@@ -13,12 +13,7 @@ enum APIError: LocalizedError {
 }
 
 enum ChalkTab: Hashable {
-    case today, chat, feed, apps, settings
-}
-
-/// The Apps tab carries two things: the small apps Chalk builds, and Build Pro.
-enum BuildHubSection: Hashable {
-    case apps, build
+    case chat, feed, apps, build, settings
 }
 
 struct ThreadChatState {
@@ -44,18 +39,29 @@ final class AppStore: ObservableObject {
     @Published var settings: ChalkSettings?
     @Published var model: ChalkModel?
 
-    @Published var selectedTab: ChalkTab = .today
-    /// Which half of the Apps tab is showing: Chalk's small apps, or Build Pro.
-    @Published var buildHub: BuildHubSection = .apps
+    /// Chat is where Chalk starts. Today is a popup over it, opened from the card Chalk posts.
+    @Published var selectedTab: ChalkTab = .chat
+    @Published var showToday = false
+    /// A Chalk call is on screen.
+    @Published var callActive = false
+    /// Set while a call is live: the call hears each streamed piece of the reply as it arrives.
+    var spokenTextHandler: ((_ thread: String, _ text: String) -> Void)?
+    var turnFinishedHandler: ((_ thread: String) -> Void)?
     /// A Build Pro task is waiting on the person (an approval, a paused task).
     @Published var buildNeedsAttention = false
+    /// Text for the chat box, set when something sends the person to a thread with a start typed.
+    @Published var composerPrefill: String?
     @Published var threads: [ChalkThread] = []
     @Published var activeThreadID = "general"
     @Published var chats: [String: ThreadChatState] = [:]
     @Published var liveReplies: [String: LiveReply] = [:]
     @Published var liveRevision = 0
 
-    @Published var today: TodayPayload?
+    @Published var today: TodayPayload? {
+        didSet { todayLoadedAt = Date() }
+    }
+    @Published var todaySheet: TodaySheet?
+    private(set) var todayLoadedAt = Date()
     @Published var todayLoading = false
     @Published var todayRefreshing = false
     @Published var todayError: String?
@@ -103,7 +109,7 @@ final class AppStore: ObservableObject {
         )
         let store = BuildProStore(transport: transport)
         store.notify = { [unowned self] text in self.showToast(text) }
-        store.askInChat = { [unowned self] prompt in self.askInChat(prompt) }
+        store.messageBuild = { [unowned self] project, prefill in self.openBuildThread(project: project, prefill: prefill) }
         store.onAttentionChange = { [unowned self] needs in self.buildNeedsAttention = needs }
         return store
     }()
@@ -134,10 +140,9 @@ final class AppStore: ObservableObject {
             case "feed": selectedTab = .feed
             case "settings": selectedTab = .settings
             case "apps": selectedTab = .apps
-            case "build":
-                selectedTab = .apps
-                buildHub = .build
-            default: selectedTab = .today
+            case "build": selectedTab = .build
+            case "today": showToday = true
+            default: selectedTab = .chat
             }
         }
         if let thread = env["CHALK_START_THREAD"], !thread.isEmpty {
@@ -152,6 +157,13 @@ final class AppStore: ObservableObject {
     var isSignedIn: Bool { session != nil && user != nil }
     var vision: Bool { model?.vision ?? false }
     var activeThread: ChalkThread? { threads.first { $0.id == activeThreadID } }
+
+    static let buildThreadID = "build"
+    /// The Build thread. The server only lists it for people with Chalk Pro.
+    var buildThread: ChalkThread? { threads.first { $0.isBuild } }
+    var hasBuild: Bool { buildThread != nil }
+    /// The project picked in the Build thread ("" for none).
+    var buildProjectID: String { buildThread?.project ?? "" }
     var activeThreadTitle: String { activeThread?.displayTitle ?? "Chalk" }
 
     func chat(_ id: String? = nil) -> ThreadChatState {
@@ -285,7 +297,8 @@ final class AppStore: ObservableObject {
         feed = nil
         storyDocs = [:]
         storyErrors = [:]
-        selectedTab = .today
+        selectedTab = .chat
+        showToday = false
         todayPollTask?.cancel()
         feedPollTask?.cancel()
         todayPollTask = nil
@@ -293,7 +306,6 @@ final class AppStore: ObservableObject {
         for task in followTasks.values { task.cancel() }
         followTasks = [:]
         buildPro.reset()
-        buildHub = .apps
         Keychain.delete("session")
         authNotice = notice
     }
@@ -432,7 +444,7 @@ final class AppStore: ObservableObject {
 
     // MARK: - Chat
 
-    func send(text: String, images: [StoredImage], thread threadID: String? = nil) async {
+    func send(text: String, images: [StoredImage], thread threadID: String? = nil, voice: Bool = false) async {
         let target = threadID ?? activeThreadID
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty || !images.isEmpty else { return }
@@ -476,6 +488,7 @@ final class AppStore: ObservableObject {
                         ["mime": $0.mime, "data": $0.data, "name": $0.name ?? "Image"]
                     },
                     "turnId": turnId,
+                    "voice": voice,
                 ]
             )
             let start = try decoder.decode(ChatStart.self, from: data)
@@ -497,6 +510,12 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// A call ended: leave "Call · 4:12" in the conversation and reload it so the spoken turns show.
+    func callEnded(thread: String, seconds: Int) async {
+        _ = try? await request("/api/call/end", method: "POST", body: ["thread": thread, "seconds": seconds])
+        await loadThread(thread, quiet: true)
+    }
+
     func stop(thread threadID: String? = nil) async {
         let target = threadID ?? activeThreadID
         var state = chat(target)
@@ -510,6 +529,46 @@ final class AppStore: ObservableObject {
         try? await Task.sleep(nanoseconds: 550_000_000)
         await loadThread(target, quiet: true)
         Haptics.tap()
+    }
+
+    /// Opens the Build thread in chat. `project` picks the project there; `prefill` is typed into
+    /// the message box for the person and never sent.
+    func openBuildThread(project: String = "", prefill: String = "") {
+        selectedTab = .chat
+        Task {
+            if activeThreadID != Self.buildThreadID {
+                await selectThread(Self.buildThreadID)
+            }
+            if !project.isEmpty && project != buildProjectID {
+                await setBuildProject(project)
+            }
+            if !prefill.isEmpty { composerPrefill = prefill }
+        }
+    }
+
+    /// Opens one Build task on the Build tab (from a card in the Build thread).
+    func openBuildTask(_ id: String) {
+        guard !id.isEmpty else { return }
+        buildPro.goHome()
+        selectedTab = .build
+        buildPro.open(task: id)
+    }
+
+    func setBuildProject(_ id: String) async {
+        do {
+            let data = try await request(
+                "/api/threads/\(Self.buildThreadID)",
+                method: "PATCH",
+                body: ["project": id]
+            )
+            let value = try decoder.decode(ThreadSaveResponse.self, from: data)
+            if let index = threads.firstIndex(where: { $0.id == value.thread.id }) {
+                threads[index] = value.thread
+            }
+        } catch {
+            showToast(error.localizedDescription)
+            Haptics.warning()
+        }
     }
 
     func askInChat(_ prompt: String, thread target: String? = nil) {
@@ -549,6 +608,7 @@ final class AppStore: ObservableObject {
             await self.settleTurn(id: id)
             guard !Task.isCancelled else { return }
             self.followTasks[id] = nil
+            self.turnFinishedHandler?(id)
         }
     }
 
@@ -618,6 +678,7 @@ final class AppStore: ObservableObject {
             if let text = event.text, !text.isEmpty {
                 appendLiveText(text, thread: id)
                 setActivity(id, "Writing")
+                spokenTextHandler?(id, text)
             }
         case "panel":
             if let panel = event.panel {
@@ -1125,6 +1186,10 @@ final class AppStore: ObservableObject {
         return request
     }
 
+    func todayRequest(_ path: String, _ method: String, _ body: Any?) async throws -> Data {
+        try await request(path, method: method, body: body)
+    }
+
     private func request(
         _ path: String,
         method: String = "GET",
@@ -1168,4 +1233,115 @@ final class AppStore: ObservableObject {
 extension Notification.Name {
     static let chalkPushToken = Notification.Name("chalk.pushToken")
     static let chalkPushFailed = Notification.Name("chalk.pushFailed")
+}
+
+
+// MARK: - Today actions
+
+enum TodaySheet: Identifiable, Equatable {
+    case event(String)
+    case memory(String?)
+    case chooser
+
+    var id: String {
+        switch self {
+        case .event(let id): return "event-\(id)"
+        case .memory(let id): return "memory-\(id ?? "")"
+        case .chooser: return "chooser"
+        }
+    }
+}
+
+extension AppStore {
+    func serverSeconds(at date: Date = Date()) -> Double {
+        (today?.live?.serverNow ?? Date().timeIntervalSince1970) + date.timeIntervalSince(todayLoadedAt)
+    }
+
+    @discardableResult
+    func todayAction(_ path: String, method: String = "POST", body: [String: Any] = [:]) async -> Bool {
+        do {
+            _ = try await todayRequest(path, method, body)
+            await loadToday(quiet: true)
+            return true
+        } catch {
+            showToast(error.localizedDescription)
+            Haptics.warning()
+            await loadToday(quiet: true)
+            return false
+        }
+    }
+
+    func toggleTask(_ id: String, done: Bool) async {
+        Haptics.tap()
+        await todayAction("/api/calendar/\(id)", method: "PATCH", body: ["completed": done])
+    }
+
+    func toggleSubtask(event: String, subtask: String) async {
+        await todayAction("/api/events/\(event)/subtasks/\(subtask)", method: "PATCH")
+    }
+
+    func saveEvent(_ id: String, fields: [String: Any]) async -> String? {
+        do {
+            _ = try await todayRequest("/api/calendar/\(id)", "PATCH", fields)
+            await loadToday(quiet: true)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func deleteEvent(_ id: String) async {
+        await todayAction("/api/calendar/\(id)", method: "DELETE")
+    }
+
+    func pinOne(kind: String, id: String) async {
+        await todayAction("/api/today/one", body: ["kind": kind, "id": id])
+    }
+
+    func unpinOne() async {
+        await todayAction("/api/today/one", method: "DELETE")
+    }
+
+    func startFocus(minutes: Int) async {
+        let one = today?.live?.one
+        var body: [String: Any] = ["minutes": minutes, "title": one?.title ?? "Focus"]
+        if let one, let source = one.source, source != "free", let id = one.id, !id.isEmpty {
+            body["source"] = source
+            body["sourceId"] = id
+        } else {
+            body["source"] = "free"
+        }
+        Haptics.tap()
+        await todayAction("/api/focus", body: body)
+    }
+
+    func focusCommand(_ id: String, _ command: String, body: [String: Any] = [:]) async {
+        await todayAction("/api/focus/\(id)/\(command)", body: body)
+    }
+
+    func focusPatch(_ id: String, body: [String: Any]) async {
+        await todayAction("/api/focus/\(id)", method: "PATCH", body: body)
+    }
+
+    func loadMemoryEntries() async -> [MemoryEntry] {
+        do {
+            let data = try await todayRequest("/api/memory/entries?thread=all", "GET", nil)
+            return try JSONDecoder().decode(MemoryEntriesResponse.self, from: data).entries ?? []
+        } catch {
+            showToast(error.localizedDescription)
+            return []
+        }
+    }
+
+    func correctMemory(_ id: String, text: String) async -> Bool {
+        let ok = await todayAction("/api/memory/entries/\(id)", method: "PATCH", body: ["text": text])
+        if ok { showToast("Corrected") }
+        return ok
+    }
+
+    func forgetMemory(_ id: String) async -> Bool {
+        let ok = await todayAction("/api/memory/entries/\(id)", method: "DELETE")
+        if ok { showToast("Forgotten") }
+        return ok
+    }
 }

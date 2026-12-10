@@ -19,6 +19,13 @@ use super::{
     tasks::{CreateError, NewTask, create_task, needs_attention, pending_approvals, state_label},
 };
 use crate::life_tools::{Outcome, ToolCtx, str_arg, tool};
+use crate::{
+    AppState,
+    learner::{self, BUILD_THREAD, StoredMessage, new_id},
+};
+use std::sync::Arc;
+
+use super::store::ThreadNote;
 
 const NOT_ENTITLED: &str = "Build Pro is part of Chalk Pro, which is invite-only, and this account doesn't have it right now. Don't offer to work on the person's code with it.";
 
@@ -52,13 +59,14 @@ pub fn definitions(ctx: &ToolCtx) -> Vec<Value> {
             json!({
                 "type": "object",
                 "properties": {
-                    "project": { "type": "string", "description": "Project id or name from buildpro_projects." },
+                    "project": { "type": "string", "description": "Project id or name from buildpro_projects. Leave it out to use the project the person picked." },
                     "instruction": { "type": "string", "description": "What to do, in the person's words, with the detail they gave." },
+                    "parent_task_id": { "type": "string", "description": "A finished task this one continues (a follow-up in the same project). Optional." },
                     "kind": { "type": "string", "enum": ["edit", "inspect"], "description": "Default edit." },
                     "files": { "type": "array", "items": { "type": "string" }, "description": "Files or folders (end a folder with /) the task should change, when the person named them." },
                     "wait_if_offline": { "type": "boolean", "description": "Queue the task for up to 30 minutes if the computer is offline. Only when the person agreed to wait." }
                 },
-                "required": ["project", "instruction"]
+                "required": ["instruction"]
             }),
         ),
         tool(
@@ -209,8 +217,17 @@ fn project_context(ctx: &ToolCtx, args: &Value) -> Outcome {
     }
 }
 
+/// The project the person picked in the Build thread, if any.
+fn picked_project(st: &AppState, username: &str) -> String {
+    st.learners
+        .read(username, |d| d.chat_thread(BUILD_THREAD).map(|t| t.project.clone()).unwrap_or_default())
+        .unwrap_or_default()
+}
+
 fn start_task(ctx: &ToolCtx, args: &Value) -> Outcome {
-    let project = match ctx.st.buildpro.read(|core, _| resolve_project(core, &ctx.username, str_arg(args, "project"))) {
+    let asked = str_arg(args, "project").trim().to_string();
+    let query = if asked.is_empty() { picked_project(&ctx.st, &ctx.username) } else { asked };
+    let project = match ctx.st.buildpro.read(|core, _| resolve_project(core, &ctx.username, &query)) {
         Ok(p) => p,
         Err(e) => return Outcome::err(e),
     };
@@ -229,7 +246,7 @@ fn start_task(ctx: &ToolCtx, args: &Value) -> Outcome {
         instruction: str_arg(args, "instruction").to_string(),
         kind,
         intent_paths: files,
-        parent_task_id: None,
+        parent_task_id: Some(str_arg(args, "parent_task_id").trim().to_string()).filter(|id| !id.is_empty()),
         queue_if_offline: args.get("wait_if_offline").and_then(Value::as_bool).unwrap_or(false),
     };
     match create_task(&ctx.st, &ctx.username, new) {
@@ -247,7 +264,7 @@ fn start_task(ctx: &ToolCtx, args: &Value) -> Outcome {
                 )
             } else {
                 format!(
-                    "Started task {} on \"{}\" ({}). It runs on the person's own computer and asks them before anything risky. They can follow it in Build; do not claim it has finished until buildpro_task_status says so.",
+                    "Started task {} on \"{}\" ({}). It runs on the person's own computer and asks them before anything risky. They can follow it on the Build page; do not claim it has finished until buildpro_task_status says so.",
                     rec.id, rec.project_name, label
                 )
             };
@@ -282,7 +299,7 @@ fn task_line(core: &Core, t: &super::store::TaskRec, now: i64) -> String {
     let online = core.devices.get(&t.device_id).is_some_and(|d| is_online(d, now));
     let mut s = format!("{} · {} · {} · {}", t.id, t.project_name, state_label(t, online), t.instruction.chars().take(80).collect::<String>());
     if needs_attention(t) {
-        s.push_str(" · WAITING FOR THE PERSON'S APPROVAL in Build");
+        s.push_str(" · WAITING FOR THE PERSON'S APPROVAL (they answer it on the Build page)");
     }
     s
 }
@@ -305,7 +322,7 @@ fn task_status(ctx: &ToolCtx, args: &Value) -> Outcome {
             let _ = writeln!(out, "Doing now: {}", a.label);
         }
         for a in pending_approvals(t) {
-            let _ = writeln!(out, "Needs approval: {} ({:?}). The person answers it in Build.", a.title, a.kind);
+            let _ = writeln!(out, "Needs approval: {} ({:?}). The person answers it on the Build page.", a.title, a.kind);
         }
         if !t.changed_files.is_empty() {
             let _ = writeln!(out, "Changed files: {}", t.changed_files.iter().take(12).map(|f| f.path.as_str()).collect::<Vec<_>>().join(", "));
@@ -345,4 +362,93 @@ fn cancel_task(ctx: &ToolCtx, args: &Value) -> Outcome {
             format!("Asked task {id} to stop. What it already changed stays on the person's computer; it will show as stopped once their computer confirms."),
         ),
     }
+}
+
+// ---- the Build thread ----------------------------------------------------------------------------
+
+/// The system prompt of the Build thread. Chalk there is a go-between, not a programmer: the person
+/// talks to it, it hands the work to the build agent on their computer, and reports back.
+pub fn manager_prompt(st: &Arc<AppState>, username: &str, name: &str) -> String {
+    let picked = picked_project(st, username);
+    let state = st.buildpro.read(|core, now| {
+        let mut out = String::new();
+        let devs: Vec<_> = core.devices.values().filter(|d| d.username == username && d.revoked_at.is_none()).collect();
+        if devs.is_empty() {
+            out.push_str("No computer is connected yet.\n");
+        }
+        let mut picked_name = None;
+        for d in &devs {
+            let online = is_online(d, now);
+            let _ = writeln!(out, "Computer \"{}\": {}", d.name, if online { "online" } else { "OFFLINE" });
+            for p in core.mirrors.get(&d.id).map(|m| m.projects.as_slice()).unwrap_or(&[]) {
+                let mark = if !picked.is_empty() && (p.id == picked || p.name.eq_ignore_ascii_case(&picked)) {
+                    picked_name = Some(p.name.clone());
+                    " (picked)"
+                } else {
+                    ""
+                };
+                let _ = writeln!(out, "  - {} [{}]{mark}", p.name, p.id);
+            }
+        }
+        match picked_name {
+            Some(n) => {
+                let _ = writeln!(out, "Picked project: {n}");
+            }
+            None => out.push_str("Picked project: none\n"),
+        }
+        let mut rows: Vec<_> = core.tasks.values().map(|s| &s.rec).filter(|t| t.username == username).collect();
+        rows.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+        if !rows.is_empty() {
+            out.push_str("Latest tasks:\n");
+            for t in rows.iter().take(5) {
+                let _ = writeln!(out, "  - {}", task_line(core, t, now));
+            }
+        }
+        out
+    });
+    format!(
+        "You are Chalk's Build manager for {name}. You do not write or change code yourself. A separate build agent runs on {name}'s own computer and does the work. You pass {name}'s requests to it, tell {name} what it reports, and keep them posted.\n\
+         \n\
+         How you work:\n\
+         - When {name} asks for a change, call buildpro_start_task with their request. Use their own words and the detail they gave; never add requirements of your own. Use kind \"inspect\" for questions about the code and \"edit\" for changes.\n\
+         - To keep going on something that already finished, start a new task with parent_task_id set to the finished one.\n\
+         - Use buildpro_task_status to say how a task is going. Never say a task is done until it reports so. Use buildpro_cancel_task to stop one when asked.\n\
+         - When a task waits for approval, say so in a few words and tell {name} to answer it on the Build page.\n\
+         - If no project is picked and {name} has more than one, ask which. With one project, use it.\n\
+         - If their computer is offline, say so and offer to queue the task. Nothing starts until they agree.\n\
+         - Reply in one or two plain sentences. No code, no lists, no small talk, no explaining what you can't do.\n\
+         \n\
+         {state}\n\
+         {}",
+        today_line()
+    )
+}
+
+fn today_line() -> String {
+    format!("Now: {}.", chrono::Local::now().format("%A %Y-%m-%d %H:%M"))
+}
+
+/// Adds a line from Build to the person's Build thread: a task ended or needs an answer.
+pub fn post_to_build_thread(st: &Arc<AppState>, note: &ThreadNote) {
+    if pro_state(&st.entitlements, &note.user) != ProState::Active {
+        return;
+    }
+    let artifact = json!({ "type": "artifact", "kind": "buildpro_task", "id": note.task_id, "title": note.title, "subtitle": note.subtitle });
+    let text = note.text.clone();
+    let _ = st.learners.update(&note.user, move |d| {
+        d.ensure_build_thread();
+        let t = learner::now();
+        let thread = d.thread_for_chat_mut(BUILD_THREAD);
+        thread.messages.push(StoredMessage {
+            id: new_id("msg"),
+            role: "assistant".into(),
+            content: text,
+            at: t,
+            proactive: true,
+            actions: vec![artifact],
+            ..Default::default()
+        });
+        thread.updated_at = t;
+        Ok(())
+    });
 }

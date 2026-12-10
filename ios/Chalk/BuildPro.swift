@@ -621,30 +621,6 @@ struct BPTask: Equatable, Identifiable {
     }
 }
 
-struct BPMemoryNote: Equatable, Identifiable {
-    var id: String
-    var text: String
-
-    init?(json: JSONValue) {
-        let text = json.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? json["text"].nonEmpty ?? ""
-        guard !text.isEmpty else { return nil }
-        self.text = text
-        id = json["id"].string ?? String(text.hashValue)
-    }
-}
-
-struct BPProjectDetail: Equatable {
-    var project: BPProject
-    var tasks: [BPTaskSummary]
-    var memory: [BPMemoryNote]
-
-    init(json: JSONValue) {
-        project = BPProject(json: json["project"])
-        tasks = json["tasks"].items.map(BPTaskSummary.init(json:))
-        memory = json["memory"].items.compactMap(BPMemoryNote.init(json:))
-    }
-}
-
 struct BPPairing: Equatable {
     var code: String
     var expiresAt: Int
@@ -685,26 +661,11 @@ struct BPOverview: Equatable {
 
 // MARK: - Navigation
 
-enum BPTab: String, CaseIterable, Identifiable {
-    case projects, tasks, computers, usage
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .projects: return "Projects"
-        case .tasks: return "Tasks"
-        case .computers: return "Computers"
-        case .usage: return "Usage"
-        }
-    }
-}
-
 enum BPRoute: Hashable {
-    case project(String)
     case task(String)
 
     var key: String {
         switch self {
-        case .project(let id): return "project:" + id
         case .task(let id): return "task:" + id
         }
     }
@@ -712,14 +673,13 @@ enum BPRoute: Hashable {
 
 enum BPSheet: Identifiable, Equatable {
     case pairing
-    case discover(deviceId: String?, relocateProjectId: String?)
-    case composer(projectId: String?, parentTaskId: String?, prefillKind: String)
+    /// Search a computer for projects. `folder` (Mac) is a folder just chosen, allowed first.
+    case discover(deviceId: String?, relocateProjectId: String?, folder: String?)
 
     var id: String {
         switch self {
         case .pairing: return "pairing"
-        case .discover(let d, let r): return "discover:\(d ?? "-"):\(r ?? "-")"
-        case .composer(let p, let t, let k): return "composer:\(p ?? "-"):\(t ?? "-"):\(k)"
+        case .discover(let d, let r, let f): return "discover:\(d ?? "-"):\(r ?? "-"):\(f ?? "-")"
         }
     }
 }
@@ -787,19 +747,13 @@ final class BuildProStore: ObservableObject {
     @Published private(set) var loadError: BuildProError?
     /// The last refresh failed, so what is shown is what Chalk last reported.
     @Published private(set) var stale = false
-    @Published var tab: BPTab = .projects
     @Published var path: [BPRoute] = []
     @Published var sheet: BPSheet?
-    @Published var historyFilter = "" {
-        didSet { if historyFilter != oldValue { olderExhausted = false } }
-    }
-    @Published private(set) var olderTasks: [BPTaskSummary] = []
-    @Published private(set) var loadingOlder = false
-    @Published private(set) var olderExhausted = false
 
     var notify: (String) -> Void = { _ in }
-    /// Sends a prompt to Chalk in the chat (set by the app).
-    var askInChat: (String) -> Void = { _ in }
+    /// Opens the Build thread in chat: `project` picks the project there ("" leaves it as it is),
+    /// `prefill` is typed into the message box for the person, never sent (set by the app).
+    var messageBuild: (_ project: String, _ prefill: String) -> Void = { _, _ in }
     /// Told whenever "a task needs your attention" changes, so the app can show a dot.
     var onAttentionChange: (Bool) -> Void = { _ in }
     /// The Chalk server this app is signed in to (Chalk for Mac hands it to the helper it installs).
@@ -837,26 +791,18 @@ final class BuildProStore: ObservableObject {
         stale = false
         path = []
         sheet = nil
-        tab = .projects
-        historyFilter = ""
-        olderTasks = []
-        olderExhausted = false
         skew = 0
         publishAttention()
     }
 
     // MARK: Navigation
 
-    func open(project id: String) { path.append(.project(id)) }
     func open(task id: String) {
         guard !id.isEmpty else { return }
         path.append(.task(id))
     }
     func back() { if !path.isEmpty { path.removeLast() } }
-    func goHome(tab: BPTab? = nil) {
-        path = []
-        if let tab { self.tab = tab }
-    }
+    func goHome() { path = [] }
 
     // MARK: Requests
 
@@ -931,41 +877,6 @@ final class BuildProStore: ObservableObject {
         }
     }
 
-    // MARK: Task history
-
-    /// Tasks to list: the latest 25 from the overview, extended by "Show older" and by the filter.
-    var visibleTasks: [BPTaskSummary] {
-        let latest = overview?.tasks ?? []
-        var seen = Set<String>()
-        let all = (latest + olderTasks).filter { seen.insert($0.id).inserted }
-        return historyFilter.isEmpty ? all : all.filter { $0.projectId == historyFilter }
-    }
-
-    var canShowOlder: Bool {
-        !olderExhausted && ((overview?.tasks.count ?? 0) >= 25 || !olderTasks.isEmpty)
-    }
-
-    func loadOlderTasks() async {
-        if loadingOlder { return }
-        loadingOlder = true
-        defer { loadingOlder = false }
-        let basis = visibleTasks
-        guard let last = basis.last else { return }
-        var query = "limit=25&before=\(last.createdAt)"
-        if !historyFilter.isEmpty { query += "&projectId=\(Self.enc(historyFilter))" }
-        do {
-            let json = try await call("/api/buildpro/tasks?\(query)")
-            let got = json["tasks"].items.map(BPTaskSummary.init(json:)).filter { !$0.id.isEmpty }
-            let known = Set(olderTasks.map(\.id))
-            olderTasks += got.filter { !known.contains($0.id) }
-            if got.count < 25 { olderExhausted = true }
-        } catch let error as BuildProError {
-            if !error.cancelled { notify(error.message) }
-        } catch {
-            notify(error.localizedDescription)
-        }
-    }
-
     // MARK: Devices and pairing
 
     func createPairingCode() async throws -> BPPairing {
@@ -1024,14 +935,10 @@ final class BuildProStore: ObservableObject {
 
     // MARK: Projects
 
-    func loadProject(_ id: String) async throws -> BPProjectDetail {
-        BPProjectDetail(json: try await call("/api/buildpro/projects/\(Self.enc(id))"))
-    }
-
     func refresh(project: BPProject) async {
         do {
             _ = try await call("/api/buildpro/projects/\(Self.enc(project.id))/refresh", "POST", [String: Any]())
-            notify("Refreshing \(project.name). This takes a moment.")
+            notify("Refreshing…")
             reloadSoon()
         } catch let error as BuildProError {
             if !error.cancelled { notify(error.message) }
@@ -1043,7 +950,7 @@ final class BuildProStore: ObservableObject {
     func disconnect(project: BPProject) async -> Bool {
         do {
             _ = try await call("/api/buildpro/projects/\(Self.enc(project.id))/disconnect", "POST", [String: Any]())
-            notify("Disconnecting \(project.name)…")
+            notify("Removing \(project.name)…")
             reloadSoon()
             return true
         } catch let error as BuildProError {
@@ -1053,21 +960,6 @@ final class BuildProStore: ObservableObject {
             notify(error.localizedDescription)
             return false
         }
-    }
-
-    // MARK: Tasks
-
-    func startTask(projectId: String, instruction: String, kind: String, parentTaskId: String?, queueIfOffline: Bool) async throws -> BPTask {
-        var body: [String: Any] = ["projectId": projectId, "instruction": instruction, "kind": kind]
-        if let parentTaskId { body["parentTaskId"] = parentTaskId }
-        if queueIfOffline { body["queueIfOffline"] = true }
-        let json = try await call("/api/buildpro/tasks", "POST", body)
-        let task = BPTask(json: json["task"].isNull ? json : json["task"])
-        guard !task.id.isEmpty else {
-            throw BuildProError(status: 0, message: "Chalk accepted the task but didn't say which one it was. Look for it under Tasks.")
-        }
-        await loadOverview(quiet: true)
-        return task
     }
 }
 

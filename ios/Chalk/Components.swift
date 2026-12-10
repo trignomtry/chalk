@@ -681,18 +681,18 @@ struct StateCard: View {
             .frame(width: 46, height: 46)
             .padding(.bottom, 15)
 
-            ChalkEyebrow(text: eyebrow)
-                .padding(.bottom, 6)
             Text(title)
                 .font(.chalkSerif(28, weight: .medium))
                 .foregroundStyle(ChalkTheme.ink)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.bottom, 7)
-            Text(message)
-                .font(.system(size: 13.5))
-                .foregroundStyle(ChalkTheme.muted)
-                .lineSpacing(3)
-                .fixedSize(horizontal: false, vertical: true)
+                .padding(.bottom, message.isEmpty ? 0 : 7)
+            if !message.isEmpty {
+                Text(message)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(ChalkTheme.muted)
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             if let actionTitle, let action {
                 Button(actionTitle) {
@@ -797,6 +797,47 @@ struct SuggestionChip: View {
                 .padding(.vertical, 7)
                 .background(ChalkTheme.panel.opacity(0.7), in: Capsule())
                 .overlay(Capsule().stroke(ChalkTheme.line, lineWidth: 1))
+        }
+        .buttonStyle(ChalkPlainButtonStyle())
+    }
+}
+
+/// A Build task mentioned in the Build thread. Tap to open it.
+struct BuildTaskCard: View {
+    @EnvironmentObject private var store: AppStore
+    let action: ChatAction
+
+    var body: some View {
+        Button {
+            Haptics.tap()
+            store.openBuildTask(action.id ?? "")
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "hammer")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(ChalkTheme.mint)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(action.title ?? "Task")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(ChalkTheme.ink)
+                        .lineLimit(1)
+                    if let sub = action.subtitle, !sub.isEmpty {
+                        Text(sub)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(ChalkTheme.muted)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(ChalkTheme.faint)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .frame(maxWidth: 420, alignment: .leading)
+            .background(ChalkTheme.panel, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(ChalkTheme.line, lineWidth: 1))
         }
         .buttonStyle(ChalkPlainButtonStyle())
     }

@@ -304,6 +304,9 @@ pub fn dispatch(st: &Arc<AppState>, fx: Effects) {
     for note in fx.notes {
         memory::note_finished(st, &note.user, &note.project, &note.text);
     }
+    for note in fx.thread {
+        tools::post_to_build_thread(st, &note);
+    }
     if fx.push.is_empty() || tokio::runtime::Handle::try_current().is_err() {
         return;
     }

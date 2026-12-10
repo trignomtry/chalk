@@ -19,10 +19,13 @@ All endpoints are JSON and require the Chalk session (browser cookie or
 
 - `GET /api/threads` →
   `{ threads: [{ id, title, purpose, emoji, color, main, archived,
-                 createdAt, updatedAt, messageCount, preview }] }`
-  Main thread id is always `general`.
+                 createdAt, updatedAt, messageCount, preview, kind, project }] }`
+  Main thread id is always `general`. Chalk Pro accounts also get a `build` thread
+  (`kind: "build"`, listed right after the main thread, never for other accounts); `project`
+  is the Build project picked in it. It can't be archived or renamed.
 - `POST /api/threads` `{ title, purpose, emoji, color }` → `{ thread }`
-- `PATCH /api/threads/{id}` same body (empty title leaves it unchanged) → `{ thread }`
+- `PATCH /api/threads/{id}` same body (empty title leaves it unchanged) → `{ thread }`.
+  For `build` the only field is `{ project }` (a Build project id, or `""` for none).
 - `DELETE /api/threads/{id}` archives it (204)
 - `POST /api/thread/context` `{ thread, title }` starts a fresh model context and
   appends a visible divider. No memory is written.
@@ -224,9 +227,21 @@ on change. Values the person typed should survive a redraw unless the app change
 
 - `GET /api/today` →
   `{ greeting, name, dateLabel, date, ready, view: TodayView,
-     agenda: [{id,title,date,startTime,endTime,kind,location,completed}],
-     pendingProposals, memoryFacts, feedEnabled, serverNow }`
+     agenda: [{id,title,date,startTime,endTime,kind,location,notes,completed,recurrence,reminderMinutes,subtasks}],
+     pendingProposals, memoryFacts, live: TodayLive, feedEnabled, serverNow }`
 - `POST /api/today/refresh` → `{ ok, status:"generating" }`
+- `POST /api/today/one {kind:"task|event|goal", id}` pins the one thing; `DELETE /api/today/one` unpins.
+- Focus blocks: `GET /api/focus`, `POST /api/focus {title?,source?,sourceId?,minutes?,steps?}` (409 `focus_active`
+  if one runs), `PATCH /api/focus/{id} {addMinutes?,plannedMinutes?,note?,addStep?,toggleStep?}`,
+  `POST /api/focus/{id}/(pause|resume|complete|cancel)` (`complete` takes `{completeTask?}`).
+
+`live` is derived from real data on every request, with no model call:
+`{ serverNow, next:{id,title,startsAt,endsAt,inProgress,prep[]}, suggestion:{kind,text,actionLabel,action},
+   one:{source,id,title,why,pinned,progress,progressLabel,focusedMinutes}, tasks[], cues[{memoryId,text,why,learned}],
+   briefingAt, calendarSyncedAt, refreshedAt, focus:{active,todayMinutes,blocksToday} }`.
+The agenda, focus, tasks and memory widgets in `view.widgets` are rewritten from it; widget rows carry
+`id`, `ref` (event|task|memory|focus) and `learned`. Accents: mint = time, coral = the one thing,
+lilac = memory, sun = open loops.
 
 `TodayView`:
 `{ date, generatedAt, readyAt, notifiedAt, status:"generating|preparing|ready|failed",

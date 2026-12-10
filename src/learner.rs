@@ -29,6 +29,9 @@ use crate::workspace::{
 
 pub const DATA_VERSION: u32 = 1;
 pub const GENERAL_THREAD: &str = "general";
+/// The id of the Build thread: a fixed sub-thread that only Chalk Pro people have. It talks to the
+/// Build agent for them instead of chatting about their life.
+pub const BUILD_THREAD: &str = "build";
 /// Chat scope for the Chalk Scheduler agent. It is not a class, so it never appears in
 /// `subjects`; the thread key simply equals this id.
 pub const SCHEDULER_THREAD: &str = "scheduler";
@@ -454,6 +457,12 @@ pub struct ChatThread {
     pub color: String,
     #[serde(default)]
     pub archived: bool,
+    /// Empty for an ordinary thread, `build` for the Build thread.
+    #[serde(default)]
+    pub kind: String,
+    /// The Build thread's chosen project id. Empty until the person picks one.
+    #[serde(default)]
+    pub project: String,
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
@@ -483,6 +492,15 @@ pub struct TodayWidgetRow {
     /// Prompt sent to Chalk when the row is tapped.
     #[serde(default)]
     pub action: String,
+    /// The thing this row stands for (calendar event, task, memory entry), so a client can open it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    /// event, task, memory or focus. Empty for rows that are only text.
+    #[serde(default, rename = "ref", skip_serializing_if = "String::is_empty")]
+    pub ref_kind: String,
+    /// For a memory row: where Chalk learned it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub learned: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -1224,6 +1242,12 @@ pub struct LearnerData {
     /// Life-assistant runtime state: context window, heartbeat, calendar feed.
     #[serde(default)]
     pub life: LifeState,
+    /// The running focus block and the finished ones.
+    #[serde(default)]
+    pub focus: crate::focus::FocusState,
+    /// What the person chose as Today's one thing, until it is done or they let it go.
+    #[serde(default)]
+    pub one_thing: Option<crate::today_live::OnePin>,
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
@@ -1384,6 +1408,8 @@ impl LearnerData {
                 _ => "mint".to_string(),
             },
             archived: false,
+            kind: String::new(),
+            project: String::new(),
             created_at: t,
             updated_at: t,
         };
@@ -1398,6 +1424,40 @@ impl LearnerData {
                 ..Default::default()
             },
         );
+        thread
+    }
+
+    /// The Build thread for someone on Chalk Pro. Created on first use and never archived.
+    pub fn ensure_build_thread(&mut self) -> &mut ChatThread {
+        if !self.chat_threads.iter().any(|t| t.id == BUILD_THREAD) {
+            let t = now();
+            self.chat_threads.push(ChatThread {
+                id: BUILD_THREAD.to_string(),
+                title: "Build".to_string(),
+                purpose: String::new(),
+                emoji: String::new(),
+                color: "lilac".to_string(),
+                archived: false,
+                kind: "build".to_string(),
+                project: String::new(),
+                created_at: t,
+                updated_at: t,
+            });
+            let key = Self::chat_thread_key(BUILD_THREAD);
+            self.threads.entry(key.clone()).or_insert_with(|| Thread {
+                key,
+                context_started_at: t,
+                updated_at: t,
+                ..Default::default()
+            });
+        }
+        let thread = self
+            .chat_threads
+            .iter_mut()
+            .find(|t| t.id == BUILD_THREAD)
+            .expect("build thread was just ensured");
+        thread.archived = false;
+        thread.kind = "build".to_string();
         thread
     }
 

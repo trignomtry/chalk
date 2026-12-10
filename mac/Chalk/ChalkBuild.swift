@@ -1109,8 +1109,6 @@ struct NewAppSheet: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 Text("New Bit").font(.chalkSerif(26, weight: .medium)).foregroundStyle(ChalkTheme.ink)
-                Text("Describe what it should do. Chalk writes it, checks it and tests it in a sandbox before you see it.")
-                    .font(.system(size: 13)).foregroundStyle(ChalkTheme.muted)
                 TextField("Name (optional)", text: $name).textFieldStyle(.roundedBorder)
                 TextField("e.g. A mortgage calculator with a chart of interest over time", text: $description, axis: .vertical)
                     .lineLimit(4...10).textFieldStyle(.roundedBorder)
@@ -1156,7 +1154,6 @@ struct ChangeSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Change \(app.name)").font(.chalkSerif(24, weight: .medium)).foregroundStyle(ChalkTheme.ink)
-            Text("If the change fails, the version you have now keeps working.").font(.system(size: 13)).foregroundStyle(ChalkTheme.muted)
             TextField("e.g. Add a monthly chart, or make the layout simpler", text: $text, axis: .vertical)
                 .lineLimit(3...8).textFieldStyle(.roundedBorder)
             Toggle("Layout only (instant, no rebuild)", isOn: $interfaceOnly).tint(ChalkTheme.mint).font(.system(size: 13.5))
@@ -1260,10 +1257,7 @@ struct AppsView: View {
     private var list: some View {
         HStack(alignment: .bottom) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("CHALK BUILD").font(.system(size: 11, weight: .semibold)).tracking(1).foregroundStyle(ChalkTheme.mint)
                 Text("Bits").font(.chalkSerif(32, weight: .medium)).foregroundStyle(ChalkTheme.ink)
-                Text("Little pieces of Chalk: small tools it builds for you. Each runs in a locked-down sandbox and keeps its own data.")
-                    .font(.system(size: 13)).foregroundStyle(ChalkTheme.muted)
             }
             Spacer()
             Button("New Bit") { showNew = true }
@@ -1285,11 +1279,11 @@ struct AppsView: View {
                 .modifier(BuildSurface())
             }
             if !payload.proposals.isEmpty {
-                Text("SUGGESTED FOR YOU").font(.system(size: 11, weight: .semibold)).tracking(0.8).foregroundStyle(ChalkTheme.faint)
+                Text("SUGGESTED").font(.system(size: 11, weight: .semibold)).tracking(0.8).foregroundStyle(ChalkTheme.faint)
                 ForEach(payload.proposals) { p in ProposalCardView(proposal: p) }
             }
             if payload.apps.isEmpty {
-                Text("No Bits yet. Ask Chalk for a calculator or tracker in chat, or tap New Bit.")
+                Text("No Bits yet.")
                     .font(.system(size: 13.5)).foregroundStyle(ChalkTheme.muted)
                     .frame(maxWidth: .infinity).padding(.vertical, 30)
             } else {
@@ -1353,8 +1347,6 @@ struct UsageSection: View {
                         .frame(height: 6)
                     }
                 }
-                Text("AI usage is estimated from text length. These limits are generous and exist to prevent runaway use, not to ration it.")
-                    .font(.system(size: 11.5)).foregroundStyle(ChalkTheme.faint)
             } else if let e = build.usageError {
                 Text(e).font(.system(size: 13)).foregroundStyle(ChalkTheme.coral)
             } else {

@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// The feed: stories Chalk found for what the person follows, in a quiet list like a news app,
+/// The feed: stories Chalk found for what the person follows, in a list like a news app,
 /// with a reader inside Chalk instead of a trip to the browser. Thumbs teach it what to bring next.
 struct FeedView: View {
     @EnvironmentObject private var store: AppStore
@@ -111,23 +111,15 @@ struct FeedView: View {
             if refreshing { return "Finding stories" }
             if failed { return "The last refresh didn’t finish" }
             if let generated = feed?.generatedAt { return "Updated \(ChalkFormat.relative(epoch: generated))" }
-            return "Made for you"
+            return "Not updated yet"
         }()
 
         return HStack(alignment: .top, spacing: 24) {
             VStack(alignment: .leading, spacing: 0) {
-                EyebrowText(text: "Current events")
-                    .padding(.bottom, 12)
-                Text("For you.")
+                Text("Feed")
                     .font(.chalkSerif(50, weight: .medium))
                     .tracking(-1.8)
                     .foregroundStyle(ChalkTheme.ink)
-                    .padding(.bottom, 11)
-                Text("The stories behind what you follow, written up by Chalk. Give one a thumbs up or down and your feed learns.")
-                    .font(.chalkSans(14))
-                    .lineSpacing(3.5)
-                    .foregroundStyle(ChalkTheme.muted)
-                    .frame(maxWidth: 520, alignment: .leading)
             }
 
             Spacer(minLength: 16)
@@ -223,10 +215,10 @@ struct FeedView: View {
         if !enabled {
             FeedStateCard(
                 symbol: "tray",
-                eyebrow: "Quiet by choice",
+                eyebrow: "",
                 title: "Your feed is off.",
-                message: "You can turn it back on, and choose the topics you care about, in Settings.",
-                actionLabel: "Open Today & Feed settings"
+                message: "",
+                actionLabel: "Open settings"
             ) {
                 store.openSettings(section: "today")
             }
@@ -235,11 +227,9 @@ struct FeedView: View {
         } else if items.isEmpty {
             FeedStateCard(
                 symbol: "sun.max",
-                eyebrow: "A quiet feed",
+                eyebrow: "",
                 title: "No stories yet.",
-                message: failed
-                    ? "The last refresh didn’t finish. Try again when you’re ready."
-                    : "Chalk will bring in a few stories as soon as there is news about what you follow.",
+                message: failed ? "The last refresh didn’t finish." : "",
                 actionLabel: "Find stories"
             ) {
                 Task { await store.refreshFeed() }
@@ -247,9 +237,9 @@ struct FeedView: View {
         } else if filtered.isEmpty {
             FeedStateCard(
                 symbol: "magnifyingglass",
-                eyebrow: "A narrow lane",
+                eyebrow: "",
                 title: "Nothing in “\(activeTopic)” yet.",
-                message: "Try another topic, or see everything Chalk found.",
+                message: "",
                 actionLabel: "Show all"
             ) {
                 topic = "all"
@@ -293,8 +283,7 @@ struct FeedView: View {
 
     private func errorState(_ message: String) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            EyebrowText(text: "Feed")
-            Text("Gathering a few good things.")
+            Text("Couldn’t load your feed")
                 .font(.chalkSerif(44, weight: .semibold))
                 .tracking(-1.5)
                 .foregroundStyle(ChalkTheme.ink)
@@ -831,20 +820,24 @@ private struct FeedStateCard: View {
                 .background(ChalkTheme.mintSoft)
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .padding(.bottom, 14)
-            EyebrowText(text: eyebrow, color: ChalkTheme.mint)
-                .padding(.bottom, 2)
+            if !eyebrow.isEmpty {
+                EyebrowText(text: eyebrow, color: ChalkTheme.mint)
+                    .padding(.bottom, 2)
+            }
             Text(title)
                 .font(.chalkSerif(30, weight: .semibold))
                 .tracking(-0.9)
                 .foregroundStyle(ChalkTheme.ink)
                 .multilineTextAlignment(.center)
-            Text(message)
-                .font(.chalkSans(13))
-                .lineSpacing(4)
-                .foregroundStyle(ChalkTheme.muted)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 500)
-                .padding(.top, 5)
+            if !message.isEmpty {
+                Text(message)
+                    .font(.chalkSans(13))
+                    .lineSpacing(4)
+                    .foregroundStyle(ChalkTheme.muted)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 500)
+                    .padding(.top, 5)
+            }
             Button(actionLabel, action: action)
                 .buttonStyle(ChalkButtonStyle(.primary, compact: true))
                 .padding(.top, 16)
