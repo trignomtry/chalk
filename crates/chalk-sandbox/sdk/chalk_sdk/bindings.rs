@@ -606,6 +606,87 @@ pub mod chalk {
                 }
             }
         }
+        /// Capability `network`: web requests, brokered by Chalk (tools only). Request JSON:
+        /// {"method":"GET","url":"https://…","headers":{…}?,"body":"…"?,"connection":"<id>"?}
+        /// Reply JSON: {"status":200,"headers":{…},"body":"<text>","truncated":false}.
+        /// The host decides which sites are reachable and attaches any secret itself.
+        #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
+        pub mod http {
+            #[used]
+            #[doc(hidden)]
+            static __FORCE_SECTION_REF: fn() = super::super::super::__link_custom_section_describing_imports;
+            use super::super::super::_rt;
+            #[allow(unused_unsafe, clippy::all)]
+            #[allow(async_fn_in_trait)]
+            pub fn request(
+                request: &str,
+            ) -> ::core::result::Result<_rt::String, _rt::String> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 3 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 3
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = request;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let ptr1 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    crate::rt::extern_wasm! {
+                        #[link(wasm_import_module = "chalk:build/http@1.0.0")] unsafe
+                        extern "C" { #[link_name = "request"] fn wit_import2(arg0 : * mut
+                        u8, arg1 : usize, arg2 : * mut u8,); }
+                    }
+                    wit_import2(ptr0.cast_mut(), len0, ptr1);
+                    let l3 = i32::from(*ptr1.add(0).cast::<u8>());
+                    let result10 = match l3 {
+                        0 => {
+                            let e = {
+                                let l4 = *ptr1
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l5 = *ptr1
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len6 = l5;
+                                let bytes6 = _rt::Vec::from_raw_parts(
+                                    l4.cast(),
+                                    len6,
+                                    len6,
+                                );
+                                _rt::string_lift(bytes6)
+                            };
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l7 = *ptr1
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l8 = *ptr1
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len9 = l8;
+                                let bytes9 = _rt::Vec::from_raw_parts(
+                                    l7.cast(),
+                                    len9,
+                                    len9,
+                                );
+                                _rt::string_lift(bytes9)
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result10
+                }
+            }
+        }
     }
 }
 #[rustfmt::skip]
@@ -824,10 +905,10 @@ macro_rules! __export_chalk_app_impl {
         = { #[rustfmt::skip] #[cfg_attr(target_family = "wasm", unsafe (link_section =
         "component-type:wit-bindgen:0.64.0:chalk:build@1.0.0:chalk-app:imports and exports"))]
         #[doc(hidden)] #[allow(clippy::octal_escapes)] pub static
-        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 818] = *
+        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 880] = *
         b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xb2\x05\x01A\x02\x01\
-A\x12\x01B\x02\x01@\x02\x05level}\x07messages\x01\0\x04\0\x03log\x01\0\x03\0\x15\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xf0\x05\x01A\x02\x01\
+A\x14\x01B\x02\x01@\x02\x05level}\x07messages\x01\0\x04\0\x03log\x01\0\x03\0\x15\
 chalk:build/log@1.0.0\x05\0\x01B\x04\x01@\0\0w\x04\0\x06now-ms\x01\0\x01@\0\0z\x04\
 \0\x12utc-offset-minutes\x01\x01\x03\0\x17chalk:build/clock@1.0.0\x05\x01\x01B\x02\
 \x01@\0\0w\x04\0\x0arandom-u64\x01\0\x03\0\x18chalk:build/random@1.0.0\x05\x02\x01\
@@ -840,11 +921,12 @@ complete\x01\x01\x03\0\x14chalk:build/ai@1.0.0\x05\x04\x01B\x03\x01j\0\x01s\x01@
 0.0\x05\x05\x01B\x05\x01j\0\x01s\x01@\x03\x02ids\x06actions\x04specs\0\0\x04\0\x03\
 set\x01\x01\x01@\x01\x02ids\x01\0\x04\0\x06cancel\x01\x02\x03\0\x1achalk:build/s\
 chedule@1.0.0\x05\x06\x01B\x03\x01j\x01s\x01s\x01@\x02\x04names\x04argss\0\0\x04\
-\0\x04call\x01\x01\x03\0\x1echalk:build/integrations@1.0.0\x05\x07\x01B\x02\x01@\
-\x01\x05inputs\0s\x04\0\x06handle\x01\0\x04\0\x15chalk:build/app@1.0.0\x05\x08\x04\
-\0\x1bchalk:build/chalk-app@1.0.0\x04\0\x0b\x0f\x01\0\x09chalk-app\x03\0\0\0G\x09\
-producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.264.0\x10wit-bindgen-rus\
-t\x060.64.0";
+\0\x04call\x01\x01\x03\0\x1echalk:build/integrations@1.0.0\x05\x07\x01B\x03\x01j\
+\x01s\x01s\x01@\x01\x07requests\0\0\x04\0\x07request\x01\x01\x03\0\x16chalk:buil\
+d/http@1.0.0\x05\x08\x01B\x02\x01@\x01\x05inputs\0s\x04\0\x06handle\x01\0\x04\0\x15\
+chalk:build/app@1.0.0\x05\x09\x04\0\x1bchalk:build/chalk-app@1.0.0\x04\0\x0b\x0f\
+\x01\0\x09chalk-app\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-compo\
+nent\x070.264.0\x10wit-bindgen-rust\x060.64.0";
         #[cfg(not(target_family = "wasm"))] const _ : () = { #[unsafe (export_name =
         "__wit_bindgen_world_chalkX3AbuildX401X2E0X2E0X2Fchalk_app")] unsafe extern "C"
         fn __wit_bindgen_world(len : * mut usize) -> * const u8 { if ! len.is_null() {
@@ -863,9 +945,9 @@ pub use __export_chalk_app_impl as export;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 830] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x9e\x05\x01A\x02\x01\
-A\x10\x01B\x02\x01@\x02\x05level}\x07messages\x01\0\x04\0\x03log\x01\0\x03\0\x15\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 892] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xdc\x05\x01A\x02\x01\
+A\x12\x01B\x02\x01@\x02\x05level}\x07messages\x01\0\x04\0\x03log\x01\0\x03\0\x15\
 chalk:build/log@1.0.0\x05\0\x01B\x04\x01@\0\0w\x04\0\x06now-ms\x01\0\x01@\0\0z\x04\
 \0\x12utc-offset-minutes\x01\x01\x03\0\x17chalk:build/clock@1.0.0\x05\x01\x01B\x02\
 \x01@\0\0w\x04\0\x0arandom-u64\x01\0\x03\0\x18chalk:build/random@1.0.0\x05\x02\x01\
@@ -878,10 +960,12 @@ complete\x01\x01\x03\0\x14chalk:build/ai@1.0.0\x05\x04\x01B\x03\x01j\0\x01s\x01@
 0.0\x05\x05\x01B\x05\x01j\0\x01s\x01@\x03\x02ids\x06actions\x04specs\0\0\x04\0\x03\
 set\x01\x01\x01@\x01\x02ids\x01\0\x04\0\x06cancel\x01\x02\x03\0\x1achalk:build/s\
 chedule@1.0.0\x05\x06\x01B\x03\x01j\x01s\x01s\x01@\x02\x04names\x04argss\0\0\x04\
-\0\x04call\x01\x01\x03\0\x1echalk:build/integrations@1.0.0\x05\x07\x04\0;chalk:b\
-uild/chalk-app-with-all-of-its-exports-removed@1.0.0\x04\0\x0b/\x01\0)chalk-app-\
-with-all-of-its-exports-removed\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0d\
-wit-component\x070.264.0\x10wit-bindgen-rust\x060.64.0";
+\0\x04call\x01\x01\x03\0\x1echalk:build/integrations@1.0.0\x05\x07\x01B\x03\x01j\
+\x01s\x01s\x01@\x01\x07requests\0\0\x04\0\x07request\x01\x01\x03\0\x16chalk:buil\
+d/http@1.0.0\x05\x08\x04\0;chalk:build/chalk-app-with-all-of-its-exports-removed\
+@1.0.0\x04\0\x0b/\x01\0)chalk-app-with-all-of-its-exports-removed\x03\0\0\0G\x09\
+producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.264.0\x10wit-bindgen-rus\
+t\x060.64.0";
 #[cfg(not(target_family = "wasm"))]
 const _: () = {
     #[unsafe(

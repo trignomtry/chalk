@@ -115,9 +115,20 @@ are in [MEMORY.md](MEMORY.md); the shape of it:
 
 ## Heartbeat and follow-ups
 
-`src/heartbeat.rs` spawns a server-side clock. Every 30 seconds it checks which users are due.
-When due, `agent::run_heartbeat` builds a compact prompt with memory, calendar, and a precomputed
-“due window” (`life_tools::heartbeat_context`), then runs a short tool loop:
+`src/heartbeat.rs` spawns a server-side clock. Every 30 seconds it checks which users are due,
+but a due tick is not by itself a wake: `wake_reason` first asks, deterministically and with no
+model call, whether anything has changed — a check the model scheduled for itself
+(`schedule_next_check`, the last act of a wake that wants to re-check something later), a calendar
+item overdue or starting within the hour, or new conversation since the last wake. If none of
+those holds, the tick just reschedules via `compute_next_wake` (earliest of: the scheduled check,
+one hour before the next timed calendar item, the end of quiet hours when messages are waiting,
+or the idle interval — the configured base interval doubling per idle wake, capped at two hours)
+and the model is never called. During quiet hours only the calendar condition wakes the model,
+silently; new messages and scheduled checks wait for quiet hours to end (checks that must run at
+an exact time belong in follow-ups, whose own loop is not deferred). When a wake does happen,
+`agent::run_heartbeat` builds a compact prompt with memory, calendar, a precomputed
+“due window” (`life_tools::heartbeat_context`), and any scheduled-check reason, then runs a
+short tool loop:
 
 - nothing to do → `NOOP` (or a natural “nothing needs doing”), no message and no notification;
 - something to do → tools run, one short proactive message is persisted with `proactive: true`,
@@ -132,8 +143,10 @@ follow-up is created by the `schedule_followup` tool with a prompt, first run ti
 removed after they run; recurring tasks advance with `learner::next_occurrence`. A silent
 follow-up can act without messaging; `notify: true` allows one short message.
 
-`nextAt` is recomputed from completion, so a slow local model never overlaps itself. Quiet hours
-suppress delivery but let the model act silently. The module-level `WAKING` guard prevents a
+`nextAt` is recomputed from completion via `compute_next_wake` (which sees a check the model
+scheduled during the wake), so a slow local model never overlaps itself. A new user message pulls
+the next wake in close and resets the idle streak. Quiet hours suppress delivery but let an
+urgent calendar wake act silently. The module-level `WAKING` guard prevents a
 heartbeat and a normal follow-up from running at the same time. Scheduled browser tasks have their
 own 10-second clock and do not wait for a slow heartbeat wake.
 
@@ -146,7 +159,14 @@ own 10-second clock and do not wait for a slow heartbeat wake.
 `search_conversation`, `web_search`,
 `open_website`, `start_browser_agent`, `check_browser_agent`, `stop_browser_agent`,
 `schedule_browser_task`, `set_heartbeat`, `schedule_followup`, `list_followups`, `cancel_followup`,
-`pause_assistant`, `resume_assistant`, plus `ask_user` injected by the agent.
+`pause_assistant`, `resume_assistant`, plus `ask_user` injected by the agent, and — in
+background wakes only — `notify_user` and `schedule_next_check` (when the next heartbeat wake
+should happen). Live chat offers specialist sets (web, browser, Bits, Build Pro, generated
+tools) only when the message hints at them (`gate_tools` in `agent.rs`); the core set is
+always offered. Reasoning effort is capped per turn by likely complexity (`capped_think`:
+short/actionable asks think less, the server's configured level is the ceiling), and when a
+provider reports real token usage the meter reconciles its character estimate against it,
+discounting prompt-cache hits.
 
 Calendar writes enforce `aiCalendarWrite`, detect overlaps with `learner::conflicts_for`, stamp
 provenance, produce a UI artifact and add a memory line. When the permission is off, creation

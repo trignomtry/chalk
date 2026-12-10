@@ -4,7 +4,7 @@
 //!
 //! Pipeline: source policy → `rustc` (no Cargo, no build scripts, no procedural macros, only the
 //! SDK and approved packages as dependencies) → wrap the core module as a component against the
-//! trusted WIT → validate the component → return it.
+//! trusted WIT → validate the component (against the request's [`BuildKind`]) → return it.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -263,7 +263,7 @@ pub fn build(env: &Env, req: BuildRequest) -> BuildResponse {
         Ok(e) => e,
         Err(e) => return BuildResponse::failure(e),
     };
-    match validate::inspect(&engine, &component, limits.max_component_bytes, None) {
+    match validate::inspect(&engine, &component, limits.max_component_bytes, None, req.kind) {
         Ok((_c, report)) => BuildResponse {
             ok: true,
             component_b64: Some(b64(&component)),

@@ -31,10 +31,14 @@ All endpoints are JSON and require the Chalk session (browser cookie or
   appends a visible divider. No memory is written.
 - `GET /api/thread?thread=general&limit=120&before=…` →
   `{ thread, messages, summary, total, start, hasMore, activeTurn, memory: {chars, scope} }`
-- `POST /api/chat` `{ message, thread, images: [{mime,data,name}], turnId }`
-  → `{ turnId, startedAt }`
+- `POST /api/chat` `{ message, thread, images: [{mime,data,name}], turnId, voice? }`
+  → `{ turnId, startedAt }`. `voice: true` marks a turn spoken on a call: Chalk answers in short,
+  plain spoken sentences (no Markdown, lists or links) that a text-to-speech voice can read as is.
+  Everything else about the turn is the same, and it is stored in the normal thread.
 - `GET /api/chat/turn/{id}?offset=0` → NDJSON events (see below)
 - `POST /api/chat/stop` `{ turn }`
+- `POST /api/call/end` `{ thread, seconds }` → `{ ok }` leaves a "Call · 4:12" divider in the
+  thread when a Call Chalk session ends. Calls are not gated by a plan.
 - `GET /api/activity?thread=…` → `{ activeTurn, lastMessage, thread, serverNow }`
 - `GET /api/memory-file?thread=…` → `{ content, path, thread, facts, chars }`
 - `POST /api/memory-file` `{ content, thread, base? }` → `{ ok, thread, facts, chars, added, removed, updated }`
@@ -48,8 +52,12 @@ All endpoints are JSON and require the Chalk session (browser cookie or
 A stored message has:
 `{ id, role: "user"|"assistant"|"divider", content, at, images?, proactive?,
    actions?: [...], segments?: [...], thinking? }`.
-`segments` is ordered `{type:"text", text}` and
-`{type:"panel", panel:{type:"card", title, accent, kind, rows:[...]}}`.
+`segments` is ordered `{type:"text", text}`,
+`{type:"panel", panel:{type:"card", title, accent, kind, rows:[...]}}` and
+`{type:"today", text, date, title, cards}`. A `today` segment is the card Chalk posts in the
+main chat when it has made the day's custom Today view (`text` is the summary, `cards` how many
+widgets): render it as a prominent card, and open the full view from `GET /api/today` as a popup
+when it is tapped. Today is no longer a screen of its own; chat is the home screen.
 If `segments` is absent, render `content` as Markdown. `role:"divider"` is a
 topic divider, not a chat message.
 
@@ -206,6 +214,40 @@ requestedBy }`.
 A chat reply that suggests an app carries an action
 `{ type:"artifact", kind:"app_proposal", id, title, subtitle, proposal: Proposal }` in
 `actions`. Clients show a card with **Build it** / **Not now**; nothing is built otherwise.
+
+## Chalk Tools (tools Chalk made for itself)
+
+Full contract in `docs/CHALK_TOOLS.md`. All routes need the signed-in person; ids of another
+account do not exist.
+
+- `GET /api/tools` → `{ available, canBuild, status, tools: [ToolView], connections: [ConnectionView],
+  builtins: [{id,label,description}], limits: { tools, toolsUsed } }`
+- `GET /api/tools/{id}` → ToolView + `versions: [VersionView]`, `latestRuns: [RunView]`
+- `PATCH /api/tools/{id}` `{ enabled }` · `DELETE /api/tools/{id}`
+- `POST /api/tools/{id}/permissions` `{ capabilities: [id], network: [{host,write}], connections: [id] }`:
+  exactly what to ALLOW; everything else the tool asks for stays off. When every requested item
+  is decided, a waiting version goes live
+- `POST /api/tools/{id}/versions/{n}/activate` → roll back to, or approve, a version (409 while
+  its permissions are still undecided)
+- `GET /api/tools/{id}/versions/{n}` → VersionView + `source`, `behavior`, `inputSchema`,
+  `outputSchema`, `packages`, `examples`
+- `GET /api/tools/{id}/runs?limit=&before=` → `{ runs: [RunView] }`
+- `POST /api/tools/{id}/run` `{ args }` → `{ ok, crashed, error, result, summary, version, millis, hostCalls }`
+  (trigger `user`; 400 with `error` when the tool cannot run at all)
+- `GET /api/tools/connections` · `POST /api/tools/connections`
+  `{ id?, label, hosts: […], auth: { type: bearer|header|basic|query, name? }, secret }` ·
+  `DELETE /api/tools/connections/{id}` — views never carry the secret
+
+`ToolView`: `{ id, name, description, category: "generated", icon, tags, scope, threadId, enabled,
+status: "active"|"needs_approval"|"update_pending"|"disabled"|"broken", statusLabel, activeVersion,
+pendingVersion, versionCount, createdAt, updatedAt, lastUsedAt, runCount, failureCount, lastError,
+storageBytes, origin, inputSchema, outputSchema, inputFields, outputFields,
+permissions: { requested: { capabilities: [{id,label,reason}], network: [{host,write,reason}],
+connections: [{id,label,reason,exists}] }, granted, denied, needsReview } }`.
+
+A chat action `{ type:"artifact", kind:"tool", id, title, subtitle, tool: ToolView }` is shown as
+a card; tapping it opens Tools on that tool. When `tool.permissions.needsReview` is true the card
+says “Review permissions”.
 
 ### Chalk Canvas resolved tree (protocol 1)
 

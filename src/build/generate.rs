@@ -23,7 +23,7 @@ use std::{
 use chalk_sandbox::{
     launcher::validate_component,
     lint,
-    policy::{BuildLimits, Capability, is_approved_package},
+    policy::{BuildKind, BuildLimits, Capability, is_approved_package},
     protocol::BuildRequest,
 };
 use serde_json::{Value, json};
@@ -443,6 +443,7 @@ async fn check_and_test(
                     source: source.clone(),
                     packages: manifest.packages.clone(),
                     limits: Some(limits.clone()),
+                    kind: BuildKind::App,
                 },
             )
             .await;
@@ -469,7 +470,7 @@ async fn check_and_test(
         let validated = {
             let exe = exe.to_path_buf();
             let bytes = bytes.clone();
-            tokio::task::spawn_blocking(move || validate_component(&exe, &bytes, false))
+            tokio::task::spawn_blocking(move || validate_component(&exe, &bytes, false, BuildKind::App))
                 .await
                 .map_err(|e| Failure::Fatal(e.to_string()))?
                 .map_err(Failure::Fatal)?

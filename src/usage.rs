@@ -81,6 +81,10 @@ pub struct DailyLimits {
     pub build_pro_commands: u64,
     /// Model tokens a Build Pro agent uses. Chalk Pro only.
     pub build_pro_model_tokens: u64,
+    /// Self-generated tools Chalk designed and built for itself.
+    pub tool_generations: u64,
+    /// Runs of generated tools.
+    pub tool_runs: u64,
 }
 
 impl Default for DailyLimits {
@@ -100,6 +104,8 @@ impl Default for DailyLimits {
             build_pro_minutes: 0,
             build_pro_commands: 0,
             build_pro_model_tokens: 0,
+            tool_generations: 20,
+            tool_runs: 10_000,
         }
     }
 }
@@ -140,6 +146,8 @@ pub struct Caps {
     pub build_schedules_per_app: u64,
     /// Notifications one application may send per day.
     pub build_notifications_per_app_per_day: u64,
+    /// Generated tools one person may keep.
+    pub tools: u64,
 }
 
 impl Default for Caps {
@@ -152,6 +160,7 @@ impl Default for Caps {
             build_storage_bytes_total: 64 * 1024 * 1024,
             build_schedules_per_app: 10,
             build_notifications_per_app_per_day: 12,
+            tools: 60,
         }
     }
 }
@@ -256,6 +265,8 @@ fn pro_defaults() -> Limits {
             build_pro_minutes: 600,
             build_pro_commands: 5_000,
             build_pro_model_tokens: 25_000_000,
+            tool_generations: 100,
+            tool_runs: 50_000,
         },
         monthly: MonthlyLimits {
             model_tokens: 250_000_000,
@@ -269,6 +280,7 @@ fn pro_defaults() -> Limits {
             build_storage_bytes_total: 512 * 1024 * 1024,
             build_schedules_per_app: 25,
             build_notifications_per_app_per_day: 30,
+            tools: 300,
         },
         build: BuildResources {
             fuel: 4_000_000_000,
@@ -406,6 +418,10 @@ pub enum Metric {
     BuildProCommands,
     /// Model tokens used by Build Pro (Chalk Pro only).
     BuildProModelTokens,
+    /// Self-generated tool creations and updates.
+    ToolGenerations,
+    /// Runs of generated tools.
+    ToolRuns,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -415,7 +431,7 @@ pub enum Window {
 }
 
 impl Metric {
-    pub const ALL: [Metric; 14] = [
+    pub const ALL: [Metric; 16] = [
         Metric::ChatMessages,
         Metric::ModelTokens,
         Metric::WebRequests,
@@ -430,6 +446,8 @@ impl Metric {
         Metric::BuildProMinutes,
         Metric::BuildProCommands,
         Metric::BuildProModelTokens,
+        Metric::ToolGenerations,
+        Metric::ToolRuns,
     ];
 
     pub fn id(self) -> &'static str {
@@ -448,6 +466,8 @@ impl Metric {
             Metric::BuildProMinutes => "buildProMinutes",
             Metric::BuildProCommands => "buildProCommands",
             Metric::BuildProModelTokens => "buildProModelTokens",
+            Metric::ToolGenerations => "toolGenerations",
+            Metric::ToolRuns => "toolRuns",
         }
     }
 
@@ -468,6 +488,8 @@ impl Metric {
             Metric::BuildProMinutes => "Build Pro minutes",
             Metric::BuildProCommands => "Build Pro commands",
             Metric::BuildProModelTokens => "Build Pro AI usage",
+            Metric::ToolGenerations => "Tool builds",
+            Metric::ToolRuns => "Tool runs",
         }
     }
 
@@ -487,6 +509,8 @@ impl Metric {
             Metric::BuildProMinutes => "Build Pro minutes",
             Metric::BuildProCommands => "Build Pro commands",
             Metric::BuildProModelTokens => "Build Pro AI usage",
+            Metric::ToolGenerations => "tool builds",
+            Metric::ToolRuns => "tool runs",
         }
     }
 
@@ -522,6 +546,8 @@ impl Limits {
             Metric::BuildProMinutes => d.build_pro_minutes,
             Metric::BuildProCommands => d.build_pro_commands,
             Metric::BuildProModelTokens => d.build_pro_model_tokens,
+            Metric::ToolGenerations => d.tool_generations,
+            Metric::ToolRuns => d.tool_runs,
         }
     }
 
@@ -957,6 +983,21 @@ impl UsageStore {
         }
     }
 
+    /// Adjusts today's counter by a signed amount (used to reconcile an upfront character
+    /// estimate against the provider's real token report). Never drives a counter below zero.
+    pub fn record_delta(&self, user: &str, m: Metric, delta: i64) {
+        if delta == 0 {
+            return;
+        }
+        let day = day_key();
+        let mut state = self.lock();
+        let days = state.users.entry(user.to_ascii_lowercase()).or_default();
+        let entry = days.entry(day).or_default().entry(m.id().to_string()).or_insert(0);
+        *entry = entry.saturating_add_signed(delta);
+        drop(state);
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
     /// Counts `amount` unconditionally (the work already happened, e.g. tokens just generated).
     pub fn record(&self, user: &str, m: Metric, amount: u64) {
         if amount == 0 {
@@ -1140,6 +1181,40 @@ impl Meter {
     pub fn finish(&self, output_chars: usize) {
         self.usage.record(&self.user, self.metric, self.counted(output_chars));
     }
+
+    /// Reconciles against the provider's own token report. Call this *instead of*
+    /// [`Meter::finish`] when the provider reported usage: the prompt estimate already
+    /// counted by [`Meter::begin`] is replaced by the real prompt+completion numbers
+    /// (prompt-cache hits at a quarter weight — they are billed at a fraction of full
+    /// input), by recording the signed difference. A call cheaper than the estimate
+    /// refunds the difference.
+    pub fn reconcile(&self, prompt_chars: usize, usage: ProviderUsage) {
+        let estimated = self.counted(prompt_chars);
+        let cached = usage.cached_tokens.min(usage.prompt_tokens);
+        let fresh = usage.prompt_tokens - cached;
+        let weighted = |tokens: u64, weight: f64| -> u64 {
+            if (weight - 1.0).abs() < f64::EPSILON {
+                tokens
+            } else {
+                (tokens as f64 * weight).ceil() as u64
+            }
+        };
+        let actual = weighted(fresh, self.weight)
+            .saturating_add(weighted(cached, self.weight * 0.25))
+            .saturating_add(weighted(usage.completion_tokens, self.weight));
+        let delta = actual as i64 - estimated as i64;
+        self.usage.record_delta(&self.user, self.metric, delta);
+    }
+}
+
+/// Token counts a provider reported for one call (OpenAI-style `usage`). Kept provider-shaped
+/// so `model.rs` can fill it without this module knowing about wire formats.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ProviderUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    /// Prompt tokens served from the provider's prefix cache, if it reports them separately.
+    pub cached_tokens: u64,
 }
 
 #[cfg(test)]
@@ -1223,6 +1298,28 @@ mod tests {
         assert_eq!(s.used_today("ada", Metric::ModelTokens), 1000 + 200);
         assert_eq!(estimate_tokens(0), 0);
         assert_eq!(estimate_tokens(1), 1);
+    }
+
+    #[test]
+    fn reconcile_replaces_the_estimate_with_reported_tokens_and_discounts_cache() {
+        let s = Arc::new(UsageStore::in_memory(Limits::default()));
+        let meter = Meter::new(s.clone(), "ada");
+        meter.begin(4000).unwrap(); // estimate: 1000
+        // Provider says: 800 prompt (200 of them cached), 100 completion.
+        // Actual = 600 fresh + 200*0.25 cached + 100 = 750, replacing estimate 1000 + 200.
+        meter.reconcile(
+            4000,
+            ProviderUsage { prompt_tokens: 800, completion_tokens: 100, cached_tokens: 200 },
+        );
+        assert_eq!(s.used_today("ada", Metric::ModelTokens), 750);
+        // A call dearer than the estimate charges the difference.
+        let meter2 = Meter::new(s.clone(), "ada");
+        meter2.begin(400).unwrap(); // +100
+        meter2.reconcile(
+            400,
+            ProviderUsage { prompt_tokens: 500, completion_tokens: 300, cached_tokens: 0 },
+        );
+        assert_eq!(s.used_today("ada", Metric::ModelTokens), 750 + 800);
     }
 
     #[test]

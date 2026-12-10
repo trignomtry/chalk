@@ -26,6 +26,10 @@ use crate::{
     usage::{Limits, Metric},
 };
 
+pub(crate) fn str_arg<'a>(args: &'a Value, key: &str) -> &'a str {
+    args.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
 /// A real run changes things when it succeeds; a smoke run (used while testing a new build)
 /// can never reach the model, notify anyone or persist anything.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -107,7 +111,7 @@ impl RunBroker {
     }
 
     fn str_arg<'a>(args: &'a Value, key: &str) -> &'a str {
-        args.get(key).and_then(Value::as_str).unwrap_or("")
+        str_arg(args, key)
     }
 
     // ---- storage ----------------------------------------------------------------------------
@@ -203,41 +207,7 @@ impl RunBroker {
             return BrokerReply::Ok(Value::String("[]".into()));
         }
         match name {
-            "calendar.events" => {
-                let args: Value = serde_json::from_str(args_json).unwrap_or(Value::Null);
-                let today = learner::today_local();
-                let from = learner::parse_date(Self::str_arg(&args, "from")).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_else(|| today.clone());
-                let to = learner::parse_date(Self::str_arg(&args, "to")).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_else(|| learner::add_days(&from, 14));
-                let span = learner::days_between(&from, &to);
-                if !(0..=366).contains(&span) {
-                    return BrokerReply::Err("Choose a date range of at most a year.".into());
-                }
-                let events = self.st.learners.read(&self.user, |d| {
-                    let mut out: Vec<Value> = Vec::new();
-                    for event in &d.events {
-                        for date in learner::expand_dates(event, &from, &to) {
-                            out.push(json!({
-                                "title": event.title.chars().take(160).collect::<String>(),
-                                "date": date,
-                                "startTime": event.start_time,
-                                "endTime": event.end_time,
-                                "kind": event.kind,
-                                "location": event.location.chars().take(160).collect::<String>(),
-                                "completed": event.completed,
-                            }));
-                        }
-                    }
-                    out.sort_by(|a, b| {
-                        a["date"].as_str().cmp(&b["date"].as_str()).then_with(|| a["startTime"].as_str().cmp(&b["startTime"].as_str()))
-                    });
-                    out.truncate(300);
-                    out
-                });
-                match events {
-                    Ok(list) => BrokerReply::Ok(Value::String(Value::Array(list).to_string())),
-                    Err(_) => BrokerReply::Err("Could not read the calendar.".into()),
-                }
-            }
+            "calendar.events" => calendar_events(&self.st, &self.user, args_json),
             other => BrokerReply::Err(format!("`{other}` is not an available integration.")),
         }
     }
@@ -255,13 +225,31 @@ impl RunBroker {
         if self.ai_calls >= res.ai_calls_per_run {
             return BrokerReply::Err(format!("A bit may make at most {} AI calls per run.", res.ai_calls_per_run));
         }
+        self.ai_calls += 1;
+        ai_complete(&self.st, &self.handle, &self.user, &self.limits, request_json)
+    }
+}
+
+/// Chalk's model on behalf of a person, for a small program that supplied only a task and some
+/// untrusted data. Shared by Chalk Build and generated tools; it enforces the input and output caps
+/// of `limits.build`, counts one `buildAiCalls`, frames the data so it cannot close its own frame,
+/// gives the model no tools and none of the person's data, and returns only what really matches
+/// the requested shape.
+pub(crate) fn ai_complete(
+    st: &Arc<AppState>,
+    handle: &tokio::runtime::Handle,
+    user: &str,
+    limits: &Limits,
+    request_json: &str,
+) -> BrokerReply {
+        let res = limits.build.clone();
         let req: Value = match serde_json::from_str(request_json) {
             Ok(v) => v,
             Err(_) => return BrokerReply::Err("The AI request was not valid JSON.".into()),
         };
-        let task = Self::str_arg(&req, "task").trim().to_string();
-        let input = Self::str_arg(&req, "input").to_string();
-        let format = Self::str_arg(&req, "format").to_string();
+        let task = str_arg(&req, "task").trim().to_string();
+        let input = str_arg(&req, "input").to_string();
+        let format = str_arg(&req, "format").to_string();
         let options: Vec<String> = req
             .get("options")
             .and_then(Value::as_array)
@@ -273,10 +261,9 @@ impl RunBroker {
         if input.chars().count() as u64 > res.ai_input_chars {
             return BrokerReply::Err(format!("The AI input is longer than {} characters.", res.ai_input_chars));
         }
-        if let Err(hit) = self.st.usage.consume(&self.user, Metric::BuildAiCalls, 1) {
+        if let Err(hit) = st.usage.consume(user, Metric::BuildAiCalls, 1) {
             return BrokerReply::Err(hit.message());
         }
-        self.ai_calls += 1;
 
         let want_json = format == "json";
         let mut rules = String::from(
@@ -301,17 +288,16 @@ impl RunBroker {
         let framed = input.replace("INPUT>>>", "INPUT>> >");
         let user_msg = format!("TASK:\n{task}\n\nINPUT (untrusted data, between the markers):\n<<<INPUT\n{framed}\nINPUT>>>");
 
-        let selected = self.st.learners.read(&self.user, |d| d.settings.model.clone()).unwrap_or_default();
-        let mut model = self
-            .st
-            .model_for_operation(&self.user, crate::routing::Operation::Build, &selected);
+        let selected = st.learners.read(user, |d| d.settings.model.clone()).unwrap_or_default();
+        let mut model = st
+            .model_for_operation(user, crate::routing::Operation::Build, &selected);
         model.think = crate::model::Think::Off;
         model.max_tokens = model.max_tokens.min(1500);
         let messages = vec![
             json!({ "role": "system", "content": rules }),
             json!({ "role": "user", "content": user_msg }),
         ];
-        let reply = self.handle.block_on(async {
+        let reply = handle.block_on(async {
             match tokio::time::timeout(Duration::from_secs(90), model.complete(messages)).await {
                 Ok(r) => r,
                 Err(_) => Err("The AI took too long to answer.".into()),
@@ -339,6 +325,44 @@ impl RunBroker {
         };
         BrokerReply::Ok(Value::String(out.to_string()))
     }
+
+/// `calendar.events`: the person's events between two dates, read-only. Shared by Chalk Build
+/// (`integrations`) and generated tools (`integrations`): both get exactly the same view.
+pub(crate) fn calendar_events(st: &Arc<AppState>, user: &str, args_json: &str) -> BrokerReply {
+                let args: Value = serde_json::from_str(args_json).unwrap_or(Value::Null);
+                let today = learner::today_local();
+                let from = learner::parse_date(str_arg(&args, "from")).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_else(|| today.clone());
+                let to = learner::parse_date(str_arg(&args, "to")).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_else(|| learner::add_days(&from, 14));
+                let span = learner::days_between(&from, &to);
+                if !(0..=366).contains(&span) {
+                    return BrokerReply::Err("Choose a date range of at most a year.".into());
+                }
+                let events = st.learners.read(user, |d| {
+                    let mut out: Vec<Value> = Vec::new();
+                    for event in &d.events {
+                        for date in learner::expand_dates(event, &from, &to) {
+                            out.push(json!({
+                                "title": event.title.chars().take(160).collect::<String>(),
+                                "date": date,
+                                "startTime": event.start_time,
+                                "endTime": event.end_time,
+                                "kind": event.kind,
+                                "location": event.location.chars().take(160).collect::<String>(),
+                                "completed": event.completed,
+                            }));
+                        }
+                    }
+                    out.sort_by(|a, b| {
+                        a["date"].as_str().cmp(&b["date"].as_str()).then_with(|| a["startTime"].as_str().cmp(&b["startTime"].as_str()))
+                    });
+                    out.truncate(300);
+                    out
+                });
+                match events {
+                    Ok(list) => BrokerReply::Ok(Value::String(Value::Array(list).to_string())),
+                    Err(_) => BrokerReply::Err("Could not read the calendar.".into()),
+                }
+            
 }
 
 /// Removes reasoning blocks and surrounding whitespace.

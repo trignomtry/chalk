@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::policy::{BuildLimits, RunLimits};
+use crate::policy::{BuildKind, BuildLimits, RunLimits};
 
 // ---- build ------------------------------------------------------------------------------
 
@@ -20,6 +20,11 @@ pub struct BuildRequest {
     pub packages: Vec<String>,
     #[serde(default)]
     pub limits: Option<BuildLimits>,
+    /// What is being built. It decides which capabilities the finished component may import
+    /// (a tool may use `network` and may not use `notify` or `schedule`; an app is the reverse).
+    /// Missing in older requests, which means [`BuildKind::App`].
+    #[serde(default)]
+    pub kind: BuildKind,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -117,6 +122,11 @@ pub struct RunStart {
     /// nor declined is still refused outright.
     #[serde(default)]
     pub declined: Vec<String>,
+    /// What the component is. The runner validates the component against this kind right
+    /// before running it (an app that imports `network`, or a tool that imports `notify`, is
+    /// refused). Missing in older requests, which means [`BuildKind::App`].
+    #[serde(default)]
+    pub kind: BuildKind,
 }
 
 /// Runner → server.
@@ -170,4 +180,39 @@ pub enum ServerMsg {
     Err { id: u64, message: String },
     /// The operation must stop the run (permission or policy violation).
     Deny { id: u64, message: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_requests_without_a_kind_mean_app() {
+        let b: BuildRequest = serde_json::from_str(r#"{"source":"fn main(){}"}"#).unwrap();
+        assert_eq!(b.kind, BuildKind::App);
+        let b: BuildRequest = serde_json::from_str(r#"{"source":"x","kind":"tool"}"#).unwrap();
+        assert_eq!(b.kind, BuildKind::Tool);
+        assert!(serde_json::from_str::<BuildRequest>(r#"{"source":"x","kind":"widget"}"#).is_err());
+
+        let run = r#"{"component_b64":"","input":"{}","now_ms":0,"utc_offset_minutes":0,"seed":1,"granted":[],
+            "limits":{"fuel":1,"memory_bytes":1,"wall_ms":1,"max_output_bytes":1,"max_host_calls":1}}"#;
+        let r: RunStart = serde_json::from_str(run).unwrap();
+        assert_eq!(r.kind, BuildKind::App);
+        assert!(r.declined.is_empty());
+        let r: RunStart = serde_json::from_str(&run.replace(r#""seed":1"#, r#""seed":1,"kind":"tool""#)).unwrap();
+        assert_eq!(r.kind, BuildKind::Tool);
+    }
+
+    #[test]
+    fn the_kind_is_written_on_the_wire() {
+        let req = BuildRequest {
+            source: "x".into(),
+            kind: BuildKind::Tool,
+            ..Default::default()
+        };
+        let v: serde_json::Value = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["kind"], "tool");
+        let v: serde_json::Value = serde_json::to_value(BuildRequest::default()).unwrap();
+        assert_eq!(v["kind"], "app");
+    }
 }

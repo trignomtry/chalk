@@ -17,6 +17,19 @@ Choose the **Chalk** scheme, pick your team under **Signing & Capabilities**, an
 iPhone (iOS 17+). The bundle id is `app.chalk.ios`; change it in the target settings if you
 prefer your own prefix, and use the same value for `APNS_TOPIC` on the server.
 
+To build and put the app on your iPhone in one step (plugged in or paired over Wi-Fi, unlocked,
+with Developer Mode on):
+
+```bash
+./ios/install.sh                  # Release build, install, launch
+./ios/install.sh --debug          # Debug build
+./ios/install.sh --device "Trig"  # pick a phone by name, UDID or CoreDevice id
+./ios/install.sh --build-only     # build for the device without touching it
+```
+
+Signing is automatic with the team in the project; `TEAM_ID=XXXXXXXXXX ./ios/install.sh`
+overrides it.
+
 Command-line simulator build:
 
 ```bash

@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use chalk_sandbox::launcher::{Broker, BrokerReply, LocalBuilder, RunOutcome, Toolchain, run_component};
-use chalk_sandbox::policy::RunLimits;
+use chalk_sandbox::policy::{BuildKind, RunLimits};
 use chalk_sandbox::protocol::{BuildRequest, BuildResponse, FailKind, RunStart};
 use serde_json::{Value, json};
 
@@ -38,6 +38,7 @@ fn build(source: String, packages: &[&str]) -> BuildResponse {
         source,
         packages: packages.iter().map(|s| s.to_string()).collect(),
         limits: None,
+        kind: BuildKind::App,
     })
 }
 
@@ -95,6 +96,7 @@ fn run(component_b64: &str, input: Value, granted: &[&str], limits: RunLimits, b
         seed: 42,
         granted: granted.iter().map(|s| s.to_string()).collect(),
         declined: Vec::new(),
+        kind: BuildKind::App,
     };
     run_component(Path::new(EXE), &start, Duration::from_secs(60), broker, true)
 }
@@ -115,6 +117,7 @@ fn run_with_declined(
         seed: 42,
         granted: granted.iter().map(|s| s.to_string()).collect(),
         declined: declined.iter().map(|s| s.to_string()).collect(),
+        kind: BuildKind::App,
     };
     run_component(Path::new(EXE), &start, Duration::from_secs(60), broker, true)
 }
@@ -381,14 +384,14 @@ fn the_validator_rejects_components_with_foreign_imports() {
     let wat = r#"(component (import "wasi:cli/environment@0.2.0" (instance)))"#;
     let bytes = wat_to_bytes(wat);
     let engine = chalk_sandbox::engine::engine().unwrap();
-    let err = chalk_sandbox::validate::inspect(&engine, &bytes, 1 << 20, None).err().expect("rejected");
+    let err = chalk_sandbox::validate::inspect(&engine, &bytes, 1 << 20, None, BuildKind::App).err().expect("rejected");
     assert!(err.contains("not part of the Chalk Build interface"), "{err}");
     // And one that imports nothing but exports nothing useful.
     let bytes = wat_to_bytes("(component)");
-    let err = chalk_sandbox::validate::inspect(&engine, &bytes, 1 << 20, None).err().expect("rejected");
+    let err = chalk_sandbox::validate::inspect(&engine, &bytes, 1 << 20, None, BuildKind::App).err().expect("rejected");
     assert!(err.contains("does not export"), "{err}");
     // Not a component at all.
-    assert!(chalk_sandbox::validate::inspect(&engine, b"hello", 1 << 20, None).is_err());
+    assert!(chalk_sandbox::validate::inspect(&engine, b"hello", 1 << 20, None, BuildKind::App).is_err());
 }
 
 fn wat_to_bytes(wat: &str) -> Vec<u8> {

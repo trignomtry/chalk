@@ -35,6 +35,8 @@ fn test_state(tag: &str) -> Arc<AppState> {
         entitlements,
         routing: Arc::new(crate::routing::Routing::default()),
         buildpro: crate::buildpro::BuildProHub::for_tests(&dir),
+
+        tool_hub: std::sync::Arc::new(crate::gentools::ToolHub::open(&dir.join("tools"))),
     })
 }
 

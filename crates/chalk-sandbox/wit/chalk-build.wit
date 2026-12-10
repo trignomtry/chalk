@@ -66,6 +66,14 @@ interface integrations {
   call: func(name: string, args: string) -> result<string, string>;
 }
 
+/// Capability `network`: web requests, brokered by Chalk (tools only). Request JSON:
+/// {"method":"GET","url":"https://…","headers":{…}?,"body":"…"?,"connection":"<id>"?}
+/// Reply JSON: {"status":200,"headers":{…},"body":"<text>","truncated":false}.
+/// The host decides which sites are reachable and attaches any secret itself.
+interface http {
+  request: func(request: string) -> result<string, string>;
+}
+
 /// What the application exports. `input` is a JSON event, the return value is a JSON result:
 ///   input:  {"action": "...", "payload": {...}, "inputs": {...}, "trigger": "user"|"schedule"|"init"}
 ///   result: {"ok": true, "model": {...}, "toast": "..."?} or {"ok": false, "error": "..."}
@@ -83,5 +91,6 @@ world chalk-app {
   import notify;
   import schedule;
   import integrations;
+  import http;
   export app;
 }

@@ -470,5 +470,6 @@ pub(crate) fn test_state(dir: &Path, build: Arc<BuildHub>, limits: crate::usage:
         entitlements,
         routing: Arc::new(crate::routing::Routing::default()),
         buildpro: crate::buildpro::BuildProHub::for_tests(dir),
+        tool_hub: Arc::new(crate::gentools::ToolHub::open(&dir.join("tools"))),
     })
 }

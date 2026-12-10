@@ -255,13 +255,7 @@ button:focus:not(:focus-visible), a:focus:not(:focus-visible) { outline: none; }
 
 .main { flex: 1; min-height: 0; position: relative; }
 .view { height: 100%; min-height: 0; }
-.view-today, .view-feed { display: flex; flex-direction: column; }
-.view-today {
-  background:
-    radial-gradient(1050px 540px at 74% -12%, rgba(152, 210, 186, 0.045), transparent 62%),
-    radial-gradient(700px 400px at 8% 108%, rgba(184, 173, 226, 0.022), transparent 65%),
-    var(--bg);
-}
+.view-feed { display: flex; flex-direction: column; }
 .view-feed {
   background:
     radial-gradient(980px 520px at 72% -12%, rgba(184, 173, 226, 0.035), transparent 62%),
@@ -1618,3 +1612,68 @@ button:focus:not(:focus-visible), a:focus:not(:focus-visible) { outline: none; }
 .chooser-item { display: flex; justify-content: space-between; gap: 10px; text-align: left; padding: 11px 14px; border-radius: 12px; border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink); font: inherit; cursor: pointer; }
 .chooser-item span { color: var(--muted); font-size: 12px; }
 @media (min-width: 761px) { .topbar .brand-mark { display: none; } }
+
+/* ── Today popup + the card that opens it ── */
+.today-open-btn { color: var(--sun); }
+.today-open-btn:hover { color: var(--sun); background: var(--sun-soft); }
+
+.today-modal { position: fixed; inset: 0; z-index: 90; display: grid; place-items: center; padding: clamp(10px, 3vh, 34px) clamp(8px, 3vw, 44px); }
+.today-modal[hidden] { display: none; }
+.today-backdrop { position: absolute; inset: 0; background: rgba(6, 7, 8, 0.66); backdrop-filter: blur(10px); animation: today-fade 0.18s ease-out; }
+.today-sheet {
+  position: relative; display: flex; flex-direction: column; width: min(1240px, 100%); height: 100%; max-height: 940px;
+  border-radius: 28px; overflow: hidden; border: 1px solid var(--line-strong); box-shadow: var(--shadow);
+  background:
+    radial-gradient(1050px 540px at 74% -12%, rgba(152, 210, 186, 0.05), transparent 62%),
+    radial-gradient(700px 400px at 8% 108%, rgba(184, 173, 226, 0.03), transparent 65%),
+    var(--bg);
+  animation: today-rise 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.today-close {
+  position: absolute; top: 16px; right: 18px; z-index: 5; width: 34px; height: 34px; display: grid; place-items: center;
+  border-radius: 50%; border: 1px solid var(--line-strong); background: var(--surface-3); color: var(--ink-soft); cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+.today-close:hover { background: var(--surface-4); color: var(--ink); border-color: var(--line-bright); }
+.today-close:focus-visible, .today-card:focus-visible { outline: 2px solid var(--mint); outline-offset: 3px; }
+body.today-is-open { overflow: hidden; }
+@keyframes today-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes today-rise { from { opacity: 0; transform: translateY(14px) scale(0.985); } to { opacity: 1; transform: none; } }
+
+.msg-row.assistant .bubble.proactive.has-today {
+  background: transparent; border: 0; padding: 0; border-radius: 0;
+}
+.msg-row.assistant .bubble.proactive.has-today::before { display: none; }
+.today-card {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 14px; width: min(560px, 100%); padding: 20px 22px 22px;
+  text-align: left; font: inherit; color: var(--ink); cursor: pointer; border-radius: 24px;
+  border: 1px solid rgba(152, 210, 186, 0.32);
+  background: linear-gradient(150deg, rgba(152, 210, 186, 0.15), rgba(229, 199, 131, 0.06) 48%, var(--surface) 100%);
+  box-shadow: 0 14px 44px rgba(152, 210, 186, 0.1);
+  transition: border-color 0.18s, transform 0.18s, box-shadow 0.18s;
+}
+.today-card:hover { border-color: rgba(152, 210, 186, 0.55); transform: translateY(-1px); box-shadow: 0 18px 52px rgba(152, 210, 186, 0.16); }
+.today-card-top { display: flex; align-items: center; gap: 13px; }
+.today-card-sun { width: 42px; height: 42px; display: grid; place-items: center; border-radius: 13px; color: var(--sun); background: var(--sun-soft); flex: none; }
+.today-card-heading { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.today-card-title { font-family: var(--serif); font-size: 25px; font-weight: 560; letter-spacing: -0.03em; line-height: 1.15; }
+.today-card-count { font-size: 11.5px; font-weight: 600; color: var(--muted); }
+.today-card-text {
+  font-size: 15px; line-height: 1.6; color: var(--ink-soft);
+  display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden;
+}
+.today-card-cta {
+  display: inline-flex; align-items: center; gap: 7px; padding: 9px 16px; border-radius: 99px;
+  background: var(--mint-deep); color: var(--bg); font-size: 13.5px; font-weight: 650;
+}
+
+@media (max-width: 760px) {
+  .today-modal { padding: 0; }
+  .today-sheet { border-radius: 0; max-height: none; border: 0; }
+  .today-close { top: 12px; right: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .today-backdrop, .today-sheet { animation: none; }
+  .today-card { transition: none; }
+}
+.today-sheet .today-head { padding-right: 48px; }

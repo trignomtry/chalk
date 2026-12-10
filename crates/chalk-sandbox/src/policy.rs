@@ -3,6 +3,10 @@
 //! This module has no heavy dependencies on purpose: the Chalk server links it to know which
 //! permissions exist and what the default limits are, while the isolated builder and runner use
 //! the very same definitions to enforce them.
+//!
+//! Two kinds of program share the sandbox ([`BuildKind`]): **apps** (Bits, with a screen) and
+//! **tools** (callable, no screen). They run through the same pipeline and export the same
+//! entry point; what differs is which capabilities a component may import.
 
 use serde::{Deserialize, Serialize};
 
@@ -30,15 +34,19 @@ pub enum Capability {
     Schedule,
     /// Reviewed, read-only Chalk data sources (calendar events).
     Integrations,
+    /// Web requests, brokered by Chalk: the host decides which sites are reachable and attaches
+    /// any secret itself. Only tools may use it ([`BuildKind::allows`]).
+    Network,
 }
 
 impl Capability {
-    pub const ALL: [Capability; 5] = [
+    pub const ALL: [Capability; 6] = [
         Capability::Storage,
         Capability::Ai,
         Capability::Notify,
         Capability::Schedule,
         Capability::Integrations,
+        Capability::Network,
     ];
 
     pub fn id(self) -> &'static str {
@@ -48,6 +56,7 @@ impl Capability {
             Capability::Notify => "notify",
             Capability::Schedule => "schedule",
             Capability::Integrations => "integrations",
+            Capability::Network => "network",
         }
     }
 
@@ -57,9 +66,12 @@ impl Capability {
             .find(|c| c.id() == id.trim().to_ascii_lowercase())
     }
 
-    /// The WIT interface that exposes this capability.
+    /// The WIT interface that exposes this capability (`network` is the `http` interface).
     pub fn interface(self) -> &'static str {
-        self.id()
+        match self {
+            Capability::Network => "http",
+            other => other.id(),
+        }
     }
 
     /// Short human description shown on the approval card.
@@ -70,7 +82,68 @@ impl Capability {
             Capability::Notify => "Send you notifications",
             Capability::Schedule => "Run on a schedule in the background",
             Capability::Integrations => "Read your calendar (read-only)",
+            Capability::Network => "Make web requests to the sites you approve",
         }
+    }
+}
+
+/// What a program is for. It decides which capabilities a component may import, and it is
+/// checked by the builder, the server's validator and the runner alike.
+///
+/// * **App** (a Bit): has a screen. May use storage, ai, notify, schedule and integrations, and
+///   can never reach the network.
+/// * **Tool**: callable by Chalk, JSON in and JSON out, no screen. May use storage, ai,
+///   integrations and network. It cannot notify or schedule: a tool hands its result back to
+///   Chalk, and Chalk decides whether to tell the person or follow up later.
+///
+/// Both are the same WebAssembly component with the same export (`chalk:build/app@1.0.0#handle`).
+/// Old JSON that has no `kind` means [`BuildKind::App`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BuildKind {
+    #[default]
+    App,
+    Tool,
+}
+
+impl BuildKind {
+    /// `"app"` or `"tool"` (the serde name, and the value of `chalk-sandbox validate --kind`).
+    pub fn id(self) -> &'static str {
+        match self {
+            BuildKind::App => "app",
+            BuildKind::Tool => "tool",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<BuildKind> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "app" => Some(BuildKind::App),
+            "tool" => Some(BuildKind::Tool),
+            _ => None,
+        }
+    }
+
+    /// The capabilities a component of this kind may import.
+    pub fn allowed(self) -> &'static [Capability] {
+        match self {
+            BuildKind::App => &[
+                Capability::Storage,
+                Capability::Ai,
+                Capability::Notify,
+                Capability::Schedule,
+                Capability::Integrations,
+            ],
+            BuildKind::Tool => &[
+                Capability::Storage,
+                Capability::Ai,
+                Capability::Integrations,
+                Capability::Network,
+            ],
+        }
+    }
+
+    pub fn allows(self, cap: Capability) -> bool {
+        self.allowed().contains(&cap)
     }
 }
 
@@ -197,5 +270,77 @@ mod tests {
             assert_eq!(Capability::from_id(c.id()), Some(c));
         }
         assert_eq!(Capability::from_id("shell"), None);
+        assert_eq!(Capability::ALL.len(), 6);
+    }
+
+    #[test]
+    fn network_is_the_http_interface() {
+        assert_eq!(Capability::Network.id(), "network");
+        assert_eq!(Capability::Network.interface(), "http");
+        assert_eq!(Capability::from_id(" Network "), Some(Capability::Network));
+        assert_eq!(
+            classify_import("chalk:build/http@1.0.0"),
+            ImportClass::Needs(Capability::Network)
+        );
+        // The capability id is not the interface name: `network` is not importable.
+        assert_eq!(classify_import("chalk:build/network@1.0.0"), ImportClass::Forbidden);
+        assert_eq!(classify_import("chalk:build/http@2.0.0"), ImportClass::Forbidden);
+        assert_eq!(
+            Capability::Network.describe(),
+            "Make web requests to the sites you approve"
+        );
+        // Every other capability keeps interface == id.
+        for c in Capability::ALL.into_iter().filter(|c| *c != Capability::Network) {
+            assert_eq!(c.interface(), c.id());
+        }
+    }
+
+    #[test]
+    fn every_capability_has_a_distinct_interface_and_description() {
+        let mut ifaces: Vec<_> = Capability::ALL.iter().map(|c| c.interface()).collect();
+        ifaces.sort();
+        ifaces.dedup();
+        assert_eq!(ifaces.len(), Capability::ALL.len());
+        for c in Capability::ALL {
+            assert!(!c.describe().is_empty());
+        }
+    }
+
+    #[test]
+    fn build_kind_defaults_to_app_and_round_trips() {
+        assert_eq!(BuildKind::default(), BuildKind::App);
+        for k in [BuildKind::App, BuildKind::Tool] {
+            assert_eq!(BuildKind::from_id(k.id()), Some(k));
+        }
+        assert_eq!(BuildKind::from_id(" Tool "), Some(BuildKind::Tool));
+        assert_eq!(BuildKind::from_id("bit"), None);
+        assert_eq!(BuildKind::from_id(""), None);
+        assert_eq!(serde_json::to_string(&BuildKind::Tool).unwrap(), "\"tool\"");
+        assert_eq!(serde_json::from_str::<BuildKind>("\"app\"").unwrap(), BuildKind::App);
+        assert!(serde_json::from_str::<BuildKind>("\"Tool\"").is_err(), "ids are lowercase on the wire");
+    }
+
+    #[test]
+    fn apps_and_tools_may_import_different_capabilities() {
+        use Capability::*;
+        // Apps: everything except the network.
+        for c in [Storage, Ai, Notify, Schedule, Integrations] {
+            assert!(BuildKind::App.allows(c), "apps may use {c:?}");
+        }
+        assert!(!BuildKind::App.allows(Network));
+        // Tools: no notifications, no schedules; the network is theirs.
+        for c in [Storage, Ai, Integrations, Network] {
+            assert!(BuildKind::Tool.allows(c), "tools may use {c:?}");
+        }
+        assert!(!BuildKind::Tool.allows(Notify));
+        assert!(!BuildKind::Tool.allows(Schedule));
+        // `allowed` and `allows` agree, and nothing is in both exclusive sets.
+        for k in [BuildKind::App, BuildKind::Tool] {
+            for c in Capability::ALL {
+                assert_eq!(k.allowed().contains(&c), k.allows(c));
+            }
+        }
+        assert_eq!(BuildKind::App.allowed().len(), 5);
+        assert_eq!(BuildKind::Tool.allowed().len(), 4);
     }
 }

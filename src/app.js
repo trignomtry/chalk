@@ -169,7 +169,7 @@
   // ───────────────────────── state ─────────────────────────
   const S = {
     user: null, settings: {}, life: {}, model: {},
-    view: 'today',
+    view: 'chat', todayOpen: false, todayOpener: null,
 
     today: null, todayLoadedAt: 0, todayRefreshing: false, todayPoll: null,
     feed: null, feedLoadedAt: 0, feedRefreshing: false, feedTopic: 'all', feedPoll: null, reader: null, feedScroll: 0,
@@ -204,7 +204,7 @@
     widgetIcon: (...a) => widgetIcon(...a),
     reloadToday: () => loadToday({ quiet: true }),
     refreshToday: () => refreshToday(),
-    rerenderToday: () => { if (S.view === 'today') renderToday(); },
+    rerenderToday: () => { if (S.todayOpen) renderToday(); },
   };
 
   // ───────────────────────── markdown ─────────────────────────
@@ -626,8 +626,36 @@
   }
 
   // ───────────────────────── views ─────────────────────────
+  // Chat is where Chalk starts. Today is the custom day Chalk made, shown as a popup over
+  // whatever you are looking at; the card Chalk posts in chat (and the sun in the top bar) open it.
+  function openToday() {
+    const modal = $('today-modal');
+    if (!modal) return;
+    if (!S.todayOpen) S.todayOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    S.todayOpen = true;
+    modal.hidden = false;
+    document.body.classList.add('today-is-open');
+    if (S.today) renderToday();
+    else loadToday().catch(() => {});
+    if (S.todayLoadedAt && Date.now() - S.todayLoadedAt > 120000) loadToday({ quiet: true }).catch(() => {});
+    requestAnimationFrame(() => $('today-modal')?.querySelector('.today-close')?.focus({ preventScroll: true }));
+  }
+
+  function closeToday() {
+    if (!S.todayOpen) return;
+    S.todayOpen = false;
+    const modal = $('today-modal');
+    if (modal) modal.hidden = true;
+    document.body.classList.remove('today-is-open');
+    const back = S.todayOpener;
+    S.todayOpener = null;
+    if (back && document.contains(back)) back.focus({ preventScroll: true });
+  }
+
   function switchView(view, { focus = false } = {}) {
-    if (!['today', 'chat', 'feed', 'apps', 'build'].includes(view)) return;
+    if (view === 'today') { openToday(); return; }
+    if (!['chat', 'feed', 'apps', 'tools', 'build'].includes(view)) return;
+    closeToday();
     if (view !== 'build') window.ChalkBuildPro?.hide();
     S.view = view;
     $$('.view').forEach((node) => { node.hidden = node.dataset.view !== view; });
@@ -637,13 +665,11 @@
       if (active) btn.setAttribute('aria-current', 'page');
       else btn.removeAttribute('aria-current');
     });
-    if (view === 'today') {
-      if (S.today) renderToday();
-      else loadToday().catch(() => {});
-      if (S.todayLoadedAt && Date.now() - S.todayLoadedAt > 120000) loadToday({ quiet: true }).catch(() => {});
-      if (!S.busy) setStatus('Ready', 'idle');
-    } else if (view === 'apps') {
+    if (view === 'apps') {
       window.ChalkApps?.show();
+      if (!S.busy) setStatus('Ready', 'idle');
+    } else if (view === 'tools') {
+      window.ChalkTools?.show();
       if (!S.busy) setStatus('Ready', 'idle');
     } else if (view === 'build') {
       window.ChalkBuildPro?.show();
@@ -960,6 +986,11 @@
       scrollFeed();
       return;
     }
+    if (kind === 'tool' && window.ChalkTools) {
+      container.appendChild(window.ChalkTools.chatCard(a));
+      scrollFeed();
+      return;
+    }
     const iconName = kind === 'event' ? 'calendar' : kind === 'memory' ? 'memory' : kind === 'browser' ? 'globe' : kind === 'buildpro_task' ? 'cpu' : 'spark';
     const btn = el(`<button type="button" class="artifact kind-${esc(kind)}"><span class="artifact-ic">${icon(iconName, 14)}</span><span class="artifact-main"><span class="artifact-title"></span><span class="artifact-sub"></span></span><span class="artifact-arrow">${icon('arrow', 13)}</span></button>`);
     btn.querySelector('.artifact-title').textContent = a.title || titleCase(kind);
@@ -1272,7 +1303,10 @@
     if (hasSegments) {
       for (const seg of m.segments) {
         if (!seg) continue;
-        if (seg.type === 'panel' && seg.panel) {
+        if (seg.type === 'today') {
+          bubble.classList.add('has-today');
+          segments.appendChild(renderTodayCard(seg));
+        } else if (seg.type === 'panel' && seg.panel) {
           segments.appendChild(renderPanel(seg.panel, { compact: true }));
         } else if (seg.type === 'text' && readText(seg.text) && readText(seg.text) !== askQuestion) {
           const textNode = el(`<div class="bubble-text"></div>`);
@@ -1293,6 +1327,24 @@
     const hasContent = segments.children.length || artifacts.children.length || sources.children.length || askSlot.children.length;
     if (!hasContent) return null;
     return row;
+  }
+
+  // The card Chalk posts in chat when it has made your day: the most prominent thing in the
+  // timeline, and the way into the Today popup.
+  function renderTodayCard(seg) {
+    const cards = Number(seg.cards) || 0;
+    const node = el(`<button type="button" class="today-card" data-open-today aria-label="Your day. Open today."><span class="today-card-top"><span class="today-card-sun" aria-hidden="true"></span><span class="today-card-heading"><span class="today-card-title"></span><span class="today-card-count" hidden></span></span></span><span class="today-card-text"></span><span class="today-card-cta">Open today <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg></span></button>`);
+    node.querySelector('.today-card-sun').innerHTML = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4.3"/><path d="M19.5 12H21.7M17.3 17.3l1.56 1.56M12 19.5v2.2M6.7 17.3l-1.56 1.56M4.5 12H2.3M6.7 6.7 5.14 5.14M12 4.5V2.3M17.3 6.7l1.56-1.56"/></svg>`;
+    node.querySelector('.today-card-title').textContent = readText(seg.title) || 'Your day';
+    const text = node.querySelector('.today-card-text');
+    if (readText(seg.text)) text.textContent = readText(seg.text);
+    else text.hidden = true;
+    if (cards > 0) {
+      const count = node.querySelector('.today-card-count');
+      count.textContent = `${cards} ${cards === 1 ? 'thing' : 'things'}, made for you`;
+      count.hidden = false;
+    }
+    return node;
   }
 
   function ensureThreadLoaded(threadId = S.activeThread) {
@@ -1422,7 +1474,7 @@
       S.today = data || null;
       S.todayLoadedAt = Date.now();
       window.ChalkToday?.attach(S.today);
-      if (S.view === 'today') renderToday();
+      if (S.todayOpen) renderToday();
       const status = data?.view?.status || '';
       if (status === 'generating' || status === 'preparing' || data?.ready === false) {
         if (!quiet) scheduleTodayPoll();
@@ -1430,7 +1482,7 @@
     } catch (e) {
       if (!quiet) {
         S.today = S.today || { error: e.message };
-        if (S.view === 'today') renderToday();
+        if (S.todayOpen) renderToday();
       }
     }
   }
@@ -1459,7 +1511,7 @@
         S.today = data || null;
         S.todayLoadedAt = Date.now();
         window.ChalkToday?.attach(S.today);
-        if (S.view === 'today') renderToday();
+        if (S.todayOpen) renderToday();
         const status = data?.view?.status;
         if (data?.ready || status === 'ready' || status === 'failed' || tries > 30) {
           clearInterval(S.todayPoll);
@@ -1489,7 +1541,7 @@
       if (S.today?.view) S.today.view.status = 'preparing';
     } finally {
       S.todayRefreshing = false;
-      if (S.view === 'today') renderToday();
+      if (S.todayOpen) renderToday();
     }
   }
 
@@ -1922,7 +1974,7 @@
         }
         if (n.actionKind === 'today') {
           $('notifications-dialog')?.close();
-          switchView('today');
+          openToday();
           loadToday({ quiet: true }).catch(() => {});
         }
       };
@@ -2797,7 +2849,7 @@
       renderThreadBar();
       setStatus('Ready', 'idle');
       updateComposer();
-      switchView('today');
+      switchView('chat');
       await Promise.allSettled([
         loadToday(),
         loadFeed({ quiet: true }),
@@ -2806,7 +2858,7 @@
         ensureThreadLoaded('general'),
       ]);
       startPolling();
-      if (!$('view-today')?.hidden) renderToday();
+      if (S.todayOpen) renderToday();
       try {
         if (sessionStorage.getItem('chalk-settings-model') === '1') {
           sessionStorage.removeItem('chalk-settings-model');
@@ -2899,6 +2951,14 @@
       else sendMessage(value);
     });
 
+    $('today-btn')?.addEventListener('click', openToday);
+    document.addEventListener('click', (event) => {
+      const t = event.target instanceof Element ? event.target : null;
+      if (!t) return;
+      if (t.closest('[data-close-today]')) { closeToday(); return; }
+      if (t.closest('[data-open-today]')) { event.preventDefault(); openToday(); }
+    });
+
     $$('[data-go-view]').forEach((button) => {
       button.addEventListener('click', (event) => {
         event.preventDefault();
@@ -2976,6 +3036,7 @@
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         closeMenu();
+        if (S.todayOpen && !$$('dialog').some((d) => d.open)) { closeToday(); return; }
         const anyDialog = $$('dialog').some((d) => d.open);
         $$('dialog').forEach((d) => { if (d.open) d.close(); });
         if (!anyDialog && S.reader && S.view === 'feed') closeStory();

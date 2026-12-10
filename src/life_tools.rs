@@ -395,6 +395,21 @@ pub fn definitions(ctx: &ToolCtx) -> Vec<Value> {
     }
     defs.extend(crate::build::tools::definitions(ctx));
     defs.extend(crate::buildpro::tools::definitions(ctx));
+    defs.extend(crate::gentools::tools::definitions(ctx));
+    if ctx.internal {
+        defs.push(tool(
+            "schedule_next_check",
+            "Schedule your next background wake-up. The heartbeat no longer runs on a fixed timer: after this wake you stay asleep until a check you scheduled here comes due, new messages arrive, or a calendar item comes due. Call this before finishing whenever something should be checked later, with the exact time and a short reason you will be shown when you wake. Times inside quiet hours are deferred to the end of quiet hours; use schedule_followup instead for work that must run at an exact time or may message the person.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "when": { "type": "string", "description": "When to wake and check: 'in 2 hours', 'tomorrow at 9am', or 'YYYY-MM-DD HH:MM'." },
+                    "reason": { "type": "string", "description": "Short note to yourself about what to check then, e.g. 'See whether the dentist ran over; remind Sam if still waiting'." }
+                },
+                "required": ["when", "reason"]
+            }),
+        ));
+    }
     if ctx.internal && ctx.notify_allowed {
         defs.push(tool(
             "notify_user",
@@ -431,6 +446,7 @@ pub async fn execute(ctx: &ToolCtx, name: &str, args: &Value) -> Outcome {
         "stop_browser_agent" => stop_browser_agent(ctx, args).await,
         "schedule_browser_task" => schedule_browser_task(ctx, args),
         "set_heartbeat" => set_heartbeat(ctx, args),
+        "schedule_next_check" => schedule_next_check(ctx, args),
         "schedule_followup" => schedule_followup(ctx, args),
         "list_followups" => list_followups(ctx),
         "cancel_followup" => cancel_followup(ctx, args),
@@ -442,7 +458,10 @@ pub async fn execute(ctx: &ToolCtx, name: &str, args: &Value) -> Outcome {
             Some(outcome) => outcome,
             None => match crate::buildpro::tools::execute(ctx, other, args).await {
                 Some(outcome) => outcome,
-                None => Outcome::err(format!("Unknown tool: {other}")),
+                None => match crate::gentools::tools::execute(ctx, other, args).await {
+                    Some(outcome) => outcome,
+                    None => Outcome::err(format!("Unknown tool: {other}")),
+                },
             },
         },
     }
@@ -2089,23 +2108,71 @@ fn set_heartbeat(ctx: &ToolCtx, args: &Value) -> Outcome {
             let (on, mins) = state.unwrap_or((true, 15));
             Outcome::ok(
                 if on {
-                    format!("Heartbeat every {mins} min")
+                    format!("Heartbeat on (idle check every {mins} min)")
                 } else {
                     "Heartbeat off".to_string()
                 },
                 format!(
-                    "The internal heartbeat is now {} ({}).",
-                    if on { "on" } else { "off" },
+                    "The internal heartbeat is now {}.",
                     if on {
-                        format!("every {mins} minutes")
+                        format!(
+                            "It stays asleep until new messages arrive, a calendar item comes due, or a check Chalk scheduled comes due; {mins} minutes is the starting idle interval, backing off to at most 2 hours when nothing is happening"
+                        )
                     } else {
-                        "no automatic wake-ups".into()
+                        "off — no automatic wake-ups".into()
                     }
                 ),
             )
             .ui(json!({ "type": "refresh", "target": "heartbeat" }))
         }
         Err(e) => Outcome::err(format!("Couldn't change the heartbeat: {e}")),
+    }
+}
+
+/// Schedule the next heartbeat wake for a specific time. This is how a background wake
+/// puts itself back to sleep until there is something to check, instead of relying on
+/// the next fixed-interval tick. Earliest check wins if called more than once.
+fn schedule_next_check(ctx: &ToolCtx, args: &Value) -> Outcome {
+    if !ctx.internal {
+        return Outcome::err("Scheduling the next check is for background wakes. In chat, use schedule_followup.");
+    }
+    let when = str_arg(args, "when");
+    let Some(at) = parse_at(&when) else {
+        return Outcome::err("I couldn't read that time. Use something like “in 2 hours”, “tomorrow at 9am”, or “2026-12-06 09:00”.");
+    };
+    let t = now();
+    if at <= t + 30 {
+        return Outcome::err("That time is already past. Schedule the check at least a minute ahead.");
+    }
+    if at > t + 7 * 24 * 3600 {
+        return Outcome::err("Schedule checks at most a week ahead. Use schedule_followup for anything further out.");
+    }
+    let reason: String = str_arg(args, "reason").chars().take(200).collect();
+    if reason.trim().is_empty() {
+        return Outcome::err("Say briefly what to check then.");
+    }
+    let reason_for_outcome = reason.clone();
+    let result = ctx.st.learners.update(&ctx.username, move |d| {
+        let life = &mut d.life;
+        if life.heartbeat_next_check_at == 0 || at < life.heartbeat_next_check_at {
+            life.heartbeat_next_check_at = at;
+            life.heartbeat_next_check_reason = reason;
+        }
+        if life.heartbeat_next_at == 0 || at < life.heartbeat_next_at {
+            life.heartbeat_next_at = at;
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => Outcome::ok(
+            format!("Next check at {}", fmt_at(at)),
+            format!(
+                "You will wake at {} to check: {}. Until then you stay asleep unless new messages arrive or a calendar item comes due. Times in quiet hours are deferred to the end of quiet hours.",
+                fmt_at(at),
+                reason_for_outcome,
+            ),
+        ),
+        Err(e) => Outcome::err(format!("Couldn't schedule the next check: {e}")),
     }
 }
 
@@ -2535,5 +2602,53 @@ mod tests {
         let args = json!({ "id": "ev_made_up", "title": "Family Dinner @ home" });
         let event = find_event(&data, &args, "move family dinner to tomorrow").expect("fallback");
         assert_eq!(event.id, "ev_real");
+    }
+
+    #[test]
+    fn schedule_next_check_stores_the_earliest_check_and_is_internal_only() {
+        let dir = std::env::temp_dir().join(format!("chalk-nextcheck-{}", learner::new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = crate::build::test_state(
+            &dir,
+            crate::build::BuildHub::for_tests(&dir),
+            crate::usage::Limits::default(),
+        );
+        let ctx = ToolCtx {
+            st: st.clone(),
+            username: "ada".to_string(),
+            thread_id: learner::GENERAL_THREAD.to_string(),
+            user_text: String::new(),
+            internal: true,
+            notify_allowed: false,
+        };
+        // Live chat cannot schedule heartbeat checks (schedule_followup is the chat tool).
+        let live = ToolCtx { internal: false, ..ctx.clone() };
+        let refused = schedule_next_check(&live, &json!({ "when": "in 2 hours", "reason": "x" }));
+        assert!(!refused.ok);
+
+        let out = schedule_next_check(&ctx, &json!({ "when": "in 2 hours", "reason": "check the dentist" }));
+        assert!(out.ok, "{}", out.model);
+        let t = now();
+        let (at1, reason1) = st
+            .learners
+            .read("ada", |d| (d.life.heartbeat_next_check_at, d.life.heartbeat_next_check_reason.clone()))
+            .expect("stored");
+        assert!(at1 > t + 3600 && at1 <= t + 2 * 3600, "at={at1} now={t}");
+        assert_eq!(reason1, "check the dentist");
+
+        // An earlier check replaces it; a later one does not push it back.
+        assert!(schedule_next_check(&ctx, &json!({ "when": "in 30 minutes", "reason": "sooner" })).ok);
+        assert!(schedule_next_check(&ctx, &json!({ "when": "in 5 hours", "reason": "later" })).ok);
+        let (at2, reason2) = st
+            .learners
+            .read("ada", |d| (d.life.heartbeat_next_check_at, d.life.heartbeat_next_check_reason.clone()))
+            .expect("stored");
+        assert!(at2 < at1, "earliest wins: {at2} < {at1}");
+        assert_eq!(reason2, "sooner");
+
+        // Nonsense inputs are refused without touching the stored check.
+        assert!(!schedule_next_check(&ctx, &json!({ "when": "whenever", "reason": "x" })).ok);
+        assert!(!schedule_next_check(&ctx, &json!({ "when": "in 2 hours", "reason": " " })).ok);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

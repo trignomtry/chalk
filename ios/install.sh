@@ -113,7 +113,7 @@ echo "✓ Built $APP"
 [ "$INSTALL" -eq 1 ] || exit 0
 
 # ---- install + launch -----------------------------------------------------
-echo "▸ Installing on $DEVICE_NAME…"
+echo "▸ Installing on ${DEVICE_NAME}…"
 if ! xcrun devicectl device install app --device "$DEVICE_ID" "$APP"; then
   echo "✗ Install failed. Unlock the phone, make sure Developer Mode is on, and that you've" >&2
   echo "  trusted this Mac. First install of a developer-signed app also needs" >&2

@@ -18,6 +18,7 @@ mod feed;
 mod focus;
 #[allow(dead_code)]
 mod guides;
+mod gentools;
 mod heartbeat;
 mod hotfile;
 #[allow(dead_code)]
@@ -99,6 +100,8 @@ const APPS_CSS: &str = include_str!("apps.css");
 const PRO_JS: &str = include_str!("pro.js");
 const BUILDPRO_JS: &str = include_str!("buildpro.js");
 const BUILDPRO_CSS: &str = include_str!("buildpro.css");
+const TOOLS_JS: &str = include_str!("tools.js");
+const TOOLS_CSS: &str = include_str!("tools.css");
 const FAVICON_SVG: &str = include_str!("favicon.svg");
 const LOGO_MARK_SVG: &str = include_str!("logo-mark.svg");
 const ICON_PNG: &[u8] = include_bytes!("icon.png");
@@ -150,6 +153,8 @@ pub struct AppState {
     pub routing: Arc<routing::Routing>,
     /// Build Pro (Chalk Pro): paired desktop agents, projects, tasks and the model proxy.
     pub buildpro: Arc<buildpro::BuildProHub>,
+    /// Generated tools: capabilities Chalk creates for itself (data/tools).
+    pub tool_hub: Arc<gentools::ToolHub>,
 }
 
 impl AppState {
@@ -329,6 +334,7 @@ async fn run(models_dir: PathBuf) {
         &usage_dir,
         &env::var("PUBLIC_URL").unwrap_or_else(|_| format!("http://127.0.0.1:{port}")),
     );
+    let tool_hub = Arc::new(gentools::ToolHub::open(&usage_dir.join("tools")));
     let buildpro = buildpro::BuildProHub::open_from_env(
         &usage_dir,
         &env::var("PUBLIC_URL")
@@ -425,6 +431,7 @@ async fn run(models_dir: PathBuf) {
         entitlements,
         routing,
         buildpro,
+        tool_hub,
     });
 
     // Warm the image-capability cache so the first page load doesn't wait on the catalogue.
@@ -490,6 +497,14 @@ async fn run(models_dir: PathBuf) {
         .route(
             "/buildpro.css",
             get(|| asset_response("buildpro.css", BUILDPRO_CSS, "text/css; charset=utf-8")),
+        )
+        .route(
+            "/tools.js",
+            get(|| asset_response("tools.js", TOOLS_JS, "text/javascript; charset=utf-8")),
+        )
+        .route(
+            "/tools.css",
+            get(|| asset_response("tools.css", TOOLS_CSS, "text/css; charset=utf-8")),
         )
         .route(
             "/overlays.js",
@@ -687,6 +702,7 @@ async fn run(models_dir: PathBuf) {
         .route("/api/logout", post(auth::logout))
         .merge(entitlements::routes())
         .merge(buildpro::routes())
+        .merge(gentools::api::routes())
         .with_state(state.clone());
 
     let addr: SocketAddr = format!("{bind}:{port}")

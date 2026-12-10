@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::os::{self, SandboxSpec};
-use crate::policy::BuildLimits;
+use crate::policy::{BuildKind, BuildLimits};
 use crate::protocol::{BuildRequest, BuildResponse};
 
 /// Where the pinned Rust toolchain lives.
@@ -461,12 +461,20 @@ use crate::protocol::ValidateResponse;
 
 /// Validates a compiled component in an isolated `chalk-sandbox validate` process. The server
 /// uses this on whatever a builder hands back, so it never has to trust a builder's own report.
-pub fn validate_component(exe: &Path, component: &[u8], require_os_sandbox: bool) -> Result<ValidateResponse, String> {
+/// `kind` is what the program is for (`--kind app|tool`): it decides which capabilities the
+/// component may import, so an app that imports `network` or a tool that imports `notify` is
+/// refused here even if a builder produced it.
+pub fn validate_component(
+    exe: &Path,
+    component: &[u8],
+    require_os_sandbox: bool,
+    kind: BuildKind,
+) -> Result<ValidateResponse, String> {
     let spec = SandboxSpec {
         env: vec![("PATH".into(), "/usr/bin:/bin".into()), ("LC_ALL".into(), "C".into())],
         ..Default::default()
     };
-    let args = vec!["validate".to_string()];
+    let args = vec!["validate".to_string(), "--kind".to_string(), kind.id().to_string()];
     let mut cmd = match os::command(&spec, exe, &args) {
         Ok(c) => c,
         Err(e) => {

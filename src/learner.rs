@@ -1035,6 +1035,17 @@ pub struct LifeState {
     pub heartbeat_wakes: u64,
     #[serde(default)]
     pub heartbeat_actions: u64,
+    /// A check the model asked itself to run at a specific time (`schedule_next_check`).
+    /// The heartbeat stays asleep until then unless new messages or a due calendar item
+    /// wake it sooner. `0` = nothing scheduled.
+    #[serde(default)]
+    pub heartbeat_next_check_at: i64,
+    #[serde(default)]
+    pub heartbeat_next_check_reason: String,
+    /// Consecutive heartbeat wakes that found nothing to do. Drives the idle backoff:
+    /// the base interval doubles per idle wake, capped at two hours.
+    #[serde(default)]
+    pub heartbeat_idle_streak: u32,
     /// Pause proactive messages and heartbeat delivery until this timestamp.
     #[serde(default)]
     pub pause_until: i64,
@@ -1062,6 +1073,9 @@ impl Default for LifeState {
             heartbeat_last_action: String::new(),
             heartbeat_wakes: 0,
             heartbeat_actions: 0,
+            heartbeat_next_check_at: 0,
+            heartbeat_next_check_reason: String::new(),
+            heartbeat_idle_streak: 0,
             pause_until: 0,
             calendar_feed_url: String::new(),
             calendar_feed_last_sync: 0,

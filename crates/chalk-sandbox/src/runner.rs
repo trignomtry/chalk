@@ -7,6 +7,10 @@
 //! clock, call count and output size.
 //!
 //! Wire format: one JSON `RunStart` line on stdin, then JSON lines (see `protocol`).
+//!
+//! Apps (Bits) and tools run the same way and export the same entry point. `RunStart::kind` only
+//! decides which capabilities the component may import: the runner validates against it right
+//! before instantiating.
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, Write};
@@ -264,6 +268,17 @@ impl chalk::build::integrations::Host for Host {
     }
 }
 
+impl chalk::build::http::Host for Host {
+    fn request(&mut self, request: String) -> wasmtime::Result<Result<String, String>> {
+        if !self.gate(Capability::Network)? {
+            return Ok(Err(Self::turned_off(Capability::Network)));
+        }
+        Ok(self
+            .rpc("http.request", json!({ "request": request }))?
+            .map(|v| v.as_str().unwrap_or("").to_string()))
+    }
+}
+
 // ---- driver --------------------------------------------------------------------------------
 
 fn send(out: &std::io::Stdout, msg: &RunnerMsg) {
@@ -332,7 +347,7 @@ pub fn run_main() -> i32 {
         }
     };
     // Validated again here, immediately before it runs, against the capabilities for this run.
-    let (component, _report) = match validate::inspect(&engine, &bytes, 8 * 1024 * 1024, Some(&importable)) {
+    let (component, _report) = match validate::inspect(&engine, &bytes, 8 * 1024 * 1024, Some(&importable), start.kind) {
         Ok(r) => r,
         Err(e) => {
             fail(&stdout, FailKind::Invalid, e, Vec::new());

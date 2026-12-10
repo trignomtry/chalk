@@ -212,6 +212,52 @@ pub struct ModelReply {
     pub thinking: String,
     /// OpenAI-shaped: {id, type: "function", function: {name, arguments: "{...}"}}
     pub tool_calls: Vec<Value>,
+    /// The provider's own token report for this call, when it sends one (OpenCode Go does,
+    /// with `stream_options.include_usage`). `None` for engines that don't report usage;
+    /// metering falls back to the character estimate.
+    pub usage: Option<ModelUsage>,
+}
+
+/// One call's provider-reported token usage (OpenAI-style `usage` object).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ModelUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+}
+
+impl ModelUsage {
+    /// Reads an OpenAI-style `usage` value: `prompt_tokens`/`input_tokens`,
+    /// `completion_tokens`/`output_tokens`, and the prompt-cache hit count under
+    /// `prompt_tokens_details.cached_tokens` (or a flat `cached_tokens`).
+    fn from_value(v: &Value) -> Option<ModelUsage> {
+        if !v.is_object() {
+            return None;
+        }
+        let get = |keys: &[&str]| -> u64 {
+            keys.iter()
+                .find_map(|k| v[k].as_u64())
+                .unwrap_or(0)
+        };
+        let prompt_tokens = get(&["prompt_tokens", "input_tokens"]);
+        let completion_tokens = get(&["completion_tokens", "output_tokens"]);
+        if prompt_tokens == 0 && completion_tokens == 0 {
+            return None;
+        }
+        let cached_tokens = v["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .or_else(|| v["input_tokens_details"]["cached_tokens"].as_u64())
+            .unwrap_or_else(|| get(&["cached_tokens", "cache_read_input_tokens"]));
+        Some(ModelUsage { prompt_tokens, completion_tokens, cached_tokens })
+    }
+
+    fn to_provider_usage(&self) -> crate::usage::ProviderUsage {
+        crate::usage::ProviderUsage {
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            cached_tokens: self.cached_tokens,
+        }
+    }
 }
 
 pub enum ModelEvent {
@@ -532,6 +578,7 @@ impl ModelClient {
         let (tx, rx) = mpsc::channel(128);
         tokio::spawn(async move {
             let mut produced = 0usize;
+            let mut reported: Option<ModelUsage> = None;
             while let Some(event) = inner.recv().await {
                 match &event {
                     ModelEvent::Content(t) | ModelEvent::Thinking(t) => produced += t.len(),
@@ -541,6 +588,7 @@ impl ModelClient {
                             + reply.thinking.len()
                             + reply.tool_calls.iter().map(json_chars).sum::<usize>();
                         produced = produced.max(total);
+                        reported = reply.usage;
                     }
                     _ => {}
                 }
@@ -548,7 +596,12 @@ impl ModelClient {
                     break;
                 }
             }
-            meter.finish(produced);
+            // With a provider token report, reconcile the character estimates against the
+            // real counts (cache hits discounted); without one, count the estimate.
+            match reported {
+                Some(usage) => meter.reconcile(prompt_chars, usage.to_provider_usage()),
+                None => meter.finish(produced),
+            }
         });
         rx
     }
@@ -598,16 +651,18 @@ impl ModelClient {
     /// Non-streaming completion for summaries and background maintenance.
     pub async fn complete(&self, messages: Vec<Value>) -> Result<String, String> {
         let Some(meter) = self.meter.clone() else {
-            return self.complete_raw(messages).await;
+            return self.complete_raw(messages).await.map(|(text, _)| text);
         };
-        meter
-            .begin(messages.iter().map(json_chars).sum())
-            .map_err(|hit| hit.message())?;
+        let prompt_chars = messages.iter().map(json_chars).sum::<usize>();
+        meter.begin(prompt_chars).map_err(|hit| hit.message())?;
         let reply = self.complete_raw(messages).await;
-        if let Ok(text) = &reply {
-            meter.finish(text.len());
+        if let Ok((text, usage)) = &reply {
+            match usage {
+                Some(u) => meter.reconcile(prompt_chars, u.to_provider_usage()),
+                None => meter.finish(text.len()),
+            }
         }
-        reply
+        reply.map(|(text, _)| text)
     }
 
     /// A single answer with no tools, for generating longer text such as code. Streams under the
@@ -644,12 +699,15 @@ impl ModelClient {
         Ok(text)
     }
 
-    async fn complete_raw(&self, messages: Vec<Value>) -> Result<String, String> {
+    async fn complete_raw(&self, messages: Vec<Value>) -> Result<(String, Option<ModelUsage>), String> {
         let fut = async {
             match self.provider {
-                Provider::Ollama => self.ollama_complete(messages).await,
+                Provider::Ollama => self.ollama_complete(messages).await.map(|t| (t, None)),
                 Provider::MistralRs => match &self.engine {
-                    Some(engine) => engine.complete(&self.model, messages, 420).await,
+                    Some(engine) => engine
+                        .complete(&self.model, messages, 420)
+                        .await
+                        .map(|t| (t, None)),
                     None => Err("mistral.rs isn't attached to this server. Restart Chalk.".into()),
                 },
                 Provider::OpenAi | Provider::OpenCode => self.openai_complete(messages).await,
@@ -940,6 +998,13 @@ impl ModelClient {
         // Maximum reasoning. These two knobs are understood by vLLM / llama.cpp / LM Studio /
         // OpenAI-style servers; a server that rejects them is retried without.
         let mut extras = serde_json::Map::new();
+        if self.provider == Provider::OpenCode {
+            // Ask OpenCode Go for its token report on the final chunk, so metering can
+            // reconcile against real counts (including cache hits) instead of the
+            // character estimate. It rides in `extras`: a server that rejects it is
+            // retried without, and metering falls back to the estimate.
+            extras.insert("stream_options".into(), json!({ "include_usage": true }));
+        }
         if let Some(effort) = self.openai_effort() {
             extras.insert("reasoning_effort".into(), json!(effort));
             if include_reasoning {
@@ -1019,6 +1084,9 @@ impl ModelClient {
                 if let Some(err) = v["error"]["message"].as_str().or(v["error"].as_str()) {
                     return Err(err.to_string());
                 }
+                if let Some(usage) = ModelUsage::from_value(&v["usage"]) {
+                    reply.usage = Some(usage);
+                }
                 if let Some(choice) = v["choices"].as_array().and_then(|a| a.first()) {
                     let delta = &choice["delta"];
                     if let Some(c) = delta["content"].as_str().filter(|s| !s.is_empty()) {
@@ -1084,7 +1152,7 @@ impl ModelClient {
         Ok(())
     }
 
-    async fn openai_complete(&self, messages: Vec<Value>) -> Result<String, String> {
+    async fn openai_complete(&self, messages: Vec<Value>) -> Result<(String, Option<ModelUsage>), String> {
         let include_reasoning = self.provider == Provider::OpenCode;
         let mut body = json!({
             "model": self.model,
@@ -1127,10 +1195,12 @@ impl ModelClient {
             .json()
             .await
             .map_err(|e| format!("Bad reply from the model server: {e}"))?;
-        v["choices"][0]["message"]["content"]
+        let usage = ModelUsage::from_value(&v["usage"]);
+        let text = v["choices"][0]["message"]["content"]
             .as_str()
             .map(str::to_string)
-            .ok_or_else(|| "The model returned no text.".into())
+            .ok_or_else(|| "The model returned no text.".to_string())?;
+        Ok((text, usage))
     }
 }
 
@@ -1755,6 +1825,20 @@ mod tests {
             to_ollama_message(&a)["tool_calls"][0]["function"]["arguments"]["a"],
             1
         );
+    }
+
+    #[test]
+    fn provider_usage_parses_openai_shapes() {
+        let u = ModelUsage::from_value(&json!({
+            "prompt_tokens": 800, "completion_tokens": 100,
+            "prompt_tokens_details": { "cached_tokens": 200 }
+        }))
+        .expect("usage");
+        assert_eq!((u.prompt_tokens, u.completion_tokens, u.cached_tokens), (800, 100, 200));
+        let u2 = ModelUsage::from_value(&json!({ "input_tokens": 5, "output_tokens": 7 })).expect("usage");
+        assert_eq!((u2.prompt_tokens, u2.completion_tokens, u2.cached_tokens), (5, 7, 0));
+        assert!(ModelUsage::from_value(&json!({})).is_none());
+        assert!(ModelUsage::from_value(&Value::Null).is_none());
     }
 
     #[tokio::test]

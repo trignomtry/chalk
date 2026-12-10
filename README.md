@@ -90,7 +90,7 @@ If you open Chalk at `http://localhost:32786` instead, set `PUBLIC_URL=http://lo
 - Calendar writes detect time conflicts, respect the calendar-permission switch, and can fall back to approval proposals.
 
 **A heartbeat that stays out of the way.**
-- Every 15 minutes (configurable, 5–120) the model wakes in the background, reads new conversation plus memory, today's calendar, open loops and its own scheduled follow-ups, saves durable details it learned, acts through tools if something genuinely needs doing, and goes back to sleep.
+- The heartbeat is event-driven, not a fixed timer: the model stays asleep until new conversation arrives, a calendar item comes due, or a check it scheduled for itself comes due. When it wakes, it reads new conversation plus memory, today's calendar, open loops and its own scheduled follow-ups, saves durable details it learned, acts through tools if something genuinely needs doing, schedules its next check if anything should be re-examined later (`schedule_next_check`), and goes back to sleep. If nothing has changed, the server reschedules without spending a model call at all — the configured interval (5–120 min, default 15) is only the starting idle backoff, doubling up to 2 hours while nothing happens, and quiet hours defer everything except a genuinely urgent calendar item.
 - A heartbeat never replies in the chat. Its final text is a short internal summary stashed in the activity log. If the person genuinely needs to know something, the model must call `notify_user`; otherwise it stays silent. There is no check-in card or “nothing to do” message.
 - Heartbeats keep running when the browser is closed. They start after the person's first message, respect quiet hours and can be paused in conversation.
 

@@ -26,6 +26,7 @@ const SOURCES: &[Source] = &[
             ("lib.rs", include_str!("../sdk/chalk_sdk/lib.rs")),
             ("bindings.rs", include_str!("../sdk/chalk_sdk/bindings.rs")),
             ("chart.rs", include_str!("../sdk/chalk_sdk/chart.rs")),
+            ("http.rs", include_str!("../sdk/chalk_sdk/http.rs")),
             ("json.rs", include_str!("../sdk/chalk_sdk/json.rs")),
             ("math.rs", include_str!("../sdk/chalk_sdk/math.rs")),
             ("rt.rs", include_str!("../sdk/chalk_sdk/rt.rs")),

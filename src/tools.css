@@ -1,0 +1,66 @@
+/* Tools screen: the things Chalk made for itself. Mirrors apps.css. */
+.tools-wrap { width: min(980px, 100%); margin: 0 auto; padding: 28px 24px 80px; }
+.tools-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 22px; }
+.tools-head h2, .tools-bar h2 { margin: 2px 0 6px; font-family: var(--serif); font-weight: 500; font-size: 30px; letter-spacing: -0.01em; }
+.tools-sub { color: var(--muted); margin: 0; max-width: 62ch; }
+.tools-desc-wide { color: var(--ink-soft); font-size: 15px; line-height: 1.5; margin: 0 0 12px; max-width: 68ch; }
+.tools-small { color: var(--faint); font-size: 12px; margin-right: auto; }
+.tools-section { margin: 26px 0; display: grid; gap: 12px; }
+.tools-section-title { margin: 0; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--faint); font-weight: 600; }
+.tools-note { padding: 14px 16px; border: 1px solid var(--line-strong); border-radius: 14px; background: var(--surface); color: var(--ink-soft); margin-bottom: 14px; }
+.tools-empty { padding: 36px 20px; text-align: center; color: var(--muted); border: 1px dashed var(--line-strong); border-radius: 18px; }
+.tools-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); }
+.tools-card { background: var(--surface); border: 1px solid var(--line); border-radius: 18px; padding: 16px; display: flex; flex-direction: column; gap: 6px; }
+.tools-card:hover { border-color: var(--line-bright); }
+.tools-card h3 { margin: 4px 0 0; font-size: 16px; font-weight: 600; }
+.tools-card .tools-desc { color: var(--muted); font-size: 12.5px; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; margin: 0; }
+.tools-card-top { display: flex; align-items: center; justify-content: space-between; }
+.tools-avatar { font-size: 16px; font-weight: 600; width: 38px; height: 38px; display: grid; place-items: center; border-radius: 12px; background: var(--mint-soft, var(--surface-3)); color: var(--mint-deep, var(--ink-soft)); flex: none; }
+.tools-meta { color: var(--faint); font-size: 12px; margin: 0; }
+.tools-review-note { color: var(--sun); font-size: 12.5px; font-weight: 600; margin: 0; }
+.tools-badge { font-size: 11px; color: var(--faint); }
+.tools-badge.st-active { color: var(--mint-deep, var(--mint)); font-weight: 600; }
+.tools-badge.st-review { color: var(--sun); font-weight: 600; }
+.tools-badge.st-broken { color: var(--coral); font-weight: 600; }
+.tools-badge.st-off { color: var(--faint); }
+.tools-badge.st-builtin { border: 1px solid var(--line); border-radius: 99px; padding: 2px 9px; }
+.tools-bar { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
+.tools-bar-title { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; }
+.tools-bar h2 { font-size: 24px; }
+.tools-actions { display: flex; gap: 8px; align-items: center; justify-content: flex-end; flex-wrap: wrap; margin-top: 8px; }
+.tools-actions.left { justify-content: flex-start; }
+.tools-actions .btn.danger, .btn.danger { color: var(--coral); }
+.tools-error { color: var(--coral); font-size: 13px; margin: 6px 0; }
+.tools-perms { display: grid; gap: 8px; }
+.tools-perm-row { display: flex; gap: 10px; align-items: flex-start; font-size: 13.5px; color: var(--ink-soft); cursor: pointer; }
+.tools-perm-row input { margin-top: 3px; }
+.tools-perm-text { display: flex; flex-direction: column; gap: 1px; flex: 1; min-width: 0; }
+.tools-perm-text strong { color: var(--ink); font-weight: 600; }
+.tools-perm-text span { color: var(--muted); font-size: 12.5px; }
+.tools-perm-select { background: var(--surface-2); border: 1px solid var(--line-strong); border-radius: 10px; padding: 5px 8px; font-size: 12.5px; flex: none; }
+.tools-args { background: var(--surface-2); border: 1px solid var(--line-strong); border-radius: 12px; padding: 10px 12px; width: 100%; font: 13px/1.5 var(--mono); }
+.tools-code { max-height: 320px; overflow: auto; background: var(--bg-2); border: 1px solid var(--line); border-radius: 12px; padding: 12px; font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+.tools-code.big { max-height: 46vh; }
+.tools-conn-list { display: grid; gap: 8px; }
+.tools-conn { display: flex; align-items: center; justify-content: space-between; gap: 12px; border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; background: var(--surface); }
+.tools-conn-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.tools-conn-detail { color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
+.tools-conn-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.tools-version { display: flex; align-items: center; justify-content: space-between; gap: 12px; border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; background: var(--surface); }
+.tools-runs { display: grid; gap: 8px; }
+.tools-run { border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; background: var(--surface); display: grid; gap: 4px; }
+.tools-run-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.tools-run-head.ok strong { color: var(--mint-deep, var(--mint)); }
+.tools-run-head.bad strong { color: var(--coral); }
+.tools-run-text { margin: 0; font-size: 13px; color: var(--ink-soft); white-space: pre-wrap; overflow-wrap: anywhere; }
+.tools-dialog { border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink); border-radius: 22px; padding: 0; width: min(520px, 92vw); box-shadow: var(--shadow); }
+.tools-dialog.wide { width: min(720px, 94vw); }
+.tools-dialog::backdrop { background: rgba(0, 0, 0, .55); }
+.tools-form { padding: 22px; display: grid; gap: 10px; }
+.tools-form h2 { margin: 0; font-family: var(--serif); font-weight: 500; }
+.tools-form input:not([type=checkbox]), .tools-form textarea, .tools-form select { background: var(--surface-2); border: 1px solid var(--line-strong); border-radius: 12px; padding: 10px 12px; width: 100%; }
+.tools-kicker { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--mint); font-weight: 600; }
+.tools-chat-card { max-width: 520px; background: var(--surface); border: 1px solid var(--line-strong); border-radius: 18px; padding: 16px 18px; display: grid; gap: 6px; margin-top: 10px; }
+.tools-chat-card h3 { margin: 2px 0; font-size: 17px; }
+.tools-chat-card .tools-desc { color: var(--muted); margin: 0; }
+@media (max-width: 640px) { .tools-wrap { padding: 18px 14px 90px; } .tools-head { flex-direction: column; align-items: flex-start; } }

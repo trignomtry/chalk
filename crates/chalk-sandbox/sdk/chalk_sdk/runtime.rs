@@ -3,8 +3,15 @@
 //! Each method here is a thin wrapper over one host import. The host checks the application's
 //! granted permissions on every call, so asking for a capability the person did not approve
 //! returns an error (and an application that imports it is rejected before it runs at all).
+//!
+//! Two kinds of program use it, with the same entry point and the same `Cx`:
+//! an [`App`] (a Bit with a screen, `export!`) and a [`Tool`] (called by Chalk, JSON in and JSON
+//! out, `export_tool!`). They differ in which capabilities the build accepts: apps may use
+//! `notify` and `schedule` but never the network; tools may use `http` but never `notify` or
+//! `schedule`.
 
 use crate::bindings::chalk::build::{ai, clock, integrations, log, notify, random, schedule, storage};
+use crate::http::Http;
 use crate::json::Json;
 use crate::time::{Date, DateTime};
 
@@ -197,12 +204,16 @@ impl Scheduler {
     }
 }
 
-/// Per-call context handed to `App::handle`.
+/// Per-call context handed to `App::handle` and `Tool::run`.
 pub struct Cx {
     pub store: Store,
     pub ai: Ai,
     pub schedule: Scheduler,
+    /// Web requests (capability `network`). **Tools only**: a program that uses this is rejected
+    /// at build time unless it is a tool. See [`Http`](crate::http::Http).
+    pub http: Http,
     pub(crate) toast: Option<String>,
+    pub(crate) trigger: String,
 }
 
 impl Cx {
@@ -211,8 +222,17 @@ impl Cx {
             store: Store,
             ai: Ai,
             schedule: Scheduler,
+            http: Http,
             toast: None,
+            trigger: String::new(),
         }
+    }
+
+    /// What started this run, as Chalk reports it. For an app: `"init"`, `"user"` or
+    /// `"schedule"`. For a tool: `"chat"`, `"followup"`, `"heartbeat"`, `"user"` (the person ran
+    /// it by hand) or `"test"`. Treat it as information, never as permission.
+    pub fn trigger(&self) -> &str {
+        &self.trigger
     }
 
     /// Unix milliseconds.
@@ -282,8 +302,41 @@ pub trait App {
     fn handle(cx: &mut Cx, event: Event) -> Result<Json, String>;
 }
 
-#[doc(hidden)]
-pub fn dispatch<A: App>(input: String) -> String {
+/// A **tool**: a capability Chalk calls, with no screen. Implement this once and call
+/// `chalk_sdk::export_tool!` with the type.
+///
+/// ```ignore
+/// use chalk_sdk::prelude::*;
+///
+/// struct Convert;
+/// impl Tool for Convert {
+///     fn run(cx: &mut Cx, args: &Json) -> Result<Json, String> {
+///         let km = args.get("km").as_f64().ok_or("`km` must be a number")?;
+///         Ok(json!({ "miles": (math::round_to(km * 0.621371, 2)) }))
+///     }
+/// }
+/// export_tool!(Convert);
+/// ```
+///
+/// * `args` is the JSON object the caller passed (Chalk has already checked it against the tool's
+///   input schema, but read every field defensively: it may be missing or the wrong type).
+/// * Return the result as JSON; Chalk checks it against the tool's output schema before anyone
+///   sees it, and shows it labelled as data produced by a tool. Keep it small and specific.
+/// * Return `Err(message)` for anything that went wrong, with a short message that says what to
+///   change. A tool never draws a screen, and it can neither notify the person nor schedule
+///   itself: it returns its data and Chalk decides what to do with it.
+/// * It may use `cx.store`, `cx.ai`, `cx.http` (network), `cx.calendar_events`, `cx.now()`,
+///   `cx.log` and `cx.new_id()`. See [`Http`](crate::http::Http) for the rules about web requests
+///   and untrusted responses.
+///
+/// Chalk calls it with the event `{"action":"run","payload":<args>,"inputs":null,"trigger":"chat"}`
+/// and expects `{"ok":true,"model":<result>}` or `{"ok":false,"error":"…"}`; the SDK does that.
+pub trait Tool {
+    fn run(cx: &mut Cx, args: &Json) -> Result<Json, String>;
+}
+
+/// Parses the event, builds the context, runs `f` and wraps its result in Chalk's envelope.
+fn run_event(input: String, f: impl FnOnce(&mut Cx, Event) -> Result<Json, String>) -> String {
     std::panic::set_hook(Box::new(|info| {
         log::log(3, &format!("panic: {info}"));
     }));
@@ -292,7 +345,9 @@ pub fn dispatch<A: App>(input: String) -> String {
         Err(e) => return crate::json!({ "ok": false, "error": (format!("bad event: {e}")) }).to_json(),
     };
     let mut cx = Cx::new();
-    match A::handle(&mut cx, Event::from_json(&parsed)) {
+    let event = Event::from_json(&parsed);
+    cx.trigger = event.trigger.clone();
+    match f(&mut cx, event) {
         Ok(model) => {
             let mut out = crate::json!({ "ok": true, "model": model });
             if let Some(t) = cx.toast.take() {
@@ -302,6 +357,21 @@ pub fn dispatch<A: App>(input: String) -> String {
         }
         Err(e) => crate::json!({ "ok": false, "error": e }).to_json(),
     }
+}
+
+#[doc(hidden)]
+pub fn dispatch<A: App>(input: String) -> String {
+    run_event(input, A::handle)
+}
+
+#[doc(hidden)]
+pub fn dispatch_tool<T: Tool>(input: String) -> String {
+    run_event(input, |cx, event| {
+        let result = T::run(cx, &event.payload);
+        // A tool has no screen to show a toast on.
+        cx.toast = None;
+        result
+    })
 }
 
 /// Exports your [`App`] implementation as the application's entry point.
@@ -319,6 +389,30 @@ macro_rules! export {
             impl $crate::bindings::exports::chalk::build::app::Guest for __ChalkGlue {
                 fn handle(input: ::std::string::String) -> ::std::string::String {
                     $crate::runtime::dispatch::<$ty>(input)
+                }
+            }
+            $crate::bindings::export!(__ChalkGlue with_types_in $crate::bindings);
+        };
+    };
+}
+
+/// Exports your [`Tool`] implementation as the program's entry point. It is the same WebAssembly
+/// export as [`export!`]: only what the build accepts differs, and the event is handed to
+/// `Tool::run` as `(cx, &event.payload)`.
+///
+/// ```ignore
+/// struct MyTool;
+/// impl chalk_sdk::Tool for MyTool { /* … */ }
+/// chalk_sdk::export_tool!(MyTool);
+/// ```
+#[macro_export]
+macro_rules! export_tool {
+    ($ty:ident) => {
+        const _: () = {
+            struct __ChalkGlue;
+            impl $crate::bindings::exports::chalk::build::app::Guest for __ChalkGlue {
+                fn handle(input: ::std::string::String) -> ::std::string::String {
+                    $crate::runtime::dispatch_tool::<$ty>(input)
                 }
             }
             $crate::bindings::export!(__ChalkGlue with_types_in $crate::bindings);

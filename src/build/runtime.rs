@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use chalk_sandbox::{
     launcher::run_component,
-    policy::RunLimits,
+    policy::{BuildKind, RunLimits},
     protocol::{FailKind, RunStart},
 };
 use chrono::Local;
@@ -178,6 +178,7 @@ pub async fn execute(
         seed: rand::random::<u64>(),
         granted,
         declined,
+        kind: BuildKind::App,
     };
     let exe = exe.to_path_buf();
     let joined = tokio::task::spawn_blocking(move || {
