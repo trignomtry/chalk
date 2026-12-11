@@ -2233,6 +2233,7 @@ fn tool_ctx(h: &H, user: &str) -> crate::life_tools::ToolCtx {
         user_text: String::new(),
         internal: false,
         notify_allowed: false,
+        tz_offset: None,
     }
 }
 

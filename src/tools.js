@@ -52,6 +52,7 @@
   }
 
   function show() {
+    if (!$('tools-content')) return;
     if (T.open) openTool(T.open, { keep: true });
     else load();
   }
@@ -105,12 +106,15 @@
     if (!host) return;
     T.open = null;
     host.replaceChildren();
-    const head = node('div', 'tools-head');
-    const titles = node('div');
-    titles.appendChild(node('h2', '', 'Tools'));
-    titles.appendChild(node('p', 'tools-sub', 'Things Chalk has made for itself so it can do a job properly next time — and keep doing it. Nothing here can touch anything you have not approved.'));
-    head.appendChild(titles);
-    host.appendChild(head);
+    const embedded = !!host.closest('.settings-section');
+    if (!embedded) {
+      const head = node('div', 'tools-head');
+      const titles = node('div');
+      titles.appendChild(node('h2', '', 'Tools'));
+      titles.appendChild(node('p', 'tools-sub', 'Small tested programs Chalk made for itself. Nothing runs without your approval.'));
+      head.appendChild(titles);
+      host.appendChild(head);
+    }
 
     const d = T.data;
     if (d?.status) host.appendChild(node('p', 'tools-note', d.status));
@@ -128,7 +132,7 @@
       d.tools.forEach((t) => grid.appendChild(toolCard(t)));
       sec.appendChild(grid);
     } else {
-      sec.appendChild(node('div', 'tools-empty', 'Chalk has not made any tools yet. When a job needs a capability it does not have — or the same job keeps coming back — it can build one, test it, and show it here for your approval.'));
+      sec.appendChild(node('div', 'tools-empty', 'No tools yet. Chalk can make one when a job needs a capability it does not have.'));
     }
     host.appendChild(sec);
 
@@ -278,7 +282,7 @@
       host.replaceChildren();
 
       const bar = node('header', 'tools-bar');
-      const back = node('button', 'btn ghost small', '← Tools'); back.type = 'button';
+      const back = node('button', 'btn ghost small', '← Back'); back.type = 'button';
       back.onclick = () => { T.open = null; load(); };
       const title = node('div', 'tools-bar-title');
       title.append(node('span', 'tools-avatar', (tool.name || '?').trim().charAt(0).toUpperCase()), node('h2', '', tool.name));
@@ -564,8 +568,8 @@
       card.appendChild(node('p', 'tools-review-note', 'It needs your permission review before it can run.'));
     }
     const row = node('div', 'tools-actions left');
-    const open = node('button', 'btn small', t.permissions?.needsReview ? 'Review permissions' : 'Open in Tools'); open.type = 'button';
-    open.onclick = () => { shell().switchView('tools'); openTool(a.id); };
+    const open = node('button', 'btn small', t.permissions?.needsReview ? 'Review permissions' : 'Open in Settings'); open.type = 'button';
+    open.onclick = () => { shell().openSettings?.('tools'); openTool(a.id); };
     row.appendChild(open);
     card.appendChild(row);
     return card;

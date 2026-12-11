@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::{Local, Timelike};
+use chrono::{FixedOffset, Local, Timelike, Utc};
 use serde_json::json;
 
 use crate::{
@@ -58,13 +58,6 @@ fn promote_today(data: &mut LearnerData, day: &str) -> bool {
 async fn tick(st: Arc<AppState>) -> Result<(), String> {
     let users = st.learners.list_users().unwrap_or_default();
     for username in users {
-        let day = today_local();
-        // A briefing prepared during last night's quiet hours becomes today's view as soon
-        // as the local date turns over. Preparing the next day must never hide today.
-        let _ = st.learners.update(&username, |d| {
-            promote_today(d, &day);
-            Ok(())
-        });
         // Chat is where people start, so the finished briefing arrives there as a card.
         post_today_note(&st, &username);
         let snapshot = match st.learners.read(&username, |d| {
@@ -78,6 +71,7 @@ async fn tick(st: Arc<AppState>) -> Result<(), String> {
                 d.today.clone(),
                 d.today_next.clone(),
                 d.feed.clone(),
+                d.settings.tz_offset_minutes,
             )
         }) {
             Ok(v) => v,
@@ -93,7 +87,17 @@ async fn tick(st: Arc<AppState>) -> Result<(), String> {
             today,
             today_next,
             feed,
+            tz_minutes,
         ) = snapshot;
+        let tz = offset_from_minutes(tz_minutes);
+        let day = Utc::now().with_timezone(&tz).format("%Y-%m-%d").to_string();
+        // A briefing prepared during last night's quiet hours becomes today's view as soon
+        // as the local date turns over. Preparing the next day must never hide today.
+        let day_for_update = day.clone();
+        let _ = st.learners.update(&username, move |d| {
+            promote_today(d, &day_for_update);
+            Ok(())
+        });
         if !today_enabled && !feed_enabled {
             continue;
         }
@@ -102,7 +106,7 @@ async fn tick(st: Arc<AppState>) -> Result<(), String> {
             continue;
         }
         let target = {
-            let scheduled = target_date(&quiet_start, &quiet_end);
+            let scheduled = target_date(&quiet_start, &quiet_end, tz);
             // First run, or the first launch after a few days away: give the person a
             // briefing for the day they are actually in, then prepare tomorrow later.
             if today.date != day && scheduled != day {
@@ -127,7 +131,7 @@ async fn tick(st: Arc<AppState>) -> Result<(), String> {
         let feed_stale = feed_enabled
             && feed_active
             && feed.status == "ready"
-            && !quiet_now(&quiet_start, &quiet_end)
+            && !quiet_now(&quiet_start, &quiet_end, tz)
             && now_ts - feed.generated_at > FEED_REFRESH_SECS;
         if today_due || feed_due || feed_stale {
             if PREPARING.swap(true, Ordering::SeqCst) {
@@ -155,9 +159,9 @@ async fn tick(st: Arc<AppState>) -> Result<(), String> {
 /// The card carries only a title and the summary; opening it fetches the full custom view
 /// from `/api/today`, so the message never goes stale. Safe to call every tick.
 pub fn post_today_note(st: &Arc<AppState>, username: &str) {
-    let day = today_local();
-    let key = format!("today:{day}");
     let _ = st.learners.update(username, move |d| {
+        let day = crate::learner::today_for(d);
+        let key = format!("today:{day}");
         if d.today.date != day || d.today.status != "ready" || d.today.widgets.is_empty() {
             return Ok(());
         }
@@ -205,7 +209,6 @@ pub fn post_today_note(st: &Arc<AppState>, username: &str) {
 
 /// If the view for today is ready and it is no longer quiet, send one phone notification.
 async fn maybe_notify(st: &Arc<AppState>, username: &str) {
-    let today = today_local();
     let snapshot = match st.learners.read(username, |d| {
         (
             d.today.clone(),
@@ -213,19 +216,22 @@ async fn maybe_notify(st: &Arc<AppState>, username: &str) {
             d.settings.proactive_enabled,
             d.settings.quiet_start.clone(),
             d.settings.quiet_end.clone(),
+            d.settings.tz_offset_minutes,
         )
     }) {
         Ok(v) => v,
         Err(_) => return,
     };
-    let (view, enabled, proactive, quiet_start, quiet_end) = snapshot;
+    let (view, enabled, proactive, quiet_start, quiet_end, tz_minutes) = snapshot;
+    let tz = offset_from_minutes(tz_minutes);
+    let today = Utc::now().with_timezone(&tz).format("%Y-%m-%d").to_string();
     if !enabled || !proactive || view.status != "ready" || view.date != today {
         return;
     }
     if view.notified_at > 0 || view.ready_at == 0 {
         return;
     }
-    if quiet_now(&quiet_start, &quiet_end) {
+    if quiet_now(&quiet_start, &quiet_end, tz) {
         return;
     }
     let summary = if view.summary.trim().is_empty() {
@@ -272,7 +278,7 @@ async fn prepare(
 ) -> Result<(), String> {
     let _ = st.learners.update(username, |d| {
         if today_due {
-            let is_tomorrow = target != today_local();
+            let is_tomorrow = target != crate::learner::today_for(d);
             let view = if is_tomorrow {
                 &mut d.today_next
             } else {
@@ -325,7 +331,7 @@ async fn prepare(
         view.generated_at = now();
         view.attempted_at = now();
         let view_for_save = view.clone();
-        let is_tomorrow = target != today_local();
+        let is_tomorrow = target != crate::learner::today_for(&data);
         let _ = st.learners.update(username, move |d| {
             if is_tomorrow {
                 d.today_next = view_for_save.clone();
@@ -383,7 +389,7 @@ pub fn trigger(st: &Arc<AppState>, username: &str) {
             return;
         }
         let result = async {
-            let (start, end, today_enabled, feed_enabled) = st
+            let (start, end, today_enabled, feed_enabled, tz_minutes) = st
                 .learners
                 .read(&username, |d| {
                     (
@@ -391,10 +397,11 @@ pub fn trigger(st: &Arc<AppState>, username: &str) {
                         d.settings.quiet_end.clone(),
                         d.settings.today_enabled,
                         d.settings.feed_enabled,
+                        d.settings.tz_offset_minutes,
                     )
                 })
                 .map_err(|e| e.to_string())?;
-            let target = target_date(&start, &end);
+            let target = target_date(&start, &end, offset_from_minutes(tz_minutes));
             prepare(&st, &username, &target, today_enabled, feed_enabled).await
         }
         .await;
@@ -414,7 +421,10 @@ pub fn refresh_today(st: &Arc<AppState>, username: &str) {
         if !acquire_preparing().await {
             return;
         }
-        let target = today_local();
+        let target = st
+            .learners
+            .read(&username, |d| crate::learner::today_for(d))
+            .unwrap_or_else(|_| today_local());
         let result = prepare(&st, &username, &target, true, false).await;
         if let Err(e) = result {
             eprintln!("today refresh {username}: {e}");
@@ -432,13 +442,17 @@ pub fn refresh_feed(st: &Arc<AppState>, username: &str) {
         if !acquire_preparing().await {
             return;
         }
-        let (start, end) = st
+        let (start, end, tz_minutes) = st
             .learners
             .read(&username, |d| {
-                (d.settings.quiet_start.clone(), d.settings.quiet_end.clone())
+                (
+                    d.settings.quiet_start.clone(),
+                    d.settings.quiet_end.clone(),
+                    d.settings.tz_offset_minutes,
+                )
             })
-            .unwrap_or_else(|_| ("22:00".to_string(), "07:00".to_string()));
-        let target = target_date(&start, &end);
+            .unwrap_or_else(|_| ("22:00".to_string(), "07:00".to_string(), None));
+        let target = target_date(&start, &end, offset_from_minutes(tz_minutes));
         let result = prepare(&st, &username, &target, false, true).await;
         if let Err(e) = result {
             eprintln!("feed refresh {username}: {e}");
@@ -457,18 +471,29 @@ async fn acquire_preparing() -> bool {
     false
 }
 
-fn target_date(quiet_start: &str, quiet_end: &str) -> String {
-    let now_min = Local::now().hour() as i32 * 60 + Local::now().minute() as i32;
+fn offset_from_minutes(minutes: Option<i32>) -> FixedOffset {
+    let minutes = minutes
+        .unwrap_or_else(|| Local::now().offset().local_minus_utc() / 60)
+        .clamp(-14 * 60, 14 * 60);
+    FixedOffset::east_opt(minutes * 60)
+        .unwrap_or_else(|| FixedOffset::east_opt(0).expect("UTC offset is valid"))
+}
+
+fn target_date(quiet_start: &str, quiet_end: &str, tz: FixedOffset) -> String {
+    let now = Utc::now().with_timezone(&tz);
+    let now_min = now.hour() as i32 * 60 + now.minute() as i32;
+    let today = now.format("%Y-%m-%d").to_string();
     let start = workspace::minutes_of(quiet_start);
     let end = workspace::minutes_of(quiet_end);
     match (start, end) {
-        (Some(start), Some(end)) if start > end && now_min >= start => add_days(&today_local(), 1),
-        _ => today_local(),
+        (Some(start), Some(end)) if start > end && now_min >= start => add_days(&today, 1),
+        _ => today,
     }
 }
 
-fn quiet_now(quiet_start: &str, quiet_end: &str) -> bool {
-    let now_min = Local::now().hour() as i32 * 60 + Local::now().minute() as i32;
+fn quiet_now(quiet_start: &str, quiet_end: &str, tz: FixedOffset) -> bool {
+    let now = Utc::now().with_timezone(&tz);
+    let now_min = now.hour() as i32 * 60 + now.minute() as i32;
     let Some(start) = workspace::minutes_of(quiet_start) else {
         return false;
     };
@@ -912,7 +937,7 @@ mod tests {
     #[test]
     fn target_day_flips_at_quiet_start() {
         // This helper is clock-dependent; just make sure the result is a valid date.
-        let d = target_date("22:00", "07:00");
+        let d = target_date("22:00", "07:00", offset_from_minutes(None));
         assert_eq!(d.len(), 10);
     }
 

@@ -1,22 +1,27 @@
 //! The life-assistant toolbox.
 //!
-//! These are the only tools the model is offered. Study, Instructure and research tools still exist
-//! in the codebase (see `tools.rs`, `resources.rs`, `instructure_tools.rs`) but are intentionally not
-//! listed here: they are dormant, invisible to both the model and the person.
+//! These are the only tools the model is offered. The old study/research tools still exist
+//! in the codebase (see `tools.rs`, `resources.rs`, `instructure_tools.rs`) but are
+//! intentionally not listed here: they are dormant, invisible to both the model and the
+//! person. The Canvas deadline tool below is the one read-only bridge into a person's
+//! connected Canvas account.
 //!
 //! Every write tool has a real effect on the person's own data. Calendar writes respect the
 //! calendar permission, detect conflicts and produce a visible artifact.
 
 use std::sync::Arc;
 
-use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{
+    DateTime, Datelike, Duration, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone,
+    Utc,
+};
 use serde_json::{Value, json};
 
 use crate::{
     AppState,
     learner::{
         self, CalendarEvent, CalendarProposal, LearnerData, add_days, days_between, new_id, now,
-        parse_date, today_local,
+        parse_date,
     },
     memory, web,
 };
@@ -35,6 +40,29 @@ pub struct ToolCtx {
     pub internal: bool,
     /// Whether this internal run is allowed to send the person a proactive note.
     pub notify_allowed: bool,
+    /// The person's UTC offset in minutes, from their device. `None` uses the server clock.
+    pub tz_offset: Option<i32>,
+}
+
+fn offset_of(ctx: &ToolCtx) -> FixedOffset {
+    let minutes = ctx
+        .tz_offset
+        .unwrap_or_else(|| Local::now().offset().local_minus_utc() / 60)
+        .clamp(-14 * 60, 14 * 60);
+    FixedOffset::east_opt(minutes * 60)
+        .unwrap_or_else(|| FixedOffset::east_opt(0).expect("UTC offset is valid"))
+}
+
+fn now_in(ctx: &ToolCtx) -> DateTime<FixedOffset> {
+    Utc::now().with_timezone(&offset_of(ctx))
+}
+
+fn today_in(ctx: &ToolCtx) -> String {
+    now_in(ctx).format("%Y-%m-%d").to_string()
+}
+
+fn offset_for(data: &LearnerData) -> FixedOffset {
+    crate::learner::tz_offset(data)
 }
 
 pub struct Outcome {
@@ -378,6 +406,26 @@ pub fn definitions(ctx: &ToolCtx) -> Vec<Value> {
             json!({ "type": "object", "properties": {} }),
         ),
     ];
+    if ctx
+        .st
+        .store
+        .user(&ctx.username)
+        .and_then(|u| u.canvas)
+        .is_some()
+    {
+        defs.push(tool(
+            "get_canvas_assignments",
+            "Read the person's real Canvas assignments, quizzes and graded discussions with due dates, from their already-saved Canvas connection. Optionally add those deadlines to the calendar. Never ask for a Canvas address or token.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "days": { "type": "integer", "description": "How many days ahead to read (default 14, max 60)." },
+                    "month": { "type": "string", "description": "Read one calendar month instead, as YYYY-MM." },
+                    "add_to_calendar": { "type": "boolean", "description": "True to add each due item to the calendar as a deadline. Ask the person first unless they plainly asked for that." }
+                }
+            }),
+        ));
+    }
     if !ctx.internal {
         defs.push(tool(
             "switch_topics",
@@ -433,6 +481,7 @@ pub async fn execute(ctx: &ToolCtx, name: &str, args: &Value) -> Outcome {
         "update_calendar_event" => update_event(ctx, args),
         "delete_calendar_event" => delete_event(ctx, args),
         "get_today" => get_today(ctx),
+        "get_canvas_assignments" => canvas_assignments(ctx, args).await,
         "remember" => remember(ctx, args),
         "forget_memory" => forget(ctx, args),
         "search_memory" => search_memory(ctx, args),
@@ -548,12 +597,12 @@ fn looks_like_time(raw: &str) -> bool {
         || (t.chars().all(|c| c.is_ascii_digit()) && t.len() <= 2)
 }
 
-fn parse_absolute_date(raw: &str) -> Option<NaiveDate> {
+fn parse_absolute_date(raw: &str, tz: FixedOffset) -> Option<NaiveDate> {
     let raw = raw.trim();
     if !raw.chars().any(|c| c.is_ascii_digit()) {
         return None;
     }
-    let today = Local::now().date_naive();
+    let today = Utc::now().with_timezone(&tz).date_naive();
     let explicit_formats = [
         "%Y-%m-%d",
         "%Y/%m/%d",
@@ -656,9 +705,9 @@ fn days_in_month(year: i32, month: u32) -> u32 {
     }
 }
 
-fn looks_like_date_head(raw: &str) -> bool {
+fn looks_like_date_head(raw: &str, tz: FixedOffset) -> bool {
     let t = raw.trim().to_lowercase();
-    parse_absolute_date(&t).is_some()
+    parse_absolute_date(&t, tz).is_some()
         || weekday_from(&t).is_some()
         || matches!(
             t.as_str(),
@@ -682,12 +731,12 @@ fn looks_like_date_head(raw: &str) -> bool {
 
 /// Turn the many date shapes a model produces into `YYYY-MM-DD`. Relative words are
 /// resolved on the server so "tomorrow" cannot silently become today.
-fn normalize_date(raw: &str) -> Option<String> {
+fn normalize_date(raw: &str, tz: FixedOffset) -> Option<String> {
     let original = clean_date_input(raw);
     if original.is_empty() {
         return None;
     }
-    let today = Local::now().date_naive();
+    let today = Utc::now().with_timezone(&tz).date_naive();
 
     // ISO timestamps and "2026-12-06 09:00" both start with a real date.
     let mut candidate = original.clone();
@@ -695,11 +744,11 @@ fn normalize_date(raw: &str) -> Option<String> {
         candidate = candidate[..idx].to_string();
     }
     if let Some((first, _)) = candidate.split_once(' ') {
-        if parse_absolute_date(first).is_some() {
+        if parse_absolute_date(first, tz).is_some() {
             candidate = first.to_string();
         }
     }
-    if let Some(d) = parse_absolute_date(&candidate) {
+    if let Some(d) = parse_absolute_date(&candidate, tz) {
         return Some(d.format("%Y-%m-%d").to_string());
     }
 
@@ -712,11 +761,11 @@ fn normalize_date(raw: &str) -> Option<String> {
         .trim();
     let mut base = base.split(" at ").next().unwrap_or(base).trim().to_string();
     if let Some((head, tail)) = base.rsplit_once(' ') {
-        if looks_like_time(tail) && looks_like_date_head(head) {
+        if looks_like_time(tail) && looks_like_date_head(head, tz) {
             base = head.trim().to_string();
         }
     }
-    if let Some(d) = parse_absolute_date(&base) {
+    if let Some(d) = parse_absolute_date(&base, tz) {
         return Some(d.format("%Y-%m-%d").to_string());
     }
 
@@ -836,7 +885,7 @@ fn normalize_time(raw: &str) -> Option<String> {
     None
 }
 
-fn split_date_time(raw: &str) -> (String, Option<String>) {
+fn split_date_time(raw: &str, tz: FixedOffset) -> (String, Option<String>) {
     if let Some((date, time)) = raw.split_once(" at ") {
         return (date.trim().to_string(), Some(time.trim().to_string()));
     }
@@ -844,7 +893,7 @@ fn split_date_time(raw: &str) -> (String, Option<String>) {
         return (date.trim().to_string(), Some(time.trim().to_string()));
     }
     if let Some((head, tail)) = raw.rsplit_once(' ') {
-        if looks_like_time(tail) && normalize_date(head).is_some() {
+        if looks_like_time(tail) && normalize_date(head, tz).is_some() {
             return (head.trim().to_string(), Some(tail.trim().to_string()));
         }
     }
@@ -853,7 +902,7 @@ fn split_date_time(raw: &str) -> (String, Option<String>) {
 
 /// Parse a future wall-clock time from a phrase. Kept deliberately generous because small
 /// models write "tomorrow 9", "2026-12-06 09:00" and "in two hours" interchangeably.
-fn parse_at(raw: &str) -> Option<i64> {
+fn parse_at(raw: &str, tz: FixedOffset) -> Option<i64> {
     let cleaned = clean_date_input(raw);
     if cleaned.is_empty() {
         return None;
@@ -874,7 +923,7 @@ fn parse_at(raw: &str) -> Option<i64> {
         if let Ok(dt) = NaiveDateTime::parse_from_str(&cleaned, fmt) {
             let date = dt.date().format("%Y-%m-%d").to_string();
             let time = dt.time().format("%H:%M").to_string();
-            return local_timestamp(&date, Some(&time));
+            return local_timestamp(&date, Some(&time), tz);
         }
     }
 
@@ -893,10 +942,10 @@ fn parse_at(raw: &str) -> Option<i64> {
         return Some(now() + secs);
     }
 
-    if normalize_date(&cleaned).is_none() {
+    if normalize_date(&cleaned, tz).is_none() {
         if let Some(t) = normalize_time(&cleaned) {
-            let today = today_local();
-            let mut ts = local_timestamp(&today, Some(&t))?;
+            let today = Utc::now().with_timezone(&tz).format("%Y-%m-%d").to_string();
+            let mut ts = local_timestamp(&today, Some(&t), tz)?;
             if ts <= now() {
                 ts += 86_400;
             }
@@ -904,8 +953,8 @@ fn parse_at(raw: &str) -> Option<i64> {
         }
     }
 
-    let (date_raw, time_raw) = split_date_time(&cleaned);
-    let date = normalize_date(&date_raw)?;
+    let (date_raw, time_raw) = split_date_time(&cleaned, tz);
+    let date = normalize_date(&date_raw, tz)?;
     let default_time = if lower.contains("tonight") || lower.contains("evening") {
         Some("20:00".to_string())
     } else {
@@ -915,27 +964,25 @@ fn parse_at(raw: &str) -> Option<i64> {
         .as_deref()
         .and_then(normalize_time)
         .or(default_time);
-    let mut ts = local_timestamp(&date, time.as_deref())?;
+    let mut ts = local_timestamp(&date, time.as_deref(), tz)?;
     if ts <= now() && !lower.contains("today") && !lower.contains("tonight") {
         ts += 86_400;
     }
     Some(ts)
 }
 
-fn local_timestamp(date: &str, time: Option<&str>) -> Option<i64> {
-    use chrono::TimeZone;
+fn local_timestamp(date: &str, time: Option<&str>, tz: FixedOffset) -> Option<i64> {
     let d = parse_date(date)?;
     let t = time
         .and_then(|t| NaiveTime::parse_from_str(t, "%H:%M").ok())
         .unwrap_or_else(|| NaiveTime::from_hms_opt(9, 0, 0).unwrap());
-    Local
-        .from_local_datetime(&NaiveDateTime::new(d, t))
+    tz.from_local_datetime(&NaiveDateTime::new(d, t))
         .single()
         .map(|dt| dt.timestamp())
 }
 
-fn event_when(e: &CalendarEvent) -> String {
-    let day = day_label(&e.date);
+fn event_when(e: &CalendarEvent, tz: FixedOffset) -> String {
+    let day = day_label(&e.date, tz);
     match &e.start_time {
         Some(t) => match &e.end_time {
             Some(end) => format!("{day} {t}–{end}"),
@@ -945,11 +992,11 @@ fn event_when(e: &CalendarEvent) -> String {
     }
 }
 
-fn event_line(e: &CalendarEvent) -> String {
+fn event_line(e: &CalendarEvent, tz: FixedOffset) -> String {
     let mut s = format!(
         "- [{}] {} · {} · {}{}{}",
         e.id,
-        event_when(e),
+        event_when(e, tz),
         e.kind,
         e.title,
         if e.location.trim().is_empty() {
@@ -994,6 +1041,7 @@ fn find_event<'a>(
     data: &'a LearnerData,
     args: &Value,
     user_text: &str,
+    tz: FixedOffset,
 ) -> Result<&'a CalendarEvent, String> {
     let raw_id = args.get("id").and_then(Value::as_str).unwrap_or("");
     let id = clean_id(raw_id);
@@ -1020,7 +1068,7 @@ fn find_event<'a>(
     let date = if date.is_empty() {
         String::new()
     } else {
-        normalize_date(date).unwrap_or_else(|| date.to_string())
+        normalize_date(date, tz).unwrap_or_else(|| date.to_string())
     };
     let mut matches: Vec<&CalendarEvent> = data
         .events
@@ -1037,9 +1085,9 @@ fn find_event<'a>(
                 .iter()
                 .filter(|e| !e.completed)
                 .rev()
-                .filter(|e| e.date >= add_days(&today_local(), -1))
+                .filter(|e| e.date >= add_days(&Utc::now().with_timezone(&tz).format("%Y-%m-%d").to_string(), -1))
                 .take(6)
-                .map(|e| format!("[{}] {} — {}", e.id, e.title, event_when(e)))
+                .map(|e| format!("[{}] {} — {}", e.id, e.title, event_when(e, tz)))
                 .collect();
             if candidates.is_empty() {
                 Err(format!(
@@ -1058,17 +1106,17 @@ fn find_event<'a>(
 /// If the model passed today's date while the person plainly said "tomorrow" (or another
 /// relative day), correct the obvious mistake. This is intentionally narrow: it only overrides
 /// a bare today/now, and only when the person's message contains an unambiguous relative date.
-fn date_from_user_text(text: &str) -> Option<String> {
+fn date_from_user_text(text: &str, tz: FixedOffset) -> Option<String> {
     let lower = text.to_lowercase();
     let has = |needle: &str| lower.contains(needle);
     if has("day after tomorrow") {
-        return normalize_date("day after tomorrow");
+        return normalize_date("day after tomorrow", tz);
     }
     if has("tomorrow") || has("tmrw") {
-        return normalize_date("tomorrow");
+        return normalize_date("tomorrow", tz);
     }
     if has("next week") {
-        return normalize_date("next week");
+        return normalize_date("next week", tz);
     }
     for word in [
         "monday",
@@ -1085,20 +1133,20 @@ fn date_from_user_text(text: &str) -> Option<String> {
             } else {
                 ""
             };
-            return normalize_date(&format!("{prefix}{word}"));
+            return normalize_date(&format!("{prefix}{word}"), tz);
         }
     }
     None
 }
 
-fn corrected_date(raw: &str, user_text: &str, today: &str) -> Option<String> {
-    let normalized = normalize_date(raw);
+fn corrected_date(raw: &str, user_text: &str, today: &str, tz: FixedOffset) -> Option<String> {
+    let normalized = normalize_date(raw, tz);
     let raw_low = raw.trim().to_lowercase();
     let looks_like_today = normalized.as_deref() == Some(today);
     let explicit_today =
         raw_low.contains("today") || raw_low.contains("tonight") || raw_low.contains("now");
     if looks_like_today && !explicit_today && !user_text.to_lowercase().contains("today") {
-        if let Some(hint) = date_from_user_text(user_text) {
+        if let Some(hint) = date_from_user_text(user_text, tz) {
             if hint != today {
                 return Some(hint);
             }
@@ -1111,8 +1159,9 @@ fn list_calendar(ctx: &ToolCtx, args: &Value) -> Outcome {
     let Ok(data) = ctx.st.learners.read(&ctx.username, |d| d.clone()) else {
         return Outcome::err("Could not read the calendar.");
     };
-    let from = normalize_date(str_arg(args, "from")).unwrap_or_else(today_local);
-    let to = normalize_date(str_arg(args, "to")).unwrap_or_else(|| add_days(&from, 14));
+    let tz = offset_of(ctx);
+    let from = normalize_date(str_arg(args, "from"), tz).unwrap_or_else(|| today_in(ctx));
+    let to = normalize_date(str_arg(args, "to"), tz).unwrap_or_else(|| add_days(&from, 14));
     let mut lines = Vec::new();
     let mut occurrences: Vec<(String, &CalendarEvent)> = Vec::new();
     for event in &data.events {
@@ -1127,7 +1176,7 @@ fn list_calendar(ctx: &ToolCtx, args: &Value) -> Outcome {
     for (date, event) in occurrences {
         let mut copy = event.clone();
         copy.date = date;
-        lines.push(event_line(&copy));
+        lines.push(event_line(&copy, tz));
     }
     let text = if lines.is_empty() {
         "Nothing on the calendar in that range.".to_string()
@@ -1151,8 +1200,9 @@ async fn create_event(ctx: &ToolCtx, args: &Value) -> Outcome {
     if title.is_empty() {
         return Outcome::err("An event needs a title.");
     }
-    let today = today_local();
-    let Some(date) = corrected_date(str_arg(args, "date"), &ctx.user_text, &today) else {
+    let today = today_in(ctx);
+    let tz = offset_of(ctx);
+    let Some(date) = corrected_date(str_arg(args, "date"), &ctx.user_text, &today, tz) else {
         return Outcome::err("I need a real date (YYYY-MM-DD, today, tomorrow, or a weekday).");
     };
     let start_time = normalize_time(str_arg(args, "start_time"));
@@ -1225,7 +1275,7 @@ async fn create_event(ctx: &ToolCtx, args: &Value) -> Outcome {
             result: String::new(),
         };
         let title = event.title.clone();
-        let when = event_when(&event);
+        let when = event_when(&event, tz);
         let _ = ctx.st.learners.update(&ctx.username, move |d| {
             d.proposals.push(proposal);
             Ok(())
@@ -1253,7 +1303,7 @@ async fn create_event(ctx: &ToolCtx, args: &Value) -> Outcome {
         ));
     }
     let saved = event.clone();
-    let when = event_when(&saved);
+    let when = event_when(&saved, tz);
     let title = saved.title.clone();
     let result = ctx.st.learners.update(&ctx.username, move |d| {
         d.events.push(saved.clone());
@@ -1273,6 +1323,7 @@ async fn create_event(ctx: &ToolCtx, args: &Value) -> Outcome {
 }
 
 fn update_event(ctx: &ToolCtx, args: &Value) -> Outcome {
+    let tz = offset_of(ctx);
     let data = match ctx.st.learners.read(&ctx.username, |d| d.clone()) {
         Ok(d) => d,
         Err(_) => return Outcome::err("Could not read the calendar."),
@@ -1282,7 +1333,7 @@ fn update_event(ctx: &ToolCtx, args: &Value) -> Outcome {
             "Calendar editing is off in Settings, so I can't change the event directly. Ask the person to turn it on, or approve the change from the calendar panel.",
         );
     }
-    let found = match find_event(&data, args, &ctx.user_text) {
+    let found = match find_event(&data, args, &ctx.user_text, tz) {
         Ok(e) => e.clone(),
         Err(e) => return Outcome::err(e),
     };
@@ -1303,8 +1354,8 @@ fn update_event(ctx: &ToolCtx, args: &Value) -> Outcome {
         .and_then(Value::as_str)
         .filter(|d| !d.trim().is_empty())
     {
-        let today = today_local();
-        match corrected_date(date, &ctx.user_text, &today) {
+        let today = today_in(ctx);
+        match corrected_date(date, &ctx.user_text, &today, tz) {
             Some(d) => event.date = d,
             None => {
                 return Outcome::err(format!(
@@ -1379,7 +1430,7 @@ fn update_event(ctx: &ToolCtx, args: &Value) -> Outcome {
         ));
     }
     let saved = event.clone();
-    let when = event_when(&saved);
+    let when = event_when(&saved, tz);
     let title = saved.title.clone();
     let result = ctx.st.learners.update(&ctx.username, move |d| {
         if let Some(existing) = d.events.iter_mut().find(|e| e.id == saved.id) {
@@ -1409,7 +1460,8 @@ fn delete_event(ctx: &ToolCtx, args: &Value) -> Outcome {
             "Calendar editing is off in Settings, so I can't remove the event directly.",
         );
     }
-    let event = match find_event(&data, args, &ctx.user_text) {
+    let tz = offset_of(ctx);
+    let event = match find_event(&data, args, &ctx.user_text, tz) {
         Ok(e) => e.clone(),
         Err(e) => return Outcome::err(e),
     };
@@ -1435,8 +1487,9 @@ fn get_today(ctx: &ToolCtx) -> Outcome {
     let Ok(data) = ctx.st.learners.read(&ctx.username, |d| d.clone()) else {
         return Outcome::err("Could not read your day.");
     };
-    let now_local = Local::now();
-    let today = today_local();
+    let now_local = now_in(ctx);
+    let today = today_in(ctx);
+    let tz = offset_of(ctx);
     let week_end = add_days(&today, 7);
     let mut today_lines: Vec<(String, String)> = Vec::new();
     let mut later: Vec<(String, String)> = Vec::new();
@@ -1444,7 +1497,7 @@ fn get_today(ctx: &ToolCtx) -> Outcome {
         for date in learner::expand_dates(event, &today, &week_end) {
             let mut copy = event.clone();
             copy.date = date.clone();
-            let line = event_line(&copy);
+            let line = event_line(&copy, tz);
             let key = format!("{date} {}", copy.start_time.clone().unwrap_or_default());
             if date == today {
                 today_lines.push((key, line));
@@ -1461,7 +1514,7 @@ fn get_today(ctx: &ToolCtx) -> Outcome {
         .events
         .iter()
         .filter(|e| !e.completed && e.date < today && (e.kind == "task" || e.kind == "deadline"))
-        .map(event_line)
+        .map(|e| event_line(e, tz))
         .collect();
     let text = format!(
         "Now: {} {} {}\n\nTODAY\n{}\n\nOVERDUE\n{}\n\nNEXT 7 DAYS\n{}",
@@ -1497,6 +1550,210 @@ fn get_today(ctx: &ToolCtx) -> Outcome {
 /// Pack the finished topic and move the model's context window forward. The visible chat is
 /// untouched: the person keeps their history, but the next turn starts from a clean window
 /// with only memory carrying what mattered.
+async fn canvas_assignments(ctx: &ToolCtx, args: &Value) -> Outcome {
+    let Some(cfg) = ctx.st.store.user(&ctx.username).and_then(|u| u.canvas) else {
+        return Outcome::err("Canvas isn't connected. Connect it in Settings → Tools & connections.");
+    };
+    let canvas = match crate::instructure::Canvas::new(&cfg.base_url, &cfg.token) {
+        Ok(c) => c,
+        Err(e) => return Outcome::err(format!("Canvas connection error: {e}")),
+    };
+    let tz = offset_of(ctx);
+    let today = today_in(ctx);
+    let month = str_arg(args, "month");
+    let window = if month.is_empty() {
+        None
+    } else {
+        match canvas_month_window(month, tz) {
+            Some(w) => Some(w),
+            None => {
+                return Outcome::err("That month isn't valid. Use YYYY-MM, like 2026-11.");
+            }
+        }
+    };
+    let (start, end, label) = match window {
+        Some(w) => w,
+        None => {
+            let days = int_arg(args, "days").unwrap_or(14).clamp(1, 60);
+            let day =
+                parse_date(&today).unwrap_or_else(|| Utc::now().with_timezone(&tz).date_naive());
+            let start_local = tz
+                .from_local_datetime(&day.and_hms_opt(0, 0, 0).unwrap_or_default())
+                .single()
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(Utc::now);
+            (
+                start_local,
+                start_local + Duration::days(days),
+                format!("the next {days} days"),
+            )
+        }
+    };
+    let items = match canvas.assignments_between(start, end).await {
+        Ok(items) => items,
+        Err(e) => return Outcome::err(format!("Canvas error: {e}")),
+    };
+    if items.is_empty() {
+        return Outcome::ok(
+            format!("No Canvas deadlines in {label}"),
+            format!("No Canvas assignments, quizzes or graded discussions are due in {label}."),
+        );
+    }
+    let now_utc = Utc::now();
+    let mut lines = Vec::new();
+    let mut due_rows: Vec<(String, Option<String>, String, String, String)> = Vec::new();
+    for a in &items {
+        let due = DateTime::parse_from_rfc3339(&a.due_at).ok();
+        let local = due.map(|d| d.with_timezone(&tz));
+        let when = local
+            .map(|d| d.format("%a %b %-d, %-I:%M %p").to_string())
+            .unwrap_or_else(|| a.due_at.clone());
+        let overdue = due.is_some_and(|d| d.with_timezone(&Utc) < now_utc)
+            && !a.status.contains("submitted")
+            && !a.status.contains("graded");
+        let state = if overdue { "OVERDUE" } else { a.status };
+        let pts = a.points.map(|p| format!(" · {p} pts")).unwrap_or_default();
+        let kind = if a.kind == "assignment" {
+            String::new()
+        } else {
+            format!(" [{}]", a.kind)
+        };
+        lines.push(format!(
+            "- {when} · {} · {}{kind}{pts} · {state}",
+            a.course, a.title
+        ));
+        if let Some(local) = local {
+            let date = local.format("%Y-%m-%d").to_string();
+            let raw_time = local.format("%H:%M").to_string();
+            let time = if raw_time == "23:59" || raw_time == "00:00" {
+                None
+            } else {
+                Some(raw_time)
+            };
+            due_rows.push((date, time, a.course.clone(), a.title.clone(), a.due_at.clone()));
+        }
+    }
+    let listed = format!(
+        "{}\nCanvas items due in {label} ({} total, soonest first). Times are the person's local time.",
+        crate::instructure::DATA_LABEL,
+        items.len()
+    );
+    let text = format!("{listed}\n{}", lines.join("\n"));
+    let add = bool_arg(args, "add_to_calendar").unwrap_or(false);
+    if !add {
+        return Outcome::ok(
+            format!("{} Canvas deadline{} in {label}", items.len(), if items.len() == 1 { "" } else { "s" }),
+            text,
+        );
+    }
+    let data = match ctx.st.learners.read(&ctx.username, |d| d.clone()) {
+        Ok(d) => d,
+        Err(_) => return Outcome::err("Could not read the calendar."),
+    };
+    if !data.settings.ai_calendar_write {
+        return Outcome::ok(
+            "Found the Canvas deadlines, but calendar editing is off",
+            format!("{text}\n\nCalendar editing is off in Settings, so nothing was added."),
+        );
+    }
+    let existing: std::collections::HashSet<String> = data
+        .events
+        .iter()
+        .filter_map(|e| e.external_id.clone())
+        .collect();
+    let t = now();
+    let mut fresh = Vec::new();
+    for (date, time, course, title, due_at) in due_rows {
+        let external_id = format!("canvas:{course}:{title}:{due_at}");
+        if existing.contains(&external_id) {
+            continue;
+        }
+        fresh.push(CalendarEvent {
+            id: new_id("ev"),
+            title: format!("{title} ({course})").chars().take(180).collect(),
+            date,
+            start_time: time,
+            end_time: None,
+            kind: "deadline".into(),
+            subject_id: None,
+            notes: "From Canvas".into(),
+            source: "canvas".into(),
+            updated_by: None,
+            confirmed: true,
+            recurrence: "none".into(),
+            recurrence_until: None,
+            reminder_minutes: None,
+            completed: false,
+            external_id: Some(external_id),
+            subtasks: Vec::new(),
+            document_ids: Vec::new(),
+            location: String::new(),
+            created_at: t,
+            updated_at: t,
+        });
+    }
+    if fresh.is_empty() {
+        return Outcome::ok(
+            "Canvas deadlines are already on the calendar",
+            format!("{text}\n\nAll of those deadlines were already on the calendar."),
+        )
+        .ui(json!({ "type": "refresh", "target": "calendar" }));
+    }
+    let added = fresh.len();
+    let first = fresh[0].title.clone();
+    let result = ctx.st.learners.update(&ctx.username, move |d| {
+        d.events.extend(fresh);
+        d.updated_at = now();
+        Ok(())
+    });
+    match result {
+        Ok(()) => Outcome::ok(
+            format!(
+                "Added {added} Canvas deadline{} to your calendar",
+                if added == 1 { "" } else { "s" }
+            ),
+            format!(
+                "{text}\n\nAdded {added} Canvas deadline{} to the calendar (first: {first}).",
+                if added == 1 { "" } else { "s" }
+            ),
+        )
+        .ui(json!({
+            "type": "artifact", "kind": "event", "id": "canvas", "title": "Canvas deadlines",
+            "subtitle": format!("{added} added to the calendar")
+        }))
+        .ui(json!({ "type": "refresh", "target": "calendar" })),
+        Err(e) => Outcome::err(format!("Couldn't save those deadlines: {e}")),
+    }
+}
+
+fn canvas_month_window(
+    month: &str,
+    tz: FixedOffset,
+) -> Option<(DateTime<Utc>, DateTime<Utc>, String)> {
+    let (y, m) = month.trim().split_once('-')?;
+    let year: i32 = y.parse().ok()?;
+    let month: u32 = m.parse().ok()?;
+    if !(1..=12).contains(&month) || !(2000..=2100).contains(&year) {
+        return None;
+    }
+    let first = NaiveDate::from_ymd_opt(year, month, 1)?;
+    let (ny, nm) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let next = NaiveDate::from_ymd_opt(ny, nm, 1)?;
+    let start = tz
+        .from_local_datetime(&first.and_hms_opt(0, 0, 0)?)
+        .single()?
+        .with_timezone(&Utc);
+    let end = tz
+        .from_local_datetime(&next.and_hms_opt(0, 0, 0)?)
+        .single()?
+        .with_timezone(&Utc);
+    Some((start, end, first.format("%B %Y").to_string()))
+}
+
 fn switch_topics(ctx: &ToolCtx, args: &Value) -> Outcome {
     if ctx.internal {
         return Outcome::err("Topic switching only happens in a live chat.");
@@ -2020,7 +2277,8 @@ fn schedule_browser_task(ctx: &ToolCtx, args: &Value) -> Outcome {
         return Outcome::err(msg);
     }
 
-    let Some(at) = parse_at(when) else {
+    let tz = offset_of(ctx);
+    let Some(at) = parse_at(when, tz) else {
         return Outcome::err(
             "I couldn't read that time. Use “in 2 hours”, “tomorrow at 9am”, or “2026-12-06 09:00”.",
         );
@@ -2051,7 +2309,7 @@ fn schedule_browser_task(ctx: &ToolCtx, args: &Value) -> Outcome {
         allowed_domains,
         ..Default::default()
     };
-    let when_label = fmt_at(at);
+    let when_label = fmt_at(at, tz);
     let repeat = if recurrence == "none" {
         String::new()
     } else {
@@ -2137,7 +2395,8 @@ fn schedule_next_check(ctx: &ToolCtx, args: &Value) -> Outcome {
         return Outcome::err("Scheduling the next check is for background wakes. In chat, use schedule_followup.");
     }
     let when = str_arg(args, "when");
-    let Some(at) = parse_at(&when) else {
+    let tz = offset_of(ctx);
+    let Some(at) = parse_at(&when, tz) else {
         return Outcome::err("I couldn't read that time. Use something like “in 2 hours”, “tomorrow at 9am”, or “2026-12-06 09:00”.");
     };
     let t = now();
@@ -2165,10 +2424,10 @@ fn schedule_next_check(ctx: &ToolCtx, args: &Value) -> Outcome {
     });
     match result {
         Ok(()) => Outcome::ok(
-            format!("Next check at {}", fmt_at(at)),
+            format!("Next check at {}", fmt_at(at, tz)),
             format!(
                 "You will wake at {} to check: {}. Until then you stay asleep unless new messages arrive or a calendar item comes due. Times in quiet hours are deferred to the end of quiet hours.",
-                fmt_at(at),
+                fmt_at(at, tz),
                 reason_for_outcome,
             ),
         ),
@@ -2208,12 +2467,10 @@ fn resume(ctx: &ToolCtx) -> Outcome {
     }
 }
 
-fn fmt_at(ts: i64) -> String {
-    use chrono::TimeZone;
-    Local
-        .timestamp_opt(ts, 0)
+fn fmt_at(ts: i64, tz: FixedOffset) -> String {
+    Utc.timestamp_opt(ts, 0)
         .single()
-        .map(|d| d.format("%a %b %-d, %-I:%M %p").to_string())
+        .map(|d| d.with_timezone(&tz).format("%a %b %-d, %-I:%M %p").to_string())
         .unwrap_or_else(|| ts.to_string())
 }
 
@@ -2230,7 +2487,8 @@ fn schedule_followup(ctx: &ToolCtx, args: &Value) -> Outcome {
         return Outcome::err(msg);
     }
 
-    let Some(at) = parse_at(when) else {
+    let tz = offset_of(ctx);
+    let Some(at) = parse_at(when, tz) else {
         return Outcome::err(
             "I couldn't read that time. Use something like “in 2 hours”, “tomorrow at 9am”, or “2026-12-06 09:00”.",
         );
@@ -2253,7 +2511,7 @@ fn schedule_followup(ctx: &ToolCtx, args: &Value) -> Outcome {
         source: "user".into(),
         ..Default::default()
     };
-    let when_label = fmt_at(at);
+    let when_label = fmt_at(at, tz);
     let repeat = if recurrence == "none" {
         String::new()
     } else {
@@ -2286,6 +2544,7 @@ fn list_followups(ctx: &ToolCtx) -> Outcome {
     let mut tasks: Vec<&learner::ScheduledTask> =
         data.scheduled_tasks.iter().filter(|t| t.at > 0).collect();
     tasks.sort_by_key(|t| t.at);
+    let tz = offset_of(ctx);
     if tasks.is_empty() {
         return Outcome::ok(
             "No scheduled follow-ups",
@@ -2299,7 +2558,7 @@ fn list_followups(ctx: &ToolCtx) -> Outcome {
             format!(
                 "- [{}] {} · {}{}{}",
                 t.id,
-                fmt_at(t.at),
+                fmt_at(t.at, tz),
                 if t.kind == "browser" {
                     "browser · "
                 } else {
@@ -2370,7 +2629,7 @@ pub fn scheduled_context(data: &LearnerData, limit: usize) -> String {
         .map(|t| {
             format!(
                 "- {} · {}{}{}",
-                fmt_at(t.at),
+                fmt_at(t.at, offset_for(data)),
                 if t.kind == "browser" {
                     "browser · "
                 } else {
@@ -2389,8 +2648,9 @@ pub fn scheduled_context(data: &LearnerData, limit: usize) -> String {
 }
 
 /// Relative day label used by prompts: Today, Tomorrow, or the date.
-pub fn day_label(date: &str) -> String {
-    let diff = days_between(&today_local(), date);
+pub fn day_label(date: &str, tz: FixedOffset) -> String {
+    let today = Utc::now().with_timezone(&tz).format("%Y-%m-%d").to_string();
+    let diff = days_between(&today, date);
     match diff {
         0 => "Today".into(),
         1 => "Tomorrow".into(),
@@ -2405,8 +2665,8 @@ pub fn day_label(date: &str) -> String {
 /// The short "what is due right now" list used by the heartbeat. It does the clock math the
 /// model is bad at, so a heartbeat can be precise instead of merely noticing that something exists.
 pub fn heartbeat_context(data: &LearnerData) -> String {
-    let now = Local::now();
-    let today = today_local();
+    let now = learner::local_now(data);
+    let today = learner::today_for(data);
     let mut timed: Vec<(i64, String)> = Vec::new();
     for event in &data.events {
         if event.completed || learner::expand_dates(event, &today, &today).is_empty() {
@@ -2475,7 +2735,8 @@ pub fn heartbeat_context(data: &LearnerData) -> String {
 
 /// Formats the next N days for the system prompt. Includes overdue tasks so the model can act.
 pub fn calendar_context(data: &LearnerData, days: i64) -> String {
-    let today = today_local();
+    let today = learner::today_for(data);
+    let tz = offset_for(data);
     let to = add_days(&today, days);
     let mut lines: Vec<String> = Vec::new();
     let mut occurrences: Vec<(String, &CalendarEvent)> = Vec::new();
@@ -2492,7 +2753,7 @@ pub fn calendar_context(data: &LearnerData, days: i64) -> String {
     for (date, event) in occurrences.into_iter().take(60) {
         lines.push(format!(
             "- {}{} · {} · {}{}{}",
-            day_label(&date),
+            day_label(&date, tz),
             if let Some(t) = &event.start_time {
                 format!(" {t}")
             } else {
@@ -2540,30 +2801,44 @@ pub fn calendar_context(data: &LearnerData, days: i64) -> String {
 mod tests {
     use super::*;
 
+    fn tz() -> FixedOffset {
+        FixedOffset::east_opt(Local::now().offset().local_minus_utc()).unwrap()
+    }
+
+    #[test]
+    fn canvas_month_window_uses_the_persons_midnight() {
+        let tz = FixedOffset::east_opt(-5 * 3600).unwrap();
+        let (start, end, label) = canvas_month_window("2026-12", tz).expect("month");
+        assert_eq!(label, "December 2026");
+        assert_eq!(start.to_rfc3339(), "2026-12-01T05:00:00+00:00");
+        assert_eq!(end.to_rfc3339(), "2027-01-01T05:00:00+00:00");
+        assert!(canvas_month_window("2026-13", tz).is_none());
+    }
+
     #[test]
     fn relative_dates_resolve_on_the_server() {
-        let today = today_local();
-        assert_eq!(normalize_date("tomorrow"), Some(add_days(&today, 1)));
+        let today = crate::learner::today_local();
+        assert_eq!(normalize_date("tomorrow", tz()), Some(add_days(&today, 1)));
         assert_eq!(
-            normalize_date("day after tomorrow"),
+            normalize_date("day after tomorrow", tz()),
             Some(add_days(&today, 2))
         );
-        assert_eq!(normalize_date("in 3 days"), Some(add_days(&today, 3)));
+        assert_eq!(normalize_date("in 3 days", tz()), Some(add_days(&today, 3)));
         assert_eq!(
-            normalize_date("2026-12-06T00:00:00"),
+            normalize_date("2026-12-06T00:00:00", tz()),
             Some("2026-12-06".to_string())
         );
         assert_eq!(
-            normalize_date("2026-12-06 09:30"),
+            normalize_date("2026-12-06 09:30", tz()),
             Some("2026-12-06".to_string())
         );
         assert_eq!(
-            normalize_date("Dec 6, 2030"),
+            normalize_date("Dec 6, 2030", tz()),
             Some("2030-12-06".to_string())
         );
-        assert!(normalize_date("December 6").is_some_and(|d| d.ends_with("-12-06")));
-        assert_eq!(normalize_date("tomorrow 9"), Some(add_days(&today, 1)));
-        assert!(normalize_date("Dec 6 at 3pm").is_some_and(|d| d.ends_with("-12-06")));
+        assert!(normalize_date("December 6", tz()).is_some_and(|d| d.ends_with("-12-06")));
+        assert_eq!(normalize_date("tomorrow 9", tz()), Some(add_days(&today, 1)));
+        assert!(normalize_date("Dec 6 at 3pm", tz()).is_some_and(|d| d.ends_with("-12-06")));
     }
 
     #[test]
@@ -2577,16 +2852,16 @@ mod tests {
     #[test]
     fn schedule_times_are_in_the_future() {
         let now = now();
-        let at = parse_at("in 2 hours").expect("relative time");
+        let at = parse_at("in 2 hours", tz()).expect("relative time");
         assert!(at >= now + 7_000);
-        let at = parse_at("tomorrow at 9am").expect("tomorrow time");
+        let at = parse_at("tomorrow at 9am", tz()).expect("tomorrow time");
         assert!(at > now);
     }
 
     #[test]
     fn an_obvious_tomorrow_mistake_is_corrected() {
-        let today = today_local();
-        let corrected = corrected_date(&today, "move family dinner to tomorrow", &today);
+        let today = crate::learner::today_local();
+        let corrected = corrected_date(&today, "move family dinner to tomorrow", &today, tz());
         assert_eq!(corrected, Some(add_days(&today, 1)));
     }
 
@@ -2600,7 +2875,7 @@ mod tests {
             ..Default::default()
         });
         let args = json!({ "id": "ev_made_up", "title": "Family Dinner @ home" });
-        let event = find_event(&data, &args, "move family dinner to tomorrow").expect("fallback");
+        let event = find_event(&data, &args, "move family dinner to tomorrow", tz()).expect("fallback");
         assert_eq!(event.id, "ev_real");
     }
 
@@ -2620,6 +2895,7 @@ mod tests {
             user_text: String::new(),
             internal: true,
             notify_allowed: false,
+            tz_offset: None,
         };
         // Live chat cannot schedule heartbeat checks (schedule_followup is the chat tool).
         let live = ToolCtx { internal: false, ..ctx.clone() };

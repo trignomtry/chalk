@@ -119,6 +119,23 @@ fn static_asset(name: &str, embedded: &'static str) -> String {
     embedded.to_string()
 }
 
+/// The origin this server is opened at, and the one paired agents use for the Build Pro model
+/// proxy: `PUBLIC_URL`, else the production origin (the same default as sign-in and the UI).
+/// A local run sets `PUBLIC_URL` to its loopback address.
+fn public_url() -> String {
+    let configured = env::var("PUBLIC_URL").ok();
+    resolve_public_url(configured.as_deref())
+}
+
+fn resolve_public_url(configured: Option<&str>) -> String {
+    configured
+        .map(str::trim)
+        .map(|v| v.trim_end_matches('/'))
+        .filter(|v| !v.is_empty())
+        .unwrap_or("https://chalk.vortice.app")
+        .to_string()
+}
+
 pub struct AppState {
     pub http: reqwest::Client,
     /// The server's default model client. Students can pick another Ollama model; use
@@ -335,13 +352,7 @@ async fn run(models_dir: PathBuf) {
         &env::var("PUBLIC_URL").unwrap_or_else(|_| format!("http://127.0.0.1:{port}")),
     );
     let tool_hub = Arc::new(gentools::ToolHub::open(&usage_dir.join("tools")));
-    let buildpro = buildpro::BuildProHub::open_from_env(
-        &usage_dir,
-        &env::var("PUBLIC_URL")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| format!("http://127.0.0.1:{port}")),
-    );
+    let buildpro = buildpro::BuildProHub::open_from_env(&usage_dir, &public_url());
 
     // Chat responses are long-lived streams, so there is no overall request timeout.
     let http = reqwest::Client::builder()
@@ -795,6 +806,78 @@ fn load_data(st: &AppState, username: &str) -> Result<LearnerData, Response> {
         .map_err(learner_error)
 }
 
+/// Persist the device's clock so prompts, calendar date maths and background wakes use the
+/// person's timezone even when the server itself runs in UTC.
+fn remember_client_tz(st: &AppState, username: &str, headers: &axum::http::HeaderMap) {
+    let Some(minutes) = auth::client_tz_offset(headers) else {
+        return;
+    };
+    let current = st
+        .learners
+        .read(username, |d| d.settings.tz_offset_minutes)
+        .ok()
+        .flatten();
+    if current == Some(minutes) {
+        return;
+    }
+    let _ = st.learners.update(username, move |d| {
+        d.settings.tz_offset_minutes = Some(minutes);
+        Ok(())
+    });
+}
+
+/// People used to add Canvas to Settings → Tools as a generic connection. If that connection
+/// points at Instructure, adopt it once as the first-class Canvas connection so Chalk's Canvas
+/// tools work without asking them to paste the same token again.
+fn migrate_canvas_connection(st: &AppState, username: &str) {
+    if st.store.user(username).is_some_and(|u| u.canvas.is_some()) {
+        return;
+    }
+    let found = st
+        .tool_hub
+        .store
+        .connections(username)
+        .into_iter()
+        .find(|c| {
+            c.auth.kind == "bearer"
+                && c.hosts.iter().any(|h| {
+                    let h = h.trim().trim_start_matches("https://").trim_start_matches("http://");
+                    h == "instructure.com" || h.ends_with(".instructure.com")
+                })
+        });
+    let Some(connection) = found else {
+        return;
+    };
+    let host = connection
+        .hosts
+        .iter()
+        .find(|h| {
+            let h = h.trim().trim_start_matches("https://").trim_start_matches("http://");
+            h == "instructure.com" || h.ends_with(".instructure.com")
+        })
+        .map(|h| {
+            h.trim()
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .trim_end_matches('/')
+                .to_string()
+        });
+    let Some(host) = host else {
+        return;
+    };
+    if connection.secret.trim().is_empty() {
+        return;
+    }
+    let base = if host.starts_with("http") {
+        host
+    } else {
+        format!("https://{host}")
+    };
+    if st.store.set_canvas(username, &base, &connection.secret).is_ok() {
+        eprintln!("chalk: adopted the saved Canvas connection as the Canvas integration");
+    }
+}
+
 fn truncate(s: &str, max: usize) -> String {
     let s = s.trim();
     if s.chars().count() <= max {
@@ -1197,6 +1280,9 @@ async fn bootstrap(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     let Some((_, user)) = auth::current_user(&st, &headers) else {
         return unauthorized();
     };
+    remember_client_tz(&st, &user.username, &headers);
+    migrate_canvas_connection(&st, &user.username);
+    let user = st.store.user(&user.username).unwrap_or(user);
     // Seed a friendly name and migrate the life-assistant defaults once. Existing accounts keep
     // their data; only the assistant's new runtime fields are initialised.
     let display = user.display_name.clone();
@@ -1274,15 +1360,7 @@ async fn bootstrap(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         "feed".into(),
         serde_json::to_value(&data.feed).unwrap_or(Value::Null),
     );
-    obj.insert(
-        "publicUrl".into(),
-        json!(
-            env::var("PUBLIC_URL")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or_else(|| "https://chalk.vortice.app".into())
-        ),
-    );
+    obj.insert("publicUrl".into(), json!(public_url()));
     obj.insert(
         "memory".into(),
         json!({
@@ -3101,6 +3179,8 @@ async fn chat(
     let Some((_, user)) = auth::current_user(&st, &headers) else {
         return unauthorized();
     };
+    remember_client_tz(&st, &user.username, &headers);
+    migrate_canvas_connection(&st, &user.username);
     let message = req.message.trim().to_string();
     let images = match clean_images(req.images) {
         Ok(images) => images,
@@ -7211,6 +7291,14 @@ async fn canvas_assignments(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_url_defaults_to_the_production_origin() {
+        assert_eq!(resolve_public_url(None), "https://chalk.vortice.app");
+        assert_eq!(resolve_public_url(Some("   ")), "https://chalk.vortice.app");
+        assert_eq!(resolve_public_url(Some(" https://chalk.example/ ")), "https://chalk.example");
+        assert_eq!(resolve_public_url(Some("http://127.0.0.1:32786")), "http://127.0.0.1:32786");
+    }
 
     #[test]
     fn accepts_only_plain_opencode_keys() {

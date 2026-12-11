@@ -199,7 +199,7 @@ Useful environment variables:
 | `CHALK_LEARNERS` | Per-person data directory |
 | `VORTICE_CLIENT_ID` / `VORTICE_CLIENT_SECRET` | OAuth client from <https://vortice.app/dash/developers/> (required to sign in) |
 | `VORTICE_ISSUER` | Vortice origin (default `https://www.vortice.app`; leave it unset. The bare `vortice.app` only redirects to `www`, and Chalk's server-side token request doesn't follow redirects, so it can't be used here) |
-| `PUBLIC_URL` | Exact origin Chalk is opened at; its `/auth/vortice/callback` must be registered on the Vortice app (production `https://chalk.vortice.app`; local dev `http://127.0.0.1:32786`) |
+| `PUBLIC_URL` | Exact origin Chalk is opened at, and the address paired computers use to reach the Build Pro model proxy; its `/auth/vortice/callback` must be registered on the Vortice app (default `https://chalk.vortice.app`; local dev `http://127.0.0.1:32786`) |
 | `CHALK_DEV_STATIC` | Read `index.html`, `app.js`, `style.css` from disk on every request |
 | `MODEL_PROVIDER`, `MODEL_URL`, `MODEL` | Model engine and endpoint (default engine: `opencode`). `mistralrs` and `ollama` are ignored, and Chalk falls back to OpenCode Go, unless the matching `*_ENABLED` variable below is on |
 | `MISTRALRS_ENABLED` | Set to `1` (or `true`, `yes`, `on`) to allow the in-process mistral.rs engine. Off by default: no model is imported, downloaded or loaded without it |

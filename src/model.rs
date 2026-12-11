@@ -1206,8 +1206,9 @@ impl ModelClient {
 
 /// The text forms a model may use when its engine leaves tool calls in the content instead of
 /// filling `tool_calls`. Openers are paired with the marker that ends the block.
-const TEXT_CALL_OPENERS: [(&str, &str); 10] = [
+const TEXT_CALL_OPENERS: [(&str, &str); 13] = [
     ("<tool_call>", "</tool_call>"),
+    ("<tool_calls>", "</tool_calls>"),
     ("<function=", "</function>"),
     // Longest DSML wrapper names first so a singular/plural pair matches the wrapper.
     ("<｜DSML｜tool_calls>", "</｜DSML｜tool_calls>"),
@@ -1218,7 +1219,15 @@ const TEXT_CALL_OPENERS: [(&str, &str); 10] = [
     ("<|DSML|tool_call>", "</|DSML|tool_call>"),
     ("<|DSML|function_calls>", "</|DSML|function_calls>"),
     ("<|DSML|invoke", "</|DSML|invoke>"),
+    // Small-model chat templates sometimes wrap the whole call in a bare tag.
+    ("<dsml>", "</dsml>"),
+    ("<invoke ", "</invoke>"),
 ];
+
+fn find_ci(hay: &str, needle: &str) -> Option<usize> {
+    hay.to_ascii_lowercase()
+        .find(&needle.to_ascii_lowercase())
+}
 
 /// True when a reply carries a tool call as text rather than in `tool_calls`.
 /// Characters in a JSON value for token estimates. Inline images (`data:` URLs) count as a flat
@@ -1236,7 +1245,7 @@ fn json_chars(v: &Value) -> usize {
 pub fn has_text_tool_call(text: &str) -> bool {
     TEXT_CALL_OPENERS
         .iter()
-        .any(|(open, _)| text.contains(open))
+        .any(|(open, _)| find_ci(text, open).is_some())
 }
 
 /// Tool calls a small model wrote as plain text because the engine's parser didn't recognise
@@ -1248,9 +1257,9 @@ pub fn parse_text_tool_calls(text: &str) -> Vec<Value> {
     let mut calls = Vec::new();
     let mut rest = text;
     // Everything between <tool_call> tags; if the closing tag is missing, to the end.
-    while let Some(start) = rest.find("<tool_call>") {
+    while let Some(start) = find_ci(rest, "<tool_call>") {
         let after = &rest[start + "<tool_call>".len()..];
-        let (body, next) = match after.find("</tool_call>") {
+        let (body, next) = match find_ci(after, "</tool_call>") {
             Some(end) => (&after[..end], &after[end + "</tool_call>".len()..]),
             None => (after, ""),
         };
@@ -1260,7 +1269,7 @@ pub fn parse_text_tool_calls(text: &str) -> Vec<Value> {
         rest = next;
     }
     // A bare <function=…> block with no <tool_call> wrapper.
-    if calls.is_empty() && text.contains("<function=") {
+    if calls.is_empty() && find_ci(text, "<function=").is_some() {
         if let Some(call) = parse_one_text_call(text.trim()) {
             calls.push(call);
         }
@@ -1275,18 +1284,25 @@ pub fn parse_text_tool_calls(text: &str) -> Vec<Value> {
 fn parse_dsml_calls(text: &str) -> Vec<Value> {
     // Only the marker uses full-width bars; keep any elsewhere in argument values.
     let normalized = text.replace("｜DSML｜", "|DSML|");
+    let lower = normalized.to_ascii_lowercase();
     let mut calls = Vec::new();
-    let mut rest = normalized.as_str();
-    while let Some(start) = rest.find("<|DSML|invoke") {
-        let after = &rest[start + "<|DSML|invoke".len()..];
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find("<|dsml|invoke") {
+        let start = from + rel;
+        let after = &normalized[start + "<|DSML|invoke".len()..];
         let Some(header_end) = after.find('>') else {
             break;
         };
         let name = attr_value(&after[..header_end], "name");
         let body_all = &after[header_end + 1..];
-        let (body, next) = match body_all.find("</|DSML|invoke>") {
-            Some(end) => (&body_all[..end], &body_all[end + "</|DSML|invoke>".len()..]),
-            None => (body_all, ""),
+        let body_end = lower[(start + "<|DSML|invoke".len() + header_end + 1)..]
+            .find("</|dsml|invoke>");
+        let (body, next) = match body_end {
+            Some(end) => (
+                &body_all[..end],
+                start + "<|DSML|invoke".len() + header_end + 1 + end + "</|DSML|invoke>".len(),
+            ),
+            None => (body_all, normalized.len()),
         };
         if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
             calls.push(normalize_tool_call(&json!({
@@ -1296,7 +1312,7 @@ fn parse_dsml_calls(text: &str) -> Vec<Value> {
                 }
             })));
         }
-        rest = next;
+        from = next;
     }
     calls
 }
@@ -1315,21 +1331,25 @@ fn attr_value(header: &str, attr: &str) -> Option<String> {
 }
 
 fn parse_dsml_params(body: &str) -> serde_json::Map<String, Value> {
+    let lower = body.to_ascii_lowercase();
     let mut args = serde_json::Map::new();
-    let mut rest = body;
-    while let Some(pos) = rest.find("<|DSML|parameter") {
-        let after = &rest[pos + "<|DSML|parameter".len()..];
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find("<|dsml|parameter") {
+        let pos = from + rel;
+        let after = &body[pos + "<|DSML|parameter".len()..];
         let Some(header_end) = after.find('>') else {
             break;
         };
         let header = &after[..header_end];
         let value_all = &after[header_end + 1..];
-        let (value, next) = match value_all.find("</|DSML|parameter>") {
+        let value_start = pos + "<|DSML|parameter".len() + header_end + 1;
+        let next = lower[value_start..].find("</|dsml|parameter>");
+        let (value, following) = match next {
             Some(end) => (
                 &value_all[..end],
-                &value_all[end + "</|DSML|parameter>".len()..],
+                value_start + end + "</|DSML|parameter>".len(),
             ),
-            None => (value_all, ""),
+            None => (value_all, body.len()),
         };
         if let Some(name) = attr_value(header, "name").filter(|name| !name.trim().is_empty()) {
             let raw = value.trim();
@@ -1341,7 +1361,7 @@ fn parse_dsml_params(body: &str) -> serde_json::Map<String, Value> {
             };
             args.insert(name, parsed);
         }
-        rest = next;
+        from = following;
     }
     args
 }
@@ -1353,7 +1373,7 @@ pub fn strip_text_tool_calls(text: &str) -> String {
     loop {
         let next = TEXT_CALL_OPENERS
             .iter()
-            .filter_map(|(open, end)| rest.find(open).map(|index| (index, *open, *end)))
+            .filter_map(|(open, end)| find_ci(rest, open).map(|index| (index, *open, *end)))
             .min_by_key(|(index, _, _)| *index);
         let Some((index, open, end)) = next else {
             out.push_str(rest);
@@ -1361,7 +1381,7 @@ pub fn strip_text_tool_calls(text: &str) -> String {
         };
         out.push_str(&rest[..index]);
         let after = &rest[index + open.len()..];
-        match after.find(end) {
+        match find_ci(after, end) {
             Some(close) => rest = &after[close + end.len()..],
             None => break,
         }
@@ -1401,7 +1421,7 @@ impl TextCallFilter {
         let mut out = String::new();
         loop {
             if let Some(end) = self.end {
-                if let Some(close) = self.pending.find(end) {
+                if let Some(close) = find_ci(&self.pending, end) {
                     self.pending.drain(..close + end.len());
                     self.end = None;
                     continue;
@@ -1414,7 +1434,7 @@ impl TextCallFilter {
             }
             let next = TEXT_CALL_OPENERS
                 .iter()
-                .filter_map(|(open, end)| self.pending.find(open).map(|index| (index, *open, *end)))
+                .filter_map(|(open, end)| find_ci(&self.pending, open).map(|index| (index, *open, *end)))
                 .min_by_key(|(index, _, _)| *index);
             if let Some((index, _open, end)) = next {
                 out.push_str(&self.pending[..index]);
@@ -1460,11 +1480,10 @@ fn held_suffix(text: &str) -> usize {
         if !text.is_char_boundary(start) {
             continue;
         }
-        let suffix = &text[start..];
-        if TEXT_CALL_OPENERS
-            .iter()
-            .any(|(open, _)| open.starts_with(suffix))
-        {
+        let suffix = text[start..].to_ascii_lowercase();
+        if TEXT_CALL_OPENERS.iter().any(|(open, _)| {
+            open.to_ascii_lowercase().starts_with(&suffix)
+        }) {
             return len;
         }
     }
@@ -1798,6 +1817,18 @@ mod tests {
             "A normal answer with a < b."
         );
         assert_eq!(plain.finish(), "");
+    }
+
+    #[test]
+    fn hides_bare_dsml_wrappers_and_mixed_case() {
+        let raw = "Let me check.\n<DSML>\n<tool_call>{\"name\":\"web_search\",\"arguments\":{\"query\":\"x\"}}</tool_call>\n</DSML>";
+        assert!(has_text_tool_call(raw));
+        assert_eq!(strip_text_tool_calls(raw), "Let me check.");
+        assert_eq!(parse_text_tool_calls(raw).len(), 1);
+        let mixed = "<|dsml|tool_calls>\n<|dsml|invoke name=\"web_search\">\n<|dsml|parameter name=\"query\">x</|dsml|parameter>\n</|dsml|invoke>\n</|dsml|tool_calls>";
+        let calls = parse_text_tool_calls(mixed);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(strip_text_tool_calls(mixed), "");
     }
 
     #[test]

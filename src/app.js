@@ -105,6 +105,9 @@
 
   async function api(path, { method = 'GET', body, headers = {}, ...rest } = {}) {
     const opts = { method, headers: { ...headers }, credentials: 'same-origin', cache: 'no-store', ...rest };
+    // The server often runs in UTC; tell it the person's clock so prompts and calendar maths
+    // use their local time, not the host's.
+    try { opts.headers['X-Chalk-TZ-Offset'] = String(-new Date().getTimezoneOffset()); } catch { /* ignore */ }
     if (body !== undefined) {
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
@@ -168,7 +171,7 @@
 
   // ───────────────────────── state ─────────────────────────
   const S = {
-    user: null, settings: {}, life: {}, model: {},
+    user: null, settings: {}, life: {}, model: {}, canvas: { connected: false },
     view: 'chat', todayOpen: false, todayOpener: null,
 
     today: null, todayLoadedAt: 0, todayRefreshing: false, todayPoll: null,
@@ -195,6 +198,7 @@
     toast: (...a) => toast(...a),
     isOwner: () => !!S.isOwner,
     switchView: (...a) => switchView(...a),
+    openSettings: (...a) => openSettings(...a),
     askChalk: (...a) => askChalkMain(...a),
     openBuild: (...a) => openBuild(...a),
     activeThread: () => S.activeThread,
@@ -654,7 +658,7 @@
 
   function switchView(view, { focus = false } = {}) {
     if (view === 'today') { openToday(); return; }
-    if (!['chat', 'feed', 'apps', 'tools', 'build'].includes(view)) return;
+    if (!['chat', 'feed', 'apps', 'build'].includes(view)) return;
     closeToday();
     if (view !== 'build') window.ChalkBuildPro?.hide();
     S.view = view;
@@ -667,9 +671,6 @@
     });
     if (view === 'apps') {
       window.ChalkApps?.show();
-      if (!S.busy) setStatus('Ready', 'idle');
-    } else if (view === 'tools') {
-      window.ChalkTools?.show();
       if (!S.busy) setStatus('Ready', 'idle');
     } else if (view === 'build') {
       window.ChalkBuildPro?.show();
@@ -1994,15 +1995,13 @@
   // ───────────────────────── Settings ─────────────────────────
   const SETTINGS_SECTIONS = [
     ['chat', 'Chat'],
-    ['today', 'Today & Feed'],
-    ['proactive', 'Proactive'],
+    ['today', 'Daily'],
     ['calendar', 'Calendar'],
     ['memory', 'Memory'],
+    ['tools', 'Tools & connections'],
     ['model', 'Model'],
-    ['usage', 'Usage'],
-    ['plan', 'Plan'],
-    ['devices', 'Devices'],
-    ['data', 'Data'],
+    ['usage', 'Usage & plan'],
+    ['devices', 'Devices & data'],
   ];
 
   function switchMarkup(name, checked, title, description) {
@@ -2017,6 +2016,9 @@
     const settings = S.settings || {};
     const life = S.life || {};
     const owner = !!S.isOwner;
+    const canvas = S.canvas || {};
+    const canvasConnected = !!canvas.connected;
+    const canvasHint = canvas.token_hint || '';
     const memoryThread = S.memoryThread || S.activeThread || 'general';
     const threadOptions = threadsForMemory().map((t) => `<option value="${esc(t.id)}" ${t.id === memoryThread ? 'selected' : ''}>${esc(t.main ? 'Chalk' : t.title || 'Untitled')}</option>`).join('');
     const calendarFeed = life.calendarFeed || settings.calendarFeedUrl || '';
@@ -2035,14 +2037,14 @@
           <section class="settings-section" id="settings-chat">
             <div class="section-head"><h2>Chat</h2></div>
             <label class="field compact-field"><span>Reply style</span><select name="tutorStyle">${[['concise', 'Short and direct'], ['balanced', 'Balanced'], ['detailed', 'More detail']].map(([v, l]) => `<option value="${v}" ${(settings.tutorStyle || 'concise') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
-            ${switchMarkup('adaptiveUi', settings.adaptiveUi !== false, 'Cards in answers', '')}
+            ${switchMarkup('adaptiveUi', settings.adaptiveUi !== false, 'Cards in answers', 'Small charts and checklists when they help.')}
           </section>
 
           <section class="settings-section" id="settings-today">
-            <div class="section-head"><h2>Today &amp; Feed</h2></div>
-            ${switchMarkup('todayEnabled', settings.todayEnabled !== false, 'Daily briefing', '')}
+            <div class="section-head"><h2>Daily</h2><p>The morning briefing, the interest feed, and when Chalk may speak first.</p></div>
+            ${switchMarkup('todayEnabled', settings.todayEnabled !== false, 'Daily briefing', 'A short prepared view of the day.')}
             ${switchMarkup('todayNotify', settings.todayNotify !== false, 'Notify me when it’s ready', '')}
-            ${switchMarkup('feedEnabled', settings.feedEnabled !== false, 'Feed', '')}
+            ${switchMarkup('feedEnabled', settings.feedEnabled !== false, 'Interest feed', '')}
             <div class="interest-editor">
               <div class="field-label">Interests</div>
               <div class="interest-chips" id="interest-chips"></div>
@@ -2052,13 +2054,10 @@
               </div>
             </div>
             <div class="setting-inline">
-              <span class="setting-copy"><span class="setting-title">Refresh Today and Feed</span></span>
+              <span class="setting-copy"><span class="setting-title">Refresh briefing and feed</span></span>
               <button type="button" class="btn small" id="settings-refresh-daily">Refresh now</button>
             </div>
-          </section>
-
-          <section class="settings-section" id="settings-proactive">
-            <div class="section-head"><h2>Proactive</h2></div>
+            <h3 class="settings-subhead">Staying in touch</h3>
             ${switchMarkup('proactiveEnabled', settings.proactiveEnabled !== false, 'Let Chalk message me first', '')}
             <div class="row-2 quiet-row">
               <label class="field compact-field"><span>Do not disturb from</span><input type="time" name="quietStart" value="${esc(settings.quietStart || '22:00')}"></label>
@@ -2088,28 +2087,43 @@
             <div id="memory-panel"></div>
           </section>
 
+          <section class="settings-section" id="settings-tools">
+            <div class="section-head"><h2>Tools &amp; connections</h2><p>Services Chalk can sign in to for you, and the small tested tools it has made for itself. Secrets stay on this server and are never shown in chat.</p></div>
+            <div class="settings-connect">
+              <div class="settings-connect-head">
+                <div>
+                  <h3>Canvas</h3>
+                  <p class="settings-note">Read-only. Chalk can read assignments and deadlines, and add them to your calendar.</p>
+                </div>
+                <span class="settings-pill ${canvasConnected ? 'ok' : ''}" id="canvas-pill">${canvasConnected ? 'Connected' : 'Not connected'}</span>
+              </div>
+              <div class="row-2">
+                <label class="field compact-field"><span>Canvas address</span><input id="canvas-base" type="url" placeholder="https://school.instructure.com" value="${esc(canvas.base_url || '')}"></label>
+                <label class="field compact-field"><span>Access token</span><input id="canvas-token" type="password" autocomplete="off" placeholder="${canvasConnected ? `Saved${canvasHint ? ` (${esc(canvasHint)})` : ''} — leave blank to keep` : 'Paste a Canvas access token'}"></label>
+              </div>
+              <div class="setting-actions">
+                <button type="button" class="btn small primary" id="canvas-save">${canvasConnected ? 'Update Canvas' : 'Connect Canvas'}</button>
+                <button type="button" class="btn small danger" id="canvas-disconnect" ${canvasConnected ? '' : 'hidden'}>Disconnect</button>
+              </div>
+              <p class="settings-note" id="canvas-status"></p>
+            </div>
+            <div class="settings-tools-embed" id="tools-content"></div>
+          </section>
+
           <section class="settings-section" id="settings-model">
             <div class="section-head"><h2>Model</h2></div>
             <div class="model-panel" id="model-panel"><div class="loading-block" style="height:80px"></div></div>
           </section>
 
           <section class="settings-section" id="settings-usage">
-            <div class="section-head"><h2>Usage</h2></div>
+            <div class="section-head"><h2>Usage &amp; plan</h2></div>
             <div id="usage-meters"></div>
-          </section>
-
-          <section class="settings-section" id="settings-plan">
-            <div class="section-head"><h2>Plan</h2></div>
             <div id="plan-panel"><div class="loading-block" style="height:80px"></div></div>
           </section>
 
           <section class="settings-section" id="settings-devices">
-            <div class="section-head"><h2>Devices</h2></div>
+            <div class="section-head"><h2>Devices &amp; data</h2></div>
             <div class="devices-panel" id="devices-panel"><div class="loading-block" style="height:80px"></div></div>
-          </section>
-
-          <section class="settings-section" id="settings-data">
-            <div class="section-head"><h2>Data</h2></div>
             <div class="data-actions">
               <a class="btn" href="/api/export">Export all data</a>
               <button type="button" class="btn danger" id="settings-sign-out">Sign out</button>
@@ -2163,6 +2177,7 @@
     }
     if (section === 'model' && !S.modelListing && !S.modelLoading) loadModelSection();
     if (section === 'devices' && !S.pushStatus) loadDevices();
+    if (section === 'tools' && !$('tools-content')?.children.length) window.ChalkTools?.show();
   }
 
   function openSettings(section = 'chat', { memoryThread } = {}) {
@@ -2190,6 +2205,7 @@
     loadDevices();
     window.ChalkApps?.mountUsage($('usage-meters'));
     window.ChalkPro?.mountPlan($('plan-panel'));
+    if (section === 'tools') window.ChalkTools?.show();
     requestAnimationFrame(() => scrollSettingsTo(section));
   }
 
@@ -2227,6 +2243,8 @@
       if (event.key === 'Enter') { event.preventDefault(); addInterestFromInput(); }
     });
     $('calendar-feed-save')?.addEventListener('click', saveCalendarFeed);
+    $('canvas-save')?.addEventListener('click', saveCanvas);
+    $('canvas-disconnect')?.addEventListener('click', disconnectCanvas);
     $('memory-thread')?.addEventListener('change', (event) => {
       S.memoryThread = event.target.value || 'general';
       loadMemoryEditor(S.memoryThread);
@@ -2312,8 +2330,71 @@
     }
   }
 
-  async function saveCalendarFeed() {
-    const input = $('calendar-feed-url');
+  function paintCanvasPanel() {
+    const c = S.canvas || {};
+    const connected = !!c.connected;
+    const pill = $('canvas-pill');
+    if (pill) {
+      pill.textContent = connected ? 'Connected' : 'Not connected';
+      pill.classList.toggle('ok', connected);
+    }
+    const token = $('canvas-token');
+    if (token) {
+      token.value = '';
+      token.placeholder = connected
+        ? `Saved${c.token_hint ? ` (${c.token_hint})` : ''} — leave blank to keep`
+        : 'Paste a Canvas access token';
+    }
+    const base = $('canvas-base');
+    if (base && connected && c.base_url) base.value = c.base_url;
+    const disconnect = $('canvas-disconnect');
+    if (disconnect) disconnect.hidden = !connected;
+    const save = $('canvas-save');
+    if (save) save.textContent = connected ? 'Update Canvas' : 'Connect Canvas';
+  }
+
+  async function saveCanvas() {
+    const base = readText($('canvas-base')?.value);
+    const token = readText($('canvas-token')?.value);
+    if (!base) { toast('Enter your school’s Canvas address.', 'error'); return; }
+    if (!token && !S.canvas?.connected) { toast('Paste a Canvas access token.', 'error'); return; }
+    const button = $('canvas-save');
+    const status = $('canvas-status');
+    if (button) { button.disabled = true; button.textContent = 'Checking…'; }
+    if (status) status.textContent = '';
+    try {
+      const data = await api('/api/canvas', { method: 'POST', body: { baseUrl: base, token } });
+      S.canvas = { connected: true, base_url: data?.base_url || base, token_hint: data?.token_hint || '' };
+      paintCanvasPanel();
+      if (status) status.textContent = data?.canvas_user ? `Connected as ${data.canvas_user}.` : 'Canvas connected.';
+      toast('Canvas connected', 'success');
+    } catch (e) {
+      if (status) status.textContent = e.message;
+      toast(e.message, 'error');
+    } finally {
+      if (button) { button.disabled = false; paintCanvasPanel(); }
+    }
+  }
+
+  async function disconnectCanvas() {
+    if (!confirm('Disconnect Canvas? Chalk will stop reading assignments until you connect it again.')) return;
+    const button = $('canvas-disconnect');
+    if (button) button.disabled = true;
+    try {
+      await api('/api/canvas', { method: 'DELETE' });
+      S.canvas = { connected: false };
+      paintCanvasPanel();
+      const status = $('canvas-status');
+      if (status) status.textContent = 'Canvas disconnected.';
+      toast('Canvas disconnected', 'success');
+    } catch (e) {
+      toast(e.message, 'error');
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  async function saveCalendarFeed() {    const input = $('calendar-feed-url');
     const button = $('calendar-feed-save');
     if (!input || !button) return;
     button.disabled = true;
@@ -2832,6 +2913,7 @@
       const bs = await api('/api/bootstrap');
       if (!bs.logged_in) { showAuth(); return; }
       S.user = { ...(bs.user || {}), name: readText(bs.profile?.preferredName) || bs.user?.display_name || bs.user?.username || 'there' };
+      S.canvas = bs.canvas || { connected: false };
       // Who the owner is and which plan this is come from the server; the page never decides.
       S.isOwner = bs.isOwner === true || bs.plan?.isOwner === true;
       S.plan = bs.plan || null;

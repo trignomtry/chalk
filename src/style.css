@@ -1140,6 +1140,28 @@ button:focus:not(:focus-visible), a:focus:not(:focus-visible) { outline: none; }
 .foot-note { font-size: 10.5px; color: var(--faint); }
 .settings-form .field { max-width: 420px; }
 
+/* tools + connections, now inside Settings */
+.settings-tools-embed { margin-top: 18px; width: 100%; }
+.settings-tools-embed .tools-section:first-child { margin-top: 4px; }
+.settings-tools-embed .tools-head h2 { font-size: 19px; }
+.settings-tools-embed .tools-bar h2 { font-size: 21px; }
+.settings-subhead {
+  margin: 24px 0 4px; padding-top: 16px; border-top: 1px solid var(--line);
+  font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--faint);
+}
+.settings-connect {
+  border: 1px solid var(--line); border-radius: 16px; background: var(--surface);
+  padding: 15px 16px; display: grid; gap: 10px;
+}
+.settings-connect-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; }
+.settings-connect-head h3 { margin: 0 0 2px; font-size: 14px; font-weight: 650; color: var(--ink-soft); }
+.settings-connect .row-2 { gap: 10px; }
+.settings-pill {
+  flex: none; border: 1px solid var(--line-strong); border-radius: 99px;
+  padding: 3px 10px; font-size: 11px; color: var(--muted);
+}
+.settings-pill.ok { color: var(--mint); border-color: rgba(152, 210, 186, 0.45); background: rgba(152, 210, 186, 0.08); }
+
 /* model settings */
 .model-panel { min-width: 0; }
 .model-engine-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 7px 14px; margin-bottom: 12px; }

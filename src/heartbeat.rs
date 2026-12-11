@@ -618,7 +618,8 @@ pub(crate) fn quiet_now_at(data: &crate::learner::LearnerData, ts: i64) -> bool 
     ) else {
         return false;
     };
-    let Some(dt) = chrono::Local.timestamp_opt(ts, 0).single() else {
+    let tz = learner::tz_offset(data);
+    let Some(dt) = tz.timestamp_opt(ts, 0).single() else {
         return false;
     };
     in_quiet_minutes(dt.hour() as i32 * 60 + dt.minute() as i32, start, end)
@@ -630,13 +631,14 @@ fn quiet_end_ts(data: &crate::learner::LearnerData, ts: i64) -> i64 {
     let Some(end) = workspace::minutes_of(&data.settings.quiet_end) else {
         return ts + 3600;
     };
-    let Some(dt) = chrono::Local.timestamp_opt(ts, 0).single() else {
+    let tz = learner::tz_offset(data);
+    let Some(dt) = tz.timestamp_opt(ts, 0).single() else {
         return ts + 3600;
     };
     let mut cand = dt
         .date_naive()
         .and_hms_opt((end / 60) as u32, (end % 60) as u32, 0)
-        .and_then(|naive| chrono::Local.from_local_datetime(&naive).earliest())
+        .and_then(|naive| tz.from_local_datetime(&naive).single())
         .map(|d| d.timestamp())
         .unwrap_or(ts + 3600);
     if cand <= ts {
@@ -660,7 +662,8 @@ fn has_new_messages(data: &crate::learner::LearnerData, since: i64) -> bool {
 /// The next timed (non-all-day, not completed) calendar occurrence after `from`.
 fn next_timed_event_ts(data: &crate::learner::LearnerData, from: i64) -> Option<i64> {
     use chrono::TimeZone;
-    let today = learner::today_local();
+    let tz = learner::tz_offset(data);
+    let today = learner::today_for(data);
     let tomorrow = learner::add_days(&today, 1);
     let mut best: Option<i64> = None;
     for event in &data.events {
@@ -680,7 +683,7 @@ fn next_timed_event_ts(data: &crate::learner::LearnerData, from: i64) -> Option<
             let Some(naive) = d.and_hms_opt((mins / 60) as u32, (mins % 60) as u32, 0) else {
                 continue;
             };
-            let Some(cand) = chrono::Local.from_local_datetime(&naive).earliest().map(|x| x.timestamp()) else {
+            let Some(cand) = tz.from_local_datetime(&naive).earliest().map(|x| x.timestamp()) else {
                 continue;
             };
             if cand > from && best.is_none_or(|b| cand < b) {
@@ -695,7 +698,7 @@ fn next_timed_event_ts(data: &crate::learner::LearnerData, from: i64) -> Option<
 /// item starting within the hour (or just started). This is the deterministic core of the
 /// old heartbeat due-window check.
 fn calendar_urgent_reason(data: &crate::learner::LearnerData, ts: i64) -> Option<String> {
-    let today = learner::today_local();
+    let today = learner::today_for(data);
     if data.events.iter().any(|e| {
         !e.completed
             && e.date < today

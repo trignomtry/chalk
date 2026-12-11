@@ -19,7 +19,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use chrono::{Datelike, Duration, Local, NaiveDate};
+use chrono::{Datelike, Duration, FixedOffset, Local, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::workspace::{
@@ -42,6 +42,27 @@ pub fn now() -> i64 {
 
 pub fn today_local() -> String {
     Local::now().format("%Y-%m-%d").to_string()
+}
+
+/// The person's clock, not the server's. Devices report their UTC offset with every request
+/// (see `auth::client_tz_offset`); background work reuses the last value. The server often
+/// runs in UTC on a host somewhere else, and "now" has to mean the person's now.
+pub fn tz_offset(data: &LearnerData) -> FixedOffset {
+    let minutes = data
+        .settings
+        .tz_offset_minutes
+        .unwrap_or_else(|| Local::now().offset().local_minus_utc() / 60)
+        .clamp(-14 * 60, 14 * 60);
+    FixedOffset::east_opt(minutes * 60)
+        .unwrap_or_else(|| FixedOffset::east_opt(0).expect("UTC offset is valid"))
+}
+
+pub fn local_now(data: &LearnerData) -> chrono::DateTime<FixedOffset> {
+    Utc::now().with_timezone(&tz_offset(data))
+}
+
+pub fn today_for(data: &LearnerData) -> String {
+    local_now(data).format("%Y-%m-%d").to_string()
 }
 
 pub fn new_id(prefix: &str) -> String {
@@ -1142,6 +1163,10 @@ pub struct Settings {
     /// Send one phone notification when the Today view is ready.
     #[serde(default = "crate::workspace::default_true")]
     pub today_notify: bool,
+    /// Minutes east of UTC, as reported by the person's device. `None` means the server's
+    /// own clock before a client has checked in.
+    #[serde(default)]
+    pub tz_offset_minutes: Option<i32>,
 }
 
 impl Default for Settings {
@@ -1163,6 +1188,7 @@ impl Default for Settings {
             feed_enabled: true,
             adaptive_ui: true,
             today_notify: true,
+            tz_offset_minutes: None,
         }
     }
 }

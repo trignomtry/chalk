@@ -619,6 +619,7 @@ final class AppStore: ObservableObject {
         request.httpMethod = "GET"
         request.timeoutInterval = 60 * 60
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(String(TimeZone.current.secondsFromGMT() / 60), forHTTPHeaderField: "X-Chalk-TZ-Offset")
         if let session {
             request.setValue("Bearer \(session)", forHTTPHeaderField: "Authorization")
         }
@@ -1176,6 +1177,7 @@ final class AppStore: ObservableObject {
         request.httpMethod = method
         request.timeoutInterval = timeout
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(String(TimeZone.current.secondsFromGMT() / 60), forHTTPHeaderField: "X-Chalk-TZ-Offset")
         if let body {
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")

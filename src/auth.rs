@@ -442,6 +442,16 @@ fn session_cookie(value: &str, max_age: i64, secure: bool) -> HeaderValue {
 }
 
 /// The logged-in user for this request, if any. Browsers use the session cookie; native
+/// Minutes east of UTC, reported by the person's device on every request. Kept small and
+/// validated so a bad header cannot shift the clock absurdly.
+pub fn client_tz_offset(headers: &HeaderMap) -> Option<i32> {
+    headers
+        .get("x-chalk-tz-offset")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .filter(|m| (-14 * 60..=14 * 60).contains(m))
+}
+
 /// clients send the same server-side session id as `Authorization: Bearer …`.
 pub fn current_user(st: &AppState, headers: &HeaderMap) -> Option<(String, store::User)> {
     let sid = cookie_value(headers, SESSION_COOKIE).or_else(|| {

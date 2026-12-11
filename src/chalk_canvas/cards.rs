@@ -79,8 +79,10 @@ impl UiPanelFilter {
                     }
                     break;
                 }
-                let keep = 4.min(self.pending.len());
-                let split = self.pending.len() - keep;
+                // A `<ui card="…">` opening tag can straddle many streamed chunks. Hold the
+                // whole partial tag: emitting it as text is what made cards flash as raw
+                // markup until the conversation was reloaded.
+                let split = partial_ui_start(&self.pending).unwrap_or(self.pending.len());
                 if split > 0 && self.pending.is_char_boundary(split) {
                     out.push(UiChunk::Text(self.pending[..split].to_string()));
                     self.pending = self.pending[split..].to_string();
@@ -103,6 +105,27 @@ fn find_open_ui(s: &str) -> Option<(usize, usize)> {
     let start = lower.find("<ui")?;
     let end = s[start..].find('>')? + start;
     Some((start, end))
+}
+
+/// Where a not-yet-complete `<ui …>` opener begins, so the streaming filter can hold it.
+fn partial_ui_start(s: &str) -> Option<usize> {
+    let lower = s.to_ascii_lowercase();
+    if let Some(start) = lower.rfind("<ui")
+        && !lower[start..].contains('>')
+    {
+        return Some(start);
+    }
+    let max = 3.min(s.len());
+    for len in (1..=max).rev() {
+        let start = s.len() - len;
+        if !s.is_char_boundary(start) {
+            continue;
+        }
+        if "<ui".starts_with(&lower[start..]) {
+            return Some(start);
+        }
+    }
+    None
 }
 
 fn find_close_ui(s: &str) -> Option<(usize, usize)> {
@@ -488,6 +511,37 @@ mod tests {
             .collect();
         assert_eq!(text.trim(), "Before  after");
         assert!(chunks.iter().any(|c| matches!(c, UiChunk::Panel(_))));
+    }
+
+    #[test]
+    fn a_card_split_across_stream_chunks_never_leaks_as_text() {
+        let raw = "Gravity is simple.\n\n<ui card=\"Gravity, by the numbers\">\n- stat | Moon | 17%\n- stat | Earth | 100%\n</ui>\n\nWant more?";
+        for size in 1..=raw.len() {
+            if !raw.is_char_boundary(size) {
+                continue;
+            }
+            let mut filter = UiPanelFilter::new();
+            let mut chunks = Vec::new();
+            for part in raw.as_bytes().chunks(size) {
+                if let Ok(s) = std::str::from_utf8(part) {
+                    chunks.extend(filter.push(s));
+                }
+            }
+            chunks.extend(filter.finish());
+            let text: String = chunks
+                .iter()
+                .filter_map(|c| match c {
+                    UiChunk::Text(t) => Some(t.as_str()),
+                    UiChunk::Panel(_) => None,
+                })
+                .collect();
+            assert!(!text.to_ascii_lowercase().contains("<ui"), "size {size}: {text}");
+            assert!(
+                chunks.iter().any(|c| matches!(c, UiChunk::Panel(_))),
+                "size {size}: no panel parsed"
+            );
+            assert!(text.contains("Want more?"), "size {size}: {text}");
+        }
     }
 
     #[test]

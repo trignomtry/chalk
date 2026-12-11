@@ -21,7 +21,7 @@ APIs, separate screens. A Bit can never call a tool's network access, and a tool
 
 | Category | Examples | Who owns it | Lifecycle |
 |---|---|---|---|
-| **Built-in** | calendar, memory, web search, messaging | Chalk's developers (`src/life_tools.rs`) | ships with the server; listed read-only in the Tools screen |
+| **Built-in** | calendar, memory, web search, messaging | Chalk's developers (`src/life_tools.rs`) | ships with the server; listed read-only in Settings → Tools & connections |
 | **Generated** | a Vortice CPU check, a study-time planner | Chalk, for one person | created, versioned, updated and rolled back by Chalk; approved, disabled and deleted by the person |
 | **Connected** | a Vortice API key, a GitHub token | the person | added and removed only by the person; a generated tool may *use* one only after being granted it, and never sees the secret |
 
@@ -64,7 +64,7 @@ recognise a gap ─► find_tools (is there already one?) ─► create_tool(des
    version's examples too* (so old behaviour is not lost) and asks for no permission that was not
    already granted; otherwise it waits (`update_pending`) and the old version keeps serving. A
    freshly activated version that crashes twice in its first five runs is **rolled back
-   automatically**. `rollback_tool` and the Tools screen can restore any validated version.
+   automatically**. `rollback_tool` and Settings → Tools & connections can restore any validated version.
 
 Chalk cannot delete or disable a tool, grant a permission, create or read a connection, or create
 tools from heartbeats and follow-ups. Those are the person's.
@@ -198,7 +198,7 @@ Errors: `{error, code?}`; usage limits `429 {code:"usage_limit",…}`; unknown o
 `ConnectionView`: `{ id, label, hosts, auth:{type,name?}, hasSecret:true, createdAt, lastUsedAt, usedBy:[toolId] }`.
 
 Chat artifact card for a new or changed tool: `{type:"artifact", kind:"tool", id, title, subtitle, tool: ToolView}`
-(clients open the Tools screen on it; a card whose `tool.permissions.needsReview` is true shows
+(clients open Settings → Tools & connections on it; a card whose `tool.permissions.needsReview` is true shows
 "Review permissions").
 
 ## Known limits
@@ -246,5 +246,5 @@ Chat artifact card for a new or changed tool: `{type:"artifact", kind:"tool", id
   (Production deploys should still run `./build-sandbox.sh` for a release binary.)
 
 **Not verified here:** a real model creating a real tool end-to-end (needs a configured model
-and a person to approve), and any native-client Tools screen (the API above is the contract;
+and a person to approve), and any native-client tools screen (the API above is the contract;
 the web screen under `src/tools.js` is the reference client).
