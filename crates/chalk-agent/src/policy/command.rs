@@ -1531,7 +1531,11 @@ impl Cx {
     }
 
     fn scan_inline_code(&mut self, code: &str, depth: usize, f: &str) {
-        let lc = code.to_ascii_lowercase();
+        // Check calls in the code itself, not text inside string literals: an editing script that
+        // writes documentation or source containing words like "rm -rf" is not deleting anything.
+        // A command passed to os.system(...) / subprocess / exec is checked through the literal
+        // below instead.
+        let lc = strip_code_literals(code).to_ascii_lowercase();
         const TOKENS: &[&str] = &[
             "rmtree",
             "rmsync",
@@ -1556,7 +1560,7 @@ impl Cx {
                 vec![],
             );
         }
-        for lit in string_literals(code) {
+        for lit in command_string_literals(code) {
             if lit.chars().count() <= 500 && looks_like_command(&lit) {
                 self.script(&lit, depth + 1);
             }
@@ -1683,7 +1687,17 @@ impl Cx {
                     "flutter" | "dart" => sub == "pub" && rest_texts.first().map(|t| matches!(*t, "get" | "add" | "upgrade" | "downgrade" | "remove")).unwrap_or(false),
                     "swift" => sub == "package" && rest_texts.first().map(|t| matches!(*t, "resolve" | "update")).unwrap_or(false),
                     "deno" => matches!(sub, "install" | "add"),
-                    "rustup" => matches!(sub, "install" | "toolchain" | "component" | "target" | "update" | "self" | "default" | "override"),
+                    "rustup" => {
+                        // Read-only queries such as `rustup target list --installed` change nothing.
+                        let action = rest_texts.first().copied().unwrap_or("");
+                        match sub {
+                            "install" | "update" | "self" | "default" | "override" => true,
+                            "target" | "component" | "toolchain" => {
+                                matches!(action, "add" | "remove" | "install" | "update" | "uninstall" | "link")
+                            }
+                            _ => false,
+                        }
+                    }
                     _ => matches!(sub, "install" | "plugin" | "use" | "add" | "update" | "upgrade"),
                 };
                 if hit {
@@ -2424,30 +2438,111 @@ fn subcommand<'a>(args: &'a [&'a Word], value_flags: &[&str]) -> (Option<String>
     (None, &args[i.min(args.len())..])
 }
 
-/// Quoted string literals inside inline code (`"…"`, `'…'`, `` `…` ``).
-fn string_literals(code: &str) -> Vec<String> {
+/// Inline code with every string literal's contents blanked out (newlines kept). Used so a
+/// script that merely writes text containing words like `rm -rf` or `rmtree` is not mistaken for
+/// one that runs them.
+fn strip_code_literals(code: &str) -> String {
+    let chars: Vec<char> = code.chars().collect();
+    let mut out = String::with_capacity(code.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let q = chars[i];
+        if q == '"' || q == '\'' || q == '`' {
+            let triple = i + 2 < chars.len() && chars[i + 1] == q && chars[i + 2] == q;
+            let width = if triple { 3 } else { 1 };
+            out.push(q);
+            i += width;
+            loop {
+                if i >= chars.len() {
+                    break;
+                }
+                if triple {
+                    if i + 2 < chars.len() && chars[i] == q && chars[i + 1] == q && chars[i + 2] == q {
+                        out.push_str(&q.to_string().repeat(3));
+                        i += 3;
+                        break;
+                    }
+                } else if chars[i] == q {
+                    out.push(q);
+                    i += 1;
+                    break;
+                }
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    out.push(' ');
+                    if chars[i + 1] == '\n' {
+                        out.push('\n');
+                    } else {
+                        out.push(' ');
+                    }
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '\n' {
+                    out.push('\n');
+                } else {
+                    out.push(' ');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        out.push(q);
+        i += 1;
+    }
+    out
+}
+
+/// Quoted string literals that are handed to an exec-like call (`os.system("…")`, `system("…")`,
+/// `subprocess.run("…")`, …) in inline code. Ordinary prose or data strings are skipped so editing
+/// code that mentions a command does not look like running it.
+fn command_string_literals(code: &str) -> Vec<String> {
     let chars: Vec<char> = code.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
     while i < chars.len() {
         let q = chars[i];
         if q == '"' || q == '\'' || q == '`' {
+            let start = i;
+            let triple = i + 2 < chars.len() && chars[i + 1] == q && chars[i + 2] == q;
             let mut lit = String::new();
-            i += 1;
-            while i < chars.len() && chars[i] != q {
+            i += if triple { 3 } else { 1 };
+            while i < chars.len() {
+                if triple {
+                    if i + 2 < chars.len() && chars[i] == q && chars[i + 1] == q && chars[i + 2] == q {
+                        i += 3;
+                        break;
+                    }
+                } else if chars[i] == q {
+                    i += 1;
+                    break;
+                }
                 if chars[i] == '\\' && i + 1 < chars.len() {
                     i += 1;
                 }
                 lit.push(chars[i]);
                 i += 1;
             }
-            if !lit.is_empty() {
+            if exec_context(&chars, start) && !lit.is_empty() {
                 out.push(lit);
             }
+            continue;
         }
         i += 1;
     }
     out
+}
+
+/// Is the quote at `at` part of an exec-like call such as `os.system("…")`?
+fn exec_context(chars: &[char], at: usize) -> bool {
+    let from = at.saturating_sub(64);
+    let before: String = chars[from..at].iter().collect();
+    // Only the current expression, not an earlier statement.
+    let before = before.rsplit(['\n', ';']).next().unwrap_or(&before).to_ascii_lowercase();
+    const WRAPPERS: &[&str] = &[
+        "system(", "popen(", "subprocess", "exec(", "execsync(", "spawn", "eval(", "run(", "call(", "check_output",
+        "child_process", "command(", "os.exec", "sh -c", "bash -c",
+    ];
+    WRAPPERS.iter().any(|w| before.contains(w))
 }
 
 fn looks_like_command(lit: &str) -> bool {
@@ -2569,8 +2664,42 @@ mod tests {
             "bash -c 'cargo test && cargo fmt --check'",
             "bash scripts/build.sh",
             "sudo-not-a-thing --help",
+            "rustup target list --installed",
+            "rustup component list --installed",
+            "rustup toolchain list",
+            "which bun; bun --version; rustup target list --installed | head",
         ] {
             check(cmd, Allow);
+        }
+    }
+
+    #[test]
+    fn inline_code_writing_risky_text_is_not_flagged_but_executing_it_is() {
+        for cmd in [
+            r#"python3 - <<'PY'
+from pathlib import Path
+s = Path('README.md').read_text()
+s = s.replace("rm -rf ~", "use the trash")
+Path('README.md').write_text(s)
+PY"#,
+            r#"python3 - <<'PY'
+content = """
+# Delete an old build
+Run `git reset --hard HEAD` only when you mean it.
+"""
+open('docs/guide.md', 'w').write(content)
+PY"#,
+        ] {
+            check(cmd, Allow);
+        }
+        for cmd in [
+            "python3 -c 'import os; os.system(\"rm -rf ~\")'",
+            "python3 -c 'import shutil; shutil.rmtree(\"/\")'",
+            "node -e \"require('fs').rmSync('/tmp/x',{recursive:true})\"",
+            "perl -e 'system(\"rm -rf ~\")'",
+        ] {
+            let v = verdict(cmd);
+            assert!(matches!(v, Verdict::Ask(_)), "{cmd}: {v:?}");
         }
     }
 

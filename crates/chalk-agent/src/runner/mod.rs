@@ -11,14 +11,16 @@
 //!   `Rejected` with the reason in plain words.
 //! * **Run**: engine events become protocol events (plain-English activity, scrubbed logs,
 //!   verified file changes). Every permission the engine asks for goes through
-//!   [`permissions::judge`]: quiet allow, an approval for the person, or a refusal. Destructive
-//!   commands, pushes, deploys and branch switches ask every time and can never be remembered.
+//!   [`permissions::judge`]: quiet allow, a safety-reviewer check, or a refusal. The reviewer
+//!   ([`review`]) allows ordinary flagged work quietly and only escalates truly risky actions to
+//!   the person; destructive commands, pushes, deploys and branch switches can never be remembered.
 //! * **External changes**: a branch switch, a HEAD move the task did not cause, a change to a file
 //!   the person already had modified, or a change outside the declared scope **pauses** the task
 //!   (the engine is interrupted, nothing is reset, stashed or cleaned) and asks the person.
 //! * **Verify**: success is never claimed because the engine stopped. The work tree is compared
 //!   with the baseline, the project's own build and test commands run through the policy layer,
-//!   and [`verify::decide`] picks the final state.
+//!   and [`verify::decide`] picks the final state. A failed check is sent back to the engine for
+//!   another turn to fix it, and the checks run again until they pass or time runs out.
 //!
 //! One task's state lives in `tasks/<id>/` (`meta.json`, `events.jsonl`, `baseline.json`); a
 //! restarted agent reports tasks that were running as `Interrupted` ([`recover_interrupted`]).
@@ -26,6 +28,7 @@
 mod labels;
 mod meta;
 pub mod permissions;
+pub mod review;
 mod run;
 pub mod scrub;
 mod shared;
@@ -68,7 +71,11 @@ pub struct RunnerConfig {
     pub log_flush_interval: Duration,
     /// An approval nobody answers is refused after this long.
     pub approval_timeout: Duration,
-    /// Time limit of each verification command (build, tests).
+    /// How long the safety reviewer model gets to answer a flagged request before the person is
+    /// asked instead.
+    pub review_timeout: Duration,
+    /// Time limit of each verification command (build, tests). Zero means wait until it finishes;
+    /// the task's own time limit and cancellation still apply.
     pub check_timeout: Duration,
     /// How long before the task's time limit the engine is told to wrap up.
     pub wrap_up_before: Duration,
@@ -89,12 +96,17 @@ impl Default for RunnerConfig {
     fn default() -> Self {
         Self {
             tick: Duration::from_millis(250),
-            monitor_interval: Duration::from_secs(1),
+            // Comparison runs `git status` and is only a background check; keep it light so a
+            // big repository never slows the engine's own work and permission replies.
+            monitor_interval: Duration::from_secs(2),
             external_grace: Duration::from_millis(1500),
             progress_interval: Duration::from_secs(15),
             log_flush_interval: Duration::from_millis(300),
             approval_timeout: Duration::from_secs(30 * 60),
-            check_timeout: Duration::from_secs(15 * 60),
+            review_timeout: Duration::from_secs(12),
+            // Large builds (cargo build/test on a cold cache) can take much longer than 15 minutes.
+            // Wait until the command finishes; the task's time limit and Cancel still stop it.
+            check_timeout: Duration::ZERO,
             wrap_up_before: Duration::from_secs(15 * 60),
             cancel_grace: Duration::from_secs(5),
             engine_call_timeout: Duration::from_secs(15),

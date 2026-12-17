@@ -59,26 +59,63 @@ xcrun devicectl list devices --json-output "$LIST" >/dev/null 2>&1 || {
 }
 
 PICKS="$(DEVICE="$DEVICE" python3 - "$LIST" <<'PY'
-import json, os, sys
+import json, os, subprocess, sys, tempfile
 
 want = os.environ.get("DEVICE", "").strip().lower()
+
+def conn_props(d):
+    return d.get("properties", {}).get("connection") or d.get("connectionProperties", {})
+
+def hw_props(d):
+    return d.get("properties", {}).get("hardware") or d.get("hardwareProperties", {})
+
+def dev_props(d):
+    state = d.get("properties", {}).get("state") or {}
+    return d.get("deviceProperties") or state
+
+def probe(dev_id):
+    # `devicectl list` often reports a wired phone as tunnelState "disconnected"
+    # because the tunnel is only opened on demand. Ask the device directly.
+    fd, path = tempfile.mkstemp(prefix="chalk-probe-", suffix=".json")
+    os.close(fd)
+    try:
+        try:
+            subprocess.run(
+                ["xcrun", "devicectl", "device", "info", "details", "--device", dev_id,
+                 "--timeout", "8", "--json-output", path],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12,
+            )
+            result = json.load(open(path)).get("result", {})
+        except Exception:
+            return False
+        c = result.get("properties", {}).get("connection") or result.get("connectionProperties", {})
+        return (c.get("state") or c.get("tunnelState")) in ("connected", "connecting")
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
 devices = json.load(open(sys.argv[1]))["result"]["devices"]
 found, offline = [], []
 for d in devices:
-    hw, dp, cp = d.get("hardwareProperties", {}), d.get("deviceProperties", {}), d.get("connectionProperties", {})
+    hw, dp, cp = hw_props(d), dev_props(d), conn_props(d)
     if hw.get("reality", "physical") != "physical" or hw.get("platform") != "iOS":
         continue
     if cp.get("pairingState") != "paired":
         continue
+    state = cp.get("state") or cp.get("tunnelState")
     r = dict(
         id=d["identifier"], udid=hw.get("udid", ""), name=dp.get("name", "iPhone"),
-        connected=cp.get("tunnelState") in ("connected", "connecting"),
+        connected=state in ("connected", "connecting"),
     )
     if want and not (
         want == r["id"].lower() or want == r["udid"].lower() or want == r["name"].lower()
         or want in r["name"].lower()
     ):
         continue
+    if not r["connected"]:
+        r["connected"] = probe(r["id"])
     (found if r["connected"] else offline).append(r)
 
 if not found:

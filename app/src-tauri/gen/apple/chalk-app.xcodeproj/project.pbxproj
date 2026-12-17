@@ -31,6 +31,7 @@
 		36665DF457797F8F01230DA2 /* native.rs */ = {isa = PBXFileReference; path = native.rs; sourceTree = "<group>"; };
 		3C6576310205F69E67989C3F /* QuartzCore.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = QuartzCore.framework; path = System/Library/Frameworks/QuartzCore.framework; sourceTree = SDKROOT; };
 		4B0DFE1356DAE36903116915 /* api.rs */ = {isa = PBXFileReference; path = api.rs; sourceTree = "<group>"; };
+		4E7F0817EF803512635F6BA5 /* call.rs */ = {isa = PBXFileReference; path = call.rs; sourceTree = "<group>"; };
 		539629499DDD962520819B7F /* chalk-app_iOS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "chalk-app_iOS.entitlements"; sourceTree = "<group>"; };
 		60AF33D493D8E332432E390A /* assets */ = {isa = PBXFileReference; lastKnownFileType = folder; path = assets; sourceTree = SOURCE_ROOT; };
 		62DA950080071414CD3843C0 /* MetalKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = MetalKit.framework; path = System/Library/Frameworks/MetalKit.framework; sourceTree = SDKROOT; };
@@ -158,6 +159,7 @@
 			children = (
 				4B0DFE1356DAE36903116915 /* api.rs */,
 				2E5D66B1F8B2075D4D66BB7D /* auth.rs */,
+				4E7F0817EF803512635F6BA5 /* call.rs */,
 				1C473C4D05C9A85D4B15A28A /* computer.rs */,
 				B230EB080E59B7251AB34870 /* lib.rs */,
 				74AD0F61027CC40C5737DDC7 /* local_agent.rs */,
@@ -168,14 +170,14 @@
 			path = ../../src;
 			sourceTree = "<group>";
 		};
-		"TEMP_5F226DEB-D8B7-4733-B562-35374E456A41" /* x86_64 */ = {
+		"TEMP_2C85032A-B788-451C-A644-78EF62391639" /* x86_64 */ = {
 			isa = PBXGroup;
 			children = (
 			);
 			path = x86_64;
 			sourceTree = "<group>";
 		};
-		"TEMP_D8208F87-EB44-4E01-9AC7-1ED3BF3DE064" /* arm64 */ = {
+		"TEMP_A4874DAC-C9E4-4125-AC19-DBC0C836615C" /* arm64 */ = {
 			isa = PBXGroup;
 			children = (
 			);

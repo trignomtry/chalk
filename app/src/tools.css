@@ -37,7 +37,8 @@
 .tools-perm-text { display: flex; flex-direction: column; gap: 1px; flex: 1; min-width: 0; }
 .tools-perm-text strong { color: var(--ink); font-weight: 600; }
 .tools-perm-text span { color: var(--muted); font-size: 12.5px; }
-.tools-perm-select { background: var(--surface-2); border: 1px solid var(--line-strong); border-radius: 10px; padding: 5px 8px; font-size: 12.5px; flex: none; }
+.tools-perm-select { background: var(--surface-2); border: 1px solid var(--line-strong); border-radius: 10px; padding: 7px 9px; min-height: 36px; font-size: 12.5px; flex: none; outline: none; }
+.tools-perm-select:focus { border-color: var(--mint); box-shadow: 0 0 0 3px rgba(152, 210, 186, .16); }
 .tools-args { background: var(--surface-2); border: 1px solid var(--line-strong); border-radius: 12px; padding: 10px 12px; width: 100%; font: 13px/1.5 var(--mono); }
 .tools-code { max-height: 320px; overflow: auto; background: var(--bg-2); border: 1px solid var(--line); border-radius: 12px; padding: 12px; font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
 .tools-code.big { max-height: 46vh; }
@@ -58,7 +59,9 @@
 .tools-dialog::backdrop { background: rgba(0, 0, 0, .55); }
 .tools-form { padding: 22px; display: grid; gap: 10px; }
 .tools-form h2 { margin: 0; font-family: var(--serif); font-weight: 500; }
-.tools-form input:not([type=checkbox]), .tools-form textarea, .tools-form select { background: var(--surface-2); border: 1px solid var(--line-strong); border-radius: 12px; padding: 10px 12px; width: 100%; }
+.tools-form input:not([type=checkbox]), .tools-form textarea, .tools-form select { background: var(--surface-2); border: 1px solid var(--line-strong); border-radius: 12px; padding: 10px 12px; min-height: 40px; width: 100%; outline: none; transition: border-color .15s, box-shadow .15s; }
+.tools-form input:not([type=checkbox]):focus, .tools-form textarea:focus, .tools-form select:focus { border-color: var(--mint); box-shadow: 0 0 0 3px rgba(152, 210, 186, .16); }
+.tools-form input::placeholder, .tools-form textarea::placeholder { color: var(--faint); }
 .tools-kicker { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--mint); font-weight: 600; }
 .tools-chat-card { max-width: 520px; background: var(--surface); border: 1px solid var(--line-strong); border-radius: 18px; padding: 16px 18px; display: grid; gap: 6px; margin-top: 10px; }
 .tools-chat-card h3 { margin: 2px 0; font-size: 17px; }

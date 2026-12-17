@@ -34,30 +34,30 @@
 .segments > .bubble-text + .bubble-text { margin-top: 5px; }
 .msg-images { margin-bottom: 4px; }
 .msg-error { font-size: 11.5px; margin-top: 4px; }
-.msg-stopped { margin-top: 4px; padding: 1px 7px; font-size: 8.5px; }
+.msg-stopped { margin-top: 4px; padding: 2px 8px; font-size: 10px; }
 .topic-divider { margin: 14px 0 16px; gap: 10px; }
-.load-earlier { margin-bottom: 12px; padding: 4px 10px; font-size: 10px; }
+.load-earlier { margin-bottom: 12px; padding: 6px 12px; font-size: 11px; }
 .panel-card { padding: 11px 12px 9px; border-radius: 14px; margin-top: 2px; }
 .panel-head { gap: 7px; margin-bottom: 6px; }
-.panel-head h3 { font-size: 12px; }
-.panel-head p { font-size: 10px; }
+.panel-head h3 { font-size: 12.5px; }
+.panel-head p { font-size: 11px; }
 .panel-card .row-text, .panel-card .row-agenda .row-text { font-size: 11.5px; }
 .panel-card .row-check, .panel-card .row-bullet { padding: 4px 0; }
 .panel-card .row-agenda { padding: 6px 0; }
 .today-card { max-width: 520px; gap: 8px; padding: 6px 7px 6px 8px; border-radius: 11px; }
 .today-card-sun { width: 25px; height: 25px; border-radius: 8px; }
 .today-card-sun svg { width: 13px; height: 13px; }
-.today-card-title { font-size: 12px; }
-.today-card-count { font-size: 10px; }
-.today-card-open { padding: 5px 9px; font-size: 10.5px; }
-.activity { margin: 0 0 5px; padding: 4px 7px; border-radius: 10px; }
+.today-card-title { font-size: 12.5px; }
+.today-card-count { font-size: 11px; }
+.today-card-open { min-height: 32px; padding: 6px 11px; font-size: 11.5px; }
+.activity { margin: 0 0 5px; padding: 5px 8px; border-radius: 10px; }
 .artifacts { margin-top: 8px; gap: 5px; }
-.artifact { padding: 6px 8px; border-radius: 11px; gap: 8px; }
+.artifact { padding: 7px 9px; border-radius: 11px; gap: 8px; }
 .sources { margin-top: 7px; gap: 5px; }
-.source-chip { padding: 4px 8px; font-size: 10px; }
+.source-chip { padding: 5px 9px; font-size: 11px; }
 .ask { margin-top: 9px; padding-top: 8px; }
-.ask-q { font-size: 12px; margin-bottom: 6px; }
-.ask-opt { padding: 5px 9px; font-size: 11px; }
+.ask-q { font-size: 12.5px; margin-bottom: 6px; }
+.ask-opt { min-height: 32px; padding: 6px 11px; font-size: 12px; }
 
 /* macOS: the topbar and rail sit behind the hidden title bar; traffic lights live top-left. */
 html.taui-mac, html.taui-ios { background: #0a0b0c; }
@@ -101,7 +101,7 @@ html.taui-ios .auth-art { display: none; }
 /* Call Chalk: a tiny floating Chalk mark; controls appear on hover / focus / tap. */
 .chalk-call {
   position: fixed; right: calc(18px + env(safe-area-inset-right)); bottom: calc(18px + env(safe-area-inset-bottom));
-  z-index: 300; width: 38px; height: 38px; color: var(--ink);
+  z-index: 300; width: 44px; height: 44px; color: var(--ink);
 }
 #app[hidden] ~ .chalk-call { display: none !important; }
 @media (max-width: 1180px) {
@@ -114,7 +114,7 @@ html.taui-ios .auth-art { display: none; }
   }
 }
 .chalk-call .call-fab {
-  position: relative; width: 38px; height: 38px; border-radius: 50%; padding: 0;
+  position: relative; width: 44px; height: 44px; border-radius: 50%; padding: 0;
   border: 1px solid var(--line-strong); color: var(--ink); display: grid; place-items: center;
   background: radial-gradient(circle at 32% 26%, rgba(152, 210, 186, 0.16), transparent 46%), rgba(18, 20, 22, 0.82);
   box-shadow: 0 6px 22px rgba(0, 0, 0, 0.35);
@@ -124,7 +124,8 @@ html.taui-ios .auth-art { display: none; }
 }
 .chalk-call .call-fab:hover { transform: scale(1.06); border-color: rgba(152, 210, 186, 0.4); }
 .chalk-call .call-fab:active { transform: scale(0.96); }
-.chalk-call .call-fab img { width: 20px; height: 20px; display: block; position: relative; z-index: 1; pointer-events: none; }
+.chalk-call .call-fab:focus-visible { outline: 2px solid var(--mint); outline-offset: 3px; }
+.chalk-call .call-fab img { width: 22px; height: 22px; display: block; position: relative; z-index: 1; pointer-events: none; }
 .chalk-call .call-fab-dot {
   position: absolute; right: 4px; bottom: 5px; width: 7px; height: 7px; border-radius: 50%;
   background: var(--mint); border: 1.5px solid var(--bg); opacity: 0; transform: scale(0.6);
@@ -181,27 +182,30 @@ html.taui-ios .auth-art { display: none; }
 .call-type[hidden] { display: none; }
 .call-type input {
   flex: 1; min-width: 0; background: var(--surface-2); border: 1px solid var(--line-strong);
-  border-radius: 10px; padding: 7px 9px; color: var(--ink); font: inherit; font-size: 12px; outline: none;
+  border-radius: 10px; padding: 9px 10px; color: var(--ink); font: inherit; font-size: 12.5px; outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
 }
-.call-type input:focus { border-color: rgba(152, 210, 186, 0.55); box-shadow: 0 0 0 3px rgba(152, 210, 186, 0.08); }
-.call-type .btn { border-radius: 10px; padding: 0 10px; flex: none; }
+.call-type input::placeholder { color: var(--faint); }
+.call-type input:focus { border-color: var(--mint); box-shadow: 0 0 0 3px rgba(152, 210, 186, 0.16); }
+.call-type .btn { border-radius: 10px; padding: 0 12px; min-height: 38px; flex: none; }
 .call-controls { display: flex; align-items: center; justify-content: center; gap: 14px; padding-top: 2px; }
 .call-btn {
-  width: 34px; height: 34px; border-radius: 50%; border: 1px solid var(--line-strong);
+  width: 40px; height: 40px; border-radius: 50%; border: 1px solid var(--line-strong);
   background: var(--surface-2); color: var(--ink); display: grid; place-items: center; padding: 0;
   transition: transform 0.12s ease, background 0.15s ease, color 0.15s ease, opacity 0.15s ease;
 }
-.call-btn svg { width: 17px; height: 17px; }
+.call-btn svg { width: 18px; height: 18px; }
 .call-btn:hover { background: var(--surface-3); }
 .call-btn:active { transform: scale(0.94); }
-.call-btn:disabled { opacity: 0.4; }
+.call-btn:disabled { opacity: 0.5; }
+.call-btn:focus-visible { outline: 2px solid var(--mint); outline-offset: 2px; }
 .call-btn.on { background: var(--ink); color: var(--bg); border-color: var(--ink); }
 .call-btn.call-end {
-  width: 42px; height: 42px; background: var(--coral); border-color: transparent; color: #1a0e0a;
+  width: 46px; height: 46px; background: var(--coral); border-color: transparent; color: #1a0e0a;
   box-shadow: 0 8px 22px rgba(231, 165, 143, 0.3);
 }
 .call-btn.call-end:hover { background: #f0b29d; }
-.call-btn.call-end svg { width: 20px; height: 20px; }
+.call-btn.call-end svg { width: 21px; height: 21px; }
 @media (hover: none) {
   .chalk-call:not([data-phase="idle"]):hover .call-panel,
   .chalk-call:not([data-phase="idle"]):focus-within .call-panel {

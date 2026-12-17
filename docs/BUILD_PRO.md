@@ -53,18 +53,27 @@ is added to the repository's local exclude file, never to a tracked `.gitignore`
 * The cloud can only **narrow** the agent's permissions. Authorising folders, connecting an arbitrary
   path, and widening a grant happen locally (CLI) on the computer.
 * Remote clients can connect only repositories *discovered inside folders the person authorised*.
-* Sensitive files (`.env`, keys, credentials) are never read silently: every read or edit asks the
-  person first, is never remembered, and its content is redacted from logs, events and diffs (listed as
-  "changed (content hidden)"). If the person approves a read, the assistant sees it for that task.
+* Ordinary work inside the project (reads, searches that cannot see a sensitive file, edits,
+  builds, tests and everyday shell commands) runs quietly in OpenCode without a permission
+  round-trip or prompt. A `grep`-style search into a folder that contains sensitive files is flagged
+  instead of running silently.
+* Anything the fast local checks flag — sensitive files (`.env`, keys, credentials), writes outside
+  the project, destructive commands (reset --hard, clean, rm -rf outside build dirs, force push,
+  branch switches…), pushes, deploys, network access, installs, remote code, privilege escalation
+  and unclear commands — is first looked at by a separate **safety reviewer agent** (a small model
+  call with the person's request and the exact action). The reviewer allows expected, safe work
+  quietly; when it thinks the action could be dangerous it escalates an approval to the person, and
+  it can refuse clearly malicious requests outright. If the reviewer is unavailable or its answer
+  is unclear, the action falls back to asking the person. Sensitive-file approvals are never
+  remembered and their content stays redacted from logs, events and diffs (listed as "changed
+  (content hidden)"). The only hard refusals are the project's own grants set to `deny` (and a
+  reviewer's clear refusal).
 * Nothing is hard-denied by the engine. All of OpenCode's tools are enabled (`read`, `glob`, `grep`,
   `edit`/`write`/`patch`, `shell`, `webfetch`, `websearch`, `generate_image`, `skill`, `subagent`, Code
-  Mode `execute`, the todo checklist and the question tool); anything that changes files, runs
-  commands, installs packages, uses the network, looks outside the project or touches a sensitive
-  file raises an approval. The only refusals are the project's own grants set to `deny`.
-* Destructive commands (reset --hard, clean, rm -rf outside build dirs, force push, branch switches…),
-  pushes, deploys and questions always raise an approval to the person; they cannot be pre-approved
-  forever. A question approval carries `form.fields`; its answer is sent back as `answer` (an object
-  keyed by field) and relayed to the coding engine.
+  Mode `execute`, the todo checklist and the question tool).
+* Push/deploy/destructive approvals and questions can never be pre-approved forever: the person is
+  asked each time the safety reviewer escalates one. A question approval carries `form.fields`; its
+  answer is sent back as `answer` (an object keyed by field) and relayed to the coding engine.
 * The engine runs with its own config/data directories inside the agent's dev directory, bound to
   127.0.0.1 with a per-run password, with the model reached only through the cloud's metered proxy.
 * The working tree is never reset, stashed or cleaned by Chalk. External changes pause the task.
@@ -74,10 +83,13 @@ is added to the repository's local exclude file, never to a tracked `.gitignore`
 `queued → preflight → running ⇄ waiting_approval / paused → applying → (final)`. Final states: `succeeded` (engine
 finished and every check that could run passed), `completed_unverified` (finished, but nothing could
 confirm it — no tests/build), `failed`, `cancelled`, `interrupted` (agent or connection lost; work so far is
-preserved), `rejected` (refused before starting). A successful editing task spends its last moments
-applying its worktree to the real project before it reports `succeeded`; other clients see
-"Applying the changes to your project" while that happens. The cloud never reports success because the agent
-process stopped; it reports what the agent verified.
+preserved), `rejected` (refused before starting). Verification commands run until they finish (there is no
+short fixed cut-off; the task's time limit and Cancel still apply). When the build or tests fail, the failure
+output is sent back to the coding engine, which gets another turn to fix it and the checks run again; the task
+only ends as failed if the checks still fail when no further progress is made or the time limit is reached. A
+successful editing task spends its last moments applying its worktree to the real project before it reports
+`succeeded`; other clients see "Applying the changes to your project" while that happens. The cloud never
+reports success because the agent process stopped; it reports what the agent verified.
 
 If the agent is offline, a task is **not** started: the client gets `409 agent_offline` with a plain
 explanation ("I can still talk about the project from what I last knew, but I can't read, change or test
@@ -361,8 +373,10 @@ returns them as `memory[]`. If the memory store is not active for a person the s
   overlapping edit waits for it.
 * A conflicting apply is reconciled by a second coding-agent pass. If no model is available for that
   pass, the apply fails, the task says so, and the worktree is kept so nothing is lost. Ignored
-  build products (`node_modules/`, `target/`, `.env`) are not copied into a worktree, so a project
-  may need its dependencies installed there before its build or tests can run.
+  build caches that already exist in the project (`target/`, `node_modules/`, Gradle/Next/etc.
+  caches) are symlinked into the worktree so builds and tests reuse them instead of compiling every
+  dependency from scratch; a cache that does not exist yet still has to be built or installed once.
+  Sensitive ignored files such as `.env` are never linked.
 * The task token sits in the persisted command queue (`hub.json`, mode `0600`) until the agent acknowledges
   the command; it is task-scoped, hashed everywhere else, and short-lived.
 * State is one JSON snapshot rewritten on change behind one lock: fine for an invite-only tier, not meant for

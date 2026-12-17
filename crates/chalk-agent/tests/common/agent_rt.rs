@@ -527,6 +527,7 @@ pub fn fast_config() -> RunnerConfig {
         progress_interval: Duration::from_millis(200),
         log_flush_interval: Duration::from_millis(15),
         approval_timeout: Duration::from_secs(30),
+        review_timeout: Duration::from_millis(800),
         check_timeout: Duration::from_secs(20),
         wrap_up_before: Duration::from_secs(60),
         cancel_grace: Duration::from_secs(2),

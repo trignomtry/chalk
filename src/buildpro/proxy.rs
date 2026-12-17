@@ -238,8 +238,13 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
     let Ok(Value::Object(req)) = serde_json::from_slice::<Value>(&body) else {
         return proxy_error(StatusCode::BAD_REQUEST, "bad_request", "The request body must be a JSON object.");
     };
+    // The task model is the default; the agent's small permission safety reviewer asks for the
+    // dedicated review alias, which routes to the low-budget safety model with thinking off.
+    let requested_model = req.get("model").and_then(Value::as_str).unwrap_or(ALIAS);
+    let review = matches!(requested_model, "chalk-safety" | "chalk-review");
+    let alias = if review { "chalk-safety" } else { ALIAS };
     // The route decides the model, the output cap and the quota weight.
-    let Some((_, client)) = st.model_for_alias(&caller.user, ALIAS) else {
+    let Some((_, client)) = st.model_for_alias(&caller.user, alias) else {
         return proxy_error(StatusCode::SERVICE_UNAVAILABLE, "model_unavailable", "Build Pro's model isn't available right now.");
     };
     if client.provider == crate::model::Provider::MistralRs {
@@ -249,10 +254,19 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
             "Build Pro can't use the model that runs inside this Chalk server. Ask the Chalk owner to route Build Pro to a hosted model.",
         );
     }
-    let (upstream_body, stream) = match build_upstream_body(&req, &client.model, client.max_tokens) {
+    let (mut upstream_body, stream) = match build_upstream_body(&req, &client.model, client.max_tokens) {
         Ok(x) => x,
         Err(why) => return proxy_error(StatusCode::BAD_REQUEST, "bad_request", why),
     };
+    if review && let Some(obj) = upstream_body.as_object_mut() {
+        if let Some(n) = obj.get("max_tokens").and_then(Value::as_u64) {
+            obj.insert("max_tokens".into(), json!(n.min(512)));
+        }
+        obj.remove("reasoning_effort");
+        if client.provider == crate::model::Provider::OpenCode {
+            obj.insert("thinking".into(), json!({ "type": "disabled" }));
+        }
+    }
     let weight = client.meter.as_ref().map_or(1.0, |m| m.weight);
     let prompt_tokens = estimate_tokens(prompt_chars(&req));
     // Refuse a call that starts over quota (or outside the plan) before spending anything.

@@ -51,17 +51,20 @@
 //!
 //! | rule | why |
 //! |---|---|
-//! | `* * ask` | every tool call reaches the runner as [`EngineEvent::Permission`] and the person decides; nothing is hard-denied |
-//! | `todo*`, `plan`, `question` allow | the checklist changes nothing, and a question is answered through its own form |
+//! | `* * allow` | ordinary tools (read, glob, edit/write/patch, subagents, skills, Code Mode) run directly; no permission round-trip per tool call |
+//! | `shell`, `webfetch`, `websearch`, `grep`, `generate_image` ask | these reach the runner as [`EngineEvent::Permission`] so its policy, reviewer and command counting can decide |
+//! | `external_directory * ask` | anything outside the project reaches the runner's policy and reviewer |
 //! | `edit * ask` when `allow_edit` is false or `Inspect` | the person can still approve an edit, but the task then stops being read-only |
-//! | `read`/`edit` ask for each of `deny_paths` | sensitive files are never touched silently; they ask the person every time |
-//! | `read`/`edit`/`external_directory` ask for `<engine_home>/*` | the engine's own credentials and database ask too |
+//! | `edit .git/*` ask | editing git internals directly stays on the reviewed path |
+//! | `read`/`edit` ask for each of `deny_paths` | sensitive files are never touched silently; the runner's reviewer decides whether the person must be asked |
+//! | `read`/`edit`/`external_directory` ask for `<engine_home>/*` | the engine's own credentials and database are reviewed too |
+//! | `read`/`external_directory` allow for `<engine_home>/data/opencode/shell/*` | background shell output written by the engine itself is ordinary tool output |
 //!
 //! All of OpenCode's tools are available: `read`, `glob`, `grep`, `edit`/`write`/`patch`, `shell`,
 //! `webfetch`, `websearch`, `generate_image`, `skill`, `subagent`, Code Mode (`execute`), the todo
-//! checklist and the session/worktree tools. Nothing is denied by rule; the person answers every
-//! approval in Chalk. The runner policy can still refuse a request when the project's own grants
-//! say `deny`.
+//! checklist and the session/worktree tools. Nothing is denied by rule; the runner's policy and
+//! safety reviewer allow ordinary work quietly and escalate only what could be dangerous to the
+//! person. The runner policy can still refuse a request when the project's own grants say `deny`.
 //!
 //! `question` uses OpenCode's session forms: `form.created` becomes [`EngineEvent::Question`] and
 //! [`EngineSession::reply_question`] posts the person's answers to `/api/session/{id}/form/{formId}`.
@@ -371,18 +374,31 @@ fn rule(action: &str, resource: &str, effect: &str) -> Value {
     json!({ "action": action, "resource": resource, "effect": effect })
 }
 
-/// The ordered OpenCode permission rules for a run. Nothing is denied: everything that is not a
-/// harmless checklist update asks the person through the runner.
+/// The ordered OpenCode permission rules for a run. Anything not specifically routed through the
+/// runner is allowed directly, so ordinary tool calls do not pay for a permission round-trip.
 pub fn permission_rules(spec: &EngineRunSpec) -> Vec<Value> {
-    let mut rules = vec![rule("*", "*", "ask")];
-    // The checklist changes nothing, and the question tool asks the person through its own form.
-    for action in ["todowrite", "todoread", "todo", "plan", "question"] {
-        rules.push(rule(action, "*", "allow"));
+    let mut rules = vec![rule("*", "*", "allow")];
+    // Shell commands, web access, searches and image generation go to the runner: its command
+    // classifier, policy and safety reviewer decide quietly and escalate only when needed.
+    for action in ["shell", "webfetch", "websearch", "grep", "generate_image"] {
+        rules.push(rule(action, "*", "ask"));
     }
-    // A read-only task can still ask to edit; the person decides, and the task is then reported as
-    // no longer unchanged rather than silently pretending nothing happened.
+    // Anything outside the workspace is judged by the runner's path guard and reviewer.
+    rules.push(rule("external_directory", "*", "ask"));
+    // A read-only task can still ask to edit or run a script; the person decides, and the task is
+    // then reported as no longer unchanged rather than silently pretending nothing happened.
     if !spec.allow_edit || spec.kind == TaskKind::Inspect {
         rules.push(rule("edit", "*", "ask"));
+        rules.push(rule("execute", "*", "ask"));
+    }
+    // Editing git's internals directly can corrupt the repository; keep it on the reviewed path.
+    rules.push(rule("edit", ".git/*", "ask"));
+    rules.push(rule("edit", "*/.git/*", "ask"));
+    // Absolute and parent-escaping paths are outside the project even if the tool resolves them
+    // before asking the external-directory check.
+    for action in ["read", "edit"] {
+        rules.push(rule(action, "/*", "ask"));
+        rules.push(rule(action, "../*", "ask"));
     }
     for pattern in &spec.deny_paths {
         for res in deny_resources(pattern) {
@@ -395,6 +411,11 @@ pub fn permission_rules(spec: &EngineRunSpec) -> Vec<Value> {
     let home = home.trim_end_matches('/');
     for action in ["read", "edit", "external_directory"] {
         rules.push(rule(action, &format!("{home}/*"), "ask"));
+    }
+    // Background shell output is written by the engine itself and is ordinary tool output, not a
+    // secret, so reading it does not need a round-trip.
+    for action in ["read", "external_directory"] {
+        rules.push(rule(action, &format!("{home}/data/opencode/shell/*"), "allow"));
     }
     rules
 }
@@ -461,9 +482,9 @@ pub fn build_prompt(spec: &EngineRunSpec) -> String {
     let mut s = String::new();
     s.push_str("You are working for a person through Chalk, on their own computer, inside the project at ");
     s.push_str(&spec.project_root.display().to_string());
-    s.push_str(".\nYou have the full OpenCode toolset: read, grep, glob, edit/write/patch, shell, webfetch, websearch, generate_image, skills, subagents, Code Mode (execute) and the todo checklist. Tools that touch files, run commands, install packages, use the network or look outside the project ask the person for approval in Chalk; wait for their answer, and never try to get around a refusal.\nGuidance:\n");
+    s.push_str(".\nYou have the full OpenCode toolset: read, grep, glob, edit/write/patch, shell, webfetch, websearch, generate_image, skills, subagents, Code Mode (execute) and the todo checklist. Chalk checks tools automatically: ordinary reads, searches, edits and commands in the project run directly, and anything that could be risky is reviewed first and will ask the person for approval only when it could be dangerous. Wait for their answer when asked, and never try to get around a refusal.\nGuidance:\n");
     s.push_str("- Prefer the built-in read, grep, glob, edit and write tools to shell commands for reading, searching and changing files. Use Code Mode or subagents when they let you do independent work in parallel.\n");
-    s.push_str("- Reading or changing .env files, keys or credentials, switching branches, resetting, stashing, cleaning, pushing, deploying, installing software or changing settings outside the project all ask the person first. Only do them when they approve.\n");
+    s.push_str("- Reading or changing .env files, keys or credentials, switching branches, resetting, stashing, cleaning, pushing, deploying, installing software or changing settings outside the project are reviewed first and may ask the person. Only do them when approved.\n");
     if spec.kind == TaskKind::Inspect || !spec.allow_edit {
         s.push_str("- This is a read-only task: prefer reading and explaining. An edit needs the person's approval and would mean the repository is no longer unchanged.\n");
     }
@@ -1058,11 +1079,6 @@ async fn shutdown_inner(inner: &Inner) {
 
 async fn start_session(opts: OpenCodeOptions, spec: EngineRunSpec) -> Result<OpenCodeSession, EngineError> {
     let err = |m: String| EngineError(m);
-    let engine = OpenCodeEngine { opts: opts.clone() };
-    let info = engine.probe().await;
-    if !info.available {
-        return Err(err(info.note.unwrap_or_else(|| "OpenCode is not available.".into())));
-    }
     let bin = resolve_binary(&opts).map_err(err)?;
     if !spec.project_root.is_dir() {
         return Err(err(format!("The project folder {} does not exist.", spec.project_root.display())));
@@ -1582,12 +1598,12 @@ pub fn map_permission(data: &Value, tool_input: Option<&Value>) -> PermissionReq
             paths: if action == "read" { resources } else { Vec::new() },
         },
         "grep" => {
-            // OpenCode's grep permission only names the pattern, not the files it will search, so
-            // it cannot be path-checked. Ask the person instead of letting it read secrets silently.
+            // OpenCode's grep permission only names the pattern, not the files it will search. The
+            // runner checks the search folder itself for sensitive files instead of asking every time.
             let paths = tool_input.and_then(|i| i.get("path").and_then(Value::as_str)).filter(|s| !s.is_empty()).map(|s| vec![s.to_string()]).unwrap_or_default();
             PermissionRequest {
                 id,
-                kind: PermissionKind::Other,
+                kind: PermissionKind::Search,
                 title: format!("Search the project for {}", list(&resources)),
                 command: None,
                 paths,
@@ -2377,30 +2393,34 @@ mod tests {
     }
 
     #[test]
-    fn rules_are_all_ask_with_only_the_checklist_and_questions_allowed() {
+    fn rules_allow_ordinary_tools_and_route_only_risky_ones_through_the_runner() {
         let mut s = spec();
         let rules = permission_rules(&s);
-        assert_eq!(rules[0], rule("*", "*", "ask"));
+        assert_eq!(rules[0], rule("*", "*", "allow"));
         for action in ["read", "edit", "shell", "webfetch", "websearch", "subagent", "execute", "generate_image", "grep", "opencode_*"] {
             assert!(!rules.iter().any(|r| r["action"] == action && r["effect"] == "deny"), "{action} must not be hard-denied: {rules:?}");
         }
+        for action in ["shell", "webfetch", "websearch", "grep", "generate_image"] {
+            assert!(rules.contains(&rule(action, "*", "ask")), "{action} should reach the runner: {rules:?}");
+        }
+        assert!(rules.contains(&rule("external_directory", "*", "ask")));
+        assert!(rules.contains(&rule("edit", ".git/*", "ask")));
+        assert!(rules.contains(&rule("edit", "/*", "ask")));
+        assert!(rules.contains(&rule("read", "../*", "ask")));
         assert!(rules.contains(&rule("read", ".env", "ask")));
         assert!(rules.contains(&rule("edit", "*/.env", "ask")));
         assert!(rules.contains(&rule("read", "secrets/*", "ask")));
         assert!(rules.contains(&rule("external_directory", "/home/u/.chalk/engine/*", "ask")));
+        assert!(rules.contains(&rule("read", "/home/u/.chalk/engine/data/opencode/shell/*", "allow")));
         assert!(!rules.contains(&rule("edit", "*", "deny")));
+        assert!(!rules.contains(&rule("edit", "*", "ask")));
         s.allow_edit = false;
         assert!(permission_rules(&s).contains(&rule("edit", "*", "ask")));
+        assert!(permission_rules(&s).contains(&rule("execute", "*", "ask")));
         s.allow_edit = true;
         s.kind = TaskKind::Inspect;
         assert!(permission_rules(&s).contains(&rule("edit", "*", "ask")));
-        // Only the no-op checklist and the question tool are pre-approved.
-        let allowed_rules = permission_rules(&s);
-        let allowed: Vec<&Value> = allowed_rules.iter().filter(|r| r["effect"] == "allow").collect();
-        assert_eq!(allowed.len(), 5);
-        for r in allowed {
-            assert!(matches!(r["action"].as_str(), Some("todowrite" | "todoread" | "todo" | "plan" | "question")), "{r}");
-        }
+        assert!(permission_rules(&s).contains(&rule("execute", "*", "ask")));
     }
 
     #[test]
@@ -2463,6 +2483,11 @@ mod tests {
         assert_eq!(r.command.as_deref(), Some("env && grep -i x && echo done"));
         let ext = json!({"id":"per_3","sessionID":"ses_1","action":"external_directory","resources":["/etc/*"]});
         assert_eq!(map_permission(&ext, None).kind, PermissionKind::External);
+        let grep = json!({"id":"per_4","sessionID":"ses_1","action":"grep","resources":["TODO"]});
+        let input = json!({"pattern": "TODO", "path": "src"});
+        let r = map_permission(&grep, Some(&input));
+        assert_eq!(r.kind, PermissionKind::Search);
+        assert_eq!(r.paths, vec!["src".to_string()]);
     }
 
     #[test]

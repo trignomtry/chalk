@@ -106,7 +106,8 @@ async fn the_verification_matrix_decides_the_final_state() {
     assert_eq!((v.build.status, v.tests.status), (CheckStatus::NotAvailable, CheckStatus::NotAvailable));
     assert!(v.notes.iter().any(|n| n.contains("not confirmed") || n.contains("No build or test")), "{:?}", v.notes);
 
-    // A failing check fails the task, with the output tail to read.
+    // A failing check is sent back to the engine; when it cannot fix it the task fails, with the
+    // output tail to read.
     let rt = Rt::new(ScriptedEngine::builder().edit("src/app.txt", "changed\n").finish("done").build()).await;
     rt.verified(CommandKind::Test, "echo FAILING-TEST-OUTPUT; false", true).await;
     let out = within(30, "failing check", rt.run(rt.start(TaskKind::Edit, "x"))).await;
@@ -115,6 +116,9 @@ async fn the_verification_matrix_decides_the_final_state() {
     assert_eq!(v.tests.status, CheckStatus::Failed);
     assert!(v.tests.output_tail.as_deref().unwrap_or("").contains("FAILING-TEST-OUTPUT"), "{:?}", v.tests);
     assert!(out.error.is_some());
+    let messages = rt.engine.messages();
+    assert_eq!(messages.len(), 1, "the failure went back to the engine once: {messages:?}");
+    assert!(messages[0].contains("Tests check failed") && messages[0].contains("FAILING-TEST-OUTPUT"), "{}", messages[0]);
     let reg = rt.registry.lock().await;
     assert_eq!(reg.get(&rt.project_id).unwrap().test_commands[0].last_ok, Some(false), "the real result is recorded");
 
@@ -134,6 +138,31 @@ async fn the_verification_matrix_decides_the_final_state() {
     let v = out.verification.unwrap();
     assert!(!v.repo_changed && out.changed_files.is_empty() && out.diff.is_none());
     assert!(v.notes.iter().any(|n| n.contains("without changing any files")), "{:?}", v.notes);
+}
+
+
+#[tokio::test]
+async fn a_failed_check_keeps_the_engine_working_until_it_passes() {
+    let engine = ScriptedEngine::builder()
+        .edit("src/app.txt", "broken\n")
+        .finish("First try changed the file.")
+        .edit("src/app.txt", "fixed\n")
+        .finish("Fixed the failing test.")
+        .build();
+    let rt = Rt::new(engine).await;
+    // The check fails while the file says "broken" and passes once the repair turn writes "fixed".
+    rt.verified(CommandKind::Test, "grep -qx fixed src/app.txt", true).await;
+    let out = within(30, "repair loop", rt.run(rt.start(TaskKind::Edit, "x"))).await;
+    assert_eq!(out.state, TaskState::Succeeded, "{out:?}");
+    let v = out.verification.unwrap();
+    assert_eq!(v.tests.status, CheckStatus::Passed);
+    assert!(out.summary.contains("Fixed the failing test"), "{}", out.summary);
+    assert_eq!(rt.file("src/app.txt"), "fixed\n");
+    let messages = rt.engine.messages();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("Tests check failed") && messages[0].contains("grep -qx fixed src/app.txt"), "{}", messages[0]);
+    assert_eq!(rt.engine.interrupts(), 0);
+    assert_eq!(rt.engine.shutdowns(), 1);
 }
 
 #[tokio::test]

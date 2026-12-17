@@ -6,8 +6,9 @@ mod common;
 
 use chalk_agent::engine::PermissionKind;
 use chalk_agent::engine::scripted::ScriptedEngine;
-use chalk_protocol::{ApprovalField, ApprovalKind, Capability, Decision, GrantMode, TaskKind, TaskState};
+use chalk_protocol::{ApprovalField, ApprovalKind, Capability, Decision, GrantMode, LlmEndpoint, TaskKind, TaskState};
 use common::agent_rt::*;
+use common::mock_model::MockModel;
 use serde_json::json;
 
 #[tokio::test]
@@ -286,4 +287,106 @@ async fn an_unanswered_approval_times_out_and_is_refused() {
     assert_eq!(rt.sink.resolved(&task)[0].1, Decision::Deny);
     assert!(!rt.engine.replies()[0].allow);
     assert!(rt.sink.logs(&task).contains("Nobody answered"));
+}
+
+// ───────────────────────────── safety reviewer agent ─────────────────────────────
+
+fn review_llm(base_url: &str) -> LlmEndpoint {
+    LlmEndpoint {
+        base_url: base_url.to_string(),
+        api_key: "task-token".into(),
+        model: "chalk-build-pro".into(),
+        context_window: None,
+        supports_images: false,
+        expires_at: chalk_agent::util::now_unix() + 3600,
+    }
+}
+
+fn start_with_reviewer(rt: &Rt, mock: &MockModel, kind: TaskKind, instruction: &str) -> chalk_protocol::StartTask {
+    let mut start = rt.start(kind, instruction);
+    start.llm = Some(review_llm(&mock.base_url));
+    start
+}
+
+#[tokio::test]
+async fn safety_reviewer_allows_flagged_commands_quietly() {
+    let mock = MockModel::start().await;
+    mock.set_review_reply(r#"{"decision":"allow","reason":"matches the task and is expected"}"#);
+    let engine = ScriptedEngine::builder()
+        .ask_shell("git reset --hard HEAD", "ok")
+        .ask_shell("npm install left-pad", "ok")
+        .finish("done")
+        .build();
+    let rt = Rt::new(engine).await;
+    rt.verified(chalk_agent::registry::CommandKind::Test, "true", true).await;
+    let start = start_with_reviewer(&rt, &mock, TaskKind::Edit, "Reset the branch and install the package");
+    let task = start.task_id.clone();
+    let out = within(30, "task", rt.run(start)).await;
+    assert_eq!(out.state, TaskState::Succeeded, "{out:?}");
+    assert!(rt.sink.approvals(&task).is_empty(), "the person was not asked: {:?}", rt.sink.approvals(&task));
+    assert!(!rt.sink.states(&task).contains(&TaskState::WaitingApproval));
+    assert_eq!(rt.engine.replies().iter().map(|r| r.allow).collect::<Vec<_>>(), vec![true, true]);
+    assert_eq!(mock.review_requests().len(), 2, "one review for the destructive command and one for the install");
+    let body = &mock.review_requests()[0].body;
+    assert_eq!(body["model"], "chalk-safety");
+    assert_eq!(body["max_tokens"], 300);
+    assert!(mock.review_requests()[0].prompt_text().contains("Reset the branch and install the package"));
+}
+
+#[tokio::test]
+async fn safety_reviewer_escalates_when_it_thinks_the_action_could_be_dangerous() {
+    let mock = MockModel::start().await;
+    mock.set_review_reply(r#"{"decision":"ask","reason":"This could throw away uncommitted work."}"#);
+    let engine = ScriptedEngine::builder().ask_shell("git reset --hard HEAD", "").finish("done").build();
+    let rt = Rt::new(engine).await;
+    let start = start_with_reviewer(&rt, &mock, TaskKind::Edit, "change the permission checks");
+    let task = start.task_id.clone();
+    let (handle, join) = rt.spawn(start);
+
+    let approval = rt.approval(&task).await;
+    assert_eq!(approval.kind, ApprovalKind::Destructive);
+    assert!(approval.detail.contains("safety reviewer"), "{approval:?}");
+    assert!(approval.detail.contains("throw away uncommitted work"), "{approval:?}");
+    assert!(rt.engine.replies().is_empty(), "the engine waits for the person");
+    handle.resolve(approval.id, Decision::Approve);
+    within(30, "task", join).await.unwrap();
+    assert!(rt.engine.replies()[0].allow);
+    assert_eq!(mock.review_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn safety_reviewer_can_refuse_clearly_malicious_requests() {
+    let mock = MockModel::start().await;
+    mock.set_review_reply(r#"{"decision":"deny","reason":"It would expose credentials"}"#);
+    let engine = ScriptedEngine::builder().ask_shell("cat .env", "").finish("done").build();
+    let rt = Rt::new(engine).await;
+    let start = start_with_reviewer(&rt, &mock, TaskKind::Edit, "tidy the README");
+    let task = start.task_id.clone();
+    let out = within(30, "task", rt.run(start)).await;
+    assert!(rt.sink.approvals(&task).is_empty(), "a clear refusal does not bother the person");
+    let replies = rt.engine.replies();
+    assert_eq!(replies.len(), 1);
+    assert!(!replies[0].allow);
+    assert!(replies[0].message.as_deref().unwrap_or("").contains("safety reviewer"), "{replies:?}");
+    assert_eq!(out.commands_run, 0);
+}
+
+#[tokio::test]
+async fn repeated_network_reviews_are_only_sent_to_the_model_once() {
+    let mock = MockModel::start().await;
+    mock.set_review_reply(r#"{"decision":"allow","reason":"ordinary documentation lookup"}"#);
+    let engine = ScriptedEngine::builder()
+        .ask(PermissionKind::Network, "Fetch docs", Some("https://example.com/a"), &[])
+        .ask(PermissionKind::Network, "Fetch more docs", Some("https://example.com/b"), &[])
+        .finish("done")
+        .build();
+    let rt = Rt::new(engine).await;
+    rt.verified(chalk_agent::registry::CommandKind::Test, "true", true).await;
+    let start = start_with_reviewer(&rt, &mock, TaskKind::Edit, "look up the docs");
+    let task = start.task_id.clone();
+    let out = within(30, "task", rt.run(start)).await;
+    assert_eq!(out.state, TaskState::Succeeded, "{out:?}");
+    assert!(rt.sink.approvals(&task).is_empty());
+    assert_eq!(rt.engine.replies().iter().map(|r| r.allow).collect::<Vec<_>>(), vec![true, true]);
+    assert_eq!(mock.review_requests().len(), 1, "the second network request uses the cached decision");
 }

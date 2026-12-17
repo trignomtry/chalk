@@ -123,6 +123,7 @@ struct Inner {
     script: Mutex<VecDeque<Turn>>,
     requests: Mutex<Vec<Recorded>>,
     error: Mutex<Option<(u16, String)>>,
+    review_reply: Mutex<Option<String>>,
     calls: AtomicU64,
 }
 
@@ -168,8 +169,22 @@ impl MockModel {
     pub fn clear_failure(&self) {
         *self.inner.error.lock().unwrap() = None;
     }
+    /// Answer the runner's permission safety reviewer requests with this JSON text.
+    pub fn set_review_reply(&self, reply: &str) {
+        *self.inner.review_reply.lock().unwrap() = Some(reply.to_string());
+    }
+    pub fn clear_review_reply(&self) {
+        *self.inner.review_reply.lock().unwrap() = None;
+    }
     pub fn requests(&self) -> Vec<Recorded> {
         self.inner.requests.lock().unwrap().clone()
+    }
+    /// Requests made by the runner's permission safety reviewer (no tools, reviewer prompt).
+    pub fn review_requests(&self) -> Vec<Recorded> {
+        self.requests()
+            .into_iter()
+            .filter(|r| r.path.ends_with("/chat/completions") && !r.has_tools() && r.prompt_text().contains("permission reviewer"))
+            .collect()
     }
     /// Completion requests that carried tools (the engine's real turns).
     pub fn turn_requests(&self) -> Vec<Recorded> {
@@ -230,8 +245,16 @@ async fn completions(State(inner): State<Arc<Inner>>, headers: HeaderMap, body: 
     if let Some((status, text)) = inner.error.lock().unwrap().clone() {
         return error_response(status, &text);
     }
+    let is_review = !has_tools
+        && body_json
+            .get("messages")
+            .map(|m| m.to_string().contains("permission reviewer"))
+            .unwrap_or(false);
     let turn = if has_tools {
         inner.script.lock().unwrap().pop_front().unwrap_or_else(|| Turn::text("Done."))
+    } else if is_review {
+        let reply = inner.review_reply.lock().unwrap().clone();
+        Turn::text(reply.as_deref().unwrap_or("Chalk task"))
     } else {
         Turn::text("Chalk task")
     };

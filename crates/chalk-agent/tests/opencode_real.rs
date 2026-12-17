@@ -255,9 +255,9 @@ async fn real_run_creates_and_edits_files_and_talks_only_to_chalk() {
     assert_eq!(edited(&events), vec!["hello.txt".to_string(), "hello.txt".to_string()]);
     assert!(events.iter().any(|e| matches!(e, EngineEvent::ToolStarted { tool, paths, .. } if tool == "write" && paths == &["hello.txt".to_string()])));
     assert!(events.iter().any(|e| matches!(e, EngineEvent::ToolFinished { ok: true, .. })));
-    let perms = permissions(&events);
-    assert_eq!(perms.len(), 2);
-    assert!(perms.iter().all(|p| p.kind == PermissionKind::Edit && p.paths == vec!["hello.txt".to_string()]));
+    // Ordinary edits inside the project are allowed directly by the engine rules (no permission
+    // round-trip); they are still reported as edits and verified by the runner.
+    assert!(permissions(&events).is_empty(), "ordinary edits do not prompt: {}", dump(&events));
     let usage: Vec<_> = events.iter().filter_map(|e| if let EngineEvent::Usage { input_tokens, output_tokens } = e { Some((*input_tokens, *output_tokens)) } else { None }).collect();
     assert!(!usage.is_empty() && usage.windows(2).all(|w| w[0].0 <= w[1].0), "usage is cumulative: {usage:?}");
     assert_eq!(session.session_id(), if let EngineEvent::Started { session_id } = &events[0] { session_id.clone() } else { None });
@@ -335,14 +335,13 @@ async fn denied_permissions_block_the_action_and_the_run_finishes() {
     let events = drive(&session, &mut rx, deny_all).await;
     eprintln!("events: {}", dump(&events));
     let perms = permissions(&events);
-    assert_eq!(perms.len(), 2, "{}", dump(&events));
+    assert_eq!(perms.len(), 1, "only the shell command asks: {}", dump(&events));
     assert_eq!(perms[0].kind, PermissionKind::Shell);
     assert_eq!(perms[0].command.as_deref(), Some("touch created-by-shell.txt"));
-    assert_eq!(perms[1].kind, PermissionKind::Edit);
     assert!(!h.repo.path.join("created-by-shell.txt").exists());
-    assert!(!h.repo.path.join("created-by-write.txt").exists());
-    assert!(edited(&events).is_empty());
-    assert!(events.iter().filter(|e| matches!(e, EngineEvent::ToolFinished { ok: false, .. })).count() >= 2);
+    assert_eq!(common::read(&h.repo.path, "created-by-write.txt"), "x\n", "ordinary edits are not gated by shell denials");
+    assert_eq!(edited(&events), vec!["created-by-write.txt".to_string()]);
+    assert!(events.iter().filter(|e| matches!(e, EngineEvent::ToolFinished { ok: false, .. })).count() >= 1);
     assert!(matches!(events.last().unwrap(), EngineEvent::Finished { summary } if summary.contains("could not")), "{}", dump(&events));
     assert_eq!(terminals(&events), 1);
     // The model was told why.
@@ -496,8 +495,8 @@ async fn subagents_are_available_and_their_permission_requests_reach_the_runner(
     let events = drive(&session, &mut rx, allow_all).await;
     eprintln!("events: {}", dump(&events));
     assert!(matches!(events.last().unwrap(), EngineEvent::Finished { .. }), "{}", dump(&events));
-    let perms = permissions(&events);
-    assert!(perms.iter().any(|p| p.kind == PermissionKind::Other && p.title.contains("explore")), "starting a subagent asks: {}", dump(&events));
+    // Starting a helper agent is ordinary work now (its own tool calls still go through the runner).
+    assert!(!permissions(&events).iter().any(|p| p.kind == PermissionKind::Other && p.title.contains("explore")), "{}", dump(&events));
     assert!(h.mock.turn_requests().len() >= 3, "the task waited for the background subagent and its wake-up turn: {}", h.mock.turn_requests().len());
     session.shutdown().await;
 }
@@ -722,7 +721,7 @@ async fn model_server_error_stops_retrying_and_fails_plainly() {
 async fn lost_permission_request_is_recovered_after_the_stream_drops() {
     require_engine!();
     let h = harness().await;
-    h.mock.script(vec![Turn::write("a.txt", "a\n"), Turn::text("Wrote a.txt.")]);
+    h.mock.script(vec![Turn::shell("printf 'a\\n' > a.txt"), Turn::text("Wrote a.txt.")]);
     // The stream drops right after the tool call, so the permission.asked event is lost; the engine waits.
     let opts = OpenCodeOptions { sse_blackout_after: Some(("session.tool.called".into(), Duration::from_millis(1500))), ..OpenCodeOptions::default() };
     let (session, mut rx) = start(&OpenCodeEngine::with_options(opts), h.edit_spec("write a.txt")).await;
@@ -732,7 +731,6 @@ async fn lost_permission_request_is_recovered_after_the_stream_drops() {
     assert!(log.contains("test blackout") && log.contains("event stream reconnected"), "the stream really dropped: {log}");
     assert_eq!(permissions(&events).len(), 1, "the request was recovered exactly once: {}", dump(&events));
     assert_eq!(common::read(&h.repo.path, "a.txt"), "a\n");
-    assert_eq!(edited(&events), vec!["a.txt".to_string()]);
     assert!(matches!(events.last().unwrap(), EngineEvent::Finished { .. }));
     assert_eq!(terminals(&events), 1);
     session.shutdown().await;
@@ -742,7 +740,7 @@ async fn lost_permission_request_is_recovered_after_the_stream_drops() {
 async fn lost_tail_of_the_run_is_reconciled_without_duplicates() {
     require_engine!();
     let h = harness().await;
-    h.mock.script(vec![Turn::write("a.txt", "a\n"), Turn::text("Wrote a.txt, all done.")]);
+    h.mock.script(vec![Turn::shell("printf 'a\\n' > a.txt"), Turn::text("Wrote a.txt, all done.")]);
     // Everything after the answer to the permission request happens while the stream is down:
     // the tool result, the final text and the terminal event are all lost.
     let opts = OpenCodeOptions { sse_blackout_after: Some(("permission.replied".into(), Duration::from_millis(2500))), ..OpenCodeOptions::default() };
@@ -753,7 +751,7 @@ async fn lost_tail_of_the_run_is_reconciled_without_duplicates() {
     assert!(log.contains("test blackout") && log.contains("terminal state found by polling"), "events were really lost and found by polling: {log}");
     let EngineEvent::Finished { summary } = events.last().unwrap() else { panic!("expected Finished: {}", dump(&events)) };
     assert!(summary.contains("all done"), "{summary}");
-    assert_eq!(edited(&events), vec!["a.txt".to_string()], "the lost FileEdited was recovered, once");
+    assert_eq!(common::read(&h.repo.path, "a.txt"), "a\n");
     assert_eq!(events.iter().filter(|e| matches!(e, EngineEvent::ToolStarted { .. })).count(), 1);
     assert_eq!(events.iter().filter(|e| matches!(e, EngineEvent::ToolFinished { .. })).count(), 1);
     assert!(events.iter().any(|e| matches!(e, EngineEvent::Text { text } if text.contains("all done"))));

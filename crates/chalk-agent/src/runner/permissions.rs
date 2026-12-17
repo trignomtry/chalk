@@ -4,14 +4,16 @@
 //! access it wants arrives as a [`PermissionRequest`] and is judged here against the project's
 //! grants, the path guard and the shell command classifier.
 //!
-//! * **Allow** is answered quietly: ordinary development commands and in-project edits do not
-//!   turn into prompts.
-//! * **Ask** becomes an approval the person answers (on the phone, in the browser...).
+//! * **Allow** is answered quietly: ordinary development commands, searches and in-project edits
+//!   do not turn into prompts.
+//! * **Ask** is a request that *might* be risky. The runner first gives a separate safety reviewer
+//!   agent a look at it; the person is asked only when the reviewer also thinks it could be
+//!   dangerous (or when the reviewer cannot answer).
 //! * **Deny** is answered with a reason the engine can read.
 //!
 //! The runner never adds hard denials of its own: sensitive files, paths outside the project,
-//! writes inside `.git/` and edits during a read-only task all become approvals the person answers.
-//! The only refusals are the project's own `deny` grants.
+//! writes inside `.git/` and edits during a read-only task all become reviewer/user approvals.
+//! The only refusals are the project's own `deny` grants (plus a reviewer's clear refusal).
 
 use crate::engine::{PermissionKind, PermissionRequest};
 use crate::policy::{Access, AskInfo, PathError, PathGuard, Policy, RiskKind, Verdict};
@@ -60,6 +62,7 @@ pub fn judge(env: &JudgeEnv<'_>, req: &PermissionRequest) -> Judgement {
         PermissionKind::Edit => judge_edit(env, req),
         PermissionKind::Shell => judge_shell(env, req),
         PermissionKind::Network => judge_network(env, req),
+        PermissionKind::Search => judge_search(env, req),
         PermissionKind::External => judge_external(env, req),
         PermissionKind::Other => Judgement::Ask(
             ask(ApprovalKind::Other, None, format!("The coding assistant needs your OK: {}.", req.title), false, req.command.as_deref().unwrap_or(""), req.paths.iter().map(|p| shown(p)).collect()),
@@ -130,6 +133,125 @@ fn judge_read(env: &JudgeEnv<'_>, req: &PermissionRequest) -> Judgement {
         );
     }
     Judgement::Allow(Effects::default())
+}
+
+/// A project content search is ordinary work unless the folder it scans contains a sensitive
+/// file, in which case the search could pull a secret into the model's context and is reviewed.
+fn judge_search(env: &JudgeEnv<'_>, req: &PermissionRequest) -> Judgement {
+    let mode = env.policy.mode(Capability::ReadFiles);
+    if mode == GrantMode::Deny {
+        return Judgement::Deny("Reading files is turned off for this project.".to_string());
+    }
+    let mut paths: Vec<String> = if req.paths.is_empty() { vec![".".to_string()] } else { req.paths.clone() };
+    paths.sort();
+    paths.dedup();
+    for p in &paths {
+        match env.guard.resolve(p, Access::Read) {
+            Ok(r) => {
+                if r.sensitive {
+                    return Judgement::Ask(
+                        ask(
+                            ApprovalKind::SensitiveFile,
+                            Some(Capability::ReadFiles),
+                            "The task wants to search a file that may hold passwords or keys.".to_string(),
+                            false,
+                            "",
+                            vec![if r.relative.is_empty() { shown(p) } else { r.relative }],
+                        ),
+                        Effects::default(),
+                    );
+                }
+                if let Some(found) = first_sensitive_in(env.guard.root(), &r.absolute) {
+                    return Judgement::Ask(
+                        ask(
+                            ApprovalKind::SensitiveFile,
+                            Some(Capability::ReadFiles),
+                            "The task wants to search a folder that contains files that may hold passwords or keys. If you approve, the assistant may see their contents.".to_string(),
+                            false,
+                            "",
+                            vec![found],
+                        ),
+                        Effects::default(),
+                    );
+                }
+            }
+            Err(PathError::OutsideProject { .. } | PathError::SymlinkEscape { .. }) => {
+                return Judgement::Ask(
+                    ask(
+                        ApprovalKind::Other,
+                        Some(Capability::ReadFiles),
+                        "The task wants to search outside the project folder.".to_string(),
+                        false,
+                        "",
+                        vec![shown(p)],
+                    ),
+                    Effects::default(),
+                );
+            }
+            Err(e) => {
+                return Judgement::Ask(
+                    ask(
+                        ApprovalKind::Other,
+                        Some(Capability::ReadFiles),
+                        format!("The task wants to search a path Chalk could not check ({e})."),
+                        false,
+                        "",
+                        vec![shown(p)],
+                    ),
+                    Effects::default(),
+                );
+            }
+        }
+    }
+    if mode == GrantMode::Ask {
+        return Judgement::Ask(
+            ask(
+                ApprovalKind::Other,
+                Some(Capability::ReadFiles),
+                "Reading files in this project needs your approval.".to_string(),
+                true,
+                "",
+                paths,
+            ),
+            Effects::default(),
+        );
+    }
+    Judgement::Allow(Effects::default())
+}
+
+/// First sensitive file under `dir` (bounded walk). `.git` and build/dependency noise are skipped:
+/// git internals are not searched by the built-in search tool and would otherwise flag every repo.
+fn first_sensitive_in(root: &std::path::Path, dir: &std::path::Path) -> Option<String> {
+    let mut stack: Vec<(std::path::PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    let mut seen = 0usize;
+    while let Some((current, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&current) else { continue };
+        for entry in rd.flatten() {
+            seen += 1;
+            if seen > 4_000 {
+                return Some(".".to_string());
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            let rel = path.strip_prefix(root).ok().map(|p| p.to_string_lossy().replace('\\', "/"));
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if is_dir {
+                if depth < 6
+                    && name != ".git"
+                    && name != ".chalk-worktrees"
+                    && !crate::index::is_noise_dir(&name)
+                {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            let candidate = rel.unwrap_or_else(|| name.clone());
+            if crate::policy::is_sensitive(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn judge_edit(env: &JudgeEnv<'_>, req: &PermissionRequest) -> Judgement {
@@ -396,6 +518,32 @@ mod tests {
             Judgement::Ask(info, _) => assert!(!info.rememberable),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn searches_are_allowed_unless_they_could_see_a_sensitive_file() {
+        let (_t, guard) = setup();
+        let policy = Policy::default();
+        // No secrets in this folder: a project search is ordinary work.
+        assert!(matches!(
+            judge_with(TaskKind::Edit, &policy, &guard, &req(PermissionKind::Search, None, &["src"])),
+            Judgement::Allow(_)
+        ));
+        // A folder with a sensitive file asks instead of letting the search see it silently.
+        for paths in [&["."][..], &[][..]] {
+            match judge_with(TaskKind::Edit, &policy, &guard, &req(PermissionKind::Search, None, paths)) {
+                Judgement::Ask(info, _) => {
+                    assert_eq!(info.kind, ApprovalKind::SensitiveFile);
+                    assert!(!info.rememberable);
+                }
+                other => panic!("{paths:?}: {other:?}"),
+            }
+        }
+        // A path outside the project is reviewed too.
+        assert!(matches!(
+            judge_with(TaskKind::Edit, &policy, &guard, &req(PermissionKind::Search, None, &["/tmp"])),
+            Judgement::Ask(..)
+        ));
     }
 
     #[test]

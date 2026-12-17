@@ -156,9 +156,9 @@ impl Drop for GroupKill {
     }
 }
 
-/// Run `command` through the shell in `cwd` with a time limit. stdin is closed, the environment is
-/// told to be non-interactive and offline-minded, and the whole process group is killed on timeout
-/// or when the returned future is dropped.
+/// Run `command` through the shell in `cwd` with a time limit (`Duration::ZERO` waits until it
+/// finishes). stdin is closed, the environment is told to be non-interactive and offline-minded,
+/// and the whole process group is killed on timeout or when the returned future is dropped.
 pub async fn run_shell(command: &str, cwd: &Path, timeout: Duration) -> ShellResult {
     #[cfg(windows)]
     let mut cmd = {
@@ -225,18 +225,24 @@ pub async fn run_shell(command: &str, cwd: &Path, timeout: Duration) -> ShellRes
             }
         }));
     }
-    let waited = tokio::time::timeout(timeout, child.wait()).await;
-    let (status, timed_out) = match waited {
-        Ok(Ok(status)) => (Some(status), false),
-        Ok(Err(_)) => (None, false),
-        Err(_) => {
-            drop(guard); // kills the group
-            let _ = child.kill().await;
-            guard = GroupKill {
-                #[cfg(unix)]
-                pid: None,
-            };
-            (None, true)
+    let (status, timed_out) = if timeout.is_zero() {
+        match child.wait().await {
+            Ok(status) => (Some(status), false),
+            Err(_) => (None, false),
+        }
+    } else {
+        match tokio::time::timeout(timeout, child.wait()).await {
+            Ok(Ok(status)) => (Some(status), false),
+            Ok(Err(_)) => (None, false),
+            Err(_) => {
+                drop(guard); // kills the group
+                let _ = child.kill().await;
+                guard = GroupKill {
+                    #[cfg(unix)]
+                    pid: None,
+                };
+                (None, true)
+            }
         }
     };
     guard.disarm();
@@ -333,5 +339,8 @@ mod tests {
         // stdin is closed: a command that waits for input does not hang.
         let r = run_shell("cat", tmp.path(), Duration::from_secs(10)).await;
         assert!(r.ok, "{r:?}");
+        // A zero timeout means no time limit, not an immediate timeout.
+        let r = run_shell("sleep 0.1; echo finished", tmp.path(), Duration::ZERO).await;
+        assert!(r.ok && !r.timed_out && r.tail.contains("finished"), "{r:?}");
     }
 }

@@ -4,6 +4,7 @@
 use super::labels::{self, is_edit_tool};
 use super::meta::{self, TaskMeta};
 use super::permissions::{Effects, JudgeEnv, Judgement, judge};
+use super::review::{self, Review};
 use super::scrub::Scrubber;
 use super::verify::{self, Facts, pick_command, run_shell, tail_chars};
 use super::{Prepared, RunnerContext, TaskControl, one_line, plain_approval, state_label, summarize, task_ref};
@@ -22,7 +23,7 @@ use chalk_protocol::{
     AgentEvent, ApprovalForm, ApprovalKind, ChangeKind, CheckResult, CheckStatus, Decision, DiffPayload, LlmEndpoint, LogStream,
     MAX_DIFF_BYTES, Outcome, PlanStatus, PlanStep, StartTask, TaskKind, TaskState, Verification,
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
@@ -262,12 +263,16 @@ pub(super) async fn execute(ctx: &RunnerContext, start: StartTask, mut control: 
     let _ = crate::devdir::create_dir_private(&spec.engine_home);
 
     let heartbeat_every = (ctx.locks.config().stale_after / 3).max(Duration::from_secs(1));
+    let max_minutes = start.limits.max_minutes.max(1);
+    let deadline = Instant::now() + ctx.config.minute * max_minutes;
     let mut run = Run {
         ctx,
         start: &start,
         em,
         meta,
         started,
+        deadline,
+        wrap_up_sent: false,
         root,
         guard,
         baseline,
@@ -283,6 +288,7 @@ pub(super) async fn execute(ctx: &RunnerContext, start: StartTask, mut control: 
         events_closed: false,
         state: TaskState::Preflight,
         pending: BTreeMap::new(),
+        review_cache: HashMap::new(),
         pause: None,
         interrupts_outstanding: 0,
         commands_run: 0,
@@ -507,6 +513,13 @@ enum Reason {
     Files { paths: Vec<String>, kind: SuspectKind },
 }
 
+/// What to do with a request the local policy flagged as possibly risky.
+enum ReviewFlow {
+    Allow,
+    Deny(String),
+    AskUser,
+}
+
 struct ShellInfo {
     git: bool,
     command: String,
@@ -518,6 +531,9 @@ struct Run<'a> {
     em: Emitter,
     meta: TaskMeta,
     started: std::time::Instant,
+    /// The task's overall time limit (engine turns, verification and fix-up turns).
+    deadline: Instant,
+    wrap_up_sent: bool,
     root: std::path::PathBuf,
     guard: PathGuard,
     baseline: Baseline,
@@ -537,6 +553,8 @@ struct Run<'a> {
     events_closed: bool,
     state: TaskState,
     pending: BTreeMap<String, Pending>,
+    /// Safety reviewer decisions already made in this task, by [`review::cache_key`].
+    review_cache: HashMap<String, Review>,
     pause: Option<Pause>,
     interrupts_outstanding: u32,
     commands_run: u32,
@@ -935,9 +953,57 @@ impl Run<'_> {
                 self.log_system(format!("Refused \"{}\": {message}", one_line(&req.command.clone().unwrap_or_else(|| req.title.clone()), 120)));
                 self.deny(&req.id, &message).await;
             }
-            Judgement::Ask(info, fx) => self.raise_approval(Some(req.id.clone()), *info, fx),
+            Judgement::Ask(info, fx) => {
+                let mut info = *info;
+                match self.review_flow(&req, &mut info).await {
+                    ReviewFlow::Allow => self.grant(&req.id, fx).await,
+                    ReviewFlow::Deny(message) => {
+                        self.log_system(format!("Refused \"{}\": {message}", one_line(&req.command.clone().unwrap_or_else(|| req.title.clone()), 120)));
+                        self.deny(&req.id, &message).await;
+                    }
+                    ReviewFlow::AskUser => self.raise_approval(Some(req.id.clone()), info, fx),
+                }
+            }
         }
         None
+    }
+
+    /// Ask the safety reviewer about a flagged request, caching the answer for this task. `None`
+    /// means no reviewer could answer and the caller should fall back to the person.
+    async fn review_action(&mut self, req: &PermissionRequest, info: &AskInfo) -> Option<Review> {
+        let key = review::cache_key(info, req);
+        if let Some(decision) = self.review_cache.get(&key) {
+            return Some(decision.clone());
+        }
+        let llm = self.start.llm.clone()?;
+        if llm.base_url.trim().is_empty() || llm.api_key.trim().is_empty() || llm.model.trim().is_empty() {
+            return None;
+        }
+        let decision = review::review(&llm, self.ctx.config.review_timeout, &self.start.instruction, req, info).await?;
+        // Network/install decisions are shared across that capability for speed; a reviewer "ask"
+        // there is not shared, so a different URL or package gets its own look before bothering
+        // the person again.
+        let kind_shared = matches!(info.kind, ApprovalKind::Network | ApprovalKind::Install);
+        if !(kind_shared && decision.verdict == review::Verdict::Ask) {
+            self.review_cache.insert(key, decision.clone());
+        }
+        Some(decision)
+    }
+
+    /// Turn the reviewer's answer into what to do with a locally flagged request. A reviewer
+    /// `ask` keeps the person in the loop with the reviewer's note attached.
+    async fn review_flow(&mut self, req: &PermissionRequest, info: &mut AskInfo) -> ReviewFlow {
+        match self.review_action(req, info).await {
+            None => ReviewFlow::AskUser,
+            Some(decision) => match decision.verdict {
+                review::Verdict::Allow => ReviewFlow::Allow,
+                review::Verdict::Deny => ReviewFlow::Deny(decision.refusal()),
+                review::Verdict::Ask => {
+                    info.reason = format!("{} The safety reviewer wants you to decide: {}", info.reason, decision.reason);
+                    ReviewFlow::AskUser
+                }
+            },
+        }
     }
 
     /// The coding assistant asked the person a question: surface its form as an approval.
@@ -1353,14 +1419,14 @@ Do not overwrite changes you did not make.",
     async fn drive(&mut self, control: &mut mpsc::UnboundedReceiver<TaskControl>) -> End {
         let max_minutes = self.start.limits.max_minutes.max(1);
         let limit = self.ctx.config.minute * max_minutes;
-        let deadline = Instant::now() + limit;
+        let deadline = self.deadline;
         let wrap_span = self.ctx.config.wrap_up_before.min(limit / 3);
         let wrap_up_at = deadline - wrap_span;
-        let mut wrap_up_pending = wrap_span > Duration::ZERO && wrap_up_at > Instant::now();
         let mut tick = tokio::time::interval(self.ctx.config.tick);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut events_open = true;
+        let mut events_open = !self.events_closed;
         loop {
+            let wrap_up_pending = !self.wrap_up_sent && wrap_span > Duration::ZERO;
             tokio::select! {
                 biased;
                 ctl = next_control(control) => match ctl {
@@ -1392,7 +1458,7 @@ Do not overwrite changes you did not make.",
                     }
                 }
                 _ = tokio::time::sleep_until(wrap_up_at), if wrap_up_pending => {
-                    wrap_up_pending = false;
+                    self.wrap_up_sent = true;
                     self.request_wrap_up(deadline).await;
                 }
                 _ = tokio::time::sleep_until(deadline) => {
@@ -1450,6 +1516,54 @@ fn not_run() -> CheckResult {
 
 fn not_available() -> CheckResult {
     CheckResult { command: None, status: CheckStatus::NotAvailable, output_tail: None }
+}
+
+/// A stable summary of what the work tree looks like, so the runner can tell whether a repair
+/// turn actually changed anything before running the checks again.
+fn report_signature(report: &AfterReport) -> String {
+    let mut s = String::new();
+    for f in &report.changed_files {
+        s.push_str(&format!("{}|{:?}|{}|{}|{}|{}\n", f.path, f.kind, f.additions, f.deletions, f.redacted, f.had_prior_changes));
+    }
+    s.push_str(&format!(
+        "{}|{}|{}|{}|{}|{}",
+        report.branch_changed,
+        report.head_moved,
+        report.branch_after.as_deref().unwrap_or(""),
+        report.head_after.as_deref().unwrap_or(""),
+        report.branch_before.as_deref().unwrap_or(""),
+        report.head_before.as_deref().unwrap_or("")
+    ));
+    if let Some(patch) = &report.patch {
+        s.push_str(&patch.patch);
+    }
+    s
+}
+
+/// The prompt that sends a failed build/test check back to the coding engine so it can fix it
+/// instead of the task stopping at the first failure.
+fn repair_prompt(build: &CheckResult, tests: &CheckResult) -> String {
+    let mut s = String::from(
+        "Chalk ran the project's checks after your last turn, and they failed. Fix the problem, then finish with a short summary of what you changed. Do not reset, stash, switch branches or discard existing work.",
+    );
+    for (name, r) in [("Build", build), ("Tests", tests)] {
+        if r.status != CheckStatus::Failed {
+            continue;
+        }
+        s.push_str(&format!("\n\n{name} check failed"));
+        if let Some(cmd) = &r.command {
+            s.push_str(&format!(" (`{cmd}`)"));
+        }
+        s.push(':');
+        if let Some(tail) = &r.output_tail {
+            let tail = tail_chars(tail, 3000);
+            if !tail.trim().is_empty() {
+                s.push('\n');
+                s.push_str(&tail);
+            }
+        }
+    }
+    s
 }
 
 fn empty_report(baseline: &Baseline) -> AfterReport {
@@ -1558,7 +1672,23 @@ impl Run<'_> {
                 return Ok(CheckResult { command: Some(command), status: CheckStatus::NotRun, output_tail: Some(why) });
             }
             crate::policy::Verdict::Ask(info) => {
-                if !self.ask_blocking(info, control).await? {
+                let mut info = info;
+                let req = PermissionRequest {
+                    id: String::new(),
+                    kind: PermissionKind::Shell,
+                    title: format!("Run the project's {word} check"),
+                    command: Some(info.command.clone()),
+                    paths: info.paths.clone(),
+                };
+                let allowed = match self.review_flow(&req, &mut info).await {
+                    ReviewFlow::Allow => true,
+                    ReviewFlow::Deny(why) => {
+                        notes.push(format!("The {word} check was not run: {why}"));
+                        return Ok(CheckResult { command: Some(command), status: CheckStatus::NotRun, output_tail: Some(why) });
+                    }
+                    ReviewFlow::AskUser => self.ask_blocking(info, control).await?,
+                };
+                if !allowed {
                     notes.push(format!("The {word} check was not run because it was not approved."));
                     return Ok(CheckResult {
                         command: Some(command),
@@ -1774,7 +1904,12 @@ impl Run<'_> {
                     break;
                 }
                 Ok(Some(EngineEvent::Permission(req))) => {
-                    let allow = matches!(req.kind, crate::engine::PermissionKind::Read | crate::engine::PermissionKind::Edit);
+                    let allow = matches!(
+                        req.kind,
+                        crate::engine::PermissionKind::Read
+                            | crate::engine::PermissionKind::Edit
+                            | crate::engine::PermissionKind::Search
+                    );
                     let answer = session.reply_permission(
                         &req.id,
                         allow,
@@ -1797,57 +1932,136 @@ impl Run<'_> {
         }
     }
 
-    async fn finish(mut self, end: End, control: &mut mpsc::UnboundedReceiver<TaskControl>) -> Outcome {
-        let engine_ok = matches!(end, End::Finished { .. });
-        match &end {
-            End::Finished { .. } | End::Failed { .. } | End::EngineInterrupted => self.shutdown_engine().await,
-            _ => self.stop_engine().await,
+    async fn finish(mut self, mut end: End, control: &mut mpsc::UnboundedReceiver<TaskControl>) -> Outcome {
+        let mut engine_stopped = false;
+        if !matches!(end, End::Finished { .. }) {
+            match &end {
+                End::Failed { .. } | End::EngineInterrupted => self.shutdown_engine().await,
+                _ => self.stop_engine().await,
+            }
+            engine_stopped = true;
         }
         self.flush_text(true);
-        self.final_external_check().await;
 
         let kind = self.start.kind;
-        let (report, report_error) = match self.baseline.report_after(&ReportOptions::default()).await {
+        let (mut report, mut report_error) = match self.baseline.report_after(&ReportOptions::default()).await {
             Ok(r) => (r, None),
             Err(e) => (empty_report(&self.baseline), Some(e.to_string())),
         };
         self.emit_file_changes(&report);
 
-        let attributed: BTreeSet<String> = self.monitor.engine_paths().into_iter().chain(self.announced.iter().cloned()).collect();
-        let external: Vec<String> = self.flagged_external.iter().filter(|p| !attributed.contains(*p)).cloned().collect();
-        let scope = self.scope();
-        let undeclared: Vec<String> = if kind == TaskKind::Edit && !scope.is_empty() {
-            report
-                .changed_files
-                .iter()
-                .map(|f| f.path.clone())
-                .filter(|p| !scope.iter().any(|s| paths_overlap(p, s)) && !external.contains(p))
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        // Run the project's own checks (Edit tasks whose engine finished).
+        // Run the project's own checks (Edit tasks whose engine finished). A failed check does not
+        // end the task on the spot: the failure output goes back to the engine, which gets another
+        // turn to fix it, and the checks run again until they pass or the task's time runs out.
         let mut notes: Vec<String> = Vec::new();
         let mut stop: Option<Stop> = None;
         let (mut build, mut tests) = if kind == TaskKind::Inspect { (not_available(), not_available()) } else { (not_run(), not_run()) };
         let mut ran_checks = false;
-        if kind == TaskKind::Edit && engine_ok && report_error.is_none() {
+        if kind == TaskKind::Edit && matches!(end, End::Finished { .. }) && report_error.is_none() {
             self.activity("Checking the result".to_string(), None, None);
-            match self.run_check(CommandKind::Build, control, &mut notes).await {
-                Ok(b) => {
-                    build = b;
-                    match self.run_check(CommandKind::Test, control, &mut notes).await {
-                        Ok(t) => {
-                            tests = t;
-                            ran_checks = true;
+            loop {
+                let mut checked = true;
+                match self.run_check(CommandKind::Build, control, &mut notes).await {
+                    Ok(b) => {
+                        build = b;
+                        match self.run_check(CommandKind::Test, control, &mut notes).await {
+                            Ok(t) => {
+                                tests = t;
+                                ran_checks = true;
+                            }
+                            Err(s) => {
+                                stop = Some(s);
+                                checked = false;
+                            }
                         }
-                        Err(s) => stop = Some(s),
+                    }
+                    Err(s) => {
+                        stop = Some(s);
+                        checked = false;
                     }
                 }
-                Err(s) => stop = Some(s),
+                if !checked || stop.is_some() {
+                    break;
+                }
+                let failed_build = build.status == CheckStatus::Failed;
+                let failed_tests = tests.status == CheckStatus::Failed;
+                if !failed_build && !failed_tests {
+                    break;
+                }
+                if !matches!(end, End::Finished { .. }) || Instant::now() >= self.deadline {
+                    break;
+                }
+                // Remember the current shape of the work tree before asking for a fix, so a turn
+                // that changes nothing does not loop forever.
+                if let Ok(after) = self.baseline.report_after(&ReportOptions::default()).await {
+                    self.emit_file_changes(&after);
+                    report = after;
+                }
+                let last_summary = match &end {
+                    End::Finished { summary } => Some(summary.clone()),
+                    _ => None,
+                };
+                let what = match (failed_build, failed_tests) {
+                    (true, true) => "build and tests",
+                    (true, false) => "build",
+                    _ => "tests",
+                };
+                self.log_system(format!("The {what} check failed. Asking the assistant to fix it and try again."));
+                self.activity(format!("Fixing the failed {what}"), None, None);
+                let prompt = self.em.scrub.text(&repair_prompt(&build, &tests));
+                let call = self.session.send_message(&prompt);
+                match timeout(self.ctx.config.engine_call_timeout, call).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        end = End::EngineGone(format!("The coding assistant could not continue after the failed check: {e}"));
+                        break;
+                    }
+                    Err(_) => {
+                        end = End::EngineGone("The coding assistant did not respond when asked to fix the failed check.".to_string());
+                        break;
+                    }
+                }
+                let next_end = self.drive(control).await;
+                if !matches!(next_end, End::Finished { .. }) {
+                    end = next_end;
+                    break;
+                }
+                match self.baseline.report_after(&ReportOptions::default()).await {
+                    Ok(after) => {
+                        self.emit_file_changes(&after);
+                        let changed = report_signature(&after) != report_signature(&report);
+                        report = after;
+                        if !changed {
+                            if let Some(summary) = last_summary {
+                                end = End::Finished { summary };
+                            } else {
+                                end = next_end;
+                            }
+                            self.log_system("The assistant made no further changes after the failed check, so there is nothing more to try.");
+                            break;
+                        }
+                        end = next_end;
+                    }
+                    Err(e) => {
+                        report_error = Some(e.to_string());
+                        end = next_end;
+                        break;
+                    }
+                }
+                self.activity("Checking the result".to_string(), None, None);
             }
         }
+
+        if !engine_stopped {
+            match &end {
+                End::Finished { .. } | End::Failed { .. } | End::EngineInterrupted | End::EngineGone(_) => {
+                    self.shutdown_engine().await;
+                }
+                _ => self.stop_engine().await,
+            }
+        }
+        self.flush_text(true);
+        self.final_external_check().await;
 
         // The tree as it is left (running a build can change it too).
         let mut final_report = report;
@@ -1860,6 +2074,21 @@ impl Run<'_> {
             }
             final_report = after;
         }
+
+        let engine_ok = matches!(end, End::Finished { .. });
+        let attributed: BTreeSet<String> = self.monitor.engine_paths().into_iter().chain(self.announced.iter().cloned()).collect();
+        let external: Vec<String> = self.flagged_external.iter().filter(|p| !attributed.contains(*p)).cloned().collect();
+        let scope = self.scope();
+        let undeclared: Vec<String> = if kind == TaskKind::Edit && !scope.is_empty() {
+            final_report
+                .changed_files
+                .iter()
+                .map(|f| f.path.clone())
+                .filter(|p| !scope.iter().any(|s| paths_overlap(p, s)) && !external.contains(p))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let changed_paths: Vec<String> = final_report.changed_files.iter().map(|f| f.path.clone()).collect();
         let repo_changed = !final_report.changed_files.is_empty() || final_report.head_moved || final_report.branch_changed;

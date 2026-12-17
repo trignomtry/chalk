@@ -30,7 +30,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::devdir::create_dir_private;
-use crate::git;
+use crate::git::{self, ChangeClass};
 
 /// Folder (inside the project) that holds the linked worktrees.
 pub const DIR: &str = ".chalk-worktrees";
@@ -196,8 +196,89 @@ impl Worktree {
         }
         let mut wt = Worktree { repo: root, path, base, start_tree: String::new(), task_id: task_id.to_string(), source_branch };
         wt.mirror_uncommitted().await?;
+        wt.link_shared_caches().await;
         wt.start_tree = wt.snapshot_tree().await?;
         Ok(wt)
+    }
+
+    /// Link the main project's ignored dependency/build caches (`target`, `node_modules`, Gradle
+    /// caches, …) into the worktree when they exist. Without this every task compiles every
+    /// dependency from scratch; the caches are git-ignored so the worktree still stays clean and
+    /// only source changes are ever applied back.
+    async fn link_shared_caches(&self) {
+        const CACHE_DIRS: &[&str] = &[
+            "target",
+            "node_modules",
+            ".venv",
+            "venv",
+            ".gradle",
+            ".next",
+            ".nuxt",
+            ".cache",
+            ".terraform",
+            ".pytest_cache",
+            ".mypy_cache",
+            ".turbo",
+            ".parcel-cache",
+            ".svelte-kit",
+            "Pods",
+            "DerivedData",
+            "vendor",
+        ];
+        let mut found: Vec<PathBuf> = Vec::new();
+        let mut stack: Vec<(PathBuf, String, usize)> = vec![(self.repo.clone(), String::new(), 0)];
+        let mut seen = 0usize;
+        while let Some((dir, rel, depth)) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for entry in rd.flatten() {
+                seen += 1;
+                if seen > 2_000 || found.len() >= 24 {
+                    break;
+                }
+                let Ok(ft) = entry.file_type() else { continue };
+                if !ft.is_dir() || ft.is_symlink() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let child_rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+                if CACHE_DIRS.contains(&name.as_str()) {
+                    found.push(PathBuf::from(&child_rel));
+                    continue;
+                }
+                if depth < 3 && !name.starts_with('.') && name != "node_modules" && name != "target" {
+                    stack.push((entry.path(), child_rel, depth + 1));
+                }
+            }
+        }
+        found.sort();
+        for rel in found {
+            let src = self.repo.join(&rel);
+            let dst = self.path.join(&rel);
+            if dst.exists() || std::fs::symlink_metadata(&dst).is_ok() {
+                continue;
+            }
+            let rel_s = rel.to_string_lossy().replace('\\', "/");
+            // Only touch ignored paths, so the linked cache never appears as a worktree change.
+            // (`GIT_LITERAL_PATHSPECS` is incompatible with check-ignore, so run this one plainly.)
+            let ignored = tokio::process::Command::new("git")
+                .args(["-c", "core.fsmonitor=false", "check-ignore", "-q", &format!("{rel_s}/")])
+                .current_dir(&self.path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ignored {
+                continue;
+            }
+            if let Some(parent) = dst.parent()
+                && std::fs::create_dir_all(parent).is_err()
+            {
+                continue;
+            }
+            link_dir(&src, &dst);
+        }
     }
 
     /// Record the current worktree content as a git tree object, then put the index back on HEAD so
@@ -244,7 +325,12 @@ impl Worktree {
             }
         }
         // Untracked-but-not-ignored files are not in `git diff`.
-        let untracked = git::untracked_files(&self.repo, &[]).await.map_err(|e| WorktreeError::Git(e.to_string()))?;
+        let untracked: Vec<String> = status
+            .changed
+            .iter()
+            .filter(|c| c.class == ChangeClass::Untracked && c.xy() == "??")
+            .map(|c| c.path.clone())
+            .collect();
         for rel in untracked {
             if rel == DIR || rel.starts_with(&format!("{DIR}/")) {
                 continue;
@@ -319,6 +405,18 @@ impl Worktree {
         let _ = git(&self.repo, &["worktree", "prune"], None, 1024 * 1024).await;
     }
 }
+
+/// Best-effort symlink for a shared cache directory (skipped where symlinks are unavailable).
+#[cfg(unix)]
+fn link_dir(src: &Path, dst: &Path) {
+    let _ = std::os::unix::fs::symlink(src, dst);
+}
+#[cfg(windows)]
+fn link_dir(src: &Path, dst: &Path) {
+    let _ = std::os::windows::fs::symlink_dir(src, dst);
+}
+#[cfg(not(any(unix, windows)))]
+fn link_dir(_src: &Path, _dst: &Path) {}
 
 /// Add `.chalk-worktrees/` to this repository's local exclude file. A tracked `.gitignore` is never
 /// modified.

@@ -48,6 +48,9 @@ pub enum PermissionKind {
     Edit,
     Shell,
     Network,
+    /// A content search inside the project (for example OpenCode's grep tool). The engine may not
+    /// name every file it will scan, so the runner checks the search folder for sensitive files.
+    Search,
     /// A path outside the project directory.
     External,
     Other,

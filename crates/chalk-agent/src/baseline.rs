@@ -146,45 +146,52 @@ pub struct RepoSnapshot {
 }
 
 async fn snapshot(root: &Path, cache: &mut HashCache) -> Result<RepoSnapshot, BaselineError> {
-    if git::is_repo(root).await {
-        let st = git::status(root).await?;
-        let entries: Vec<(String, String)> = st.changed.iter().map(|c| (c.path.clone(), c.xy())).collect();
-        let root_buf = root.to_path_buf();
-        let taken = std::mem::take(cache);
-        let (files, taken) = tokio::task::spawn_blocking(move || {
-            let mut cache = taken;
-            let mut budget = HASH_BUDGET;
-            let mut files = BTreeMap::new();
-            for (rel, xy) in entries {
-                let fp = fingerprint(&root_buf, &rel, &mut cache, &mut budget);
-                files.insert(rel, FileState { xy, fingerprint: fp });
-            }
-            (files, cache)
-        })
-        .await
-        .map_err(|e| BaselineError::Io(e.to_string()))?;
-        *cache = taken;
-        Ok(RepoSnapshot { is_git: true, branch: st.branch, head: st.head, detached: st.detached, files })
-    } else {
-        let root_buf = root.to_path_buf();
-        let taken = std::mem::take(cache);
-        let (files, taken) = tokio::task::spawn_blocking(move || {
-            let mut cache = taken;
-            let mut budget = HASH_BUDGET;
-            let mut rels = Vec::new();
-            crate::index::walk(&root_buf, "", FOLDER_FILE_CAP, &mut rels);
-            let mut files = BTreeMap::new();
-            for rel in rels {
-                let fp = fingerprint(&root_buf, &rel, &mut cache, &mut budget);
-                files.insert(rel, FileState { xy: String::new(), fingerprint: fp });
-            }
-            (files, cache)
-        })
-        .await
-        .map_err(|e| BaselineError::Io(e.to_string()))?;
-        *cache = taken;
-        Ok(RepoSnapshot { is_git: false, branch: None, head: None, detached: false, files })
+    // One `git status` call decides both "is this a repository?" and the changed files; a separate
+    // `rev-parse` before every poll doubled the process spawns for no benefit.
+    match git::status(root).await {
+        Ok(st) => {
+            let entries: Vec<(String, String)> = st.changed.iter().map(|c| (c.path.clone(), c.xy())).collect();
+            let root_buf = root.to_path_buf();
+            let taken = std::mem::take(cache);
+            let (files, taken) = tokio::task::spawn_blocking(move || {
+                let mut cache = taken;
+                let mut budget = HASH_BUDGET;
+                let mut files = BTreeMap::new();
+                for (rel, xy) in entries {
+                    let fp = fingerprint(&root_buf, &rel, &mut cache, &mut budget);
+                    files.insert(rel, FileState { xy, fingerprint: fp });
+                }
+                (files, cache)
+            })
+            .await
+            .map_err(|e| BaselineError::Io(e.to_string()))?;
+            *cache = taken;
+            Ok(RepoSnapshot { is_git: true, branch: st.branch, head: st.head, detached: st.detached, files })
+        }
+        Err(GitError::NotARepo(_)) => folder_snapshot(root, cache).await,
+        Err(e) => Err(BaselineError::Git(e)),
     }
+}
+
+async fn folder_snapshot(root: &Path, cache: &mut HashCache) -> Result<RepoSnapshot, BaselineError> {
+    let root_buf = root.to_path_buf();
+    let taken = std::mem::take(cache);
+    let (files, taken) = tokio::task::spawn_blocking(move || {
+        let mut cache = taken;
+        let mut budget = HASH_BUDGET;
+        let mut rels = Vec::new();
+        crate::index::walk(&root_buf, "", FOLDER_FILE_CAP, &mut rels);
+        let mut files = BTreeMap::new();
+        for rel in rels {
+            let fp = fingerprint(&root_buf, &rel, &mut cache, &mut budget);
+            files.insert(rel, FileState { xy: String::new(), fingerprint: fp });
+        }
+        (files, cache)
+    })
+    .await
+    .map_err(|e| BaselineError::Io(e.to_string()))?;
+    *cache = taken;
+    Ok(RepoSnapshot { is_git: false, branch: None, head: None, detached: false, files })
 }
 
 /// Options for [`Baseline::report_after`].
