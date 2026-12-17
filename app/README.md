@@ -50,6 +50,9 @@ cd app && npm install        # only needed once for @tauri-apps/cli
 ./build-mac.sh --debug       # debug build
 ./install-mac.sh             # build, quit the running app, and replace /Applications/Chalk.app
 open mac/build/Chalk.app
+./install-ios.sh             # build, then install + launch on every connected paired iPhone
+./install-ios.sh --device "Trig"   # only one phone
+./install-ios.sh --no-build        # reinstall the last build
 ```
 
 The old entry points `./mac/build.sh` and `./ios/install.sh` now forward here. The Mac build

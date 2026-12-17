@@ -148,6 +148,7 @@ cd app && npm install
 ./app/install-mac.sh        # build and replace /Applications/Chalk.app (quits the old app)
 ./mac/build.sh              # the old entry point forwards here
 ./app/build-ios.sh          # signed Release build, install and launch on the paired iPhone
+./app/install-ios.sh        # build once, then install + launch on every connected paired iPhone
 ./ios/install.sh            # the old entry point forwards here
 ```
 
