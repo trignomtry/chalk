@@ -11,6 +11,9 @@
 //! POST   /api/apps/{id}/permissions      {permissions: [...]}  the ones to allow; every other
 //!                                        permission the app asks for is turned off
 //! GET    /api/apps/{id}/source           logic source and interface document, for transparency
+//! GET    /api/apps/{id}/files            files attached to the bit, with sizes
+//! POST   /api/apps/{id}/files            raw body; `x-file-name` and `content-type` headers
+//! DELETE /api/apps/{id}/files/{file_id}  remove one attached file
 //! POST   /api/apps/proposals/{id}/approve
 //! POST   /api/apps/proposals/{id}/dismiss
 //! GET    /api/apps/jobs/{id}             build progress
@@ -23,6 +26,7 @@ use std::sync::Arc;
 
 use axum::{
     Json,
+    body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -35,6 +39,7 @@ use super::{
     generate::{self, CodeModel, GenRequest, Scope},
     runtime::{self, RunEvent},
     spec::{AppMeta, Proposal, valid_app_id, valid_job_id, valid_proposal_id},
+    store::{FileMeta, valid_file_id},
 };
 use crate::{
     AppState, auth,
@@ -573,4 +578,122 @@ pub async fn app_source(State(st): State<Arc<AppState>>, headers: HeaderMap, Pat
         "build": st.build.store.read_build_report(&user.username, &id, meta.logic_version).unwrap_or(Value::Null),
     }))
     .into_response()
+}
+
+// ---- attached files --------------------------------------------------------------------------
+
+fn uses_files(meta: &AppMeta) -> bool {
+    meta.all_capabilities().iter().any(|c| c == "files")
+}
+
+fn files_response(st: &AppState, user: &str, meta: &AppMeta) -> Response {
+    let files = st.build.store.list_files(user, &meta.id);
+    let bytes: u64 = files.iter().map(|f| f.size).sum();
+    Json(json!({
+        "files": files,
+        "bytes": bytes,
+        "limit": st.usage.limits_for(user).caps.build_files_bytes_per_app,
+    }))
+    .into_response()
+}
+
+pub async fn app_files(State(st): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let user = match require_user(&st, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if !valid_app_id(&id) {
+        return no_such_app();
+    }
+    let Some(meta) = st.build.store.get(&user.username, &id) else {
+        return no_such_app();
+    };
+    files_response(&st, &user.username, &meta)
+}
+
+pub async fn app_file_upload(State(st): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<String>, body: Bytes) -> Response {
+    let user = match require_user(&st, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if !valid_app_id(&id) {
+        return no_such_app();
+    }
+    let Some(meta) = st.build.store.get(&user.username, &id) else {
+        return no_such_app();
+    };
+    if !uses_files(&meta) {
+        return json_error(StatusCode::BAD_REQUEST, "This bit doesn't take files.");
+    }
+    if body.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "The file is empty.");
+    }
+    let caps = st.usage.limits_for(&user.username).caps;
+    if caps.build_file_bytes > 0 && body.len() as u64 > caps.build_file_bytes {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("Files for a bit are limited to {} MB.", caps.build_file_bytes / (1024 * 1024)),
+        );
+    }
+    let files = st.build.store.list_files(&user.username, &id);
+    if caps.build_files_per_app > 0 && files.len() as u64 >= caps.build_files_per_app {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("This bit may keep at most {} files.", caps.build_files_per_app),
+        );
+    }
+    let total: u64 = files.iter().map(|f| f.size).sum::<u64>() + body.len() as u64;
+    if caps.build_files_bytes_per_app > 0 && total > caps.build_files_bytes_per_app {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("This bit's files are limited to {} MB in total.", caps.build_files_bytes_per_app / (1024 * 1024)),
+        );
+    }
+    let raw_name = headers
+        .get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .map(crate::percent_decode)
+        .unwrap_or_default();
+    if raw_name.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Missing file name.");
+    }
+    let mime = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .chars()
+        .take(120)
+        .collect::<String>();
+    let file = FileMeta {
+        id: new_id("file"),
+        name: crate::docs::safe_file_name(&raw_name),
+        size: body.len() as u64,
+        mime: if mime.trim().is_empty() { "application/octet-stream".into() } else { mime },
+        created_at: now(),
+    };
+    match st.build.store.save_file(&user.username, &id, &file, &body) {
+        Ok(()) => Json(json!(file)).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn app_file_delete(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, file_id)): Path<(String, String)>,
+) -> Response {
+    let user = match require_user(&st, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if !valid_app_id(&id) || !valid_file_id(&file_id) {
+        return no_such_app();
+    }
+    if st.build.store.get(&user.username, &id).is_none() {
+        return no_such_app();
+    }
+    match st.build.store.delete_file(&user.username, &id, &file_id) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }

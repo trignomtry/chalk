@@ -121,7 +121,7 @@
 
   /** Renders `tree` and returns `{element, update(tree), destroy()}`.
    *  `onEvent({action, payload, inputs})` must return a promise; the canvas is busy until it settles. */
-  function mount(host, tree, { onEvent } = {}) {
+  function mount(host, tree, { onEvent, onUpload } = {}) {
     let busy = false;
     let lastServer = new Map(); // input name → value the server last sent
     let root = null;
@@ -310,6 +310,36 @@
             applyReply(reply, f);
           });
           return f;
+        }
+        case 'file': {
+          const wrap = node('div', 'cv-file');
+          const input = document.createElement('input'); input.type = 'file'; input.hidden = true;
+          if (n.accept) input.accept = n.accept;
+          if (n.multiple) input.multiple = true;
+          const pick = node('button', 'btn cv-button', n.label); pick.type = 'button';
+          const status = node('span', 'cv-sub cv-file-status');
+          pick.onclick = () => input.click();
+          input.onchange = async () => {
+            const files = Array.from(input.files || []);
+            if (!files.length) return;
+            if (!onUpload) { status.textContent = 'Attaching files is not available here.'; return; }
+            pick.disabled = true; status.textContent = files.length > 1 ? 'Uploading…' : `Uploading ${files[0].name}…`;
+            try {
+              const metas = [];
+              for (const f of files) metas.push(await onUpload(f));
+              status.textContent = metas.map((m) => m.name).join(', ');
+              const base = n.event.payload && typeof n.event.payload === 'object' ? n.event.payload : {};
+              const reply = await send({ action: n.event.action, payload: { ...base, files: metas } }, scope);
+              applyReply(reply);
+            } catch (e) {
+              status.textContent = (e && e.message) || 'Upload failed.';
+            } finally {
+              pick.disabled = false;
+              input.value = '';
+            }
+          };
+          wrap.append(pick, status, input);
+          return wrap;
         }
         default: return document.createDocumentFragment();
       }

@@ -10,17 +10,34 @@ agent is the Rust crate `crates/chalk-protocol` (the source of truth for those t
 ```
  phone / web / Mac client ──HTTPS──▶ Chalk Cloud (src/buildpro/) ◀──outbound HTTPS── Chalk Desktop Agent
    start a task, watch, approve        auth · entitlements · usage         (crates/chalk-agent)
-                                        projects metadata · task history     registry · policy · locks
+                                        projects metadata · task history     registry · policy · worktrees
                                         task queue · event log               engine adapter → OpenCode
                                         model proxy (keys stay here)         runs git, tests, edits locally
 ```
+
+## Worktrees: many tasks, one project
+
+Editing tasks do **not** work directly in the person's checked-out folder. The Desktop Agent creates
+a lightweight linked git worktree under `./.chalk-worktrees/<taskId>` (the same object database, no
+second clone), mirrors any uncommitted work into it, and the coding engine runs there. Every task
+gets its own copy, so two tasks can work on the same project — even the same files — without one
+waiting for the other.
+
+When a task finishes and its checks pass, the agent applies its changes back to the real working
+tree. **Only one worktree is applied at a time.** The agent tries a normal `git apply`; if the
+project moved on, it does a three-way merge with the person's index backed up and restored around
+it; if hunks conflict, a second coding-agent pass is asked to reconcile the files (read and edit
+only, no commands). The worktree is removed only after its changes are safely in the project. A
+task that fails, is cancelled or cannot be applied keeps its worktree, and the task says where it
+is. Uncommitted changes in the project are never reset, stashed or overwritten; `.chalk-worktrees/`
+is added to the repository's local exclude file, never to a tracked `.gitignore`.
 
 ## Responsibilities
 
 | Piece | Owns | Never does |
 |---|---|---|
 | **Chalk Cloud** `src/buildpro/` | sign-in, Pro entitlement checks, usage metering, device pairing and tokens, project *metadata* mirror, task queue/orchestration, task + event history, the model proxy, push notifications, memory coordination | execute code, touch the user's files, hold provider keys in the agent's reach |
-| **Desktop Agent** `crates/chalk-agent` | local workspace authorization, project registry, path/command policy, locks, change monitoring, running the engine, git/test verification, diffs | listen on a port, accept commands except from Chalk Cloud over its own outbound connection, widen its own permissions remotely |
+| **Desktop Agent** `crates/chalk-agent` | local workspace authorization, project registry, path/command policy, worktrees and apply, change monitoring, running the engine, git/test verification, diffs | listen on a port, accept commands except from Chalk Cloud over its own outbound connection, widen its own permissions remotely |
 | **Engine adapter** `chalk-agent::engine` | start/stream/cancel one coding run behind a trait; the OpenCode implementation | decide policy (the agent does) |
 | **Project registry** `chalk-agent::registry` | cached project identity and knowledge (path, git identity, language, commands, summaries, freshness) | act as the source of truth: the filesystem and Git always win |
 | **Memory** `src/memstore/` | durable summaries/decisions per project (`project` category) | store source code |
@@ -36,20 +53,30 @@ agent is the Rust crate `crates/chalk-protocol` (the source of truth for those t
 * The cloud can only **narrow** the agent's permissions. Authorising folders, connecting an arbitrary
   path, and widening a grant happen locally (CLI) on the computer.
 * Remote clients can connect only repositories *discovered inside folders the person authorised*.
-* Sensitive files (`.env`, keys, credentials) are never read into prompts, never sent to the cloud and
-  never part of a diff; they are listed as "changed (content hidden)".
+* Sensitive files (`.env`, keys, credentials) are never read silently: every read or edit asks the
+  person first, is never remembered, and its content is redacted from logs, events and diffs (listed as
+  "changed (content hidden)"). If the person approves a read, the assistant sees it for that task.
+* Nothing is hard-denied by the engine. All of OpenCode's tools are enabled (`read`, `glob`, `grep`,
+  `edit`/`write`/`patch`, `shell`, `webfetch`, `websearch`, `generate_image`, `skill`, `subagent`, Code
+  Mode `execute`, the todo checklist and the question tool); anything that changes files, runs
+  commands, installs packages, uses the network, looks outside the project or touches a sensitive
+  file raises an approval. The only refusals are the project's own grants set to `deny`.
 * Destructive commands (reset --hard, clean, rm -rf outside build dirs, force push, branch switches…),
-  pushes and deploys always raise an approval to the person; they cannot be pre-approved forever.
+  pushes, deploys and questions always raise an approval to the person; they cannot be pre-approved
+  forever. A question approval carries `form.fields`; its answer is sent back as `answer` (an object
+  keyed by field) and relayed to the coding engine.
 * The engine runs with its own config/data directories inside the agent's dev directory, bound to
   127.0.0.1 with a per-run password, with the model reached only through the cloud's metered proxy.
 * The working tree is never reset, stashed or cleaned by Chalk. External changes pause the task.
 
 ## Task lifecycle
 
-`queued → preflight → running ⇄ waiting_approval / paused → (final)`. Final states: `succeeded` (engine
+`queued → preflight → running ⇄ waiting_approval / paused → applying → (final)`. Final states: `succeeded` (engine
 finished and every check that could run passed), `completed_unverified` (finished, but nothing could
 confirm it — no tests/build), `failed`, `cancelled`, `interrupted` (agent or connection lost; work so far is
-preserved), `rejected` (refused before starting). The cloud never reports success because the agent
+preserved), `rejected` (refused before starting). A successful editing task spends its last moments
+applying its worktree to the real project before it reports `succeeded`; other clients see
+"Applying the changes to your project" while that happens. The cloud never reports success because the agent
 process stopped; it reports what the agent verified.
 
 If the agent is offline, a task is **not** started: the client gets `409 agent_offline` with a plain
@@ -102,7 +129,8 @@ activeTaskId? }` (`usable` = device online and freshness not `unavailable`).
 ### Tasks
 * `POST /api/buildpro/tasks` `{ projectId, instruction, kind?: "edit"|"inspect", intentPaths?: [string],
   parentTaskId?, queueIfOffline?: bool }` → `202 { task: Task }`. Errors: `409 agent_offline`,
-  `409 project_busy {code, error, holderTaskId}`, `409 project_unavailable`, `404`, `429 usage_limit`.
+  `409 project_unavailable`, `404`, `429 usage_limit`. Another task in the same project does not block it:
+  editing tasks run in their own worktrees.
 * `GET /api/buildpro/tasks?projectId=&limit=&before=` → `{ tasks:[TaskSummary] }`
 * `GET /api/buildpro/tasks/{id}` → `{ task: Task }` (includes `outcome` and, when present, `outcome.diff.patch`).
 * `GET /api/buildpro/tasks/{id}/events?offset=0` → NDJSON, one `EventEnvelope` per line (`{seq,at,event}` with
@@ -110,15 +138,21 @@ activeTaskId? }` (`usable` = device online and freshness not `unavailable`).
   emits `{"type":"resume"}` once, then follows live until the task is final (the same contract as
   `/api/chat/turn/{id}`). Safe to reconnect with the number of lines already received.
 * `POST /api/buildpro/tasks/{id}/cancel` → `{ task }`
-* `POST /api/buildpro/tasks/{id}/approvals/{approvalId}` `{ decision: "approve"|"approve_always"|"deny" }` → `{ task }`
+* `POST /api/buildpro/tasks/{id}/approvals/{approvalId}` `{ decision: "approve"|"approve_always"|"deny", answer?: object }` → `{ task }`
+  (`answer` is required for a `question` approval and is an object keyed by the question's field keys)
 * `GET /api/buildpro/plan` → `{ entitled, plan }` (cheap check for clients).
 
 `TaskSummary` = `{ id, projectId, projectName, deviceId, deviceName, kind, instruction (≤200 chars),
-state, stateLabel, needsAttention: bool, createdAt, updatedAt, finishedAt?, changedFileCount, summary? }`.
-`Task` = `TaskSummary` + `{ parentTaskId?, instruction (full), activity?: {label,tool?,at}, pendingApprovals:
-[Approval], changedFiles:[FileChange], outcome?: Outcome, branch?, headBefore?, headAfter?, commandsRun,
-elapsedSecs, offlineNote? }`. `stateLabel` is human text ("Working…", "Waiting for your OK", "Done — verified",
-"Done — not verified", "Stopped: your computer went offline", …).
+state, stateLabel, needsAttention: bool, createdAt, updatedAt, finishedAt?, changedFileCount,
+planDone, planTotal, summary? }`.
+`Task` = `TaskSummary` + `{ parentTaskId?, instruction (full), activity?: {label,tool?,at}, plan: [PlanStep],
+pendingApprovals: [Approval], changedFiles:[FileChange], outcome?: Outcome, branch?, headBefore?,
+headAfter?, commandsRun, elapsedSecs, offlineNote? }`. `PlanStep` is `{title, status}` with status
+`pending|in_progress|done|skipped`: the coding agent's own plain-language checklist, updated as it works.
+A `question` approval carries `form: { fields: [{ key, label, description?, type, options?, multiple?,
+custom?, required?, default? }] }`; answer it with `answer: { <key>: value }`.
+`stateLabel` is human text ("Working…", "Waiting for your OK", "Done — verified", "Done — not verified",
+"Stopped: your computer went offline", …).
 
 ### Model proxy (agent only)
 `POST /api/agent/llm/v1/chat/completions` (+ `GET …/models`) with the task token: OpenAI-compatible, streaming
@@ -150,7 +184,7 @@ demand.
 `chalk-agent` (crates/chalk-agent) — CLI: `pair <code> [--server URL] [--name N]`, `run`, `status`, `revoke`,
 `roots add|list|remove`, `project add|list|move|remove|refresh|discover`, `grants show|set`,
 `install-service --enable`. Its dev directory is `~/.chalk/build-pro/` (`CHALK_AGENT_HOME` overrides).
-See that crate's docs for the registry, policy, locks and engine details.
+See that crate's docs for the registry, policy, worktrees and engine details.
 
 ### One-click setup on a Mac
 
@@ -163,7 +197,7 @@ Chalk for Mac carries everything Build Pro needs, so a person never installs the
   of twice that. A debug build leaves the helpers out unless you pass `--with-helpers`;
   `CHALK_SKIP_HELPERS=1` leaves them out of a release build. Building the Intel half adds the
   `x86_64-apple-darwin` Rust target for you the first time (it needs the network).
-* *Set up this Mac* (`mac/Chalk/BuildProLocalAgent.swift`) copies the helpers to
+* *Set up this Mac* (`app/src-tauri/src/local_agent.rs`) copies the helpers to
   `~/Library/Application Support/Chalk/Build Pro/`, unpacks OpenCode there, pairs the device through
   the same pairing API, asks for the projects folder with the standard Open panel (that choice is the
   authorisation, exactly like `roots add`), and runs `chalk-agent install-service --enable` so it
@@ -202,7 +236,7 @@ Chalk for Mac carries everything Build Pro needs, so a person never installs the
 | `devices.rs` | pairing codes, device tokens, presence, the per-device command queue |
 | `agent_api.rs` | `/api/agent/*` |
 | `client_api.rs` | `/api/buildpro/*` and the NDJSON stream |
-| `tasks.rs` | orchestration: create, lock, events, approvals, cancel, verdict guard, watchdog |
+| `tasks.rs` | orchestration: create, events, approvals, cancel, verdict guard, watchdog |
 | `proxy.rs` | the metered model proxy |
 | `sanitize.rs` | everything an agent sends is cleaned here before it is stored or shown |
 | `memory.rs` | the only file that names the memory system (see below) |
@@ -238,30 +272,35 @@ Chalk for Mac carries everything Build Pro needs, so a person never installs the
 ### Orchestration rules
 
 * **Start.** `POST /tasks` checks, in this order: Pro; input (instruction capped at 8000 characters, at most 50
-  `intentPaths`, no absolute, `..` or sensitive paths); the model route is usable (`503 model_unavailable`);
+  `intentPaths`, no absolute or `..` paths); the model route is usable (`503 model_unavailable`);
   the project and parent task belong to the caller; the computer is online (else `409 agent_offline`, or the
-  task waits up to 30 minutes with `queueIfOffline`); the project is not `unavailable`; the lock; every Build
+  task waits up to 30 minutes with `queueIfOffline`); the project is not `unavailable`; every Build
   Pro meter has room; only then is a task counted (`buildProTasks`) and the `start_task` command queued.
   A refusal costs nothing and queues nothing. An online start must be picked up within 2 minutes (then
   `rejected`); once delivered it has 3 further minutes to report.
-* **Lock.** Per project: one Edit at a time unless every task's non-empty `intentPaths` are disjoint (a folder
-  ends in `/` and contains what is under it; an empty scope overlaps everything). Inspect never conflicts and
-  holds no lock. `409 project_busy` names `holderTaskId`.
+* **No project lock.** Editing tasks no longer block each other. The agent runs each one in its own
+  linked worktree and applies finished worktrees to the real project one at a time, reconciling
+  conflicts with a second coding-agent pass (see *Worktrees* above). `intentPaths` remain advisory:
+  they tell the person and the change monitor what the task expected to touch.
 * **Task token.** `ctt.<task>.<secret>`, scoped to one task, valid until the task's time limit plus ten
   minutes, dead the moment the task is final or its owner loses Chalk Pro. Only its hash is stored; the
   plaintext travels once, inside the `start_task` command, and leaves the queue when the agent acknowledges it.
 * **Verdict guard.** The server does not repeat a claim the evidence does not support (see the Inspect/Edit
   rules above). A `Finished` event is the only way to a final state; a plain `task_state` of a final state
   is rejected. Final states are sticky, except that a late `Finished` replaces `interrupted`.
-* **Approvals.** `approve_always` is refused (`400 cannot_always_allow`) for `destructive`, `push` and
-  `deploy`. An answer is relayed once as `resolve_approval` and is idempotent; a different second answer is
-  `409 already_answered`; if the agent rejects the command (`command_rejected`) the question reopens.
+* **Approvals.** `approve_always` is refused (`400 cannot_always_allow`) for `destructive`, `push`,
+  `deploy` and `question`. A `question` approval must include an `answer` object (`400 missing_answer`
+  otherwise); it is relayed as `resolve_approval.answer`. An answer is relayed once and is idempotent; a
+  different second answer is `409 already_answered`; if the agent rejects the command
+  (`command_rejected`) the question reopens.
 * **Cancel.** Queues `cancel_task` and moves the task to `cancelling`. If the agent never confirms within 90 s
   the server closes it itself: `cancelled` when the person asked, `interrupted` (with the reason) otherwise.
   A task that was never delivered is cancelled at once and its `start_task` is dropped.
 * **Watchdog** (every 10 s; `BuildProHub::tick` can be called directly with the hub clock moved). Per live
-  task: stop at the maximum duration (60 min) or command count (400), or when a Build Pro minutes, commands or
-  model-token quota is exhausted (`offlineNote` says which); after 90 s of silence add a "lost contact" note
+  task: stop at the maximum duration (90 min) or command count (800), or when a Build Pro minutes, commands or
+  model-token quota is exhausted (`offlineNote` says which); 15 minutes before the time limit the agent
+  sends the engine a wrap-up reminder to stop exploring, clean scratch files, rebuild generated artifacts,
+  run checks and report; after 90 s of silence add a "lost contact" note
   (a running task is **not** declared dead while the agent may still be running it); after 10 minutes of
   silence mark it `interrupted` ("your computer went offline"). Anything the computer reports later revives
   it. Finished logs leave memory after 5 minutes (they stay on disk and stream from there); finished tasks are
@@ -317,6 +356,13 @@ returns them as `memory[]`. If the memory store is not active for a person the s
 
 ### Known limits
 
+* Worktrees need a git repository with at least one commit. A non-git folder (or a repository with no
+  commits yet) falls back to the old behaviour: the task works directly in the folder and an
+  overlapping edit waits for it.
+* A conflicting apply is reconciled by a second coding-agent pass. If no model is available for that
+  pass, the apply fails, the task says so, and the worktree is kept so nothing is lost. Ignored
+  build products (`node_modules/`, `target/`, `.env`) are not copied into a worktree, so a project
+  may need its dependencies installed there before its build or tests can run.
 * The task token sits in the persisted command queue (`hub.json`, mode `0600`) until the agent acknowledges
   the command; it is task-scoped, hashed everywhere else, and short-lived.
 * State is one JSON snapshot rewritten on change behind one lock: fine for an invite-only tier, not meant for

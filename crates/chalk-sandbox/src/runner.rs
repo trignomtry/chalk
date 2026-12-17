@@ -268,6 +268,51 @@ impl chalk::build::integrations::Host for Host {
     }
 }
 
+impl chalk::build::files::Host for Host {
+    fn attached(&mut self) -> wasmtime::Result<Result<String, String>> {
+        if !self.gate(Capability::Files)? {
+            return Ok(Err(Self::turned_off(Capability::Files)));
+        }
+        Ok(self
+            .rpc("files.list", json!({}))?
+            .map(|v| v.as_str().unwrap_or("[]").to_string()))
+    }
+
+    fn info(&mut self, id: String) -> wasmtime::Result<Result<String, String>> {
+        if !self.gate(Capability::Files)? {
+            return Ok(Err(Self::turned_off(Capability::Files)));
+        }
+        Ok(self
+            .rpc("files.info", json!({ "id": id }))?
+            .map(|v| v.as_str().unwrap_or("").to_string()))
+    }
+
+    fn read_text(&mut self, id: String) -> wasmtime::Result<Result<String, String>> {
+        if !self.gate(Capability::Files)? {
+            return Ok(Err(Self::turned_off(Capability::Files)));
+        }
+        Ok(self
+            .rpc("files.read-text", json!({ "id": id }))?
+            .map(|v| v.as_str().unwrap_or("").to_string()))
+    }
+
+    fn read_base64(&mut self, id: String) -> wasmtime::Result<Result<String, String>> {
+        if !self.gate(Capability::Files)? {
+            return Ok(Err(Self::turned_off(Capability::Files)));
+        }
+        Ok(self
+            .rpc("files.read-base64", json!({ "id": id }))?
+            .map(|v| v.as_str().unwrap_or("").to_string()))
+    }
+
+    fn delete(&mut self, id: String) -> wasmtime::Result<Result<(), String>> {
+        if !self.gate(Capability::Files)? {
+            return Ok(Err(Self::turned_off(Capability::Files)));
+        }
+        Ok(self.rpc("files.delete", json!({ "id": id }))?.map(|_| ()))
+    }
+}
+
 impl chalk::build::http::Host for Host {
     fn request(&mut self, request: String) -> wasmtime::Result<Result<String, String>> {
         if !self.gate(Capability::Network)? {

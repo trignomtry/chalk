@@ -143,6 +143,32 @@
 
 /* task page */
 .bp-task-head { display: grid; gap: 12px; }
+
+/* the coding agent's checklist, written for people who do not read logs */
+.bp-plan { display: grid; gap: 10px; }
+.bp-plan-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.bp-plan-head h3 { margin: 0; }
+.bp-plan-count { color: var(--muted); font-size: 12px; font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.bp-plan-progress { height: 6px; border-radius: 99px; background: var(--bg-2); border: 1px solid var(--line); overflow: hidden; }
+.bp-plan-progress i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--mint), var(--sun)); transition: width .35s ease; }
+.bp-plan-list { list-style: none; margin: 2px 0 0; padding: 0; display: grid; gap: 9px; }
+.bp-plan-step { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 9px; align-items: start; font-size: 13.5px; color: var(--ink); min-width: 0; }
+.bp-plan-mark { font-size: 13px; line-height: 1.5; text-align: center; font-weight: 700; }
+.bp-plan-mark.tone-mint { color: var(--mint); } .bp-plan-mark.tone-sun { color: var(--sun); } .bp-plan-mark.tone-faint { color: var(--faint); } .bp-plan-mark.tone-muted { color: var(--muted); }
+.bp-plan-text { min-width: 0; overflow-wrap: anywhere; line-height: 1.5; }
+.bp-plan-step.done .bp-plan-text, .bp-plan-step.skipped .bp-plan-text { color: var(--muted); text-decoration: line-through; text-decoration-color: var(--faint); }
+.bp-plan-step.in_progress .bp-plan-text { font-weight: 600; }
+.bp-plan-step.pending .bp-plan-text { color: var(--ink-soft); }
+.bp-plan-note { margin: 0; color: var(--faint); font-size: 12px; line-height: 1.5; }
+.bp-build-lede { margin-top: -4px; }
+.bp-advanced { border: 1px solid var(--line); border-radius: 18px; background: var(--surface); padding: 14px 18px; }
+.bp-advanced > summary { list-style: none; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.bp-advanced > summary::-webkit-details-marker { display: none; }
+.bp-advanced-title { display: inline-flex; align-items: center; gap: 8px; font-size: 13.5px; font-weight: 650; color: var(--ink); }
+.bp-advanced-title svg { color: var(--muted); }
+.bp-advanced[open] > summary { margin-bottom: 14px; }
+.bp-advanced-body { display: grid; gap: 16px; }
+.bp-advanced-body > :empty { display: none; }
 .bp-instruction { margin: 0; font-size: 15px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); }
 .bp-instruction.clamp { display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden; }
 .bp-now { display: flex; align-items: center; gap: 10px; padding: 11px 14px; border-radius: 14px; background: var(--surface-2); border: 1px solid var(--line); font-size: 13px; color: var(--ink-soft); min-width: 0; }
@@ -162,6 +188,13 @@
 .bp-approval pre.bp-code { margin: 0; background: var(--bg-2); border: 1px solid var(--line-strong); border-radius: 12px; padding: 10px 12px; font: 12.5px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 200px; overflow: auto; }
 .bp-paths { margin: 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: 6px; }
 .bp-approval .bp-actions { justify-content: flex-start; }
+.bp-question { display: grid; gap: 12px; }
+.bp-field { display: grid; gap: 6px; }
+.bp-field-label { font-size: 13px; font-weight: 600; color: var(--ink); }
+.bp-check { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink-soft); cursor: pointer; }
+.bp-check input { accent-color: var(--mint); }
+.bp-input { width: 100%; box-sizing: border-box; padding: 9px 11px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--bg-2); color: var(--ink); font: inherit; font-size: 13px; }
+.bp-input:focus { outline: 2px solid var(--mint); outline-offset: 1px; }
 .bp-sec-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0 0 8px; }
 
 /* timeline */

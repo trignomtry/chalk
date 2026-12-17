@@ -274,6 +274,14 @@ async fn build_pro_end_to_end() {
     let follow = Follower::start(&w.ada, &id, 0);
     let (_, first) = follow.wait_for("the first event", Duration::from_secs(20), |_| true).await;
     assert_eq!(etype(&first), "task_state");
+    // Reading .env now asks the person; deny it, so the secret never enters any model request.
+    let waiting = w.ada.wait_task(&id, "the secret-file approval", Duration::from_secs(60), is_state("waiting_approval")).await;
+    let ap = pending(&waiting);
+    assert_eq!(ap.len(), 1, "{waiting}");
+    assert_eq!(ap[0]["kind"], "sensitive_file");
+    assert_eq!(ap[0]["paths"], json!([".env"]));
+    let aid = ap[0]["id"].as_str().unwrap().to_string();
+    w.ada.post(&format!("/api/buildpro/tasks/{id}/approvals/{aid}"), json!({ "decision": "deny" })).await.ok();
     let task = finish(&w, &id).await;
     follow.wait_closed(Duration::from_secs(20)).await;
     let evs = follow.snapshot();
@@ -340,14 +348,20 @@ async fn build_pro_end_to_end() {
     assert!(t["outcome"]["error"].as_str().unwrap_or("").contains("tests failed"), "{t}");
     assert_eq!(t["outcome"]["summary"], "Updated the notes.", "the failed task still carries its outcome");
     assert_eq!(t["changedFiles"][0]["path"], "notes.txt");
-    assert_eq!(read(&broken, "notes.txt"), "changed\n", "changes are left in place for the person to look at");
+    let kept = broken.join(".chalk-worktrees").join(&id).join("notes.txt");
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "changed\n", "the failed task's work is kept in its worktree");
+    assert_eq!(read(&broken, "notes.txt"), "n\n", "an unfinished task never touches the project");
 
     w.upstream.script(vec![Turn::write("sneaky.txt", "x\n"), Turn::text("Tried to write.")]);
     let id = start_task(&w, &plain_p, "inspect", "Explain this project").await;
     ids.push(id.clone());
+    let waiting = w.ada.wait_task(&id, "the read-only edit approval", Duration::from_secs(60), is_state("waiting_approval")).await;
+    for a in pending(&waiting) {
+        w.ada.post(&format!("/api/buildpro/tasks/{id}/approvals/{}", a["id"].as_str().unwrap()), json!({ "decision": "deny" })).await.ok();
+    }
     let t = finish(&w, &id).await;
     assert_eq!(t["state"], "succeeded", "{t}");
-    assert!(!plain.join("sneaky.txt").exists(), "a look-only task cannot write");
+    assert!(!plain.join("sneaky.txt").exists(), "a look-only task cannot write without approval");
     assert_eq!(t["changedFiles"], json!([]));
 
     // ── 5. Approvals: a risky command waits for a person; deny means nothing runs ──────────────
@@ -384,18 +398,20 @@ async fn build_pro_end_to_end() {
     ids.push(id.clone());
     w.ada.wait_task(&id, "waiting for approval", Duration::from_secs(60), is_state("waiting_approval")).await;
     git(&notes, &["switch", "-q", "side"]); // the person (or another tool) switches branch
-    let t = w.ada.wait_task(&id, "paused by the external change", Duration::from_secs(20), is_state("paused")).await;
-    let ext: Vec<Value> = pending(&t).into_iter().filter(|a| a["kind"] == "external_change").collect();
-    assert_eq!(ext.len(), 1, "{t}");
-    let detail = ext[0]["detail"].as_str().unwrap();
-    assert!(detail.contains("\"main\"") && detail.contains("\"side\"") && detail.contains("nothing was reset"), "{detail}");
-    assert!(t["stateLabel"].as_str().unwrap().contains("repository changed"));
+    // The task works in its own worktree, so the person's branch is not an external change to it.
+    let t = w.ada.task(&id).await;
+    assert_eq!(t["state"], "waiting_approval", "{t}");
+    assert!(pending(&t).iter().all(|a| a["kind"] != "external_change"), "{t}");
     let left = repo_state(&notes);
     assert_eq!(git(&notes, &["branch", "--show-current"]), "side");
     assert!(notes.join("docs/guide.md").exists());
-    w.ada.post(&format!("/api/buildpro/tasks/{id}/approvals/{}", ext[0]["id"].as_str().unwrap()), json!({ "decision": "deny" })).await.ok();
+    for a in pending(&t) {
+        if a["kind"] == "destructive" {
+            w.ada.post(&format!("/api/buildpro/tasks/{id}/approvals/{}", a["id"].as_str().unwrap()), json!({ "decision": "deny" })).await.ok();
+        }
+    }
     let t = finish(&w, &id).await;
-    eprintln!("after denying the external change: {} / {}", t["state"], t["stateLabel"]);
+    eprintln!("after the branch switch: {} / {}", t["state"], t["stateLabel"]);
     assert_eq!(repo_state(&notes), left, "no reset, stash, checkout or clean: the repository is exactly as the test left it");
     assert!(notes.join("docs/guide.md").exists());
 
@@ -408,17 +424,21 @@ async fn build_pro_end_to_end() {
     assert_eq!(r.status, 202, "{}", r.text);
     let id = r.body["task"]["id"].as_str().unwrap().to_string();
     ids.push(id.clone());
-    w.ada.wait_task(&id, "waiting for approval", Duration::from_secs(60), is_state("waiting_approval")).await;
+    let _t = w.ada.wait_task(&id, "waiting for approval", Duration::from_secs(60), is_state("waiting_approval")).await;
     write(&notes, "README.md", readme);
-    let t = w.ada.wait_task(&id, "paused by the edit", Duration::from_secs(20), is_state("paused")).await;
-    let ext: Vec<Value> = pending(&t).into_iter().filter(|a| a["kind"] == "external_change").collect();
-    assert_eq!(ext.len(), 1, "{t}");
-    eprintln!("external edit detail: {}", ext[0]["detail"]);
+    // A main-folder edit does not interrupt the task's own worktree; it is merged when the task ends.
+    let t = w.ada.task(&id).await;
+    assert_eq!(t["state"], "waiting_approval", "{t}");
+    assert!(pending(&t).iter().all(|a| a["kind"] != "external_change"), "{t}");
     let left = repo_state(&notes);
     assert_eq!(read(&notes, "README.md"), readme);
-    w.ada.post(&format!("/api/buildpro/tasks/{id}/approvals/{}", ext[0]["id"].as_str().unwrap()), json!({ "decision": "approve" })).await.ok();
+    for a in pending(&t) {
+        if a["kind"] == "destructive" {
+            w.ada.post(&format!("/api/buildpro/tasks/{id}/approvals/{}", a["id"].as_str().unwrap()), json!({ "decision": "deny" })).await.ok();
+        }
+    }
     // Carrying on: it either finishes or asks again; answer whatever it asks with "deny".
-    let t = loop_until("the task to finish after the external change was accepted", Duration::from_secs(90), || async {
+    let t = loop_until("the task to finish after the edit", Duration::from_secs(90), || async {
         let t = w.ada.task(&id).await;
         if is_final(&t) {
             return Some(t);
@@ -431,7 +451,7 @@ async fn build_pro_end_to_end() {
         None
     })
     .await;
-    eprintln!("after accepting the external change: {} / {} / {}", t["state"], t["stateLabel"], t["outcome"]["verification"]["externalChanges"]);
+    eprintln!("after the edit: {} / {} / {}", t["state"], t["stateLabel"], t["outcome"]["verification"]["externalChanges"]);
     assert_eq!(repo_state(&notes), left, "the person's own edit, the branch and the history are exactly as left");
     assert_eq!(read(&notes, "README.md"), readme);
     assert!(notes.join("docs/guide.md").exists());

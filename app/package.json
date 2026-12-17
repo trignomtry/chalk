@@ -1,0 +1,16 @@
+{
+  "name": "chalk-app",
+  "private": true,
+  "version": "3.0.0",
+  "description": "Chalk for Mac and iPhone — one shared Tauri 2 client.",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "build:mac": "./build-mac.sh",
+    "build:ios": "./build-ios.sh"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1"
+  }
+}

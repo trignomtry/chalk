@@ -9,10 +9,10 @@
 //!   records the answer, then runs the allow or deny branch (a denied tool call fails, the run
 //!   continues, like OpenCode);
 //! * `edit` steps **really write the file** under `spec.project_root`, report `ToolStarted`,
-//!   `ToolFinished` and `FileEdited`, and obey the engine's own configuration: they fail (and write
-//!   nothing) when `spec.allow_edit` is false or the path matches `spec.deny_paths`, exactly as OpenCode's
-//!   deny rules would. [`ScriptBuilder::edit_ignoring_policy`] simulates a misbehaving engine to test
-//!   the runner's own verification. No step ever writes outside the project root;
+//!   `ToolFinished` and `FileEdited`. A direct edit is treated as one the person already approved;
+//!   use `ask_edit` to ask first. Paths escaping the project never write.
+//!   [`ScriptBuilder::edit_ignoring_policy`] is kept for the misbehaving-engine case; no step ever
+//!   writes outside the project root;
 //! * `interrupt()` during a delay, permission wait or `await_message` ends the turn with
 //!   `Interrupted` (session id preserved); `send_message` afterwards resumes with the remaining
 //!   steps as a new turn; `shutdown()` ends the task (an active turn ends `Interrupted`) and closes the
@@ -39,7 +39,8 @@
 //! helpers `wait_for_replies(n, timeout)` / `wait_for_messages(n, timeout)`.
 
 use super::{BoxFuture, CodingEngine, EngineError, EngineEvent, EngineRunSpec, EngineSession, PermissionKind, PermissionRequest};
-use chalk_protocol::{EngineInfo, TaskKind};
+use chalk_protocol::{ApprovalField, EngineInfo};
+use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -57,6 +58,8 @@ pub enum Step {
     EditFile { path: String, content: String, append: bool, ignore_policy: bool },
     /// Emit a permission request and wait for the answer; then run the matching branch.
     Permission { kind: PermissionKind, title: String, command: Option<String>, paths: Vec<String>, on_allow: Vec<Step>, on_deny: Vec<Step> },
+    /// Emit a question and wait for `reply_question`.
+    Question { title: String, fields: Vec<ApprovalField> },
     Usage { input_tokens: u64, output_tokens: u64 },
     Delay(Duration),
     /// Park until `send_message` is called (the message is recorded).
@@ -75,9 +78,17 @@ pub struct ScriptedReply {
     pub message: Option<String>,
 }
 
+/// One recorded `reply_question` call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptedAnswer {
+    pub id: String,
+    pub answer: Option<Value>,
+}
+
 #[derive(Default)]
 struct Shared {
     replies: Mutex<Vec<ScriptedReply>>,
+    answers: Mutex<Vec<ScriptedAnswer>>,
     interrupts: AtomicUsize,
     messages: Mutex<Vec<String>>,
     specs: Mutex<Vec<EngineRunSpec>>,
@@ -95,6 +106,9 @@ pub struct ScriptedHandle {
 impl ScriptedHandle {
     pub fn replies(&self) -> Vec<ScriptedReply> {
         self.shared.replies.lock().unwrap().clone()
+    }
+    pub fn answers(&self) -> Vec<ScriptedAnswer> {
+        self.shared.answers.lock().unwrap().clone()
     }
     pub fn interrupts(&self) -> usize {
         self.shared.interrupts.load(Ordering::SeqCst)
@@ -263,6 +277,11 @@ impl ScriptBuilder {
             on_deny: vec![],
         })
     }
+    /// Ask the person a question and wait for the answer.
+    pub fn ask_question(mut self, title: &str, fields: Vec<ApprovalField>) -> Self {
+        self.steps.push(Step::Question { title: title.into(), fields });
+        self
+    }
     pub fn usage(self, input_tokens: u64, output_tokens: u64) -> Self {
         self.step(Step::Usage { input_tokens, output_tokens })
     }
@@ -337,6 +356,7 @@ impl CodingEngine for ScriptedEngine {
                 tx,
                 ctl_rx,
                 pending: pending.clone(),
+                pending_message: false,
                 perm_seq: 0,
             };
             let sid = session_id.clone();
@@ -349,6 +369,7 @@ impl CodingEngine for ScriptedEngine {
 
 enum Ctl {
     Reply { id: String, allow: bool },
+    Answer { id: String },
     Interrupt,
     Message,
     Shutdown,
@@ -384,6 +405,19 @@ impl EngineSession for ScriptedSession {
             self.shared.replies.lock().unwrap().push(ScriptedReply { id: id.clone(), allow, message: message.clone() });
             self.shared.changed.notify_waiters();
             let _ = self.ctl.send(Ctl::Reply { id, allow });
+            Ok(())
+        })
+    }
+
+    fn reply_question(&self, id: &str, answer: Option<Value>) -> BoxFuture<'_, Result<(), EngineError>> {
+        let id = id.to_string();
+        Box::pin(async move {
+            if !self.pending.lock().unwrap().remove(&id) {
+                return Err(EngineError("that question is no longer pending".into()));
+            }
+            self.shared.answers.lock().unwrap().push(ScriptedAnswer { id: id.clone(), answer });
+            self.shared.changed.notify_waiters();
+            let _ = self.ctl.send(Ctl::Answer { id });
             Ok(())
         })
     }
@@ -436,6 +470,7 @@ struct ScriptRun {
     tx: mpsc::Sender<EngineEvent>,
     ctl_rx: mpsc::UnboundedReceiver<Ctl>,
     pending: Arc<Mutex<HashSet<String>>>,
+    pending_message: bool,
     perm_seq: u64,
 }
 
@@ -474,6 +509,7 @@ impl ScriptRun {
                         return TurnEnd::Interrupted;
                     }
                     Ctl::Shutdown => return self.shutdown_turn().await,
+                    Ctl::Message => self.pending_message = true,
                     _ => {}
                 }
             }
@@ -514,14 +550,20 @@ impl ScriptRun {
                     }
                 }
             }
-            Step::AwaitMessage => loop {
-                match self.ctl_rx.recv().await {
-                    Some(Ctl::Message) => break,
-                    Some(Ctl::Interrupt) => return Some(TurnEnd::Interrupted),
-                    None | Some(Ctl::Shutdown) => return Some(self.shutdown_turn().await),
-                    Some(_) => {}
+            Step::AwaitMessage => {
+                if self.pending_message {
+                    self.pending_message = false;
+                } else {
+                    loop {
+                        match self.ctl_rx.recv().await {
+                            Some(Ctl::Message) => break,
+                            Some(Ctl::Interrupt) => return Some(TurnEnd::Interrupted),
+                            None | Some(Ctl::Shutdown) => return Some(self.shutdown_turn().await),
+                            Some(_) => {}
+                        }
+                    }
                 }
-            },
+            }
             Step::Permission { kind, title, command, paths, on_allow, on_deny } => {
                 self.perm_seq += 1;
                 let id = format!("perm_{}", self.perm_seq);
@@ -543,6 +585,24 @@ impl ScriptRun {
                 for s in branch.into_iter().rev() {
                     self.steps.push_front(s);
                 }
+            }
+            Step::Question { title, fields } => {
+                self.perm_seq += 1;
+                let id = format!("frm_{}", self.perm_seq);
+                self.pending.lock().unwrap().insert(id.clone());
+                self.send(EngineEvent::Question { id: id.clone(), title, fields }).await;
+                loop {
+                    match self.ctl_rx.recv().await {
+                        Some(Ctl::Answer { id: rid }) if rid == id => break,
+                        Some(Ctl::Interrupt) => {
+                            self.pending.lock().unwrap().remove(&id);
+                            return Some(TurnEnd::Interrupted);
+                        }
+                        None | Some(Ctl::Shutdown) => return Some(self.shutdown_turn().await),
+                        Some(_) => {}
+                    }
+                }
+                self.pending.lock().unwrap().remove(&id);
             }
         }
         None
@@ -575,14 +635,9 @@ impl ScriptRun {
         if escapes || path.is_empty() {
             return Err("Permission denied: path is outside the project".into());
         }
-        if !ignore_policy {
-            if !self.spec.allow_edit || self.spec.kind == TaskKind::Inspect {
-                return Err("Permission denied: edit".into());
-            }
-            if self.spec.deny_paths.iter().any(|p| glob_matches(p, path)) {
-                return Err("Permission denied: edit".into());
-            }
-        }
+        // The real OpenCode adapter asks instead of hard-denying; tests that want the old
+        // misbehaving-engine case use `edit_ignoring_policy`.
+        let _ = ignore_policy;
         let full: PathBuf = self.spec.project_root.join(rel);
         if let Some(parent) = full.parent() {
             tokio::fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
@@ -599,6 +654,7 @@ impl ScriptRun {
 
 /// Minimal glob for `deny_paths`: `*` and `**` match anything (including `/`), `?` one character; a
 /// pattern without `/` also matches the file name at any depth; a trailing `/` means the directory.
+#[cfg(test)]
 fn glob_matches(pattern: &str, path: &str) -> bool {
     fn m(p: &[u8], s: &[u8]) -> bool {
         match (p.first(), s.first()) {

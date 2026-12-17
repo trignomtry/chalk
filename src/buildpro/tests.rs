@@ -25,7 +25,7 @@ use axum::{
 use chalk_protocol::{
     AgentEvent, Approval, ApprovalKind, Capabilities, ChangeKind, CheckResult, CheckStatus, DiffPayload,
     DiscoveredProject, EngineInfo, EventEnvelope, FileChange, Freshness, GitInfo, Hello, LogStream, Outcome,
-    PROTOCOL_VERSION, ProjectReport, TaskState, Verification, default_grants,
+    PROTOCOL_VERSION, PlanStatus, PlanStep, ProjectReport, TaskState, Verification, default_grants,
 };
 use serde_json::{Value, json};
 
@@ -462,7 +462,7 @@ fn file(path: &str) -> FileChange {
 }
 
 fn approval(id: &str, kind: ApprovalKind) -> Approval {
-    Approval { id: id.into(), kind, capability: None, title: format!("Approval {id}"), detail: "Needs a person.".into(), command: Some("npm install".into()), paths: vec![] }
+    Approval { id: id.into(), kind, capability: None, title: format!("Approval {id}"), detail: "Needs a person.".into(), command: Some("npm install".into()), paths: vec![], form: None }
 }
 
 /// A fresh Pro person on a fresh harness, with a running task.
@@ -879,7 +879,17 @@ async fn a_long_poll_in_flight_ends_with_an_error_when_the_computer_is_disconnec
 async fn event_batches_apply_in_order_and_duplicates_change_nothing() {
     let (h, fx, id) = running_task().await;
     let batch = vec![
-        e(4, AgentEvent::Activity { task_id: id.clone(), label: "Reading src/app.js".into(), tool: Some("read".into()), detail: None }),
+        e(4, AgentEvent::Activity {
+            task_id: id.clone(),
+            label: "Updated the checklist".into(),
+            tool: Some("plan".into()),
+            detail: None,
+            plan: Some(vec![
+                PlanStep { title: "Read the settings page".into(), status: PlanStatus::Done },
+                PlanStep { title: "Fix the save button".into(), status: PlanStatus::InProgress },
+                PlanStep { title: "Check it on a phone".into(), status: PlanStatus::Pending },
+            ]),
+        }),
         e(5, AgentEvent::FileChanged { task_id: id.clone(), change: file("src/app.js") }),
         e(6, AgentEvent::Progress { task_id: id.clone(), commands_run: 3, elapsed_secs: 12 }),
         e(7, AgentEvent::Log { task_id: id.clone(), stream: LogStream::Stdout, text: "ok".into() }),
@@ -888,7 +898,9 @@ async fn event_batches_apply_in_order_and_duplicates_change_nothing() {
     assert_eq!((v["accepted"].as_u64(), v["duplicates"].as_u64(), v["rejected"].as_u64()), (Some(4), Some(0), Some(0)), "{v}");
     let t = h.task(&fx, &id).await;
     assert_eq!(t["state"], "running");
-    assert_eq!(t["activity"]["label"], "Reading src/app.js");
+    assert_eq!(t["activity"]["label"], "Updated the checklist");
+    assert_eq!(t["plan"][0]["title"], "Read the settings page");
+    assert_eq!(t["plan"][1]["status"], "in_progress");
     assert_eq!(t["changedFiles"][0]["path"], "src/app.js");
     assert_eq!(t["commandsRun"], 3);
     assert_eq!(h.used("pat", Metric::BuildProCommands), 3);
@@ -1156,7 +1168,7 @@ impl H {
 #[tokio::test]
 async fn the_event_stream_replays_from_an_offset_resumes_follows_live_and_ends_when_the_task_does() {
     let (h, fx, id) = running_task().await;
-    h.events(&fx, vec![e(4, AgentEvent::Activity { task_id: id.clone(), label: "Reading".into(), tool: None, detail: None })]).await;
+    h.events(&fx, vec![e(4, AgentEvent::Activity { task_id: id.clone(), label: "Reading".into(), tool: None, detail: None, plan: None })]).await;
     // Replay everything: the server's own "queued" line, the three agent events, the activity.
     let mut s = h.stream(&fx, &id, 0).await;
     let replay = s.until_resume().await;
@@ -1279,32 +1291,22 @@ async fn an_unreachable_start_is_dropped_after_two_minutes_when_not_queued() {
 }
 
 #[tokio::test]
-async fn the_project_lock_allows_one_edit_unless_scopes_are_disjoint_and_never_blocks_inspection() {
+async fn edits_run_beside_each_other_and_are_isolated_by_worktrees() {
     let h = harness().await;
     let fx = h.fx("pat").await;
     let (s, v) = h.start(&fx, json!({})).await;
     assert_eq!(s, 202);
-    let a = v["task"]["id"].as_str().unwrap().to_string();
-    // Another edit, scope unknown on either side: busy, and it says who holds it.
+    // Overlapping work is allowed now: each task gets its own worktree on the computer.
     let (s, v) = h.start(&fx, json!({})).await;
-    assert_eq!((s, v["code"].as_str(), v["holderTaskId"].as_str()), (409, Some("project_busy"), Some(a.as_str())), "{v}");
-    // Inspection never conflicts, and does not hold the lock.
+    assert_eq!(s, 202, "{v}");
     let (s, v) = h.start(&fx, json!({ "kind": "inspect" })).await;
     assert_eq!(s, 202, "{v}");
     assert_eq!(v["task"]["kind"], "inspect");
-    // Cancelling the holder frees the project.
-    let (s, v) = h.call(Method::POST, &format!("/api/buildpro/tasks/{a}/cancel"), Some(&fx.session), None).await;
-    assert_eq!((s, v["task"]["state"].as_str()), (200, Some("cancelled")), "{v}");
-    let (s, v) = h.start(&fx, json!({ "intentPaths": ["src/"] })).await;
-    assert_eq!(s, 202, "{v}");
-    let b1 = v["task"]["id"].as_str().unwrap().to_string();
-    let (s, _) = h.start(&fx, json!({ "intentPaths": ["docs/", "README.md"] })).await;
-    assert_eq!(s, 202, "disjoint, non-empty scopes can run together");
-    let (s, v) = h.start(&fx, json!({ "intentPaths": ["src/main.rs"] })).await;
-    assert_eq!((s, v["holderTaskId"].as_str()), (409, Some(b1.as_str())), "inside a locked folder: {v}");
-    let (s, v) = h.start(&fx, json!({ "intentPaths": [] })).await;
-    assert_eq!((s, v["code"].as_str()), (409, Some("project_busy")), "unknown scope overlaps everything: {v}");
-    // Another person's project with the same id on another computer is a different lock.
+    let (s, _) = h.start(&fx, json!({ "intentPaths": ["src/"] })).await;
+    assert_eq!(s, 202);
+    let (s, _) = h.start(&fx, json!({ "intentPaths": ["src/main.rs"] })).await;
+    assert_eq!(s, 202, "same file or folder does not block another task");
+    // Another person's project with the same id on another computer is independent.
     let other = h.fx("sam").await;
     let (s, _) = h.start(&other, json!({})).await;
     assert_eq!(s, 202);
@@ -1326,7 +1328,6 @@ async fn unavailable_projects_and_bad_input_are_refused_before_anything_is_queue
         (json!({ "projectId": "prj_site", "instruction": "   " }), "empty instruction"),
         (json!({ "projectId": "prj_site", "instruction": "x", "intentPaths": ["../../etc"] }), "path escape"),
         (json!({ "projectId": "prj_site", "instruction": "x", "intentPaths": ["/etc/passwd"] }), "absolute path"),
-        (json!({ "projectId": "prj_site", "instruction": "x", "intentPaths": [".env"] }), "sensitive path"),
         (json!({ "projectId": "prj_site", "instruction": "x", "kind": "delete_everything" }), "unknown kind"),
         (json!({ "projectId": "prj_site", "instruction": "x", "parentTaskId": "tsk_0000000000000000" }), "unknown parent"),
         (json!({ "instruction": "x" }), "no project"),
@@ -1369,7 +1370,7 @@ async fn a_start_command_carries_a_scoped_task_token_and_never_one_that_stays_on
     assert_eq!((c["instruction"].as_str(), c["projectId"].as_str(), c["kind"].as_str()), (Some("Fix the footer"), Some("prj_site"), Some("edit")));
     assert_eq!(c["intentPaths"], json!(["src/footer.rs"]));
     assert_eq!(c["expectedBranch"], "main");
-    assert_eq!(c["limits"], json!({ "maxMinutes": 60, "maxCommands": 400 }));
+    assert_eq!(c["limits"], json!({ "maxMinutes": 90, "maxCommands": 800 }));
     let llm = &c["llm"];
     assert_eq!(llm["model"], ALIAS);
     assert_eq!(llm["baseUrl"].as_str().unwrap(), format!("{}/api/agent/llm/v1", h.base));
@@ -1444,6 +1445,39 @@ async fn approvals_are_relayed_to_the_agent_and_always_is_refused_for_destructiv
     h.events(&fx, vec![e(8, finished(&id, outcome(TaskState::Cancelled, true, CheckStatus::NotRun, CheckStatus::NotRun)))]).await;
     let (s, v) = h.call(Method::POST, &url("a_push"), Some(&fx.session), Some(json!({ "decision": "approve" }))).await;
     assert_eq!((s, v["code"].as_str()), (409, Some("task_finished")));
+}
+
+#[tokio::test]
+async fn a_question_approval_needs_an_answer_and_relays_it_to_the_agent() {
+    let (h, fx, id) = running_task().await;
+    let mut q = approval("a_q", ApprovalKind::Question);
+    q.form = Some(chalk_protocol::ApprovalForm {
+        fields: vec![chalk_protocol::ApprovalField {
+            key: "q0".into(),
+            label: "Which colour?".into(),
+            description: None,
+            kind: "string".into(),
+            options: vec![],
+            multiple: false,
+            custom: true,
+            required: false,
+            default: None,
+        }],
+    });
+    h.events(&fx, vec![e(4, AgentEvent::ApprovalRequested { task_id: id.clone(), approval: q })]).await;
+    let url = format!("/api/buildpro/tasks/{id}/approvals/a_q");
+    let t = h.task(&fx, &id).await;
+    assert_eq!(t["pendingApprovals"][0]["form"]["fields"][0]["label"], "Which colour?");
+    assert_eq!(t["pendingApprovals"][0]["canAlwaysAllow"], false);
+    // Approving without an answer object is refused and queues nothing.
+    let (s, v) = h.call(Method::POST, &url, Some(&fx.session), Some(json!({ "decision": "approve" }))).await;
+    assert_eq!((s, v["code"].as_str()), (400, Some("missing_answer")), "{v}");
+    assert!(h.poll(&fx).await.iter().all(|c| c["command"]["type"] != "resolve_approval"));
+    // With an answer it is relayed.
+    let (s, _) = h.call(Method::POST, &url, Some(&fx.session), Some(json!({ "decision": "approve", "answer": { "q0": "Blue" } }))).await;
+    assert_eq!(s, 200);
+    let cmd = h.poll(&fx).await.into_iter().find(|c| c["command"]["type"] == "resolve_approval").unwrap();
+    assert_eq!(cmd["command"]["answer"], json!({ "q0": "Blue" }));
 }
 
 #[tokio::test]
@@ -1528,7 +1562,7 @@ async fn the_watchdog_cancels_a_task_that_runs_past_its_maximum_duration() {
 #[tokio::test]
 async fn the_command_limit_of_a_task_stops_it() {
     let (h, fx, id) = running_task().await;
-    h.events(&fx, vec![e(4, AgentEvent::Progress { task_id: id.clone(), commands_run: 400, elapsed_secs: 10 })]).await;
+    h.events(&fx, vec![e(4, AgentEvent::Progress { task_id: id.clone(), commands_run: 800, elapsed_secs: 10 })]).await;
     h.tick();
     assert_eq!(h.task_state(&id), TaskState::Cancelling);
     h.events(&fx, vec![e(5, finished(&id, outcome(TaskState::Cancelled, true, CheckStatus::NotRun, CheckStatus::NotRun)))]).await;
@@ -1576,7 +1610,7 @@ async fn events_from_a_computer_thought_to_be_gone_revive_an_interrupted_task() 
     h.advance(601);
     h.tick();
     assert_eq!(h.task_state(&id), TaskState::Interrupted);
-    h.events(&fx, vec![e(4, AgentEvent::Activity { task_id: id.clone(), label: "Still going".into(), tool: None, detail: None })]).await;
+    h.events(&fx, vec![e(4, AgentEvent::Activity { task_id: id.clone(), label: "Still going".into(), tool: None, detail: None, plan: None })]).await;
     assert_eq!(h.task_state(&id), TaskState::Running);
 }
 
@@ -1893,7 +1927,7 @@ async fn the_task_token_dies_when_the_task_ends() {
     assert_eq!((s, v["code"].as_str()), (401, Some("invalid_token")), "{v}");
     // A token past its expiry is dead too, even while the task is live.
     let (id2, token2) = h.task_token(&fx).await;
-    h.advance(3600 + 1800 + 700);
+    h.advance(3600 + 2400 + 700);
     let (s, _, _) = h.proxy(Some(&token2), chat()).await;
     assert_eq!(s, 401);
     let _ = id2;
@@ -1979,7 +2013,7 @@ async fn the_overview_and_task_views_have_the_shapes_the_clients_expect() {
     h.events(
         &fx,
         vec![
-            e(4, AgentEvent::Activity { task_id: id.clone(), label: "Editing".into(), tool: Some("edit".into()), detail: None }),
+            e(4, AgentEvent::Activity { task_id: id.clone(), label: "Editing".into(), tool: Some("edit".into()), detail: None, plan: None }),
             e(5, AgentEvent::ApprovalRequested { task_id: id.clone(), approval: approval("a1", ApprovalKind::Install) }),
             e(6, AgentEvent::FileChanged { task_id: id.clone(), change: file("src/a.rs") }),
         ],
@@ -2299,11 +2333,11 @@ async fn the_chat_tools_start_report_and_stop_tasks_through_the_same_path_as_the
     let id = art["id"].as_str().unwrap().to_string();
     assert!(art["title"].as_str().unwrap().contains("Show prices") && !art["subtitle"].as_str().unwrap().is_empty());
     assert!(h.st.buildpro.read(|c, _| c.tasks.contains_key(&id)));
-    // The same lock and the same limits apply as over HTTP.
+    // Overlapping work is allowed: each edit runs in its own worktree on the computer.
     let out = run("buildpro_start_task", json!({ "project": "prj_site", "instruction": "Change things" })).await;
     assert!(out.ok);
     let out = run("buildpro_start_task", json!({ "project": "prj_site", "instruction": "Change other things" })).await;
-    assert!(!out.ok && out.model.contains("already changing"), "{}", out.model);
+    assert!(out.ok, "{}", out.model);
     let out = run("buildpro_start_task", json!({ "project": "prj_site", "instruction": "x", "files": ["../../etc/passwd"] })).await;
     assert!(!out.ok);
     let out = run("buildpro_task_status", json!({ "task_id": id })).await;

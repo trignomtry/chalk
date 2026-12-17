@@ -25,7 +25,7 @@
 //!
 //! Layout: `column`, `row`, `grid`, `card`, `section`, `tabs`, `divider`, `spacer`.
 //! Content: `text`, `stat`, `progress`, `badge`, `link`, `list`, `table`, `chart`.
-//! Input: `input`, `select`, `toggle`, `slider`, `button`, `form`.
+//! Input: `input`, `select`, `toggle`, `slider`, `button`, `file`, `form`.
 //! Structure (removed during resolution): `for`, `if`.
 
 use std::collections::HashSet;
@@ -38,7 +38,7 @@ pub const VERSION: u64 = 1;
 pub const NODE_TYPES: &[&str] = &[
     "column", "row", "grid", "card", "section", "tabs", "divider", "spacer", "text", "stat",
     "progress", "badge", "link", "list", "table", "chart", "input", "select", "toggle", "slider",
-    "button", "form", "for", "if",
+    "button", "file", "form", "for", "if",
 ];
 
 const MAX_DEPTH: usize = 12;
@@ -240,6 +240,12 @@ impl Validator {
                 self.action(path, n.get("action"), true);
                 if n.get("label").and_then(Value::as_str).is_none() {
                     self.problem(path, "a button needs a `label`");
+                }
+            }
+            "file" => {
+                self.action(path, n.get("action"), true);
+                if n.get("label").and_then(Value::as_str).is_none() {
+                    self.problem(path, "a file picker needs a `label`");
                 }
             }
             "input" | "select" | "toggle" | "slider" => {
@@ -841,6 +847,17 @@ impl Resolver<'_> {
                         "type": "form",
                         "children": children,
                         "submit": { "label": label, "event": event },
+                    }));
+                }
+            }
+            "file" => {
+                if let Some(event) = self.event(n.get("action"), None) {
+                    out.push(json!({
+                        "type": "file",
+                        "label": self.text(n, "label"),
+                        "accept": self.opt_text(n, "accept"),
+                        "multiple": self.flag(n, "multiple"),
+                        "event": event,
                     }));
                 }
             }

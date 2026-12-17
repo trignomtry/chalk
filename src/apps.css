@@ -100,6 +100,7 @@
 .cv-form { display: flex; flex-direction: column; gap: 12px; }
 .cv-field { display: flex; flex-direction: column; gap: 5px; } .cv-field-label { font-size: 12.5px; color: var(--muted); display: flex; justify-content: space-between; }
 .cv-input { background: var(--surface-2); border: 1px solid var(--line-strong); border-radius: 12px; padding: 10px 12px; width: 100%; } .cv-input:focus { border-color: var(--mint); outline: none; }
+.cv-file { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; } .cv-file-status { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .cv-range { width: 100%; accent-color: var(--mint); } .cv-toggle { display: flex; gap: 8px; align-items: center; }
 .cv-button { align-self: flex-start; }
 .cv-tabbar { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 14px; }

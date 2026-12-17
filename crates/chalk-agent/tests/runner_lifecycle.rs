@@ -67,7 +67,7 @@ async fn an_edit_task_that_passes_its_check_is_succeeded() {
 
     // The engine was told the rules of the task, and was not given a way out of the project.
     let spec = rt.engine.specs().remove(0);
-    assert!(spec.allow_edit && spec.project_root == rt.repo);
+    assert!(spec.allow_edit && spec.project_root == rt.repo.join(".chalk-worktrees").join(&task), "{:?}", spec.project_root);
     assert!(spec.deny_paths.iter().any(|p| p.contains(".env")), "{:?}", spec.deny_paths);
     assert!(spec.engine_home.starts_with(rt.dev.root()), "{:?}", spec.engine_home);
     assert!(spec.context.as_deref().unwrap_or("").contains("src/app.txt"));

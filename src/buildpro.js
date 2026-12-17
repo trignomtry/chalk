@@ -76,6 +76,7 @@
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
     pause: '<path d="M9 6v12M15 6v12"/>',
     search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/>',
+    sliders: '<path d="M4 6h10M18 6h2M4 12h2M10 12h10M4 18h10M18 18h2"/><circle cx="16" cy="6" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="16" cy="18" r="2"/>',
   };
   function ic(name, size = 16) {
     const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -191,6 +192,7 @@
     install: { label: 'Installs packages', tone: 'sun', icon: 'info' },
     sensitive_file: { label: 'Sensitive file', tone: 'sun', icon: 'shield', warn: 'It wants to read or change a file that may hold passwords or keys.' },
     external_change: { label: 'Changed underneath', tone: 'lilac', icon: 'pause' },
+    question: { label: 'Question', tone: 'lilac', icon: 'chat' },
     other: { label: 'Needs your OK', tone: 'sun', icon: 'info' },
   };
   const ALWAYS_OK_KINDS = new Set(['network', 'install', 'other']);
@@ -355,6 +357,7 @@
     }
     if (!ov.entitled) { host.replaceChildren(pageHead(), inviteCard(ov)); return; }
     const kids = [pageHead()];
+    kids.push(h('p', { class: 'bp-lede bp-build-lede' }, 'Ask for a change in one of your projects. Build plans the work first, runs it in a separate copy, and only changes your files when it is done.'));
     if (B.stale) kids.push(h('p', { class: 'bp-stale', role: 'status' }, 'Can’t reach Chalk. Showing the last update.'));
     kids.push(computerBar(ov));
     const need = (ov.tasks || []).filter((t) => t.needsAttention);
@@ -433,7 +436,7 @@
     const items = [{ text: 'Refresh', onclick: (e) => refreshProject(p) }];
     if (unavailable) items.unshift({ text: 'Find it again', onclick: () => openDiscover({ relocate: p }) });
     items.push({ text: 'Remove', danger: true, onclick: () => disconnectProject(p) });
-    const shown = tasks.slice(0, 3);
+    const shown = tasks.slice(0, 6);
     return h('article', { class: 'bp-card bp-project' },
       h('div', { class: 'bp-project-top' },
         h('strong', { class: 'bp-project-name' }, p.name),
@@ -479,6 +482,7 @@
       h('span', { class: 'bp-task-meta' },
         showProject ? h('span', null, t.projectName || 'Project') : null,
         h('span', null, ago(t.updatedAt || t.createdAt)),
+        Number(t.planTotal) ? h('span', null, `${Number(t.planDone) || 0} of ${Number(t.planTotal)} steps`) : null,
         t.kind !== 'inspect' && (isFinal(t.state) || files) ? h('span', null, plural(files, 'file changed', 'files changed')) : null));
   }
 
@@ -778,7 +782,7 @@
       id, task: null, loadErr: null, fetching: false, refetchAgain: false, fetchedAt: 0, elapsedBase: null,
       items: [], newItems: [], dirty: new Set(), trimmed: false,
       count: 0, lastSeq: 0, replayed: false, conn: 'connecting',
-      pending: [], files: new Map(), activity: null, outcome: null,
+      pending: [], files: new Map(), activity: null, outcome: null, plan: [],
       version: 0, busy: new Set(), abort: null, reconnect: null, backoff: 1000,
       safety: null, tick: null, refetchTimer: null,
       dom: null, composer: null, diffKey: '', pinned: true,
@@ -826,6 +830,7 @@
       if (justFinished) loadOverview({ quiet: true }); // the rail dot and project cards should not lag behind
       T.elapsedBase = { secs: Number(fresh.elapsedSecs) || 0, at: Date.now() };
       if (fresh.outcome) T.outcome = fresh.outcome;
+      if (Array.isArray(fresh.plan)) T.plan = fresh.plan;
       if (T.version === v) T.pending = Array.isArray(fresh.pendingApprovals) ? fresh.pendingApprovals : [];
       else T.refetchAgain = true;
       const list = fresh.outcome?.changedFiles || fresh.changedFiles;
@@ -911,6 +916,8 @@
       T.replayed = true;
       if (!isFinal(T.task?.state)) setConn(T, 'live');
       T.pinned = true;
+      // The replay may have carried the answers to old approvals; pick up what is still open.
+      scheduleRefetch(T, 150);
       return;
     }
     T.count += 1;
@@ -952,6 +959,7 @@
       }
       case 'activity': {
         T.activity = { label: ev.label, tool: ev.tool, detail: ev.detail, at };
+        if (Array.isArray(ev.plan) && ev.plan.length) { T.plan = ev.plan; T.dirty.add('plan'); }
         const last = T.items[T.items.length - 1];
         if (!(last && last.kind === 'activity' && last.label === ev.label && last.tool === ev.tool)) addItem(T, { kind: 'activity', at, label: ev.label, tool: ev.tool, detail: ev.detail });
         T.dirty.add('now');
@@ -976,9 +984,11 @@
         }
         break;
       case 'approval_requested':
-        if (ev.approval && !T.pending.some((a) => a.id === ev.approval.id)) T.pending.push(ev.approval);
+        // During the initial replay old requests and their answers both arrive; the current task
+        // fetch carries the ones that are really still waiting, so avoid a flash of old cards.
+        if (T.replayed && ev.approval && !T.pending.some((a) => a.id === ev.approval.id)) T.pending.push(ev.approval);
         addItem(T, { kind: 'approval', at, approval: ev.approval, resolution: null });
-        if (T.task && T.task.state !== 'paused') { T.task.state = 'waiting_approval'; T.task.stateLabel = undefined; }
+        if (T.replayed && T.task && T.task.state !== 'paused') { T.task.state = 'waiting_approval'; T.task.stateLabel = undefined; }
         T.dirty.add('header'); T.dirty.add('approvals');
         scheduleRefetch(T);
         break;
@@ -1018,6 +1028,7 @@
     T.dom = {
       head: h('section', { class: 'bp-card bp-task-head', 'aria-label': 'Task' }),
       now: h('div', { role: 'status', 'aria-live': 'polite' }),
+      plan: h('section', { 'aria-label': 'Plan' }),
       notes: h('div', { class: 'bp-stack' }),
       approvals: h('div', { class: 'bp-approvals', 'aria-live': 'polite' }),
       outcome: h('div'),
@@ -1032,7 +1043,12 @@
     T.diffKey = '';
     T.rebuild = true;
     T.dom.activity = h('section', { 'aria-label': 'Activity' }, h('div', { class: 'bp-sec-title' }, h('h3', { class: 'bp-h3' }, 'What happened'), T.dom.conn), T.dom.scroll);
-    host.replaceChildren(back, T.dom.head, T.dom.now, T.dom.notes, T.dom.approvals, T.dom.outcome, T.dom.files, T.dom.diff, T.dom.activity);
+    const advanced = h('details', { class: 'bp-advanced' },
+      h('summary', null,
+        h('span', { class: 'bp-advanced-title' }, ic('sliders', 15), 'Advanced details'),
+        h('span', { class: 'bp-small', style: 'margin:0' }, 'Steps, commands, logs and line changes')),
+      h('div', { class: 'bp-advanced-body' }, T.dom.diff, T.dom.activity));
+    host.replaceChildren(back, T.dom.head, T.dom.now, T.dom.plan, T.dom.notes, T.dom.approvals, T.dom.outcome, T.dom.files, advanced);
     renderTaskParts(T);
     flushTimeline(T);
   }
@@ -1045,6 +1061,7 @@
     if (T.dom.activity) T.dom.activity.hidden = false;
     renderHeader(T);
     renderNow(T);
+    renderPlan(T);
     renderNotes(T);
     renderApprovals(T);
     renderOutcome(T);
@@ -1061,7 +1078,7 @@
       h('h3', null, pro ? 'Build Pro isn’t available on your account' : e.status === 404 ? 'That task isn’t available' : 'Couldn’t load this task'),
       h('p', { class: 'bp-lede' }, pro ? (e.body?.error || INVITE) : e.status === 404 ? 'It may belong to a different account, or it may have been removed.' : errText(e)),
       h('div', { class: 'bp-actions left' }, btn('Back', { onclick: goBack }), pro ? null : btn('Try again', { icon: 'refresh', onclick: () => { T.loadErr = null; renderTaskPage($('bp-content')); refreshTask(T); } })));
-    for (const k of ['now', 'notes', 'approvals', 'outcome', 'files', 'diff']) T.dom[k]?.replaceChildren();
+    for (const k of ['now', 'plan', 'notes', 'approvals', 'outcome', 'files', 'diff']) T.dom[k]?.replaceChildren();
     T.dom.activity.hidden = true;
   }
 
@@ -1126,6 +1143,39 @@
     T.dom.now.replaceChildren(h('i', { class: `bp-pulse${n.tone === 'sun' ? ' sun' : ''}`, 'aria-hidden': 'true' }), h('span', { class: 'txt' }, h('b', null, 'Right now: '), n.text));
   }
 
+  // ── the coding agent's checklist ──
+  const PLAN_ICON = {
+    done: ['✓', 'mint'],
+    skipped: ['–', 'muted'],
+    in_progress: ['●', 'sun'],
+    pending: ['○', 'faint'],
+  };
+
+  function renderPlan(T) {
+    const steps = Array.isArray(T.plan) ? T.plan : [];
+    const host = T.dom.plan;
+    if (!steps.length) { host.replaceChildren(); return; }
+    const done = steps.filter((s) => s.status === 'done' || s.status === 'skipped').length;
+    const pct = Math.round((done / steps.length) * 100);
+    const rows = steps.map((s) => {
+      const m = PLAN_ICON[s.status] || PLAN_ICON.pending;
+      return h('li', { class: `bp-plan-step ${s.status || 'pending'}` },
+        h('span', { class: `bp-plan-mark tone-${m[1]}`, 'aria-hidden': 'true' }, m[0]),
+        h('span', { class: 'bp-plan-text' }, s.title || 'Step'));
+    });
+    host.replaceChildren(
+      h('div', { class: 'bp-card bp-plan' },
+        h('div', { class: 'bp-plan-head' },
+          h('h3', null, 'What Build is doing'),
+          h('span', { class: 'bp-plan-count' }, `${done} of ${steps.length} done`)),
+        h('div', { class: 'bp-plan-progress', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': String(steps.length), 'aria-valuenow': String(done) },
+          h('i', { style: `width:${pct}%` })),
+        h('ul', { class: 'bp-plan-list' }, rows),
+        T.task && !isFinal(T.task.state) && done > 0
+          ? h('p', { class: 'bp-plan-note' }, 'You can keep chatting. Your project is only changed when the work is finished.')
+          : null));
+  }
+
   function renderNotes(T) {
     const t = T.task;
     const kids = [];
@@ -1160,6 +1210,10 @@
     if (a.kind === 'external_change') card.append(h('div', { class: 'bp-note' }, h('b', null, 'Nothing was overwritten. '), 'The repository changed while this ran. Approve to continue from its current state, or deny to stop.'));
     if (a.command) card.append(h('pre', { class: 'bp-code', tabindex: '0', 'aria-label': 'Exact command' }, a.command));
     if ((a.paths || []).length) card.append(h('ul', { class: 'bp-paths', 'aria-label': 'Files involved' }, a.paths.map((p) => h('li', null, h('code', null, p)))));
+    if (a.kind === 'question' && Array.isArray(a.form?.fields) && a.form.fields.length) {
+      card.append(questionForm(T, a));
+      return card;
+    }
     const acts = h('div', { class: 'bp-actions' });
     acts.append(btn('Approve', { cls: 'primary', disabled: busy, onclick: () => decide(T, a, 'approve') }));
     if (allowAlways(a)) acts.append(btn('Always allow in this project', { disabled: busy, onclick: () => decide(T, a, 'approve_always') }));
@@ -1168,15 +1222,121 @@
     return card;
   }
 
-  async function decide(T, a, decision) {
+  /** The fields of a question approval, with a small form and a Send answer button. */
+  function questionForm(T, a) {
+    const busy = T.busy.has(a.id);
+    const wrap = h('div', { class: 'bp-question' });
+    const fields = a.form.fields.map((f) => {
+      const box = h('div', { class: 'bp-field' });
+      box.append(h('label', { class: 'bp-field-label' }, f.label || f.key));
+      if (f.description) box.append(h('p', { class: 'bp-small', style: 'margin:0' }, f.description));
+      const options = Array.isArray(f.options) ? f.options : [];
+      const id = uid('q');
+      const key = String(f.key || '');
+      const kind = f.kind || 'string';
+      if (kind === 'boolean') {
+        const input = h('input', { type: 'checkbox' });
+        if (f.default === true) input.checked = true;
+        box.append(h('label', { class: 'bp-check' }, input, h('span', null, 'Yes')));
+        return { f, el: box, read: () => !!input.checked };
+      }
+      if (kind === 'multiselect' || (kind === 'string' && options.length && f.multiple)) {
+        const boxes = options.map((o, i) => {
+          const input = h('input', { type: 'checkbox', value: o.value });
+          if (Array.isArray(f.default) && f.default.includes(o.value)) input.checked = true;
+          const opt = h('label', { class: 'bp-check', title: o.description || '' }, input, h('span', null, o.label || o.value));
+          box.append(opt);
+          return input;
+        });
+        let custom = null;
+        if (f.custom) {
+          custom = h('input', { type: 'text', class: 'bp-input', placeholder: 'Type your own answer', 'aria-label': `${f.label || key} custom answer` });
+          box.append(custom);
+        }
+        return {
+          f,
+          el: box,
+          read: () => {
+            const vals = boxes.filter((b) => b.checked).map((b) => b.value);
+            const extra = custom ? custom.value.trim() : '';
+            if (extra) vals.push(extra);
+            return vals.length ? vals : undefined;
+          },
+        };
+      }
+      if (kind === 'string' && options.length) {
+        const name = uid('radio');
+        const radios = options.map((o) => {
+          const input = h('input', { type: 'radio', name, value: o.value });
+          if (f.default === o.value) input.checked = true;
+          box.append(h('label', { class: 'bp-check', title: o.description || '' }, input, h('span', null, o.label || o.value)));
+          return input;
+        });
+        let custom = null;
+        if (f.custom) {
+          custom = h('input', { type: 'text', class: 'bp-input', placeholder: 'Type your own answer', 'aria-label': `${f.label || key} custom answer` });
+          box.append(custom);
+        }
+        return {
+          f,
+          el: box,
+          read: () => {
+            const extra = custom ? custom.value.trim() : '';
+            if (extra) return extra;
+            const hit = radios.find((r) => r.checked);
+            return hit ? hit.value : undefined;
+          },
+        };
+      }
+      if (kind === 'number' || kind === 'integer') {
+        const input = h('input', { type: 'number', class: 'bp-input', step: kind === 'integer' ? '1' : 'any' });
+        if (typeof f.default === 'number') input.value = String(f.default);
+        box.append(input);
+        return {
+          f,
+          el: box,
+          read: () => {
+            if (input.value === '') return undefined;
+            const n = Number(input.value);
+            return Number.isFinite(n) ? (kind === 'integer' ? Math.trunc(n) : n) : undefined;
+          },
+        };
+      }
+      const input = h('input', { type: 'text', class: 'bp-input', placeholder: f.custom ? 'Type your answer' : '' });
+      if (typeof f.default === 'string') input.value = f.default;
+      box.append(input);
+      return { f, el: box, read: () => input.value.trim() || undefined };
+    });
+    wrap.append(...fields.map((x) => x.el));
+    const send = () => {
+      const answer = {};
+      for (const x of fields) {
+        const v = x.read();
+        if (x.f.required && (v === undefined || v === null || v === '' || (Array.isArray(v) && !v.length))) {
+          toast(`Please answer: ${x.f.label || x.f.key}`, 'error');
+          return;
+        }
+        if (v !== undefined) answer[x.f.key || x.f.label] = v;
+      }
+      decide(T, a, 'approve', answer);
+    };
+    wrap.append(h('div', { class: 'bp-actions' },
+      btn('Send answer', { cls: 'primary', disabled: busy, onclick: send }),
+      btn('Decline', { cls: 'danger', disabled: busy, onclick: () => decide(T, a, 'deny') })));
+    return wrap;
+  }
+
+  async function decide(T, a, decision, answer) {
     T.busy.add(a.id);
     renderApprovals(T);
     try {
-      const r = await api(`${BASE}/tasks/${enc(T.id)}/approvals/${enc(a.id)}`, { method: 'POST', body: { decision } });
+      const body = { decision };
+      if (answer !== undefined) body.answer = answer;
+      const r = await api(`${BASE}/tasks/${enc(T.id)}/approvals/${enc(a.id)}`, { method: 'POST', body });
       T.version += 1;
       if (r?.task) { T.task = r.task; T.pending = r.task.pendingApprovals || []; }
       else T.pending = T.pending.filter((x) => x.id !== a.id);
-      toast(decision === 'deny' ? 'Denied.' : decision === 'approve_always' ? 'Approved, and Chalk won’t ask again for this in the project.' : 'Approved.', 'success', 2200);
+      toast(decision === 'deny' ? 'Denied.' : a.kind === 'question' ? 'Answer sent.' : decision === 'approve_always' ? 'Approved, and Chalk won’t ask again for this in the project.' : 'Approved.', 'success', 2200);
     } catch (e) {
       toast(errText(e), 'error');
     } finally {
@@ -1379,8 +1539,8 @@
       succeeded: ['check', 'Succeeded — verified', 'The checks that ran passed.'],
       completed_unverified: ['alert', 'Completed — not verified', 'Nothing could confirm the result. Review the changes.'],
       failed: ['x', 'Failed', 'Details below.'],
-      interrupted: ['pause', 'Interrupted', 'The connection dropped. Work so far is kept on your computer.'],
-      cancelled: ['stop', 'Cancelled', 'You stopped it. Changes so far were kept.'],
+      interrupted: ['pause', 'Interrupted', 'The connection dropped. Work so far is kept in a separate copy of your project.'],
+      cancelled: ['stop', 'Cancelled', 'You stopped it. Work so far is kept in a separate copy of your project.'],
       rejected: ['shield', 'Rejected', 'Nothing was changed.'],
     };
     let [icon, title, blurb] = FRAMES[state] || ['info', stateLabel(t), ''];
@@ -1493,6 +1653,7 @@
     const flags = [...T.dirty].filter((x) => typeof x === 'string');
     T.dirty.clear();
     if (flags.includes('now') || flags.includes('all')) renderNow(T);
+    if (flags.includes('plan') || flags.includes('all')) renderPlan(T);
     if (flags.includes('approvals') || flags.includes('all')) { renderApprovals(T); renderNow(T); }
     if (flags.includes('files') || flags.includes('all')) renderFiles(T);
     if (flags.includes('header') || flags.includes('all')) renderHeader(T);

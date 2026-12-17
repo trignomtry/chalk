@@ -10,7 +10,7 @@
 //! `notify` and `schedule` but never the network; tools may use `http` but never `notify` or
 //! `schedule`.
 
-use crate::bindings::chalk::build::{ai, clock, integrations, log, notify, random, schedule, storage};
+use crate::bindings::chalk::build::{ai, clock, files, integrations, log, notify, random, schedule, storage};
 use crate::http::Http;
 use crate::json::Json;
 use crate::time::{Date, DateTime};
@@ -204,11 +204,49 @@ impl Scheduler {
     }
 }
 
+/// Files the person attached to this app's screen (capability `files`).
+///
+/// Files are identified by opaque ids that arrive through the UI document, never by their
+/// contents: a Canvas event only ever carries ids and metadata. `list` and `info` return JSON
+/// metadata (`id`, `name`, `size`, `type`, `createdAt`); `read_text` returns UTF-8 text and
+/// `read_base64` returns base64 for small binary files.
+pub struct Files;
+
+impl Files {
+    /// Every file currently attached to this app, as a JSON array of metadata objects.
+    pub fn list(&self) -> Result<Json, String> {
+        let reply = files::attached()?;
+        Json::parse(&reply)
+    }
+
+    /// Metadata for one file.
+    pub fn info(&self, id: &str) -> Result<Json, String> {
+        let reply = files::info(id)?;
+        Json::parse(&reply)
+    }
+
+    /// The file's contents as UTF-8 text. Fails if the file is not valid UTF-8.
+    pub fn read_text(&self, id: &str) -> Result<String, String> {
+        files::read_text(id)
+    }
+
+    /// The file's contents as base64 (for small binary files).
+    pub fn read_base64(&self, id: &str) -> Result<String, String> {
+        files::read_base64(id)
+    }
+
+    /// Removes the file from this app.
+    pub fn delete(&self, id: &str) -> Result<(), String> {
+        files::delete(id)
+    }
+}
+
 /// Per-call context handed to `App::handle` and `Tool::run`.
 pub struct Cx {
     pub store: Store,
     pub ai: Ai,
     pub schedule: Scheduler,
+    pub files: Files,
     /// Web requests (capability `network`). **Tools only**: a program that uses this is rejected
     /// at build time unless it is a tool. See [`Http`](crate::http::Http).
     pub http: Http,
@@ -222,6 +260,7 @@ impl Cx {
             store: Store,
             ai: Ai,
             schedule: Scheduler,
+            files: Files,
             http: Http,
             toast: None,
             trigger: String::new(),

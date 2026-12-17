@@ -181,7 +181,7 @@ impl Capability {
             ),
             Capability::ReadFiles => (
                 "Read files",
-                "Read the files of a connected project. Passwords, keys and .env files stay off limits.",
+                "Read the files of a connected project. Passwords, keys and .env files always ask first.",
             ),
             Capability::EditFiles => (
                 "Edit files",
@@ -406,7 +406,7 @@ pub struct TaskLimits {
 
 impl Default for TaskLimits {
     fn default() -> Self {
-        Self { max_minutes: 60, max_commands: 400 }
+        Self { max_minutes: 90, max_commands: 800 }
     }
 }
 
@@ -449,7 +449,14 @@ pub enum Command {
     StartTask(StartTask),
     CancelTask { task_id: String },
     /// Answer an [`AgentEvent::ApprovalRequested`], or resume/cancel a paused task.
-    ResolveApproval { task_id: String, approval_id: String, decision: Decision },
+    /// `answer` carries the person's answers for a question approval (an object keyed by field).
+    ResolveApproval {
+        task_id: String,
+        approval_id: String,
+        decision: Decision,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer: Option<serde_json::Value>,
+    },
     RefreshProject { project_id: String },
     /// Scan only the authorised roots for Git repositories.
     DiscoverProjects,
@@ -502,6 +509,25 @@ pub enum ChangeKind {
     Renamed,
 }
 
+/// How one step of the coding agent's own checklist stands.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStatus {
+    Pending,
+    InProgress,
+    Done,
+    Skipped,
+}
+
+/// One plain-language step of the work a task is doing. The coding agent writes these at the
+/// start and updates them as it goes, so a person can follow without reading logs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanStep {
+    pub title: String,
+    pub status: PlanStatus,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FileChange {
@@ -529,7 +555,56 @@ pub enum ApprovalKind {
     SensitiveFile,
     /// The branch or relevant files changed outside the task.
     ExternalChange,
+    /// The coding assistant asked the person a question; `Approval::form` carries the fields.
+    Question,
     Other,
+}
+
+/// One field of a question the coding assistant asks the person.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalField {
+    /// Key in the answer object (for example `q0`).
+    pub key: String,
+    /// Short heading shown above the field.
+    pub label: String,
+    pub description: Option<String>,
+    /// `string`, `number`, `integer`, `boolean` or `multiselect`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Choices for a select or multiselect field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<ApprovalOption>,
+    /// A multiselect field accepts a list of choices.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub multiple: bool,
+    /// A free-form answer is allowed in addition to the listed options.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub custom: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<serde_json::Value>,
+}
+
+/// One choice in a question field.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalOption {
+    pub value: String,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+/// The fields of a question the assistant wants answered.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalForm {
+    pub fields: Vec<ApprovalField>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -542,6 +617,9 @@ pub struct Approval {
     pub detail: String,
     pub command: Option<String>,
     pub paths: Vec<String>,
+    /// Present for a question approval: the fields the person should answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<ApprovalForm>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -619,7 +697,9 @@ pub enum AgentEvent {
     },
     TaskState { task_id: String, state: TaskState, message: Option<String> },
     /// What the agent is doing right now, in a few words ("Reading src/app.js", "Running tests").
-    Activity { task_id: String, label: String, tool: Option<String>, detail: Option<String> },
+    /// When `plan` is present it replaces the task's checklist (the coding agent's own todo list).
+    /// The field is optional on the wire, so an older server simply records the activity line.
+    Activity { task_id: String, label: String, tool: Option<String>, detail: Option<String>, #[serde(default)] plan: Option<Vec<PlanStep>> },
     Log { task_id: String, stream: LogStream, text: String },
     /// A file changed while the task ran.
     FileChanged { task_id: String, change: FileChange },
@@ -783,6 +863,7 @@ mod tests {
                 task_id: "t1".into(),
                 approval_id: "a1".into(),
                 decision: Decision::ApproveAlways,
+                answer: None,
             },
         };
         let json = serde_json::to_value(&cmd).unwrap();

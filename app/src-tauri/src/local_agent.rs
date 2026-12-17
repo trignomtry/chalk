@@ -1,0 +1,433 @@
+//! One-click Build Pro setup on the Mac. The app carries the Chalk Desktop Agent and OpenCode
+//! in `Contents/Helpers`; these commands copy them to Application Support, pair this Mac, allow
+//! a folder, and install the login service.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde::Serialize;
+use tauri::{AppHandle, Manager};
+
+const AGENT_LABEL: &str = "app.vortice.chalk-agent";
+
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalAgentStatus {
+    pub available: bool,
+    pub paired_here: bool,
+    pub device_id: Option<String>,
+    pub service_installed: bool,
+    pub helpers_current: bool,
+    pub has_git: bool,
+    pub apple_silicon: bool,
+    pub install_dir: String,
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+fn install_dir() -> PathBuf {
+    home().join("Library/Application Support/Chalk/Agent")
+}
+
+fn agent_exe() -> PathBuf {
+    install_dir().join("chalk-agent")
+}
+
+fn credentials_url() -> PathBuf {
+    home().join(".chalk/build-pro/credentials.json")
+}
+
+fn service_plist() -> PathBuf {
+    home().join("Library/LaunchAgents").join(format!("{AGENT_LABEL}.plist"))
+}
+
+fn bundled_helpers(app: &AppHandle) -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(contents) = exe.parent().and_then(|p| p.parent()) {
+            let candidate = contents.join("Helpers");
+            if candidate.join("chalk-agent").is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Ok(dir) = std::env::var("CHALK_HELPERS_DIR") {
+        let candidate = PathBuf::from(dir);
+        if candidate.join("chalk-agent").is_file() {
+            return Some(candidate);
+        }
+    }
+    // Tauri resources copy under Contents/Resources/Helpers when configured that way.
+    if let Ok(resource) = app.path().resource_dir() {
+        let candidate = resource.join("Helpers");
+        if candidate.join("chalk-agent").is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+}
+
+fn read_manifest(path: &Path) -> Option<serde_json::Value> {
+    let data = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&data).ok()
+}
+
+fn helpers_current(bundled: &Path, target: &Path) -> bool {
+    let Some(bundled_manifest) = read_manifest(&bundled.join("helpers.json")) else {
+        return false;
+    };
+    let Some(installed_manifest) = read_manifest(&target.join("helpers.json")) else {
+        return false;
+    };
+    bundled_manifest == installed_manifest
+        && is_executable(&target.join("chalk-agent"))
+        && is_executable(&target.join("opencode"))
+}
+
+fn paired_device_id() -> Option<String> {
+    let data = std::fs::read_to_string(credentials_url()).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&data).ok()?;
+    value
+        .get("deviceId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+fn status_inner(app: &AppHandle) -> LocalAgentStatus {
+    let bundled = bundled_helpers(app);
+    let available = bundled.is_some();
+    let device_id = paired_device_id();
+    let service_installed = service_plist().is_file();
+    let current = bundled
+        .as_ref()
+        .map(|b| helpers_current(b, &install_dir()))
+        .unwrap_or(false);
+    LocalAgentStatus {
+        available,
+        paired_here: device_id.is_some(),
+        device_id,
+        service_installed,
+        helpers_current: current,
+        has_git: has_git(),
+        apple_silicon: cfg!(target_arch = "aarch64"),
+        install_dir: install_dir().to_string_lossy().into_owned(),
+    }
+}
+
+fn has_git() -> bool {
+    if is_executable(Path::new("/opt/homebrew/bin/git")) || is_executable(Path::new("/usr/local/bin/git")) {
+        return true;
+    }
+    std::process::Command::new("/usr/bin/xcode-select")
+        .arg("-p")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn prepare_executable(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("Couldn't make {} runnable: {e}", path.display()))?;
+    let _ = std::process::Command::new("/usr/bin/xattr")
+        .args(["-d", "com.apple.quarantine"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    Ok(())
+}
+
+fn install_helpers_blocking(app: &AppHandle) -> Result<(), String> {
+    let Some(bundled) = bundled_helpers(app) else {
+        return Err("This copy of Chalk doesn't include the Build Pro helper. Download the latest Chalk for Mac from the Chalk website.".into());
+    };
+    let target = install_dir();
+    if helpers_current(&bundled, &target) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&target)
+        .map_err(|e| format!("Couldn't create the helper folder: {e}"))?;
+
+    // The agent: copy beside the old one, then swap, so a running agent keeps its file.
+    let agent_tmp = target.join("chalk-agent.new");
+    let _ = std::fs::remove_file(&agent_tmp);
+    std::fs::copy(bundled.join("chalk-agent"), &agent_tmp)
+        .map_err(|e| format!("Couldn't copy the Chalk helper: {e}"))?;
+    prepare_executable(&agent_tmp)?;
+    let agent = target.join("chalk-agent");
+    if agent.exists() {
+        let _ = std::fs::remove_file(&agent);
+    }
+    std::fs::rename(&agent_tmp, &agent).map_err(|e| format!("Couldn't install the Chalk helper: {e}"))?;
+
+    // OpenCode: the zip for this Mac's processor, unpacked once.
+    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+    let zip = bundled.join(format!("opencode-{arch}.zip"));
+    if !zip.is_file() {
+        return Err("This copy of Chalk doesn't include the coding engine for your Mac. Download the latest Chalk for Mac from the Chalk website.".into());
+    }
+    let scratch = target.join("engine-unpack");
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).map_err(|e| format!("Couldn't unpack the coding engine: {e}"))?;
+    let out = std::process::Command::new("/usr/bin/ditto")
+        .args(["-x", "-k"])
+        .arg(&zip)
+        .arg(&scratch)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("The coding engine could not be unpacked. {e}"))?;
+    let engine_src = scratch.join("opencode");
+    if !out.status.success() || !engine_src.is_file() {
+        let _ = std::fs::remove_dir_all(&scratch);
+        let text = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("The coding engine could not be unpacked. {}", text.trim()));
+    }
+    let engine = target.join("opencode");
+    if engine.exists() {
+        let _ = std::fs::remove_file(&engine);
+    }
+    std::fs::rename(&engine_src, &engine).map_err(|e| format!("Couldn't install the coding engine: {e}"))?;
+    prepare_executable(&engine)?;
+    let _ = std::fs::remove_dir_all(&scratch);
+
+    let manifest = target.join("helpers.json");
+    let _ = std::fs::remove_file(&manifest);
+    std::fs::copy(bundled.join("helpers.json"), &manifest)
+        .map_err(|e| format!("Couldn't finish installing the helper: {e}"))?;
+    Ok(())
+}
+
+struct CmdOutput {
+    status: i32,
+    output: String,
+}
+
+async fn run_cmd(
+    program: &str,
+    args: &[String],
+    envs: &[(String, String)],
+    timeout_secs: u64,
+) -> Result<CmdOutput, String> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let child = cmd
+        .output();
+    let out = match tokio::time::timeout(Duration::from_secs(timeout_secs), child).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => return Err(e.to_string()),
+        Err(_) => return Err(format!("{program} took too long to answer.")),
+    };
+    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !err.trim().is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&err);
+    }
+    Ok(CmdOutput {
+        status: out.status.code().unwrap_or(-1),
+        output: combined,
+    })
+}
+
+fn last_lines(text: &str, count: usize) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    lines[lines.len().saturating_sub(count)..].join("\n")
+}
+
+async fn run_agent(args: &[String], envs: &[(String, String)]) -> Result<String, String> {
+    let exe = agent_exe();
+    if !is_executable(&exe) {
+        return Err("The Chalk helper isn't installed yet.".into());
+    }
+    let out = run_cmd(&exe.to_string_lossy(), args, envs, 120).await?;
+    if out.status != 0 {
+        let text = out.output.trim();
+        return Err(if text.is_empty() {
+            format!("The Chalk helper stopped with an error ({}).", out.status)
+        } else {
+            last_lines(text, 3)
+        });
+    }
+    Ok(out.output)
+}
+
+async fn login_shell_path() -> Option<String> {
+    let out = run_cmd(
+        "/bin/zsh",
+        &["-lc".into(), "printf %s \"$PATH\"".into()],
+        &[],
+        5,
+    )
+    .await
+    .ok()?;
+    let value = out.output.trim().to_string();
+    if out.status == 0 && !value.is_empty() { Some(value) } else { None }
+}
+
+async fn install_helpers(app: &AppHandle) -> Result<(), String> {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || install_helpers_blocking(&app))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+// ───────────────────────── commands ─────────────────────────
+
+#[tauri::command]
+pub fn local_agent_status(app: AppHandle) -> LocalAgentStatus {
+    status_inner(&app)
+}
+
+#[tauri::command]
+pub async fn local_agent_install(app: AppHandle) -> Result<LocalAgentStatus, String> {
+    install_helpers(&app).await?;
+    Ok(status_inner(&app))
+}
+
+#[tauri::command]
+pub async fn local_agent_pick_folder(app: AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let home = home();
+    let candidates = [
+        "dev",
+        "Developer",
+        "Projects",
+        "Code",
+        "src",
+        "Documents/GitHub",
+    ];
+    let start = candidates
+        .iter()
+        .map(|name| home.join(name))
+        .find(|path| path.is_dir())
+        .unwrap_or_else(|| home.clone());
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title("Where are your projects?")
+            .set_directory(&start)
+            .blocking_pick_folder()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(res
+        .and_then(|f| f.into_path().ok())
+        .map(|p| p.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+pub async fn local_agent_pair(app: AppHandle, code: String, server: String) -> Result<LocalAgentStatus, String> {
+    install_helpers(&app).await?;
+    let mut args = vec!["pair".to_string(), code];
+    if !server.trim().is_empty() {
+        args.push("--server".into());
+        args.push(server.trim().trim_end_matches('/').to_string());
+    }
+    run_agent(&args, &[]).await?;
+    Ok(status_inner(&app))
+}
+
+#[tauri::command]
+pub async fn local_agent_add_folder(app: AppHandle, path: String) -> Result<(), String> {
+    install_helpers(&app).await?;
+    run_agent(&["roots".into(), "add".into(), path], &[]).await?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn local_agent_install_service(app: AppHandle) -> Result<(), String> {
+    install_helpers(&app).await?;
+    let mut envs = Vec::new();
+    if let Some(path) = login_shell_path().await {
+        envs.push(("PATH".to_string(), path));
+    }
+    run_agent(
+        &["install-service".into(), "--enable".into()],
+        &envs,
+    )
+    .await?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn local_agent_restart_service(app: AppHandle) -> Result<(), String> {
+    install_helpers(&app).await?;
+    if service_plist().is_file() {
+        let uid = unsafe { libc_getuid() };
+        let label = format!("gui/{uid}/{AGENT_LABEL}");
+        if let Ok(out) = run_cmd("/bin/launchctl", &["kickstart".into(), "-k".into(), label], &[], 30).await {
+            if out.status == 0 {
+                return Ok(());
+            }
+        }
+    }
+    let mut envs = Vec::new();
+    if let Some(path) = login_shell_path().await {
+        envs.push(("PATH".to_string(), path));
+    }
+    run_agent(&["install-service".into(), "--enable".into()], &envs).await?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn local_agent_refresh_if_needed(app: AppHandle) -> Result<bool, String> {
+    let status = status_inner(&app);
+    if !status.available || !status.paired_here || !status.service_installed || status.helpers_current {
+        return Ok(false);
+    }
+    install_helpers(&app).await?;
+    let uid = unsafe { libc_getuid() };
+    let label = format!("gui/{uid}/{AGENT_LABEL}");
+    let _ = run_cmd("/bin/launchctl", &["kickstart".into(), "-k".into(), label], &[], 30).await;
+    Ok(true)
+}
+
+#[tauri::command]
+pub async fn local_agent_install_dev_tools() -> Result<(), String> {
+    tokio::process::Command::new("/usr/bin/xcode-select")
+        .arg("--install")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Couldn't open the developer tools installer: {e}"))?;
+    Ok(())
+}
+
+extern "C" {
+    #[link_name = "getuid"]
+    fn libc_getuid() -> u32;
+}

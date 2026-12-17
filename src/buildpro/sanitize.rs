@@ -1,15 +1,18 @@
 //! Everything an agent sends is checked again here, before it is stored or shown.
 //!
-//! The agent is trusted to enforce its own rules (never read secrets, never send them), and this
-//! is the second line: paths must be sane relative paths, sensitive files can never appear in a
-//! diff (their sections are cut out and the path is listed as "content hidden"), free text has a
-//! size limit and loses control characters and private-key blocks, and lists are bounded. A
-//! malicious or buggy agent can therefore make the server store *less*, never something unsafe.
+//! The agent is trusted to enforce its own rules (ask the person before sensitive files, never send
+//! secrets silently), and this is the second line: paths must be sane relative paths, sensitive
+//! files can never appear in a diff (their sections are cut out and the path is listed as "content
+//! hidden"), free text has a size limit and loses control characters and private-key blocks, and
+//! lists are bounded. A malicious or buggy agent can therefore make the server store *less*, never
+//! something unsafe.
 
 use chalk_protocol::{
-    AgentEvent, Approval, CheckResult, DiffPayload, DiscoveredProject, FileChange, MAX_DIFF_BYTES, MAX_LOG_CHARS,
-    Outcome, ProjectReport, VerifiedCommand, Verification, is_safe_relative_path, is_sensitive_path,
+    AgentEvent, Approval, ApprovalField, ApprovalForm, ApprovalOption, CheckResult, DiffPayload, DiscoveredProject, FileChange,
+    MAX_DIFF_BYTES, MAX_LOG_CHARS, Outcome, PlanStep, ProjectReport, VerifiedCommand, Verification, is_safe_relative_path,
+    is_sensitive_path,
 };
+use serde_json::Value;
 
 use super::{devices::clip, store::valid_ref};
 
@@ -177,6 +180,18 @@ fn clean_paths(paths: Vec<String>, max: usize) -> Vec<String> {
     paths.into_iter().filter(|p| is_safe_relative_path(p)).take(max).collect()
 }
 
+/// The coding agent's checklist, bounded and stripped of control characters/private keys.
+fn clean_plan(steps: Vec<PlanStep>) -> Vec<PlanStep> {
+    steps
+        .into_iter()
+        .filter_map(|s| {
+            let title = clip(&redact(&s.title), 160);
+            (!title.is_empty()).then_some(PlanStep { title, status: s.status })
+        })
+        .take(30)
+        .collect()
+}
+
 fn clean_check(mut c: CheckResult) -> CheckResult {
     c.command = opt_clip(c.command, 500);
     c.output_tail = c.output_tail.map(|t| tail(&redact(&t), 4_000)).filter(|t| !t.is_empty());
@@ -228,7 +243,71 @@ pub fn clean_approval(mut a: Approval) -> Option<Approval> {
     a.detail = clip(&redact(&a.detail), 2_000);
     a.command = a.command.map(|c| clip(&redact(&c), 2_000)).filter(|c| !c.is_empty());
     a.paths = clean_paths(a.paths, 50);
+    a.form = a.form.and_then(clean_form);
     Some(a)
+}
+
+fn clean_value(v: &Value) -> Option<Value> {
+    match v {
+        Value::String(s) => Some(Value::String(clip(&redact(s), 500))),
+        Value::Number(n) => Some(Value::Number(n.clone())),
+        Value::Bool(b) => Some(Value::Bool(*b)),
+        Value::Array(a) => {
+            let items: Vec<Value> = a.iter().filter_map(|x| match x {
+                Value::String(s) => Some(Value::String(clip(&redact(s), 200))),
+                _ => None,
+            }).take(20).collect();
+            Some(Value::Array(items))
+        }
+        _ => None,
+    }
+}
+
+fn clean_form(form: ApprovalForm) -> Option<ApprovalForm> {
+    let mut fields: Vec<ApprovalField> = Vec::new();
+    for f in form.fields.into_iter().take(20) {
+        let key = clip(&redact(&f.key), 64);
+        if key.is_empty() {
+            continue;
+        }
+        let label = clip(&redact(&f.label), 200);
+        let label = if label.trim().is_empty() { key.clone() } else { label };
+        let kind = match f.kind.as_str() {
+            "number" | "integer" | "boolean" | "multiselect" => f.kind.clone(),
+            _ => "string".to_string(),
+        };
+        let options: Vec<ApprovalOption> = f
+            .options
+            .into_iter()
+            .take(50)
+            .filter_map(|o| {
+                let value = clip(&redact(&o.value), 120);
+                if value.trim().is_empty() {
+                    return None;
+                }
+                let label = clip(&redact(&o.label), 120);
+                let label = if label.trim().is_empty() { value.clone() } else { label };
+                Some(ApprovalOption {
+                    value,
+                    label,
+                    description: o.description.map(|d| clip(&redact(&d), 300)).filter(|d| !d.trim().is_empty()),
+                })
+            })
+            .collect();
+        let multiple = f.multiple || kind == "multiselect";
+        fields.push(ApprovalField {
+            key,
+            label,
+            description: f.description.map(|d| clip(&redact(&d), 500)).filter(|d| !d.trim().is_empty()),
+            kind,
+            options,
+            multiple,
+            custom: f.custom,
+            required: f.required,
+            default: f.default.as_ref().and_then(clean_value),
+        });
+    }
+    if fields.is_empty() { None } else { Some(ApprovalForm { fields }) }
 }
 
 fn clean_command(mut c: VerifiedCommand) -> VerifiedCommand {
@@ -289,11 +368,12 @@ pub fn clean_event(event: AgentEvent) -> Result<(AgentEvent, Option<String>), St
             engine: clip(&engine, 60),
         }),
         E::TaskState { task_id, state, message } => ok(E::TaskState { task_id, state, message: opt_clip(message, 500) }),
-        E::Activity { task_id, label, tool, detail } => ok(E::Activity {
+        E::Activity { task_id, label, tool, detail, plan } => ok(E::Activity {
             task_id,
             label: clip(&label, 200),
             tool: opt_clip(tool, 40),
             detail: opt_clip(detail, 500),
+            plan: plan.map(clean_plan),
         }),
         E::Log { task_id, stream, text } => ok(E::Log { task_id, stream, text: clip(&redact(&text), MAX_LOG_CHARS) }),
         E::FileChanged { task_id, change } => match clean_file_change(change) {

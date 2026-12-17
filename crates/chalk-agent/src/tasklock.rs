@@ -7,11 +7,16 @@
 //! # Rules
 //!
 //! * `Inspect` tasks never conflict with anything and are never blocked.
-//! * `Edit` tasks conflict with another `Edit` task when **either** declares no paths (unknown
-//!   means the whole project) or when their declared paths overlap. Overlap is path-prefix:
-//!   `src/` and `src/app.rs` overlap, `src/a.rs` and `src/b.rs` do not. A trailing `/` is the
-//!   canonical way to write a directory; the test is component-wise, so a directory written
-//!   without the slash is still treated conservatively.
+//! * An `Edit` task that works in its own linked worktree takes an **isolated** lease: it never
+//!   conflicts with another task, because neither touches the person's working tree until the
+//!   worktree is applied (one at a time by [`crate::worktree`]). The same task id still cannot run
+//!   twice.
+//! * A fallback `Edit` task (not a git repository, or no worktree could be made) conflicts with
+//!   another non-isolated `Edit` task when **either** declares no paths (unknown means the whole
+//!   project) or when their declared paths overlap. Overlap is path-prefix: `src/` and `src/app.rs`
+//!   overlap, `src/a.rs` and `src/b.rs` do not. A trailing `/` is the canonical way to write a
+//!   directory; the test is component-wise, so a directory written without the slash is still
+//!   treated conservatively. Isolated tasks never conflict with fallback tasks either.
 //! * The same task id cannot hold two leases in a project.
 //! * A lease is **stale** when the process that took it is gone, or its heartbeat is older than
 //!   [`LockConfig::stale_after`]. Stale leases are removed by the next acquirer and reported in
@@ -53,6 +58,10 @@ pub struct LeaseInfo {
     pub kind: TaskKind,
     /// Declared paths; empty means unknown (the whole project).
     pub scopes: Vec<String>,
+    /// The task works in its own linked worktree, so it does not conflict with another edit. Old
+    /// leases (and non-git projects) leave this false.
+    #[serde(default)]
+    pub isolated: bool,
     pub acquired_at: i64,
     pub heartbeat_at: i64,
     /// Random token proving the file is still *this* lease (a reclaimed lease must not delete the
@@ -363,7 +372,7 @@ impl LockManager {
     }
 
     fn conflict_between(mine_kind: TaskKind, mine: &[String], other: &LeaseInfo, now: i64) -> Option<Conflict> {
-        if mine_kind == TaskKind::Inspect || other.kind == TaskKind::Inspect {
+        if mine_kind == TaskKind::Inspect || other.kind == TaskKind::Inspect || other.isolated {
             return None;
         }
         let overlaps = scope_overlaps(mine, &other.scopes);
@@ -434,6 +443,55 @@ impl LockManager {
             pid: std::process::id(),
             kind,
             scopes,
+            isolated: false,
+            acquired_at: now,
+            heartbeat_at: now,
+            nonce: random_hex(8),
+        };
+        let path = self.lease_path(project_id, task_id);
+        let bytes = serde_json::to_vec_pretty(&info).map_err(|e| unavailable(e.to_string()))?;
+        write_atomic(&path, &bytes).map_err(|e| unavailable(e.to_string()))?;
+        Ok(Lease { manager: self.clone(), path, info, reclaimed, released: false })
+    }
+
+    /// Take a lease for a task that works in its own linked worktree. Two isolated tasks never
+    /// conflict, because neither touches the person's working tree until its changes are applied
+    /// one at a time. The same task id still cannot run twice.
+    pub fn acquire_isolated(&self, project_id: &str, task_id: &str, kind: TaskKind, scopes: &[String]) -> Result<Lease, Conflict> {
+        if !is_valid_id(project_id) || !is_valid_id(task_id) {
+            return Err(invalid(format!("'{project_id}' / '{task_id}' are not valid ids for a lease.")));
+        }
+        let scopes = normalize_scopes(scopes)?;
+        // Inspect never writes, so it needs no worktree and no exclusivity either way.
+        if kind == TaskKind::Inspect {
+            return Err(invalid("inspection tasks do not need an isolated worktree".into()));
+        }
+        let _guard = Guard::take(&self.dir, project_id, self.config.guard_timeout)?;
+        let mut reclaimed = Vec::new();
+        let live = self.reclaim_and_live(project_id, &mut reclaimed);
+        let now = now_unix();
+        for other in &live {
+            if other.task_id == task_id {
+                return Err(Conflict {
+                    kind: ConflictKind::SameTask,
+                    holder_task: Some(other.task_id.clone()),
+                    holder_pid: Some(other.pid),
+                    overlapping_paths: vec![],
+                    reason: format!(
+                        "Task {task_id} is already running in this project (agent process {}, started {}).",
+                        other.pid,
+                        human_age(now - other.acquired_at)
+                    ),
+                });
+            }
+        }
+        let info = LeaseInfo {
+            task_id: task_id.to_string(),
+            project_id: project_id.to_string(),
+            pid: std::process::id(),
+            kind,
+            scopes,
+            isolated: true,
             acquired_at: now,
             heartbeat_at: now,
             nonce: random_hex(8),
@@ -541,6 +599,11 @@ impl Lease {
                 }
             }
             combined.sort();
+        }
+        if self.info.isolated {
+            self.info.scopes = combined;
+            self.info.heartbeat_at = now_unix();
+            return self.write().map_err(|e| unavailable(e.to_string()));
         }
         let _guard = Guard::take(&self.manager.dir, &self.info.project_id, self.manager.config.guard_timeout)?;
         let mut reclaimed = Vec::new();

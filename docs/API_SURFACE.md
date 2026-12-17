@@ -39,6 +39,12 @@ All endpoints are JSON and require the Chalk session (browser cookie or
 - `POST /api/chat/stop` `{ turn }`
 - `POST /api/call/end` `{ thread, seconds }` → `{ ok }` leaves a "Call · 4:12" divider in the
   thread when a Call Chalk session ends. Calls are not gated by a plan.
+- Mac computer control (see [COMPUTER_CONTROL.md](COMPUTER_CONTROL.md)): the chat tool
+  `use_computer` runs an AppleScript on the signed-in Chalk for Mac app after the separate
+  safety reviewer allows it. The Mac app bridge is `GET /api/computer/poll` →
+  `{ commands: [{ id, script }], serverNow }` and `POST /api/computer/result`
+  `{ id, ok, stdout, stderr }` → `{ ok, delivered }`. Both need the person's session; each
+  person has their own queue and commands are delivered at most once.
 - `GET /api/activity?thread=…` → `{ activeTurn, lastMessage, thread, serverNow }`
 - `GET /api/memory-file?thread=…` → `{ content, path, thread, facts, chars }`
 - `POST /api/memory-file` `{ content, thread, base? }` → `{ ok, thread, facts, chars, added, removed, updated }`
@@ -167,11 +173,14 @@ them except `GET /api/buildpro` and `GET /api/buildpro/plan` answer **403** `pro
 - Projects: `GET …/projects` · `GET …/projects/{id}` → `{ project, tasks, memory }` ·
   `POST …/projects/{id}/refresh|disconnect|relocate|grants` (202 `{ ok }`; grants tighten only;
   disconnect is refused with 409 `project_busy` while a task works on it).
-- Tasks: `POST …/tasks` → 202 `{ task }` (409 `agent_offline` | `project_busy` | `project_unavailable`,
-  404, 429, 503 `model_unavailable`) · `GET …/tasks?projectId=&limit=&before=` · `GET …/tasks/{id}` ·
+- Tasks: `POST …/tasks` → 202 `{ task }` (409 `agent_offline` | `project_unavailable`,
+  404, 429, 503 `model_unavailable`; tasks in the same project run in separate worktrees and do not
+  block each other) · `GET …/tasks?projectId=&limit=&before=` · `GET …/tasks/{id}` (includes the
+  coding agent's plain-language `plan` and per-step status) ·
   `GET …/tasks/{id}/events?offset=` (NDJSON, replay then `{"type":"resume"}` then live until final) ·
-  `POST …/tasks/{id}/cancel` · `POST …/tasks/{id}/approvals/{approvalId}` `{ decision }`
-  (400 `cannot_always_allow` for destructive, push and deploy approvals).
+  `POST …/tasks/{id}/cancel` · `POST …/tasks/{id}/approvals/{approvalId}`
+  `{ decision, answer? }` (400 `cannot_always_allow` for destructive, push, deploy and question
+  approvals; a question approval needs an `answer` object or 400 `missing_answer`).
 - **Desktop Agent routes** (`/api/agent/*`, authenticated by the **device token** from pairing, never
   by a session): `POST /api/agent/claim` (the only unauthenticated one: pairing code → device token;
   rate limited) · `POST /api/agent/hello` · `GET /api/agent/commands?after=&wait=` (long poll and

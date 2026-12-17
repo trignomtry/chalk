@@ -1,0 +1,9 @@
+{
+  "identifier": "app.chalk.ios",
+  "bundle": {
+    "iOS": {
+      "minimumSystemVersion": "17.0",
+      "developmentTeam": "7Y788PX4L7"
+    }
+  }
+}

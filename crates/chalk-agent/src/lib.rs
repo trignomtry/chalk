@@ -16,7 +16,8 @@
 //! | [`freshness`] | the freshness state machine and observations |
 //! | [`watch`] | debounced filesystem watching (with a polling fallback) |
 //! | [`index`] | a small local file index |
-//! | [`tasklock`] | on-disk task leases that prevent double-running and edit conflicts |
+//! | [`tasklock`] | on-disk task leases that prevent double-running and non-git edit conflicts |
+//! | [`worktree`] | linked git worktrees, mirroring uncommitted work, applying and reconciling changes |
 //! | [`edit`] | guarded file reads, writes and deletes with change detection |
 //! | [`baseline`] | what a task started from, and what changed without the task's knowledge |
 //!
@@ -41,6 +42,7 @@ pub mod registry;
 pub mod tasklock;
 pub mod util;
 pub mod watch;
+pub mod worktree;
 
 // The runtime agent, on top of the workspace layer above.
 pub mod cli; // command line: pair, run, status, roots, project, grants, install-service

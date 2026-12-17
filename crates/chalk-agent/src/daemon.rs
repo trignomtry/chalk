@@ -701,10 +701,10 @@ impl Core {
                     None => self.reject(&env.id, "That task is not running on this computer."),
                 }
             }
-            Command::ResolveApproval { task_id, approval_id, decision } => {
+            Command::ResolveApproval { task_id, approval_id, decision, answer } => {
                 let handle = guard(&self.running).get(&task_id).map(|r| r.handle.clone());
                 match handle {
-                    Some(h) => h.resolve(approval_id, decision),
+                    Some(h) => h.resolve_with_answer(approval_id, decision, answer),
                     None => self.reject(&env.id, "That task is not running on this computer, so the answer was not used."),
                 }
             }
@@ -782,7 +782,7 @@ impl Core {
     /// The runner itself panicked: say so instead of leaving the task spinning in the cloud.
     fn task_crashed(&self, task_id: &str, project_id: &str, kind: TaskKind, why: &str) {
         self.log.info(&format!("Task {task_id} stopped because of an internal error: {why}"));
-        let message = "The Chalk Desktop Agent hit an internal error while running this task. Changes made so far were left in place.".to_string();
+        let message = "The Chalk Desktop Agent hit an internal error while running this task. The work so far is kept on your computer.".to_string();
         self.emit(AgentEvent::TaskState { task_id: task_id.to_string(), state: TaskState::Failed, message: Some(message.clone()) });
         self.emit(AgentEvent::Finished {
             task_id: task_id.to_string(),

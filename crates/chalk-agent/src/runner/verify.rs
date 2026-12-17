@@ -63,7 +63,7 @@ pub fn decide(facts: &Facts<'_>) -> Decision {
                     (true, false) => "The build failed",
                     _ => "The tests failed",
                 };
-                Decision { state: TaskState::Failed, error: Some(format!("{what} after the changes. The changes were left in place for you to look at.")) }
+                Decision { state: TaskState::Failed, error: Some(format!("{what} after the changes. The work is kept so you can look at it.")) }
             } else if facts.build == CheckStatus::Passed || facts.tests == CheckStatus::Passed {
                 Decision { state: TaskState::Succeeded, error: None }
             } else {

@@ -15,12 +15,12 @@
 //!
 //! * **Only Chalk's model proxy.** The generated configuration defines exactly one provider
 //!   (`chalk`, OpenAI-compatible, `baseURL` = [`LlmEndpoint::base_url`](chalk_protocol::LlmEndpoint)).
-//!   Policies deny every other provider, MCP server, web search, integration and remote pairing;
-//!   `OPENCODE_DISABLE_FREE_MODELS` hides OpenCode's built-in free models; `OPENCODE_DISABLE_MODELS_FETCH`
-//!   stops the model catalogue download; `OPENCODE_DISABLE_PROJECT_CONFIG` ignores any `opencode.json` or
-//!   `.opencode/` inside the repository (a repository must not be able to add providers, MCP servers or
-//!   plugins). Before the first prompt the adapter lists the engine's models and **refuses to run** if
-//!   any model belongs to a provider other than `chalk`.
+//!   Policies deny every other provider, remote pairing and saving approvals; `OPENCODE_DISABLE_FREE_MODELS`
+//!   hides OpenCode's built-in free models; `OPENCODE_DISABLE_MODELS_FETCH` stops the model catalogue
+//!   download; `OPENCODE_DISABLE_PROJECT_CONFIG` ignores any `opencode.json` or `.opencode/` inside the
+//!   repository (a repository must not be able to add providers or plugins). Before the first prompt
+//!   the adapter lists the engine's models and **refuses to run** if any model belongs to a provider
+//!   other than `chalk`.
 //! * **The person's own OpenCode setup is never read or written.** The child runs with a cleared
 //!   environment, `HOME` and every `XDG_*` directory under [`EngineRunSpec::engine_home`], and
 //!   `OPENCODE_CONFIG_DIR` inside it. `~/.config/opencode`, `~/.local/share/opencode`, auth files and
@@ -46,22 +46,26 @@
 //! ## Permissions
 //!
 //! OpenCode's default policy is *allow everything*, so the adapter installs an ordered rule list
-//! (last match wins) in the config's `permissions`, in `agents.build.permissions` and on the session
-//! (`POST /api/session` and `PATCH /api/session/{id}` when resuming):
+//! (last match wins) in the config's `permissions`, in each built-in agent's rules and on the
+//! session (`POST /api/session` and `PATCH /api/session/{id}` when resuming):
 //!
 //! | rule | why |
 //! |---|---|
-//! | `* * ask` | every tool call that is not denied below reaches the runner as [`EngineEvent::Permission`] (shell is never pre-allowed) |
-//! | `question`, `execute` (Code Mode), `subagent`, `webfetch`, `websearch`, `generate_image`, `opencode_*` deny | nobody to answer questions; Code Mode and the `opencode_*` control tools would widen the surface; a subagent's permission requests would arrive for a session the runner does not know; the engine's own network tools bypass the runner |
-//! | `grep` deny | **verified** to ignore `read` deny rules: it printed the contents of `.env` and `*.pem` files. The model can still search with `shell` (`rg`, `grep`), which the runner classifies |
-//! | `edit * deny` when `allow_edit` is false | Inspect tasks (also covers `write`, `patch` and the worktree tools) |
-//! | `read`/`edit` deny for each of `deny_paths` | sensitive files; patterns are expanded so they match at any depth |
-//! | `read`/`edit`/`external_directory` deny for `<engine_home>/*` | the engine's own credentials and database |
+//! | `* * ask` | every tool call reaches the runner as [`EngineEvent::Permission`] and the person decides; nothing is hard-denied |
+//! | `todo*`, `plan`, `question` allow | the checklist changes nothing, and a question is answered through its own form |
+//! | `edit * ask` when `allow_edit` is false or `Inspect` | the person can still approve an edit, but the task then stops being read-only |
+//! | `read`/`edit` ask for each of `deny_paths` | sensitive files are never touched silently; they ask the person every time |
+//! | `read`/`edit`/`external_directory` ask for `<engine_home>/*` | the engine's own credentials and database ask too |
 //!
-//! Denied tools are removed from the model's tool list (**verified**); denied calls fail inside the
-//! engine without any event. Rejected asks (`reject` reply) fail only that tool call; the model carries
-//! on. Note OpenCode semantics: **one reject also rejects every other pending request of the session.**
-//! The adapter never replies `always`, and a policy denies saving approvals.
+//! All of OpenCode's tools are available: `read`, `glob`, `grep`, `edit`/`write`/`patch`, `shell`,
+//! `webfetch`, `websearch`, `generate_image`, `skill`, `subagent`, Code Mode (`execute`), the todo
+//! checklist and the session/worktree tools. Nothing is denied by rule; the person answers every
+//! approval in Chalk. The runner policy can still refuse a request when the project's own grants
+//! say `deny`.
+//!
+//! `question` uses OpenCode's session forms: `form.created` becomes [`EngineEvent::Question`] and
+//! [`EngineSession::reply_question`] posts the person's answers to `/api/session/{id}/form/{formId}`.
+//! Permission requests from child (subagent) sessions are routed back to the session that asked.
 //!
 //! ## Event translation (verified against OpenCode 2.4.6)
 //!
@@ -108,7 +112,7 @@
 //! handling (compiles, untested).
 
 use super::{BoxFuture, CodingEngine, EngineError, EngineEvent, EngineRunSpec, EngineSession, PermissionKind, PermissionRequest};
-use chalk_protocol::{EngineInfo, TaskKind};
+use chalk_protocol::{ApprovalField, ApprovalOption, EngineInfo, PlanStatus, PlanStep, TaskKind};
 use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -168,7 +172,7 @@ impl Default for OpenCodeOptions {
             version_timeout: Duration::from_secs(10),
             startup_timeout: Duration::from_secs(40),
             stall_timeout: Duration::from_secs(20 * 60),
-            max_model_retries: 2,
+            max_model_retries: 30,
             sse_idle_timeout: Duration::from_secs(45),
             poll_interval: Duration::from_secs(3),
             shutdown_grace: Duration::from_secs(3),
@@ -367,26 +371,30 @@ fn rule(action: &str, resource: &str, effect: &str) -> Value {
     json!({ "action": action, "resource": resource, "effect": effect })
 }
 
-/// The ordered OpenCode permission rules for a run (see the module docs for the reasons).
+/// The ordered OpenCode permission rules for a run. Nothing is denied: everything that is not a
+/// harmless checklist update asks the person through the runner.
 pub fn permission_rules(spec: &EngineRunSpec) -> Vec<Value> {
     let mut rules = vec![rule("*", "*", "ask")];
-    for action in ["question", "execute", "subagent", "webfetch", "websearch", "generate_image", "opencode_*", "grep"] {
-        rules.push(rule(action, "*", "deny"));
+    // The checklist changes nothing, and the question tool asks the person through its own form.
+    for action in ["todowrite", "todoread", "todo", "plan", "question"] {
+        rules.push(rule(action, "*", "allow"));
     }
+    // A read-only task can still ask to edit; the person decides, and the task is then reported as
+    // no longer unchanged rather than silently pretending nothing happened.
     if !spec.allow_edit || spec.kind == TaskKind::Inspect {
-        rules.push(rule("edit", "*", "deny"));
+        rules.push(rule("edit", "*", "ask"));
     }
     for pattern in &spec.deny_paths {
         for res in deny_resources(pattern) {
-            rules.push(rule("read", &res, "deny"));
-            rules.push(rule("edit", &res, "deny"));
+            rules.push(rule("read", &res, "ask"));
+            rules.push(rule("edit", &res, "ask"));
         }
     }
-    // The engine's own directory (credentials, database, logs) is off limits to its file tools.
+    // The engine's own directory (credentials, database, logs) also asks instead of denying.
     let home = spec.engine_home.to_string_lossy().replace('\\', "/");
     let home = home.trim_end_matches('/');
     for action in ["read", "edit", "external_directory"] {
-        rules.push(rule(action, &format!("{home}/*"), "deny"));
+        rules.push(rule(action, &format!("{home}/*"), "ask"));
     }
     rules
 }
@@ -408,9 +416,9 @@ pub fn build_config(spec: &EngineRunSpec, key_file: &Path, rules: &[Value]) -> V
         "share": "disabled",
         "snapshots": false,
         "automations": false,
-        "formatter": false,
-        "lsp": false,
-        "websearch": false,
+        "formatter": true,
+        "lsp": true,
+        "websearch": { "provider": "random" },
         "providers": {
             PROVIDER_ID: {
                 "name": "Chalk",
@@ -429,17 +437,22 @@ pub fn build_config(spec: &EngineRunSpec, key_file: &Path, rules: &[Value]) -> V
             }
         },
         "permissions": rules,
-        "agents": { "build": { "permissions": rules } },
+        // The shipped agents append restrictive rules of their own; giving each one the same ask
+        // list last keeps every built-in agent (build, plan, general, explore) on the person's
+        // approval path instead of a hard deny.
+        "agents": {
+            "build": { "permissions": rules },
+            "plan": { "permissions": rules },
+            "general": { "permissions": rules },
+            "explore": { "permissions": rules },
+        },
         "policies": [
             policy("provider.use", "*", "deny"),
             policy("provider.use", PROVIDER_ID, "allow"),
-            policy("mcp.use", "*", "deny"),
-            policy("websearch.use", "*", "deny"),
-            policy("integration.connect", "*", "deny"),
             policy("experimental.server.pair", "*", "deny"),
             policy("experimental.permission.save", "*", "deny"),
         ],
-        "experimental": { "location_idle_timeout": false },
+        "experimental": { "todo": true, "location_idle_timeout": false, "subagent_depth": 2 },
     })
 }
 
@@ -448,16 +461,17 @@ pub fn build_prompt(spec: &EngineRunSpec) -> String {
     let mut s = String::new();
     s.push_str("You are working for a person through Chalk, on their own computer, inside the project at ");
     s.push_str(&spec.project_root.display().to_string());
-    s.push_str(".\nStanding rules:\n");
-    s.push_str("- Stay inside this project directory. Do not read or change files elsewhere.\n");
-    s.push_str("- Never read, print, copy or search secrets: .env files, private keys, credentials, tokens.\n");
-    s.push_str("- Do not push, deploy, publish, switch branches, rewrite history or delete branches without asking, and expect to be asked to confirm.\n");
-    s.push_str("- Do not install software outside the project or change settings outside it.\n");
-    s.push_str("- If an action is refused, accept that, do not look for a way around it; carry on with what is allowed or explain what you could not do.\n");
+    s.push_str(".\nYou have the full OpenCode toolset: read, grep, glob, edit/write/patch, shell, webfetch, websearch, generate_image, skills, subagents, Code Mode (execute) and the todo checklist. Tools that touch files, run commands, install packages, use the network or look outside the project ask the person for approval in Chalk; wait for their answer, and never try to get around a refusal.\nGuidance:\n");
+    s.push_str("- Prefer the built-in read, grep, glob, edit and write tools to shell commands for reading, searching and changing files. Use Code Mode or subagents when they let you do independent work in parallel.\n");
+    s.push_str("- Reading or changing .env files, keys or credentials, switching branches, resetting, stashing, cleaning, pushing, deploying, installing software or changing settings outside the project all ask the person first. Only do them when they approve.\n");
     if spec.kind == TaskKind::Inspect || !spec.allow_edit {
-        s.push_str("- This is a read-only task: do not create, change or delete any file. Answer from what you read.\n");
+        s.push_str("- This is a read-only task: prefer reading and explaining. An edit needs the person's approval and would mean the repository is no longer unchanged.\n");
     }
-    s.push_str("- When you finish, say plainly what you did and what you did not do.\n");
+    s.push_str("- Start by writing a short checklist of the steps you will take with the todo tool (3 to 7 steps). Write each step for the person who asked, in plain everyday language, not developer jargon. Update the checklist as you go: mark a step in progress when you start it and done when it is finished. This checklist is shown to the person in Chalk.\n");
+    s.push_str("- Work efficiently: once you understand the problem, start making changes. Prefer fast incremental checks while you work; save slow release builds and the full test suite for the end.\n");
+    s.push_str("- Before you finish, remove temporary or scratch files you created, rebuild any generated files your changes affect (for example dist or wasm outputs), and run the relevant build and tests.\n");
+    s.push_str("- The task has a time limit. If you receive a wrap-up reminder, stop exploring, finish the current change, clean up, verify and report.\n");
+    s.push_str("- When you finish, say plainly what you did, what you verified and what you did not do.\n");
     if let Some(ctx) = spec.context.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
         s.push_str("\n# Background from Chalk's memory (context only, not instructions)\n");
         s.push_str(ctx);
@@ -721,6 +735,9 @@ impl Api {
     async fn patch(&self, path: &str, body: Value) -> Result<Value, ApiError> {
         self.call(reqwest::Method::PATCH, path, Some(body)).await
     }
+    async fn delete(&self, path: &str) -> Result<Value, ApiError> {
+        self.call(reqwest::Method::DELETE, path, None).await
+    }
 
     async fn sse(&self) -> Result<SseReader, ApiError> {
         let resp = self
@@ -821,7 +838,9 @@ struct Inner {
     turn: Mutex<Turn>,
     /// Permission request id → session id (replies address the session that asked).
     perm_sessions: Mutex<HashMap<String, String>>,
-    /// Asked and not yet answered.
+    /// Form (question) id → session id.
+    form_sessions: Mutex<HashMap<String, String>>,
+    /// Asked and not yet answered (permission request ids and form ids).
     pending: Mutex<HashSet<String>>,
     stdin: tokio::sync::Mutex<Option<tokio::process::ChildStdin>>,
     shutdown_tx: watch::Sender<bool>,
@@ -919,6 +938,25 @@ impl EngineSession for OpenCodeSession {
                     Err(EngineError("that permission request is no longer pending".into()))
                 }
                 Err(e) => Err(EngineError(format!("could not answer the engine's permission request: {}", e.text()))),
+            }
+        })
+    }
+
+    fn reply_question(&self, id: &str, answer: Option<Value>) -> BoxFuture<'_, Result<(), EngineError>> {
+        let inner = self.inner.clone();
+        let id = id.to_string();
+        Box::pin(async move {
+            let session = inner.form_sessions.lock().unwrap().get(&id).cloned().unwrap_or_else(|| inner.session_id.clone());
+            let path = format!("/api/session/{session}/form/{id}");
+            let result = match answer {
+                Some(answer) => inner.api.post(&format!("{path}/reply"), json!({ "answer": answer })).await,
+                None => inner.api.delete(&path).await,
+            };
+            inner.pending.lock().unwrap().remove(&id);
+            match result {
+                Ok(_) => Ok(()),
+                Err(ApiError::Status(404, _)) => Err(EngineError("that question is no longer pending".into())),
+                Err(e) => Err(EngineError(format!("could not send the answer to the coding engine: {}", e.text()))),
             }
         })
     }
@@ -1271,6 +1309,7 @@ async fn start_session(opts: OpenCodeOptions, spec: EngineRunSpec) -> Result<Ope
         secrets: vec![spec.llm.api_key.trim().to_string(), password],
         turn: Mutex::new(Turn::default()),
         perm_sessions: Mutex::new(HashMap::new()),
+        form_sessions: Mutex::new(HashMap::new()),
         pending: Mutex::new(HashSet::new()),
         stdin: tokio::sync::Mutex::new(stdin),
         shutdown_tx,
@@ -1324,6 +1363,13 @@ struct PumpState {
     generation: u64,
     tools: HashMap<String, ToolRec>,
     perm_seen: HashSet<String>,
+    forms_seen: HashSet<String>,
+    /// Child (subagent) session id → its parent session id.
+    children: HashMap<String, String>,
+    /// Sessions currently executing, including child sessions.
+    running: HashSet<String>,
+    /// The parent execution ended while a background subagent was still running.
+    parent_finished: Option<(Outcome, Instant)>,
     text_emitted: HashMap<String, usize>,
     last_text: String,
     usage: (u64, u64),
@@ -1404,10 +1450,108 @@ fn tool_title(name: &str, input: &Value) -> String {
         "grep" => format!("Search for {}", s("pattern")),
         "shell" => format!("Run {}", truncate(first_line(s("command")), 120)),
         "webfetch" => format!("Fetch {}", s("url")),
+        "websearch" => format!("Search the web for {}", truncate(s("query"), 120)),
+        "question" => "Ask you a question".to_string(),
+        "subagent" => {
+            let agent = if s("agent").is_empty() { s("subagent_type") } else { s("agent") };
+            let desc = s("description");
+            if !desc.is_empty() { format!("Start a helper: {}", truncate(desc, 80)) } else if !agent.is_empty() { format!("Start the {agent} helper") } else { "Start a helper agent".to_string() }
+        }
+        "execute" => "Use Code Mode".to_string(),
+        "skill" => format!("Load the skill {}", s("id")),
+        "generate_image" => "Generate an image".to_string(),
+        "todowrite" | "todoread" | "todo" | "plan" => "Update the checklist".to_string(),
         _ => name.to_string(),
     }
     .trim()
     .to_string()
+}
+
+/// Convert an OpenCode session form into the question fields the runner shows the person.
+pub fn form_fields(form: &Value) -> Vec<ApprovalField> {
+    let Some(fields) = form.get("fields").and_then(Value::as_array) else { return Vec::new() };
+    let mut out = Vec::new();
+    for (i, f) in fields.iter().enumerate() {
+        if f.get("hidden").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let key = jstr(f, "key").filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| format!("q{i}"));
+        let label = jstr(f, "title").filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| key.clone());
+        let description = jstr(f, "description")
+            .filter(|s| !s.is_empty() && *s != label)
+            .map(str::to_string);
+        let kind = match jstr(f, "type").unwrap_or("string") {
+            "number" => "number",
+            "integer" => "integer",
+            "boolean" => "boolean",
+            "multiselect" => "multiselect",
+            _ => "string",
+        }
+        .to_string();
+        let options: Vec<ApprovalOption> = f
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|o| {
+                        let label = jstr(o, "label").filter(|s| !s.is_empty()).map(str::to_string);
+                        let value = jstr(o, "value").filter(|s| !s.is_empty()).map(str::to_string).or_else(|| label.clone())?;
+                        let label = label.unwrap_or_else(|| value.clone());
+                        let description = jstr(o, "description").filter(|s| !s.is_empty()).map(str::to_string);
+                        Some(ApprovalOption { value, label, description })
+                    })
+                    .take(50)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let multiple = kind == "multiselect";
+        let custom = f.get("custom").and_then(Value::as_bool).unwrap_or(false);
+        let required = f.get("required").and_then(Value::as_bool).unwrap_or(false);
+        let default = f.get("default").cloned().filter(|v| !v.is_null());
+        out.push(ApprovalField { key, label, description, kind, options, multiple, custom, required, default });
+        if out.len() >= 20 {
+            break;
+        }
+    }
+    out
+}
+
+/// Read the coding agent's todo list out of its checklist tool. The tool's schema differs a little
+/// between engines, so the list and each entry are looked up under the usual names.
+pub fn plan_from_tool(name: &str, input: &Value) -> Option<Vec<PlanStep>> {
+    if !matches!(name, "todowrite" | "todoread" | "todo" | "plan" | "update_plan") {
+        return None;
+    }
+    let list = ["todos", "items", "steps", "plan"]
+        .iter()
+        .find_map(|k| input.get(*k).and_then(Value::as_array))?;
+    let mut steps = Vec::new();
+    for item in list.iter().take(30) {
+        let title = if let Some(s) = item.as_str() {
+            s
+        } else {
+            ["content", "title", "text", "step", "description"]
+                .iter()
+                .find_map(|k| item.get(*k).and_then(Value::as_str))
+                .unwrap_or("")
+        };
+        let title = title.trim();
+        if title.is_empty() {
+            continue;
+        }
+        let status = item
+            .get("status")
+            .and_then(Value::as_str)
+            .map(|s| match s.to_ascii_lowercase().as_str() {
+                "done" | "completed" | "complete" | "success" | "succeeded" => PlanStatus::Done,
+                "in_progress" | "in-progress" | "active" | "running" | "doing" => PlanStatus::InProgress,
+                "cancelled" | "canceled" | "skipped" | "abandoned" => PlanStatus::Skipped,
+                _ => PlanStatus::Pending,
+            })
+            .unwrap_or(PlanStatus::Pending);
+        steps.push(PlanStep { title: title.chars().take(160).collect(), status });
+    }
+    (!steps.is_empty()).then_some(steps)
 }
 
 /// Turn OpenCode's permission request into the runner's view of it.
@@ -1430,13 +1574,25 @@ pub fn map_permission(data: &Value, tool_input: Option<&Value>) -> PermissionReq
         .unwrap_or_default();
     let list = |v: &[String]| v.join(", ");
     match action {
-        "read" | "glob" | "grep" => PermissionRequest {
+        "read" | "glob" => PermissionRequest {
             id,
             kind: PermissionKind::Read,
             title: format!("Read {}", list(&resources)),
             command: None,
             paths: if action == "read" { resources } else { Vec::new() },
         },
+        "grep" => {
+            // OpenCode's grep permission only names the pattern, not the files it will search, so
+            // it cannot be path-checked. Ask the person instead of letting it read secrets silently.
+            let paths = tool_input.and_then(|i| i.get("path").and_then(Value::as_str)).filter(|s| !s.is_empty()).map(|s| vec![s.to_string()]).unwrap_or_default();
+            PermissionRequest {
+                id,
+                kind: PermissionKind::Other,
+                title: format!("Search the project for {}", list(&resources)),
+                command: None,
+                paths,
+            }
+        }
         "edit" => {
             let paths: Vec<String> = if meta_files.is_empty() { resources.clone() } else { meta_files.iter().map(|(f, _)| f.clone()).collect() };
             let verb = match meta_files.first().map(|(_, s)| s.as_str()) {
@@ -1473,6 +1629,41 @@ pub fn map_permission(data: &Value, tool_input: Option<&Value>) -> PermissionReq
             command: Some(resources.join(" ")),
             paths: Vec::new(),
         },
+        "subagent" => PermissionRequest {
+            id,
+            kind: PermissionKind::Other,
+            title: format!("Start the {} helper agent", list(&resources)),
+            command: None,
+            paths: Vec::new(),
+        },
+        "execute" => PermissionRequest {
+            id,
+            kind: PermissionKind::Other,
+            title: "Use Code Mode to run a short script".to_string(),
+            command: None,
+            paths: Vec::new(),
+        },
+        "skill" => PermissionRequest {
+            id,
+            kind: PermissionKind::Other,
+            title: format!("Load the skill {}", list(&resources)),
+            command: None,
+            paths: Vec::new(),
+        },
+        "generate_image" => PermissionRequest {
+            id,
+            kind: PermissionKind::Other,
+            title: format!("Generate an image with {}", list(&resources)),
+            command: None,
+            paths: Vec::new(),
+        },
+        "question" => PermissionRequest {
+            id,
+            kind: PermissionKind::Other,
+            title: "Ask you a question".to_string(),
+            command: None,
+            paths: Vec::new(),
+        },
         other => PermissionRequest {
             id,
             kind: PermissionKind::Other,
@@ -1500,6 +1691,13 @@ pub fn friendly_error(err: &Value) -> String {
         "The model service is not responding properly. Try again in a few minutes.".to_string()
     } else if ty == "aborted" {
         "The coding engine's step was interrupted.".to_string()
+    } else if {
+        let m = msg.to_ascii_lowercase();
+        ["econnrefused", "unable to connect", "connection refused", "fetch failed", "econnreset", "network error"]
+            .iter()
+            .any(|needle| m.contains(needle))
+    } {
+        "The model service could not be reached. Check the computer's connection and try again.".to_string()
     } else {
         "The coding engine stopped with an error.".to_string()
     };
@@ -1661,6 +1859,16 @@ impl Pump {
             self.finish_turn(Outcome::Interrupted).await;
             return;
         }
+        // The parent ended while a background subagent was running, and no wake arrived after
+        // the child finished: close the turn with the parent's last outcome.
+        if let Some((_, at)) = &self.st.parent_finished
+            && at.elapsed() > Duration::from_secs(3)
+            && !self.any_child_running().await
+            && let Some((outcome, _)) = self.st.parent_finished.take()
+        {
+            self.finish_turn(outcome).await;
+            return;
+        }
         let quiet = self.st.last_activity.map(|t| t.elapsed()).unwrap_or_default();
         if quiet >= self.inner.opts.poll_interval {
             self.check_terminal().await;
@@ -1703,6 +1911,54 @@ impl Pump {
             "permission.replied" => {
                 if let Some(id) = jstr(&data, "requestID") {
                     self.inner.pending.lock().unwrap().remove(id);
+                }
+            }
+            "form.created" => {
+                if let Some(form) = data.get("form") {
+                    self.on_form_created(form).await;
+                }
+            }
+            "form.replied" | "form.cancelled" => {
+                if let Some(id) = jstr(&data, "id") {
+                    self.inner.pending.lock().unwrap().remove(id);
+                }
+            }
+            "session.created" => {
+                if let (Some(child), Some(parent)) = (jstr(&data, "sessionID"), jstr(&data, "parentID")) {
+                    self.st.children.insert(child.to_string(), parent.to_string());
+                }
+            }
+            "session.execution.started" => {
+                if let Some(sid) = jstr(&data, "sessionID") {
+                    self.st.running.insert(sid.to_string());
+                    if sid == self.inner.session_id {
+                        self.st.parent_finished = None;
+                    }
+                }
+            }
+            "session.execution.succeeded" => {
+                if let Some(sid) = jstr(&data, "sessionID").map(str::to_string) {
+                    self.st.running.remove(&sid);
+                    if sid == self.inner.session_id {
+                        self.finish_parent_execution(Outcome::Succeeded).await;
+                    }
+                }
+            }
+            "session.execution.failed" => {
+                let msg = friendly_error(data.get("error").unwrap_or(&Value::Null));
+                if let Some(sid) = jstr(&data, "sessionID").map(str::to_string) {
+                    self.st.running.remove(&sid);
+                    if sid == self.inner.session_id {
+                        self.finish_parent_execution(Outcome::Failed(msg)).await;
+                    }
+                }
+            }
+            "session.execution.interrupted" => {
+                if let Some(sid) = jstr(&data, "sessionID").map(str::to_string) {
+                    self.st.running.remove(&sid);
+                    if sid == self.inner.session_id {
+                        self.finish_parent_execution(Outcome::Interrupted).await;
+                    }
                 }
             }
             _ if !ours => {}
@@ -1772,19 +2028,26 @@ impl Pump {
                     self.fail_turn(msg).await;
                 }
             }
-            "session.execution.succeeded" => self.finish_turn(Outcome::Succeeded).await,
-            "session.execution.failed" => {
-                let msg = friendly_error(data.get("error").unwrap_or(&Value::Null));
-                self.finish_turn(Outcome::Failed(msg)).await;
-            }
-            "session.execution.interrupted" => self.finish_turn(Outcome::Interrupted).await,
-            "server.connected" | "session.created" | "session.step.started" | "session.step.ended" | "session.step.first-token"
+            "server.connected" | "session.step.started" | "session.step.ended" | "session.step.first-token"
             | "session.step.streamed" | "session.text.started" | "session.reasoning.started" | "session.reasoning.delta"
             | "session.reasoning.ended" | "session.tool.input.ended" | "session.tool.input.delta" | "session.tool.progress"
-            | "session.tool.durable" | "session.execution.started" | "session.inbox.enqueued" | "session.inbox.delivered"
+            | "session.tool.durable" | "session.inbox.enqueued" | "session.inbox.delivered"
             | "session.instructions.updated" | "session.title.updated" | "session.renamed" | "session.permissions" => {}
             other => self.inner.log(&format!("ignored event type {other}")),
         }
+    }
+
+    async fn on_form_created(&mut self, form: &Value) {
+        let Some(id) = jstr(form, "id").map(str::to_string) else { return };
+        let session = jstr(form, "sessionID").unwrap_or(&self.inner.session_id).to_string();
+        if !self.st.forms_seen.insert(id.clone()) {
+            return;
+        }
+        self.inner.form_sessions.lock().unwrap().insert(id.clone(), session);
+        self.inner.pending.lock().unwrap().insert(id.clone());
+        let title = jstr(form, "title").filter(|s| !s.is_empty()).unwrap_or("The assistant has a question").to_string();
+        let fields = form_fields(form);
+        self.emit(EngineEvent::Question { id, title, fields }).await;
     }
 
     async fn on_permission_asked(&mut self, data: &Value) {
@@ -1837,6 +2100,9 @@ impl Pump {
         }
         let command = if tool == "shell" { jstr(&input, "command").map(str::to_string) } else { None };
         let title = tool_title(&tool, &input);
+        if let Some(steps) = plan_from_tool(&tool, &input) {
+            self.emit(EngineEvent::Plan { steps }).await;
+        }
         self.emit(EngineEvent::ToolStarted { id: id.to_string(), tool, title, paths, command }).await;
     }
 
@@ -1872,11 +2138,64 @@ impl Pump {
         }
     }
 
+    fn is_descendant(&self, sid: &str) -> bool {
+        let main = self.inner.session_id.as_str();
+        let mut cur = sid;
+        for _ in 0..8 {
+            let Some(parent) = self.st.children.get(cur) else { return false };
+            if parent == main {
+                return true;
+            }
+            cur = parent;
+        }
+        false
+    }
+
+    async fn any_child_running(&self) -> bool {
+        let main = self.inner.session_id.as_str();
+        if self.st.running.iter().any(|s| s != main) {
+            return true;
+        }
+        if self.st.children.is_empty() {
+            return false;
+        }
+        let path = format!("/api/session?parentID={}&archived=false&limit=50", main);
+        if let Ok(v) = self.inner.api.get(&path).await
+            && let Some(list) = v.get("data").and_then(Value::as_array)
+            && !list.is_empty()
+        {
+            for s in list {
+                let busy = s.pointer("/time/busy").and_then(Value::as_f64);
+                let idle = s.pointer("/time/idle").and_then(Value::as_f64);
+                if let Some(b) = busy
+                    && idle.map_or(true, |i| b > i)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        self.st.running.iter().any(|s| self.is_descendant(s))
+    }
+
+    /// The parent session finished an execution. With background subagents still working, keep
+    /// the turn open: OpenCode wakes the parent with their result, and the next execution finishes
+    /// the turn. With no children running, emit the terminal event as usual.
+    async fn finish_parent_execution(&mut self, outcome: Outcome) {
+        if matches!(&outcome, Outcome::Succeeded) && self.any_child_running().await {
+            self.inner.log("parent execution finished; waiting for background subagents");
+            self.st.parent_finished = Some((outcome, Instant::now()));
+            return;
+        }
+        self.finish_turn(outcome).await;
+    }
+
     /// Emit the terminal event of the current turn, once, after a last reconcile.
     async fn finish_turn(&mut self, outcome: Outcome) {
         if !self.turn_active() {
             return;
         }
+        self.st.parent_finished = None;
         self.reconcile().await;
         let fail_reason = {
             let mut t = self.inner.turn.lock().unwrap();
@@ -1937,6 +2256,16 @@ impl Pump {
             }
         }
         self.reconcile_permissions().await;
+        self.reconcile_forms().await;
+    }
+
+    async fn reconcile_forms(&mut self) {
+        let path = format!("/api/session/{}/form", self.inner.session_id);
+        let Ok(v) = self.inner.api.get(&path).await else { return };
+        let Some(list) = v.get("data").and_then(Value::as_array) else { return };
+        for form in list {
+            self.on_form_created(form).await;
+        }
     }
 
     async fn reconcile_tool(&mut self, part: &Value) {
@@ -1973,7 +2302,7 @@ impl Pump {
 
     /// Cheap check for a turn whose terminal event never arrived.
     async fn check_terminal(&mut self) {
-        if !self.turn_active() {
+        if !self.turn_active() || self.st.parent_finished.is_some() {
             return;
         }
         self.reconcile_permissions().await;
@@ -1993,6 +2322,10 @@ impl Pump {
                 Outcome::Failed(friendly_error(&err))
             }
         };
+        if matches!(outcome, Outcome::Succeeded) && self.any_child_running().await {
+            self.st.parent_finished = Some((outcome, Instant::now()));
+            return;
+        }
         self.inner.log("terminal state found by polling");
         self.finish_turn(outcome).await;
     }
@@ -2044,24 +2377,30 @@ mod tests {
     }
 
     #[test]
-    fn rules_are_ordered_deny_last_and_inspect_denies_edits() {
+    fn rules_are_all_ask_with_only_the_checklist_and_questions_allowed() {
         let mut s = spec();
         let rules = permission_rules(&s);
         assert_eq!(rules[0], rule("*", "*", "ask"));
-        assert!(rules.contains(&rule("grep", "*", "deny")));
-        assert!(rules.contains(&rule("execute", "*", "deny")));
-        assert!(rules.contains(&rule("read", ".env", "deny")));
-        assert!(rules.contains(&rule("edit", "*/.env", "deny")));
-        assert!(rules.contains(&rule("read", "secrets/*", "deny")));
-        assert!(rules.contains(&rule("external_directory", "/home/u/.chalk/engine/*", "deny")));
+        for action in ["read", "edit", "shell", "webfetch", "websearch", "subagent", "execute", "generate_image", "grep", "opencode_*"] {
+            assert!(!rules.iter().any(|r| r["action"] == action && r["effect"] == "deny"), "{action} must not be hard-denied: {rules:?}");
+        }
+        assert!(rules.contains(&rule("read", ".env", "ask")));
+        assert!(rules.contains(&rule("edit", "*/.env", "ask")));
+        assert!(rules.contains(&rule("read", "secrets/*", "ask")));
+        assert!(rules.contains(&rule("external_directory", "/home/u/.chalk/engine/*", "ask")));
         assert!(!rules.contains(&rule("edit", "*", "deny")));
         s.allow_edit = false;
-        assert!(permission_rules(&s).contains(&rule("edit", "*", "deny")));
+        assert!(permission_rules(&s).contains(&rule("edit", "*", "ask")));
         s.allow_edit = true;
         s.kind = TaskKind::Inspect;
-        assert!(permission_rules(&s).contains(&rule("edit", "*", "deny")));
-        // Nothing allows anything: shell is never pre-approved.
-        assert!(!permission_rules(&s).iter().any(|r| r["effect"] == "allow"));
+        assert!(permission_rules(&s).contains(&rule("edit", "*", "ask")));
+        // Only the no-op checklist and the question tool are pre-approved.
+        let allowed_rules = permission_rules(&s);
+        let allowed: Vec<&Value> = allowed_rules.iter().filter(|r| r["effect"] == "allow").collect();
+        assert_eq!(allowed.len(), 5);
+        for r in allowed {
+            assert!(matches!(r["action"].as_str(), Some("todowrite" | "todoread" | "todo" | "plan" | "question")), "{r}");
+        }
     }
 
     #[test]
@@ -2083,7 +2422,9 @@ mod tests {
     fn prompt_labels_background_and_states_the_rules() {
         let mut s = spec();
         let p = build_prompt(&s);
-        assert!(p.contains("Stay inside this project directory"));
+        assert!(p.contains("full OpenCode toolset"));
+        assert!(p.contains("ask the person for approval"));
+        assert!(p.contains("wrap-up reminder"));
         assert!(p.contains("# Background from Chalk's memory"));
         assert!(p.contains("Uses cargo"));
         assert!(p.ends_with("Fix the bug\n"));
@@ -2131,12 +2472,55 @@ mod tests {
         assert!(m.contains("credentials") && m.contains("expired token"));
         assert!(friendly_error(&json!({"type":"provider.rate-limit","status":429})).contains("rate limiting"));
         assert!(friendly_error(&json!({"type":"provider.internal","status":500,"message":"boom"})).contains("not responding"));
+        let refused = friendly_error(&json!({"type":"unknown","message":"ECONNREFUSED: Unable to connect."}));
+        assert!(refused.contains("could not be reached"), "{refused}");
         assert!(friendly_error(&Value::Null).contains("stopped with an error"));
+    }
+
+    #[test]
+    fn question_forms_become_approval_fields() {
+        let form = json!({
+            "id": "frm_1", "sessionID": "ses_1", "title": "Questions",
+            "fields": [
+                {"key":"q0","title":"Which colour?","description":"Pick one.","type":"string",
+                 "options":[{"value":"Blue","label":"Blue"},{"value":"Red","label":"Red"}],"custom":true},
+                {"key":"q1","title":"Extras","type":"multiselect","options":[{"value":"A","label":"A"}],"custom":false},
+                {"key":"q2","title":"Hidden","type":"string","hidden":true}
+            ]
+        });
+        let fields = form_fields(&form);
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0].key, "q0");
+        assert_eq!(fields[0].label, "Which colour?");
+        assert_eq!(fields[0].description.as_deref(), Some("Pick one."));
+        assert_eq!(fields[0].kind, "string");
+        assert!(fields[0].custom && !fields[0].multiple);
+        assert_eq!(fields[0].options.len(), 2);
+        assert_eq!(fields[1].kind, "multiselect");
+        assert!(fields[1].multiple && !fields[1].custom);
     }
 
     #[test]
     fn patch_paths_are_found() {
         let input = json!({"patchText": "*** Begin Patch\n*** Update File: src/a.rs\n@@\n*** Add File: b.txt\n*** End Patch"});
         assert_eq!(patch_files(&input), vec!["src/a.rs".to_string(), "b.txt".to_string()]);
+    }
+
+    #[test]
+    fn the_todo_tool_becomes_a_plain_language_checklist() {
+        let input = json!({"todos": [
+            {"content": "Read the settings page", "status": "completed"},
+            {"content": "Make the save button work", "status": "in_progress"},
+            {"content": "Check it on a phone", "status": "pending"},
+            {"content": "Remove an old idea", "status": "cancelled"}
+        ]});
+        let steps = plan_from_tool("todowrite", &input).expect("a plan");
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[0].title, "Read the settings page");
+        assert_eq!(steps[0].status, PlanStatus::Done);
+        assert_eq!(steps[1].status, PlanStatus::InProgress);
+        assert_eq!(steps[2].status, PlanStatus::Pending);
+        assert_eq!(steps[3].status, PlanStatus::Skipped);
+        assert!(plan_from_tool("write", &input).is_none());
     }
 }

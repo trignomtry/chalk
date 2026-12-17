@@ -6,8 +6,9 @@ mod common;
 
 use chalk_agent::engine::PermissionKind;
 use chalk_agent::engine::scripted::ScriptedEngine;
-use chalk_protocol::{ApprovalKind, Capability, Decision, GrantMode, TaskKind, TaskState};
+use chalk_protocol::{ApprovalField, ApprovalKind, Capability, Decision, GrantMode, TaskKind, TaskState};
 use common::agent_rt::*;
+use serde_json::json;
 
 #[tokio::test]
 async fn ordinary_work_is_answered_quietly() {
@@ -137,7 +138,7 @@ async fn approve_always_is_remembered_only_where_the_policy_allows_it() {
 }
 
 #[tokio::test]
-async fn sensitive_files_are_never_read_and_their_content_never_leaves() {
+async fn sensitive_files_ask_and_their_content_never_leaves() {
     let secret = "sk-live-SUPERSECRET123";
     let engine = ScriptedEngine::builder()
         .ask_read(".env")
@@ -152,32 +153,39 @@ async fn sensitive_files_are_never_read_and_their_content_never_leaves() {
     let task = start.task_id.clone();
     let (handle, join) = rt.spawn(start);
 
-    // The read is refused outright; the edit asks, and cannot be remembered.
-    let approval = rt.approval(&task).await;
-    assert_eq!(approval.kind, ApprovalKind::SensitiveFile);
-    assert_eq!(approval.paths, vec![".env".to_string()]);
-    assert!(!rt.engine.replies()[0].allow && rt.engine.replies()[0].message.as_deref().unwrap_or("").contains("never reads"));
-    handle.resolve(approval.id, Decision::ApproveAlways);
+    // Reading and editing a sensitive file both ask, and can never be remembered.
+    let read = rt.approval(&task).await;
+    assert_eq!(read.kind, ApprovalKind::SensitiveFile);
+    assert_eq!(read.paths, vec![".env".to_string()]);
+    handle.resolve(read.id.clone(), Decision::ApproveAlways);
+    let edit = rt.nth_approval(&task, 2).await;
+    assert_eq!(edit.kind, ApprovalKind::SensitiveFile);
+    assert_eq!(edit.paths, vec![".env".to_string()]);
+    handle.resolve(edit.id.clone(), Decision::ApproveAlways);
     let out = within(30, "task", join).await.unwrap();
 
-    assert_eq!(rt.sink.resolved(&task)[0].1, Decision::Approve, "sensitive approvals are never remembered");
-    assert_eq!(rt.file(".env"), format!("API_KEY={secret}\nDEBUG=1\n"), "the .env file was not changed (the engine's own deny rule held)");
+    let resolved = rt.sink.resolved(&task);
+    assert_eq!(resolved, vec![(read.id, Decision::Approve), (edit.id, Decision::Approve)], "sensitive approvals are never remembered");
+    assert_eq!(rt.engine.replies().iter().map(|r| r.allow).collect::<Vec<_>>(), vec![true, true]);
+    assert_eq!(rt.file(".env"), "API_KEY=changed\n", "the approved edit ran");
     let everything = rt.sink.dump_all();
     for forbidden in [secret, "NEWSECRET999", "ghp_abcdefghijklmnopqrstuvwxyz0123456789"] {
         assert!(!everything.contains(forbidden), "{forbidden} leaked into an event");
     }
     let on_disk = std::fs::read_to_string(rt.dev.task_dir(&task).unwrap().join("events.jsonl")).unwrap();
     assert!(!on_disk.contains(secret) && !on_disk.contains("NEWSECRET999"), "or into the local event log");
-    // A sensitive file that was changed anyway is listed but its content is hidden.
-    let change = out.changed_files.iter().find(|c| c.path == "config/.env.local").expect("listed");
-    assert!(change.redacted);
+    // Sensitive files that were changed are listed but their content is hidden.
+    for path in [".env", "config/.env.local"] {
+        let change = out.changed_files.iter().find(|c| c.path == path).expect("listed");
+        assert!(change.redacted, "{path}");
+    }
     let diff = out.diff.as_ref().map(|d| d.patch.clone()).unwrap_or_default();
-    assert!(!diff.contains("NEWSECRET999") && !diff.contains(secret), "{diff}");
+    assert!(!diff.contains("NEWSECRET999") && !diff.contains(secret) && !diff.contains("changed"), "{diff}");
     assert!(out.verification.unwrap().notes.iter().any(|n| n.contains("content is hidden")));
 }
 
 #[tokio::test]
-async fn writes_outside_the_project_and_inside_git_are_refused_without_asking() {
+async fn writes_outside_the_project_and_inside_git_ask_and_denying_refuses_them() {
     let engine = ScriptedEngine::builder()
         .ask_edit("../outside.txt", "nope\n")
         .ask(PermissionKind::Edit, "Edit .git/config", None, &[".git/config"])
@@ -189,20 +197,23 @@ async fn writes_outside_the_project_and_inside_git_are_refused_without_asking() 
     let start = rt.start(TaskKind::Edit, "x");
     let task = start.task_id.clone();
     let (handle, join) = rt.spawn(start);
-    // Reading outside the project asks (and is not rememberable); the three writes never asked.
-    let approval = rt.approval(&task).await;
-    assert_eq!(approval.kind, ApprovalKind::Other);
-    assert_eq!(rt.sink.approvals(&task).len(), 1);
-    assert_eq!(rt.engine.replies().iter().map(|r| r.allow).collect::<Vec<_>>(), vec![false, false, false]);
-    handle.resolve(approval.id, Decision::Deny);
-    within(30, "task", join).await.unwrap();
+    // All four requests ask; none is remembered.
+    for i in 1..=4 {
+        let approval = rt.nth_approval(&task, i).await;
+        assert_eq!(approval.kind, ApprovalKind::Other, "{approval:?}");
+        handle.resolve(approval.id, Decision::Deny);
+    }
+    let out = within(30, "task", join).await.unwrap();
+    assert_eq!(rt.sink.approvals(&task).len(), 4);
+    assert_eq!(rt.engine.replies().iter().map(|r| r.allow).collect::<Vec<_>>(), vec![false, false, false, false]);
     assert!(!rt.tmp.path.join("outside.txt").exists());
-    assert!(rt.sink.logs(&task).contains("Refused"));
+    assert!(rt.engine.replies().iter().all(|r| r.message.as_deref().unwrap_or("").contains("said no")), "{:?}", rt.engine.replies());
     assert!(rt.git(&["status", "--porcelain"]).is_empty());
+    assert_eq!(out.state, TaskState::CompletedUnverified, "{out:?}");
 }
 
 #[tokio::test]
-async fn inspect_tasks_cannot_edit_or_switch_branches() {
+async fn inspect_tasks_ask_before_editing_or_switching_branches_and_denying_keeps_it_read_only() {
     let engine = ScriptedEngine::builder()
         .ask_edit("src/app.txt", "changed\n")
         .ask_shell("git checkout -b other", "")
@@ -212,12 +223,54 @@ async fn inspect_tasks_cannot_edit_or_switch_branches() {
     let rt = Rt::new(engine).await;
     let start = rt.start(TaskKind::Inspect, "look");
     let task = start.task_id.clone();
-    let out = within(30, "task", rt.run(start)).await;
-    assert!(rt.sink.approvals(&task).is_empty());
+    let (handle, join) = rt.spawn(start);
+    let edit = rt.approval(&task).await;
+    assert_eq!(edit.kind, ApprovalKind::Other);
+    assert!(edit.detail.contains("read-only"), "{edit:?}");
+    handle.resolve(edit.id, Decision::Deny);
+    let branch = rt.nth_approval(&task, 2).await;
+    assert_eq!(branch.kind, ApprovalKind::Other);
+    handle.resolve(branch.id, Decision::Deny);
+    let out = within(30, "task", join).await.unwrap();
     assert_eq!(rt.engine.replies().iter().map(|r| r.allow).collect::<Vec<_>>(), vec![false, false]);
     assert_eq!(rt.file("src/app.txt"), "line one\nline two\n");
     assert_eq!(rt.git(&["branch", "--show-current"]), "main");
     assert_eq!(out.state, TaskState::Succeeded, "refused attempts leave the repository unchanged: {out:?}");
+}
+
+#[tokio::test]
+async fn questions_are_shown_as_approvals_and_the_answer_reaches_the_engine() {
+    let fields = vec![ApprovalField {
+        key: "q0".into(),
+        label: "Which colour?".into(),
+        description: Some("Pick one.".into()),
+        kind: "string".into(),
+        options: vec![chalk_protocol::ApprovalOption { value: "Blue".into(), label: "Blue".into(), description: None }],
+        multiple: false,
+        custom: true,
+        required: false,
+        default: None,
+    }];
+    let engine = ScriptedEngine::builder().ask_question("Questions", fields).finish("answered").build();
+    let rt = Rt::new(engine).await;
+    rt.verified(chalk_agent::registry::CommandKind::Test, "true", true).await;
+    let start = rt.start(TaskKind::Edit, "ask me");
+    let task = start.task_id.clone();
+    let (handle, join) = rt.spawn(start);
+    let approval = rt.approval(&task).await;
+    assert_eq!(approval.kind, ApprovalKind::Question);
+    assert_eq!(approval.title, "Questions");
+    let form = approval.form.expect("a form");
+    assert_eq!(form.fields[0].label, "Which colour?");
+    assert!(rt.engine.answers().is_empty(), "the engine waits for the answer");
+    handle.resolve_with_answer(approval.id.clone(), Decision::Approve, Some(json!({ "q0": "Blue" })));
+    let out = within(30, "task", join).await.unwrap();
+    assert_eq!(out.state, TaskState::Succeeded, "{out:?}");
+    let answers = rt.engine.answers();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].id, "frm_1");
+    assert_eq!(answers[0].answer, Some(json!({ "q0": "Blue" })));
+    assert_eq!(rt.sink.resolved(&task), vec![(approval.id, Decision::Approve)]);
 }
 
 #[tokio::test]

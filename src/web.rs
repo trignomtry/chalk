@@ -2,8 +2,9 @@
 //!
 //! Requests look like an ordinary browser on a residential connection: real user agent,
 //! language headers, redirects followed, and a hard size cap. Search uses DuckDuckGo's
-//! HTML endpoint (no API key), then falls back to the lite endpoint. Page reading strips
-//! scripts/navigation and returns readable text with the source URL attached.
+//! HTML endpoint (no API key), then falls back to the lite endpoint and Bing when
+//! DuckDuckGo rate-limits. Page reading strips scripts/navigation, surfaces product price
+//! data from JSON-LD/meta tags first, and returns readable text with the source URL attached.
 
 use std::net::IpAddr;
 use std::time::Duration;
@@ -88,6 +89,13 @@ pub async fn search(
         }
     }
     if let Ok(hits) = duck(http, "https://lite.duckduckgo.com/lite/", query, limit).await {
+        if !hits.is_empty() {
+            return Ok(hits);
+        }
+    }
+    // DuckDuckGo starts answering 202 / empty pages after a few quick queries from one IP.
+    // Bing's HTML results keep search working when that happens.
+    if let Ok(hits) = bing(http, query, limit).await {
         if !hits.is_empty() {
             return Ok(hits);
         }
@@ -382,7 +390,13 @@ fn parse_duck(html: &str) -> Vec<SearchHit> {
             if let Some(href) = attr(tag, "href") {
                 let url = clean_result_url(&href);
                 let title = clean_text(&html[tag_end.saturating_add(1)..end.saturating_sub(4)]);
-                if url.starts_with("http") && !title.is_empty() {
+                // Skip paid ad redirects (`duckduckgo.com/y.js?...`): they are mostly
+                // misleading titles and the organic results carry the real facts.
+                let is_ad = reqwest::Url::parse(&url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .is_some_and(|h| h == "duckduckgo.com" || h.ends_with(".duckduckgo.com"));
+                if url.starts_with("http") && !title.is_empty() && !is_ad {
                     let snippet = find_snippet(html, end);
                     hits.push(SearchHit {
                         title,
@@ -434,6 +448,92 @@ fn parse_simple_links(html: &str) -> Vec<(String, String, String)> {
         pos = end;
     }
     out
+}
+
+async fn bing(
+    http: &reqwest::Client,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>, String> {
+    let response = http
+        .get("https://www.bing.com/search")
+        .query(&[("q", query), ("setlang", "en-us"), ("cc", "US")])
+        .headers(headers())
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("Search failed: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("Search returned HTTP {}", response.status()));
+    }
+    let body = response.text().await.map_err(|e| e.to_string())?;
+    let mut hits = parse_bing(&body);
+    let mut seen = std::collections::HashSet::new();
+    hits.retain(|hit| seen.insert(hit.url.clone()));
+    hits.truncate(limit);
+    Ok(hits)
+}
+
+fn parse_bing(html: &str) -> Vec<SearchHit> {
+    let lower = html.to_ascii_lowercase();
+    let mut hits: Vec<SearchHit> = Vec::new();
+    let marker = "<li class=\"b_algo\"";
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find(marker) {
+        let start = pos + rel;
+        let next = lower[start + marker.len()..]
+            .find(marker)
+            .map(|i| start + marker.len() + i)
+            .unwrap_or(lower.len());
+        let block = &html[start..next];
+        pos = next;
+        let block_lower = block.to_ascii_lowercase();
+        let Some(h2) = block_lower.find("<h2") else { continue };
+        let Some(a_rel) = block_lower[h2..].find("<a ") else { continue };
+        let a_start = h2 + a_rel;
+        let Some(tag_end_rel) = block_lower[a_start..].find('>') else { continue };
+        let tag_end = a_start + tag_end_rel + 1;
+        let tag = &block[a_start..tag_end];
+        let Some(href) = attr(tag, "href") else { continue };
+        let Some(url) = bing_result_url(&href) else { continue };
+        let Some(close_rel) = block_lower[tag_end..].find("</a>") else { continue };
+        let title = clean_text(&block[tag_end..tag_end + close_rel]);
+        if title.is_empty() {
+            continue;
+        }
+        let snippet = block_lower[tag_end..]
+            .find("<p")
+            .and_then(|p_rel| {
+                let p_start = tag_end + p_rel;
+                let open_end = block_lower[p_start..].find('>').map(|i| p_start + i + 1)?;
+                let close = block_lower[open_end..].find("</p>").map(|i| open_end + i)?;
+                Some(clean_text(&block[open_end..close]))
+            })
+            .unwrap_or_default();
+        hits.push(SearchHit {
+            title,
+            url,
+            snippet,
+        });
+    }
+    hits
+}
+
+/// Bing wraps organic results in `bing.com/ck/a?...&u=a1<base64url>` click-tracking links.
+fn bing_result_url(href: &str) -> Option<String> {
+    let href = decode_entities(href.trim());
+    let parsed = reqwest::Url::parse(&href).ok()?;
+    if parsed.path().starts_with("/ck/a") {
+        let (_, value) = parsed.query_pairs().find(|(k, _)| k == "u")?;
+        let encoded = value.strip_prefix("a1")?.trim_end_matches('=');
+        let bytes = base64::decode_config(encoded, base64::URL_SAFE_NO_PAD).ok()?;
+        let url = String::from_utf8(bytes).ok()?;
+        if url.starts_with("http://") || url.starts_with("https://") {
+            return Some(url);
+        }
+        return None;
+    }
+    matches!(parsed.scheme(), "http" | "https").then(|| parsed.to_string())
 }
 
 fn find_snippet(html: &str, from: usize) -> String {
@@ -800,18 +900,175 @@ pub async fn fetch_page(http: &reqwest::Client, raw_url: &str) -> Result<Page, S
     let description = extract_meta(&body, "description")
         .or_else(|| extract_meta(&body, "og:description"))
         .unwrap_or_default();
-    let text = html_to_text(&body);
-    if text.chars().count() < 80 {
+    let raw_text = html_to_text(&body);
+    if raw_text.chars().count() < 80 {
         return Err(
             "That page didn't have readable text (it may need JavaScript or a login).".into(),
         );
     }
+    let facts = page_facts(&body);
+    let mut text = String::new();
+    if !facts.is_empty() {
+        text.push_str("Key facts:\n");
+        for fact in &facts {
+            text.push_str("- ");
+            text.push_str(fact);
+            text.push('\n');
+        }
+        text.push('\n');
+    }
+    text.push_str(&raw_text);
     Ok(Page {
         title,
         url: final_url,
         description,
         text: text.chars().take(MAX_TEXT_CHARS).collect(),
     })
+}
+
+/// Product/offer facts worth putting at the top of a page. Shopping pages bury the price far
+/// below navigation and product cards, and JSON-LD carries it even when JavaScript renders the
+/// visible price later. The model should see the amount before any truncation.
+fn page_facts(html: &str) -> Vec<String> {
+    let mut facts: Vec<String> = Vec::new();
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<script") {
+        let start = pos + rel;
+        let Some(tag_end_rel) = lower[start..].find('>') else { break };
+        let tag_end = start + tag_end_rel;
+        let tag = &lower[start..=tag_end];
+        let body_start = tag_end + 1;
+        if !tag.contains("application/ld+json") {
+            pos = body_start;
+            continue;
+        }
+        let Some(close_rel) = lower[body_start..].find("</script>") else { break };
+        let close = body_start + close_rel;
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&html[body_start..close]) {
+            collect_product_facts(&value, &mut facts);
+        }
+        pos = close + "</script>".len();
+    }
+    if facts.is_empty() {
+        let amount = extract_meta(html, "product:price:amount")
+            .or_else(|| extract_meta(html, "og:price:amount"));
+        let currency = extract_meta(html, "product:price:currency")
+            .or_else(|| extract_meta(html, "og:price:currency"));
+        if let Some(amount) = amount.and_then(|a| a.trim().parse::<f64>().ok()) {
+            let mut fact = format!("Price: {}", format_money(amount));
+            if let Some(currency) = currency.filter(|c| !c.trim().is_empty()) {
+                fact.push(' ');
+                fact.push_str(currency.trim());
+            }
+            facts.push(fact);
+        }
+    }
+    facts.truncate(6);
+    facts
+}
+
+fn collect_product_facts(value: &serde_json::Value, facts: &mut Vec<String>) {
+    use serde_json::Value;
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_product_facts(item, facts);
+            }
+        }
+        Value::Object(map) => {
+            let is_product = match map.get("@type") {
+                Some(Value::String(s)) => s.eq_ignore_ascii_case("Product"),
+                Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).any(|s| {
+                    s.eq_ignore_ascii_case("Product") || s.eq_ignore_ascii_case("ProductGroup")
+                }),
+                _ => false,
+            };
+            if is_product {
+                if let Some(fact) = product_fact(map) {
+                    if !facts.iter().any(|f| f == &fact) {
+                        facts.push(fact);
+                    }
+                }
+            }
+            for key in ["@graph", "mainEntity", "itemListElement", "hasVariant"] {
+                if let Some(nested) = map.get(key) {
+                    collect_product_facts(nested, facts);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn product_fact(map: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    use serde_json::Value;
+    let mut prices: Vec<f64> = Vec::new();
+    let mut currency: Option<String> = None;
+    fn walk(value: &Value, prices: &mut Vec<f64>, currency: &mut Option<String>) {
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, prices, currency);
+                }
+            }
+            Value::Object(obj) => {
+                for key in ["price", "lowPrice", "highPrice"] {
+                    if let Some(v) = obj.get(key) {
+                        let n = v
+                            .as_f64()
+                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+                        if let Some(n) = n.filter(|n| n.is_finite() && *n >= 0.0) {
+                            prices.push(n);
+                        }
+                    }
+                }
+                if let Some(c) = obj.get("priceCurrency").and_then(Value::as_str) {
+                    if currency.is_none() && !c.trim().is_empty() {
+                        *currency = Some(c.trim().to_string());
+                    }
+                }
+                for key in ["offers", "priceSpecification"] {
+                    if let Some(v) = obj.get(key) {
+                        walk(v, prices, currency);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(offers) = map.get("offers") {
+        walk(offers, &mut prices, &mut currency);
+    }
+    if prices.is_empty() {
+        return None;
+    }
+    let low = prices.iter().copied().fold(f64::INFINITY, f64::min);
+    let high = prices.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let price = if (high - low).abs() < 0.005 {
+        format_money(low)
+    } else {
+        format!("from {} to {}", format_money(low), format_money(high))
+    };
+    let name = map
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut fact = format!("Product: {} — price {}", name.unwrap_or("item"), price);
+    if let Some(c) = currency {
+        fact.push(' ');
+        fact.push_str(&c);
+    }
+    Some(fact)
+}
+
+fn format_money(v: f64) -> String {
+    if (v.fract()).abs() < 0.005 {
+        format!("${v:.0}")
+    } else {
+        format!("${v:.2}")
+    }
 }
 
 fn extract_title(html: &str) -> Option<String> {
@@ -970,6 +1227,59 @@ mod tests {
     fn thumbnails_only_come_from_bing() {
         assert_eq!(bing_thumbnail("http://evil.example/th?id=x"), "");
         assert_eq!(bing_thumbnail(""), "");
+    }
+
+    #[test]
+    fn parses_bing_web_results() {
+        let encoded =
+            base64::encode_config("https://www.apple.com/shop/buy-watch/apple-watch", base64::URL_SAFE_NO_PAD);
+        let html = format!(
+            r#"<ol>
+              <li class="b_algo"><h2><a target="_blank" href="https://www.bing.com/ck/a?!&amp;&amp;u=a1{encoded}&amp;ntb=1">Shop Apple Watch Series 12 - Apple</a></h2>
+                <div class="b_caption"><p class="b_lineclamp2">From $399 or $16.62/mo.</p></div>
+              </li>
+              <li class="b_algo"><h2><a href="https://www.bestbuy.com/site/watch">Apple Watch Series 12 - Best Buy</a></h2>
+                <p>Compare prices and features.</p>
+              </li>
+            </ol>"#
+        );
+        let hits = parse_bing(&html);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(
+            hits[0].url,
+            "https://www.apple.com/shop/buy-watch/apple-watch"
+        );
+        assert_eq!(hits[0].title, "Shop Apple Watch Series 12 - Apple");
+        assert!(hits[0].snippet.contains("From $399"));
+        assert_eq!(hits[1].url, "https://www.bestbuy.com/site/watch");
+    }
+
+    #[test]
+    fn skips_duckduckgo_ad_redirects() {
+        let html = r#"<a class="result__a" href="https://duckduckgo.com/y.js?ad_domain=apple.com&amp;u3=x">Apple Watch - Official Site</a>
+            <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.apple.com%2Fwatch%2F&amp;rut=x">Shop Apple Watch</a>"#;
+        let hits = parse_duck(html);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://www.apple.com/watch/");
+    }
+
+    #[test]
+    fn extracts_product_price_facts_from_json_ld() {
+        let html = r#"<html><head><script type="application/ld+json">
+          {"@context":"https://schema.org","@type":"Product","name":"Apple Watch Series 12",
+           "offers":[{"@type":"AggregateOffer","lowPrice":399.00,"highPrice":1249.00,"priceCurrency":"USD"}]}
+        </script></head><body><p>Shop Apple Watch Series 12.</p></body></html>"#;
+        let facts = page_facts(html);
+        assert_eq!(facts.len(), 1);
+        assert!(facts[0].contains("Apple Watch Series 12"));
+        assert!(facts[0].contains("$399"));
+        assert!(facts[0].contains("$1249"));
+        assert!(facts[0].contains("USD"));
+
+        let meta = r#"<html><head><meta property="product:price:amount" content="399.00">
+          <meta property="product:price:currency" content="USD"></head><body></body></html>"#;
+        let facts = page_facts(meta);
+        assert_eq!(facts, vec!["Price: $399 USD"]);
     }
 
     #[test]

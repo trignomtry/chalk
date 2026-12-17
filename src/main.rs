@@ -6,6 +6,7 @@ mod build;
 mod buildpro;
 mod calendar_ics;
 mod chalk_canvas;
+mod computer;
 #[allow(dead_code)]
 mod instructure;
 #[allow(dead_code)]
@@ -172,6 +173,8 @@ pub struct AppState {
     pub buildpro: Arc<buildpro::BuildProHub>,
     /// Generated tools: capabilities Chalk creates for itself (data/tools).
     pub tool_hub: Arc<gentools::ToolHub>,
+    /// Mac computer control: reviewed AppleScript queued to the signed-in Chalk for Mac app.
+    pub computer: Arc<computer::ComputerHub>,
 }
 
 impl AppState {
@@ -443,6 +446,7 @@ async fn run(models_dir: PathBuf) {
         routing,
         buildpro,
         tool_hub,
+        computer: Arc::new(computer::ComputerHub::default()),
     });
 
     // Warm the image-capability cache so the first page load doesn't wait on the catalogue.
@@ -568,6 +572,13 @@ async fn run(models_dir: PathBuf) {
         .route("/api/apps/{id}/change", post(build::api::app_change))
         .route("/api/apps/{id}/permissions", post(build::api::app_permissions))
         .route("/api/apps/{id}/source", get(build::api::app_source))
+        .route(
+            "/api/apps/{id}/files",
+            get(build::api::app_files)
+                .post(build::api::app_file_upload)
+                .layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
+        )
+        .route("/api/apps/{id}/files/{file_id}", delete(build::api::app_file_delete))
         .route("/api/bootstrap", get(bootstrap))
         .route("/api/pair/start", post(pair_start))
         .route("/api/pair/claim", post(pair_claim))
@@ -714,6 +725,7 @@ async fn run(models_dir: PathBuf) {
         .merge(entitlements::routes())
         .merge(buildpro::routes())
         .merge(gentools::api::routes())
+        .merge(computer::routes())
         .with_state(state.clone());
 
     let addr: SocketAddr = format!("{bind}:{port}")
@@ -6198,7 +6210,7 @@ struct SettingsPatch {
 
 // ---- proactive workspace --------------------------------------------------------------
 
-fn percent_decode(input: &str) -> String {
+pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

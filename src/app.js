@@ -1287,7 +1287,6 @@
     }
     const row = assistantRow();
     const bubble = row.querySelector('.bubble');
-    if (m.proactive) bubble.classList.add('proactive');
     row.querySelector('.msg-time').textContent = fmtMessageTime(m.at);
     const segments = row.querySelector('.segments');
     const artifacts = row.querySelector('.artifacts');
@@ -1305,7 +1304,12 @@
       for (const seg of m.segments) {
         if (!seg) continue;
         if (seg.type === 'today') {
-          bubble.classList.add('has-today');
+          const summary = readText(seg.text);
+          if (summary && summary !== askQuestion) {
+            const textNode = el(`<div class="bubble-text"></div>`);
+            textNode.innerHTML = renderMarkdown(seg.text);
+            segments.appendChild(textNode);
+          }
           segments.appendChild(renderTodayCard(seg));
         } else if (seg.type === 'panel' && seg.panel) {
           segments.appendChild(renderPanel(seg.panel, { compact: true }));
@@ -1330,16 +1334,13 @@
     return row;
   }
 
-  // The card Chalk posts in chat when it has made your day: the most prominent thing in the
-  // timeline, and the way into the Today popup.
+  // The little block under the daily summary in chat: the way into the Today report without
+  // turning the whole message into a giant card.
   function renderTodayCard(seg) {
     const cards = Number(seg.cards) || 0;
-    const node = el(`<button type="button" class="today-card" data-open-today aria-label="Your day. Open today."><span class="today-card-top"><span class="today-card-sun" aria-hidden="true"></span><span class="today-card-heading"><span class="today-card-title"></span><span class="today-card-count" hidden></span></span></span><span class="today-card-text"></span><span class="today-card-cta">Open today <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg></span></button>`);
-    node.querySelector('.today-card-sun').innerHTML = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4.3"/><path d="M19.5 12H21.7M17.3 17.3l1.56 1.56M12 19.5v2.2M6.7 17.3l-1.56 1.56M4.5 12H2.3M6.7 6.7 5.14 5.14M12 4.5V2.3M17.3 6.7l1.56-1.56"/></svg>`;
+    const node = el(`<div class="today-card"><span class="today-card-sun" aria-hidden="true"></span><span class="today-card-main"><span class="today-card-title"></span><span class="today-card-count" hidden></span></span><button type="button" class="today-card-open" data-open-today aria-label="Open today">Open today <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg></button></div>`);
+    node.querySelector('.today-card-sun').innerHTML = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4.3"/><path d="M19.5 12H21.7M17.3 17.3l1.56 1.56M12 19.5v2.2M6.7 17.3l-1.56 1.56M4.5 12H2.3M6.7 6.7 5.14 5.14M12 4.5V2.3M17.3 6.7l1.56-1.56"/></svg>`;
     node.querySelector('.today-card-title').textContent = readText(seg.title) || 'Your day';
-    const text = node.querySelector('.today-card-text');
-    if (readText(seg.text)) text.textContent = readText(seg.text);
-    else text.hidden = true;
     if (cards > 0) {
       const count = node.querySelector('.today-card-count');
       count.textContent = `${cards} ${cards === 1 ? 'thing' : 'things'}, made for you`;

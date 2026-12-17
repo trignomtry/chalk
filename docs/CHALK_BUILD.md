@@ -43,7 +43,7 @@ button press ──► POST /api/apps/{id}/event ──► run (isolated Wasmtim
 | Rust compilation | `crates/chalk-sandbox` (`build` subcommand), launched by `chalk_sandbox::launcher` |
 | Artifact validation | `crates/chalk-sandbox/src/validate.rs` (builder, server, and runner all run it) |
 | Wasmtime execution | `crates/chalk-sandbox/src/runner.rs` |
-| Canvas rendering | `src/chalk_canvas/doc.rs` (resolve) + `src/canvas.js`, `ios/Chalk/ChalkBuild.swift`, `mac/Chalk/ChalkBuild.swift` |
+| Canvas rendering | `src/chalk_canvas/doc.rs` (resolve) + `src/canvas.js` (shared with the Mac and iPhone apps in `app/src/canvas.js`) |
 | Application storage | `src/build/store.rs` (`data/apps/<user>/<app>/…`) |
 | AI requests | `src/build/broker.rs` (`ai.complete`) through the metered `ModelClient` |
 | Permissions and accounting | `src/build/broker.rs`, `src/usage.rs` |
@@ -57,7 +57,8 @@ that touches untrusted code is in a separate binary.
 
 `wit/chalk-build.wit` (package `chalk:build@1.0.0`) is the single source of truth. A component may
 import `log`, `clock`, `random` (always allowed) and `storage`, `ai`, `notify`, `schedule`,
-`integrations` (each needs a granted permission), and must export `chalk:build/app@1.0.0#handle`.
+`integrations`, `files` (each needs a granted permission), and must export
+`chalk:build/app@1.0.0#handle`.
 Nothing else is accepted. A breaking change would add `chalk:build@2.0.0` served alongside 1.x.
 
 ## Approval: nothing is built without a person
@@ -75,9 +76,9 @@ Nothing else is accepted. A breaking change would add `chalk:build@2.0.0` served
 ### Permissions: automatic, then reviewed one by one
 
 Nobody picks permissions before a build. The builder may use any of `storage`, `ai`, `notify`,
-`schedule` and `integrations`, told to ask for as few as it can and to give each a plain-language
-reason (`permissionReasons` in its manifest). What an app *actually* needs is read from the
-imports of the compiled program, so the model cannot understate it.
+`schedule`, `integrations` and `files`, told to ask for as few as it can and to give each a
+plain-language reason (`permissionReasons` in its manifest). What an app *actually* needs is read
+from the imports of the compiled program, so the model cannot understate it.
 
 * **Nothing is granted by asking.** A finished app stores `requested` (what it imports), and
   `permissions` (granted) starts empty. While any requested permission is undecided the app is
@@ -89,15 +90,16 @@ imports of the compiled program, so the model cannot understate it.
   your mind later (Details → Permissions).
 * **A turned-off permission does not break the app.** The runner is told which permissions are
   `declined`: the app may still import them, but calls to them fail *inside the runner*, never
-  reaching the server (`storage.set`, `ai`, `notify`, `schedule`, `integrations` return an
-  `Err`; `storage.get` and `keys` return nothing). Apps are told to handle every `Err`, so they
-  carry on without that one feature. A permission that is neither granted nor declined still stops
+  reaching the server (`storage.set`, `ai`, `notify`, `schedule`, `integrations`, `files` return an
+  `Err`; `storage.get`, `keys` and `files.list` return nothing). Apps are told to handle every
+  `Err`, so they carry on without that one feature. A permission that is neither granted nor declined still stops
   the run. Turning `schedule` off also removes the app's schedules.
 * **Changes.** Decisions carry over to a rebuilt app for the capabilities it still uses; a
   capability the new version adds waits for review again, and denied ones are not asked for
   again unless the change needs them.
 * **While testing**, a new build gets every capability it imports, but a smoke run can reach no
-  model, notify no one, read no calendar (it gets an empty list) and saves nothing.
+  model, notify no one, read no calendar or attached files (it gets empty lists) and saves
+  nothing.
 * Native iPhone and Mac clients do not have the review screen yet: opening an app that is waiting
   for review there shows a message to review it on the web.
 * Running an app that already exists (`run_app`) is allowed in chat because the person approved
@@ -214,7 +216,9 @@ and the Build Pro quotas, is in `docs/CHALK_PRO.md`.
   "monthly": { "modelTokens": 50000000, "buildProModelTokens": 0 },
   "caps":    { "activeFollowups": 200, "buildApps": 100, "buildPendingProposals": 10,
                "buildStorageBytesPerApp": 5242880, "buildStorageBytesTotal": 67108864,
-               "buildSchedulesPerApp": 10, "buildNotificationsPerAppPerDay": 12 },
+               "buildSchedulesPerApp": 10, "buildNotificationsPerAppPerDay": 12,
+               "buildFilesBytesPerApp": 10485760, "buildFileBytes": 5242880,
+               "buildFilesPerApp": 20 },
   "build":   { "fuel": 1500000000, "memoryMb": 64, "cpuSeconds": 10, "runSeconds": 120,
                "hostCallsPerRun": 400, "aiCallsPerRun": 8, "aiInputChars": 16000,
                "aiOutputChars": 6000, "sourceKb": 128, "compileSeconds": 120,
@@ -262,15 +266,15 @@ CHALK_BUILD_MODE=local ./run-local.sh   # development: compile in the OS sandbox
 | `CHALK_ENTITLEMENTS` / `CHALK_ROUTING` | Chalk Pro invites (`data/entitlements.json`) and model routing (`data/routing.json`); see `docs/CHALK_PRO.md` |
 
 Data: `data/apps/<user>/proposals.json`, `data/apps/<user>/<app>/{app.json, storage.json,
-model.json, logic/<n>/{source.rs,app.wasm,build.json}, ui/<n>.json}`, `data/build/` (compiled SDK
-and scratch), `data/usage.json`, `data/limits.json`.
+model.json, files.json, files/<id>.bin, logic/<n>/{source.rs,app.wasm,build.json}, ui/<n>.json}`,
+`data/build/` (compiled SDK and scratch), `data/usage.json`, `data/limits.json`.
 
 ## The SDK (version 1.0.0)
 
 `crates/chalk-sandbox/sdk/chalk_sdk` is plain Rust compiled for `wasm32-unknown-unknown`. It
 provides `Json` + `json!`, `Event`, `Cx` (`store`, `ai`, `schedule`, `notify`, `calendar_events`,
-`now`/`today`, `new_id`, `toast`), `Date`/`DateTime`, `math` (statistics, rounding, money, loan
-payments, regression), `Chart` data builders, and the optional reviewed packages `csv` and
+`files`, `now`/`today`, `new_id`, `toast`), `Date`/`DateTime`, `math` (statistics, rounding, money,
+loan payments, regression), `Chart` data builders, and the optional reviewed packages `csv` and
 `stats`. `bindings.rs` is generated from the WIT by `wit-bindgen`; regenerate it with:
 
 ```bash
@@ -287,13 +291,21 @@ the prompt's own example with the real toolchain so they cannot drift apart.
 A document is `{"canvas": 1, "title": "…", "root": node}`. Components: `column`, `row`, `grid`,
 `card`, `section`, `tabs`, `divider`, `spacer`, `text`, `stat`, `progress`, `badge`, `link`,
 `list`, `table`, `chart` (`bar`, `line`, `area`, `pie`), `input`, `select`, `toggle`, `slider`,
-`button`, `form`, and the structural `for` / `if`. Reference: `src/chalk_canvas/doc.rs`.
+`button`, `file`, `form`, and the structural `for` / `if`. Reference: `src/chalk_canvas/doc.rs`.
 
 The server resolves a document against a view model and returns a tree of concrete values
 (`GET /api/apps/{id}/canvas`, and the `canvas` field of every `POST …/event` reply). Clients draw
 the tree and send events back: `{action, payload, inputs}`, where a button sends all named
 inputs, a form only its own, and a `live` input sends on change (debounced). What a person typed
 survives a redraw unless the application changed that value itself.
+
+A `file` component is the one exception to event-only data: the client uploads the chosen bytes
+straight to `POST /api/apps/{id}/files` (raw body, `x-file-name` and `content-type` headers),
+then sends the event with `payload.files` = metadata (`id`, `name`, `size`, `type`, `createdAt`).
+Contents never travel in a Canvas event. The logic reads them with `cx.files.read_text` /
+`read_base64` and may `delete` them (staged until the run commits). `GET /api/apps/{id}/files`
+lists attachments and total bytes; `DELETE /api/apps/{id}/files/{file_id}` removes one, and three
+usage caps bound per-file bytes, per-app bytes and file count.
 
 The older `<ui card="…">` block in chat replies is Canvas's lightest surface (**Chalk Canvas
 cards**, `src/chalk_canvas/cards.rs`); the Settings switch that controls it is named accordingly.

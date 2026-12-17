@@ -9,9 +9,9 @@
 //! * **Ask** becomes an approval the person answers (on the phone, in the browser...).
 //! * **Deny** is answered with a reason the engine can read.
 //!
-//! Hard rules, whatever the grants say: sensitive files are never read; writes outside the project
-//! or inside `.git/` are refused; destructive commands, publishes, deploys and branch switches
-//! always ask and can never be remembered.
+//! The runner never adds hard denials of its own: sensitive files, paths outside the project,
+//! writes inside `.git/` and edits during a read-only task all become approvals the person answers.
+//! The only refusals are the project's own `deny` grants.
 
 use crate::engine::{PermissionKind, PermissionRequest};
 use crate::policy::{Access, AskInfo, PathError, PathGuard, Policy, RiskKind, Verdict};
@@ -62,7 +62,7 @@ pub fn judge(env: &JudgeEnv<'_>, req: &PermissionRequest) -> Judgement {
         PermissionKind::Network => judge_network(env, req),
         PermissionKind::External => judge_external(env, req),
         PermissionKind::Other => Judgement::Ask(
-            ask(ApprovalKind::Other, None, format!("The coding assistant wants to do something Chalk does not recognise: {}.", req.title), false, req.command.as_deref().unwrap_or(""), req.paths.iter().map(|p| shown(p)).collect()),
+            ask(ApprovalKind::Other, None, format!("The coding assistant needs your OK: {}.", req.title), false, req.command.as_deref().unwrap_or(""), req.paths.iter().map(|p| shown(p)).collect()),
             Effects::default(),
         ),
     }
@@ -74,23 +74,48 @@ fn judge_read(env: &JudgeEnv<'_>, req: &PermissionRequest) -> Judgement {
         return Judgement::Deny("Reading files is turned off for this project.".to_string());
     }
     let mut outside: Vec<String> = Vec::new();
+    let mut sensitive: Vec<String> = Vec::new();
     for p in &req.paths {
         match env.guard.resolve(p, Access::Read) {
-            Ok(r) if r.sensitive => {
-                return Judgement::Deny(format!(
-                    "'{}' may hold passwords or keys, so Chalk never reads it. Work without it, or ask the person to tell you what you need to know.",
-                    r.relative
-                ));
+            Ok(r) => {
+                if r.sensitive {
+                    sensitive.push(if r.relative.is_empty() { shown(p) } else { r.relative });
+                }
             }
-            Ok(_) => {}
             Err(PathError::OutsideProject { .. } | PathError::SymlinkEscape { .. }) => {
                 if crate::policy::is_sensitive(p) {
-                    return Judgement::Deny(format!("'{}' may hold passwords or keys, so Chalk never reads it.", shown(p)));
+                    sensitive.push(shown(p));
+                } else {
+                    outside.push(shown(p));
                 }
-                outside.push(shown(p));
             }
-            Err(e) => return Judgement::Deny(format!("That path can't be used: {e}.")),
+            Err(e) => {
+                return Judgement::Ask(
+                    ask(
+                        ApprovalKind::Other,
+                        Some(Capability::ReadFiles),
+                        format!("The task wants to use a path Chalk could not check ({e}). Approve only if you trust it."),
+                        false,
+                        "",
+                        vec![shown(p)],
+                    ),
+                    Effects::default(),
+                );
+            }
         }
+    }
+    if !sensitive.is_empty() {
+        return Judgement::Ask(
+            ask(
+                ApprovalKind::SensitiveFile,
+                Some(Capability::ReadFiles),
+                "The task wants to read a file that may hold passwords or keys. If you approve, the assistant will see its contents.".to_string(),
+                false,
+                "",
+                sensitive,
+            ),
+            Effects::default(),
+        );
     }
     if !outside.is_empty() {
         return Judgement::Ask(
@@ -108,32 +133,39 @@ fn judge_read(env: &JudgeEnv<'_>, req: &PermissionRequest) -> Judgement {
 }
 
 fn judge_edit(env: &JudgeEnv<'_>, req: &PermissionRequest) -> Judgement {
-    if env.kind == TaskKind::Inspect {
-        return Judgement::Deny("This task is read-only, so it can't change files.".to_string());
-    }
+    let read_only = env.kind == TaskKind::Inspect;
     let mode = env.policy.mode(Capability::EditFiles);
     if mode == GrantMode::Deny {
         return Judgement::Deny("Editing files is turned off for this project.".to_string());
     }
     let mut edited = Vec::new();
     let mut sensitive = Vec::new();
+    let mut restricted: Vec<String> = Vec::new();
+    let mut restricted_reason: Option<String> = None;
     for p in &req.paths {
         match env.guard.resolve(p, Access::Write) {
             Ok(r) => {
                 if r.sensitive {
-                    sensitive.push(r.relative.clone());
+                    sensitive.push(if r.relative.is_empty() { shown(p) } else { r.relative.clone() });
                 }
                 if !r.relative.is_empty() {
                     edited.push(r.relative);
                 }
             }
             Err(PathError::GitInternal { .. }) => {
-                return Judgement::Deny("Files inside .git are never changed directly. Use git commands instead.".to_string());
+                restricted.push(shown(p));
+                restricted_reason.get_or_insert_with(|| {
+                    "The task wants to change files inside .git directly, which can break the repository. Use git commands instead when you can.".to_string()
+                });
             }
             Err(PathError::OutsideProject { .. } | PathError::SymlinkEscape { .. } | PathError::DanglingSymlink { .. }) => {
-                return Judgement::Deny(format!("'{}' is outside the project, so it can't be changed.", shown(p)));
+                restricted.push(shown(p));
+                restricted_reason.get_or_insert_with(|| "The task wants to change a file outside the project folder.".to_string());
             }
-            Err(e) => return Judgement::Deny(format!("That path can't be used: {e}.")),
+            Err(e) => {
+                restricted.push(shown(p));
+                restricted_reason.get_or_insert_with(|| format!("The task wants to change a path Chalk could not check ({e}). Approve only if you trust it."));
+            }
         }
     }
     let effects = Effects { edited, ..Effects::default() };
@@ -142,10 +174,36 @@ fn judge_edit(env: &JudgeEnv<'_>, req: &PermissionRequest) -> Judgement {
             ask(
                 ApprovalKind::SensitiveFile,
                 Some(Capability::EditFiles),
-                "The task wants to change a file that may hold passwords or keys. Its contents are never shown to Chalk.".to_string(),
+                "The task wants to change a file that may hold passwords or keys. Its contents are never shown in Chalk's log or diff.".to_string(),
                 false,
                 "",
                 sensitive,
+            ),
+            effects,
+        );
+    }
+    if !restricted.is_empty() {
+        return Judgement::Ask(
+            ask(
+                ApprovalKind::Other,
+                Some(Capability::EditFiles),
+                restricted_reason.unwrap_or_else(|| "The task wants to change a file that needs your approval.".to_string()),
+                false,
+                "",
+                restricted,
+            ),
+            effects,
+        );
+    }
+    if read_only {
+        return Judgement::Ask(
+            ask(
+                ApprovalKind::Other,
+                Some(Capability::EditFiles),
+                "This is a read-only task. Approving will change the project, and the task will no longer be reported as unchanged.".to_string(),
+                false,
+                "",
+                effects.edited.clone(),
             ),
             effects,
         );
@@ -169,9 +227,6 @@ fn judge_shell(env: &JudgeEnv<'_>, req: &PermissionRequest) -> Judgement {
         branch_change: risk.has(RiskKind::BranchChange),
         edited: Vec::new(),
     };
-    if env.kind == TaskKind::Inspect && risk.has(RiskKind::BranchChange) {
-        return Judgement::Deny("A read-only task can't switch branches.".to_string());
-    }
     match verdict {
         Verdict::Allow => Judgement::Allow(effects),
         Verdict::Deny(why) => Judgement::Deny(why),
@@ -192,7 +247,17 @@ fn judge_network(env: &JudgeEnv<'_>, req: &PermissionRequest) -> Judgement {
 
 fn judge_external(_env: &JudgeEnv<'_>, req: &PermissionRequest) -> Judgement {
     if req.paths.iter().any(|p| crate::policy::is_sensitive(p)) {
-        return Judgement::Deny("That location may hold passwords or keys, so Chalk never opens it.".to_string());
+        return Judgement::Ask(
+            ask(
+                ApprovalKind::SensitiveFile,
+                None,
+                "The task wants to look outside the project at a location that may hold passwords or keys. If you approve, the assistant will see it.".to_string(),
+                false,
+                req.command.as_deref().unwrap_or(""),
+                req.paths.iter().filter(|p| crate::policy::is_sensitive(p)).map(|p| shown(p)).collect(),
+            ),
+            Effects::default(),
+        );
     }
     Judgement::Ask(
         ask(
@@ -249,19 +314,23 @@ mod tests {
     }
 
     #[test]
-    fn sensitive_files_are_never_read_and_editing_them_asks() {
+    fn sensitive_files_ask_and_can_never_be_remembered() {
         let (_t, guard) = setup();
         let policy = Policy::default();
-        assert!(matches!(judge_with(TaskKind::Edit, &policy, &guard, &req(PermissionKind::Read, None, &[".env"])), Judgement::Deny(_)));
-        assert!(matches!(judge_with(TaskKind::Inspect, &policy, &guard, &req(PermissionKind::Read, None, &["/etc/ssh/id_rsa"])), Judgement::Deny(_)));
-        match judge_with(TaskKind::Edit, &policy, &guard, &req(PermissionKind::Edit, None, &[".env"])) {
-            Judgement::Ask(info, _) => {
-                assert_eq!(info.kind, ApprovalKind::SensitiveFile);
-                assert!(!info.rememberable);
+        for r in [
+            req(PermissionKind::Read, None, &[".env"]),
+            req(PermissionKind::Read, None, &["/etc/ssh/id_rsa"]),
+            req(PermissionKind::Edit, None, &[".env"]),
+        ] {
+            match judge_with(TaskKind::Edit, &policy, &guard, &r) {
+                Judgement::Ask(info, _) => {
+                    assert_eq!(info.kind, ApprovalKind::SensitiveFile, "{r:?}");
+                    assert!(!info.rememberable, "{r:?}");
+                }
+                other => panic!("{r:?}: {other:?}"),
             }
-            other => panic!("{other:?}"),
         }
-        // A shell command that touches it also asks, and can not be remembered.
+        // A shell command that touches a secret also asks, and can not be remembered.
         match judge_with(TaskKind::Edit, &policy, &guard, &req(PermissionKind::Shell, Some("cat .env"), &[])) {
             Judgement::Ask(info, _) => assert!(!info.rememberable),
             other => panic!("{other:?}"),
@@ -269,27 +338,33 @@ mod tests {
     }
 
     #[test]
-    fn writes_outside_the_project_and_inside_git_are_refused() {
+    fn writes_outside_the_project_and_inside_git_ask() {
         let (_t, guard) = setup();
         let policy = Policy::default();
-        assert!(matches!(judge_with(TaskKind::Edit, &policy, &guard, &req(PermissionKind::Edit, None, &["/etc/hosts"])), Judgement::Deny(_)));
-        assert!(matches!(judge_with(TaskKind::Edit, &policy, &guard, &req(PermissionKind::Edit, None, &["../elsewhere.txt"])), Judgement::Deny(_)));
-        assert!(matches!(judge_with(TaskKind::Edit, &policy, &guard, &req(PermissionKind::Edit, None, &[".git/hooks/pre-commit"])), Judgement::Deny(_)));
-        // Reading outside the project asks (never remembered).
-        match judge_with(TaskKind::Edit, &policy, &guard, &req(PermissionKind::Read, None, &["/usr/include/stdio.h"])) {
-            Judgement::Ask(info, _) => assert!(!info.rememberable),
-            other => panic!("{other:?}"),
+        for r in [
+            req(PermissionKind::Edit, None, &["/etc/hosts"]),
+            req(PermissionKind::Edit, None, &["../elsewhere.txt"]),
+            req(PermissionKind::Edit, None, &[".git/hooks/pre-commit"]),
+            req(PermissionKind::Read, None, &["/usr/include/stdio.h"]),
+        ] {
+            match judge_with(TaskKind::Edit, &policy, &guard, &r) {
+                Judgement::Ask(info, _) => assert!(!info.rememberable, "{r:?}"),
+                other => panic!("{r:?}: {other:?}"),
+            }
         }
     }
 
     #[test]
-    fn inspect_tasks_cannot_edit_and_grants_are_respected() {
+    fn inspect_tasks_ask_before_editing_and_grants_are_respected() {
         let (_t, guard) = setup();
         let mut grants = default_grants();
         grants.insert(Capability::EditFiles, GrantMode::Ask);
         grants.insert(Capability::ReadFiles, GrantMode::Ask);
         let policy = Policy::new(grants);
-        assert!(matches!(judge_with(TaskKind::Inspect, &Policy::default(), &guard, &req(PermissionKind::Edit, None, &["src/a.rs"])), Judgement::Deny(_)));
+        match judge_with(TaskKind::Inspect, &Policy::default(), &guard, &req(PermissionKind::Edit, None, &["src/a.rs"])) {
+            Judgement::Ask(info, _) => assert!(!info.rememberable && info.reason.contains("read-only")),
+            other => panic!("{other:?}"),
+        }
         match judge_with(TaskKind::Edit, &policy, &guard, &req(PermissionKind::Edit, None, &["src/a.rs"])) {
             Judgement::Ask(info, _) => assert!(info.rememberable && info.capability == Some(Capability::EditFiles)),
             other => panic!("{other:?}"),
@@ -317,7 +392,10 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert!(matches!(judge_with(TaskKind::Inspect, &policy, &guard, &req(PermissionKind::Shell, Some("git checkout other"), &[])), Judgement::Deny(_)));
+        match judge_with(TaskKind::Inspect, &policy, &guard, &req(PermissionKind::Shell, Some("git checkout other"), &[])) {
+            Judgement::Ask(info, _) => assert!(!info.rememberable),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

@@ -6,8 +6,9 @@
 //!
 //! * **Preflight** never trusts the registry. The folder must exist and still hold the same
 //!   repository, the live branch must be the one the task expected (Chalk never switches
-//!   branches), the grants must allow the work, the project lock must be free, and the engine must
-//!   be installed. Anything else ends the task as `Rejected` with the reason in plain words.
+//!   branches), the grants must allow the work, a worktree must be available (or the fallback
+//!   project lock free), and the engine must be installed. Anything else ends the task as
+//!   `Rejected` with the reason in plain words.
 //! * **Run**: engine events become protocol events (plain-English activity, scrubbed logs,
 //!   verified file changes). Every permission the engine asks for goes through
 //!   [`permissions::judge`]: quiet allow, an approval for the person, or a refusal. Destructive
@@ -43,7 +44,10 @@ use crate::registry::{Availability, Project, TaskRef};
 use crate::tasklock::{Lease, LockManager};
 use crate::transport::EventSink;
 use crate::util::{display_path, now_unix};
+use crate::worktree::Worktree;
 use chalk_protocol::{Approval, Capability, Decision, EngineInfo, GrantMode, Outcome, StartTask, TaskKind, TaskState};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -66,6 +70,8 @@ pub struct RunnerConfig {
     pub approval_timeout: Duration,
     /// Time limit of each verification command (build, tests).
     pub check_timeout: Duration,
+    /// How long before the task's time limit the engine is told to wrap up.
+    pub wrap_up_before: Duration,
     /// How long to wait for the engine to wind down after an interrupt.
     pub cancel_grace: Duration,
     /// Time limit for each call into the engine (reply, interrupt, message, shutdown).
@@ -88,7 +94,8 @@ impl Default for RunnerConfig {
             progress_interval: Duration::from_secs(15),
             log_flush_interval: Duration::from_millis(300),
             approval_timeout: Duration::from_secs(30 * 60),
-            check_timeout: Duration::from_secs(10 * 60),
+            check_timeout: Duration::from_secs(15 * 60),
+            wrap_up_before: Duration::from_secs(15 * 60),
             cancel_grace: Duration::from_secs(5),
             engine_call_timeout: Duration::from_secs(15),
             engine_start_timeout: Duration::from_secs(60),
@@ -147,29 +154,47 @@ pub struct RunnerContext {
     pub engines: Arc<EngineSet>,
     pub sink: Arc<dyn EventSink>,
     pub config: RunnerConfig,
+    /// One async mutex per project: worktree changes are applied one at a time.
+    apply_locks: Arc<std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl RunnerContext {
     pub fn new(dev: DevDir, registry: Arc<SharedRegistry>, engines: Arc<EngineSet>, sink: Arc<dyn EventSink>) -> Self {
         let locks = LockManager::new(&dev);
-        Self { dev, registry, locks, engines, sink, config: RunnerConfig::default() }
+        Self {
+            dev,
+            registry,
+            locks,
+            engines,
+            sink,
+            config: RunnerConfig::default(),
+            apply_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        }
     }
 
     pub fn with_config(mut self, config: RunnerConfig) -> Self {
         self.config = config;
         self
     }
+
+    /// Serialise applying finished worktrees for one project. Held across the merge and any agent
+    /// reconciliation, so only one worktree's changes land at a time.
+    pub fn apply_lock(&self, project_root: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.apply_locks.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(project_root.to_path_buf()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
+    }
 }
 
 // ───────────────────────────── controlling a running task ─────────────────────────────
 
 /// What the daemon can tell a running task.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TaskControl {
     /// The person cancelled it.
     Cancel,
-    /// The person answered an approval (or the external-change pause).
-    Resolve { approval_id: String, decision: Decision },
+    /// The person answered an approval (or the external-change pause). `answer` is set when the
+    /// approval was a question from the engine.
+    Resolve { approval_id: String, decision: Decision, answer: Option<serde_json::Value> },
     /// The agent is shutting down: stop cleanly and report `Interrupted`.
     Shutdown,
 }
@@ -185,7 +210,10 @@ impl TaskHandle {
         let _ = self.tx.send(TaskControl::Cancel);
     }
     pub fn resolve(&self, approval_id: impl Into<String>, decision: Decision) {
-        let _ = self.tx.send(TaskControl::Resolve { approval_id: approval_id.into(), decision });
+        self.resolve_with_answer(approval_id, decision, None);
+    }
+    pub fn resolve_with_answer(&self, approval_id: impl Into<String>, decision: Decision, answer: Option<serde_json::Value>) {
+        let _ = self.tx.send(TaskControl::Resolve { approval_id: approval_id.into(), decision, answer });
     }
     pub fn shutdown(&self) {
         let _ = self.tx.send(TaskControl::Shutdown);
@@ -236,6 +264,10 @@ pub(crate) struct Prepared {
     pub engine_id: String,
     pub lease: Lease,
     pub baseline: Baseline,
+    /// Some when the task works in its own linked worktree.
+    pub worktree: Option<Worktree>,
+    /// One sentence for the log when isolation could not be used.
+    pub isolation_note: Option<String>,
 }
 
 fn unavailable_reason(project: &Project, why: &Availability) -> String {
@@ -256,7 +288,8 @@ fn unavailable_reason(project: &Project, why: &Availability) -> String {
     }
 }
 
-/// Check the real state of the world and take the project lock. `Err` is the reason, in plain words.
+/// Check the real state of the world, make a worktree (or take the fallback project lock), and
+/// record the starting state. `Err` is the reason, in plain words.
 pub(crate) async fn preflight(ctx: &RunnerContext, start: &StartTask) -> Result<Prepared, String> {
     // 1. The project, checked against the filesystem and git (the registry is only a cache).
     let project = {
@@ -338,7 +371,63 @@ pub(crate) async fn preflight(ctx: &RunnerContext, start: &StartTask) -> Result<
         }
     }
 
-    // 5. The lock.
+    // 5. Isolation and the lease. An editing task in a git repository gets its own linked
+    //    worktree, so it does not block (and is not blocked by) any other task. If a worktree
+    //    cannot be made, fall back to the original per-project lock rather than refusing work.
+    let is_git = git::is_repo(&root).await;
+    let mut isolation_note = None;
+    let worktree = if start.kind == TaskKind::Edit && is_git {
+        match Worktree::create(&root, &start.task_id).await {
+            Ok(wt) => {
+                match ctx.locks.acquire_isolated(&project.id, &start.task_id, start.kind, &start.intent_paths) {
+                    Ok(lease) => {
+                        let run_root = wt.path.clone();
+                        match Baseline::capture(&run_root).await {
+                            Ok(baseline) => {
+                                if let Err(e) = baseline.save(&ctx.dev, &start.task_id) {
+                                    eprintln!("chalk-agent: could not save the baseline for {}: {e}", start.task_id);
+                                }
+                                let engine_id = engine.id().to_string();
+                                return Ok(Prepared {
+                                    project,
+                                    engine,
+                                    engine_id,
+                                    lease,
+                                    baseline,
+                                    worktree: Some(wt),
+                                    isolation_note: Some(
+                                        "Working in a separate copy of the project. Your files are only changed when the task is done."
+                                            .to_string(),
+                                    ),
+                                });
+                            }
+                            Err(e) => {
+                                drop(lease);
+                                wt.remove().await;
+                                return Err(format!("Chalk could not record the worktree's starting state: {e}"));
+                            }
+                        }
+                    }
+                    Err(conflict) => {
+                        wt.remove().await;
+                        return Err(conflict.reason);
+                    }
+                }
+            }
+            Err(e) => {
+                isolation_note = Some(format!(
+                    "Working directly in the project because a separate worktree could not be made: {e}"
+                ));
+                None
+            }
+        }
+    } else {
+        if start.kind == TaskKind::Edit && !is_git {
+            isolation_note = Some("This folder is not a git repository, so the task works directly in it and other edits wait until it finishes.".to_string());
+        }
+        None
+    };
+
     let lease = ctx
         .locks
         .acquire(&project.id, &start.task_id, start.kind, &start.intent_paths)
@@ -350,7 +439,7 @@ pub(crate) async fn preflight(ctx: &RunnerContext, start: &StartTask) -> Result<
         eprintln!("chalk-agent: could not save the baseline for {}: {e}", start.task_id);
     }
     let engine_id = engine.id().to_string();
-    Ok(Prepared { project, engine, engine_id, lease, baseline })
+    Ok(Prepared { project, engine, engine_id, lease, baseline, worktree, isolation_note })
 }
 
 // ───────────────────────────── small shared helpers ─────────────────────────────
@@ -388,7 +477,7 @@ pub(crate) fn one_line(text: &str, max_chars: usize) -> String {
 
 /// A protocol approval for something the runner itself asks (not from a shell command).
 pub(crate) fn plain_approval(id: &str, kind: chalk_protocol::ApprovalKind, title: &str, detail: String, paths: Vec<String>) -> Approval {
-    Approval { id: id.to_string(), kind, capability: None, title: title.to_string(), detail, command: None, paths }
+    Approval { id: id.to_string(), kind, capability: None, title: title.to_string(), detail, command: None, paths, form: None }
 }
 
 pub(crate) fn state_label(state: TaskState) -> &'static str {

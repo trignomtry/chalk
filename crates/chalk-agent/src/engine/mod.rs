@@ -8,7 +8,8 @@
 pub mod opencode;
 pub mod scripted;
 
-use chalk_protocol::{EngineInfo, LlmEndpoint, TaskKind};
+use chalk_protocol::{ApprovalField, EngineInfo, LlmEndpoint, PlanStep, TaskKind};
+use serde_json::Value;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -78,7 +79,11 @@ pub enum EngineEvent {
     /// The engine says it changed this file (absolute or project-relative). A hint only: the runner
     /// still verifies against the real work tree.
     FileEdited { path: String },
+    /// The coding agent's own checklist (its todo list), in plain language. Replaces the previous one.
+    Plan { steps: Vec<PlanStep> },
     Permission(PermissionRequest),
+    /// The coding agent asked the person a question. `reply_question` answers or dismisses it.
+    Question { id: String, title: String, fields: Vec<ApprovalField> },
     /// Token usage so far: **cumulative totals for the session**, not a delta (so a lost event never
     /// undercounts and the last value wins).
     Usage { input_tokens: u64, output_tokens: u64 },
@@ -119,7 +124,10 @@ pub trait EngineSession: Send + Sync {
     fn take_events(&mut self) -> Option<mpsc::Receiver<EngineEvent>>;
     /// Answer an [`EngineEvent::Permission`]. `message` explains a refusal to the engine.
     fn reply_permission(&self, id: &str, allow: bool, message: Option<&str>) -> BoxFuture<'_, Result<(), EngineError>>;
-    /// Send another instruction in the same session (used to resume after a pause).
+    /// Answer an [`EngineEvent::Question`]. `None` dismisses the question.
+    fn reply_question(&self, id: &str, answer: Option<Value>) -> BoxFuture<'_, Result<(), EngineError>>;
+    /// Send another instruction in the same session. While the engine is working, engines that
+    /// support steering deliver it before the next model call (used for the wrap-up reminder).
     fn send_message(&self, text: &str) -> BoxFuture<'_, Result<(), EngineError>>;
     /// Stop the current work but keep the session so it can be resumed. A terminal
     /// `Interrupted` event follows.

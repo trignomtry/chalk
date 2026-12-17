@@ -76,9 +76,10 @@ Execution is the Chalk Build sandbox with a `tool` profile:
 * **Always available:** `log`, `clock`, `random` (they reach nothing).
 * **Capabilities** (the WIT `chalk:build@1.0.0` interfaces): `storage` (the tool's own private
   key-value store), `network` (HTTP through the broker), `integrations` (read-only calendar),
-  `ai` (Chalk's model, metered, no tools and no data). `notify` and `schedule` are **refused for
-  tools**: a tool returns data to Chalk, Chalk decides whether to tell the person or schedule a
-  follow-up. Bits cannot import `network` at all.
+  `ai` (Chalk's model, metered, no tools and no data). `notify`, `schedule` and `files` are
+  **refused for tools**: a tool returns data to Chalk, Chalk decides whether to tell the person or
+  schedule a follow-up, and attached files belong to a Bit's screen. Bits cannot import `network`
+  at all, and `files` is Bits-only (`Tool` → files is a build error).
 * **Imports are the truth.** What a tool needs is read from its compiled imports, so the model
   cannot understate it. Hosts and connections cannot be seen in WebAssembly, so they are *declared*
   in the design and enforced on every call by the broker.

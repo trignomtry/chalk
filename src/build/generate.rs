@@ -212,7 +212,7 @@ fn static_problems(g: &Generated, req: &GenRequest, limits: &BuildLimits) -> Vec
         let approved: BTreeSet<&str> = req.approved.iter().map(String::as_str).collect();
         for p in &m.permissions {
             if Capability::from_id(p).is_none() {
-                problems.push(format!("`{p}` is not a permission. Valid permissions: storage, ai, notify, schedule, integrations."));
+                problems.push(format!("`{p}` is not a permission. Valid permissions: storage, ai, notify, schedule, integrations, files."));
             } else if !approved.contains(p.as_str()) {
                 problems.push(format!("The manifest asks for `{p}`, which the person did not approve. Remove it and the code that needs it."));
             }

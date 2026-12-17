@@ -117,6 +117,7 @@ impl AskInfo {
             ApprovalKind::Install => "Install packages",
             ApprovalKind::SensitiveFile => "Touches a file that may hold secrets",
             ApprovalKind::ExternalChange => "The project changed outside this task",
+            ApprovalKind::Question => "The assistant has a question",
             ApprovalKind::Other => "Needs your approval",
         }
     }
@@ -131,6 +132,7 @@ impl AskInfo {
             detail: self.reason,
             command: Some(self.command),
             paths: self.paths,
+            form: None,
         }
     }
 }

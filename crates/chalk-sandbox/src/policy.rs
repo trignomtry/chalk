@@ -34,18 +34,22 @@ pub enum Capability {
     Schedule,
     /// Reviewed, read-only Chalk data sources (calendar events).
     Integrations,
+    /// Files the person attached to the application's screen. Only apps may use it
+    /// ([`BuildKind::allows`]).
+    Files,
     /// Web requests, brokered by Chalk: the host decides which sites are reachable and attaches
     /// any secret itself. Only tools may use it ([`BuildKind::allows`]).
     Network,
 }
 
 impl Capability {
-    pub const ALL: [Capability; 6] = [
+    pub const ALL: [Capability; 7] = [
         Capability::Storage,
         Capability::Ai,
         Capability::Notify,
         Capability::Schedule,
         Capability::Integrations,
+        Capability::Files,
         Capability::Network,
     ];
 
@@ -56,6 +60,7 @@ impl Capability {
             Capability::Notify => "notify",
             Capability::Schedule => "schedule",
             Capability::Integrations => "integrations",
+            Capability::Files => "files",
             Capability::Network => "network",
         }
     }
@@ -82,6 +87,7 @@ impl Capability {
             Capability::Notify => "Send you notifications",
             Capability::Schedule => "Run on a schedule in the background",
             Capability::Integrations => "Read your calendar (read-only)",
+            Capability::Files => "Read files you attach to its screen",
             Capability::Network => "Make web requests to the sites you approve",
         }
     }
@@ -90,8 +96,8 @@ impl Capability {
 /// What a program is for. It decides which capabilities a component may import, and it is
 /// checked by the builder, the server's validator and the runner alike.
 ///
-/// * **App** (a Bit): has a screen. May use storage, ai, notify, schedule and integrations, and
-///   can never reach the network.
+/// * **App** (a Bit): has a screen. May use storage, ai, notify, schedule, integrations and
+///   files, and can never reach the network.
 /// * **Tool**: callable by Chalk, JSON in and JSON out, no screen. May use storage, ai,
 ///   integrations and network. It cannot notify or schedule: a tool hands its result back to
 ///   Chalk, and Chalk decides whether to tell the person or follow up later.
@@ -132,6 +138,7 @@ impl BuildKind {
                 Capability::Notify,
                 Capability::Schedule,
                 Capability::Integrations,
+                Capability::Files,
             ],
             BuildKind::Tool => &[
                 Capability::Storage,
@@ -270,7 +277,7 @@ mod tests {
             assert_eq!(Capability::from_id(c.id()), Some(c));
         }
         assert_eq!(Capability::from_id("shell"), None);
-        assert_eq!(Capability::ALL.len(), 6);
+        assert_eq!(Capability::ALL.len(), 7);
     }
 
     #[test]
@@ -324,23 +331,24 @@ mod tests {
     fn apps_and_tools_may_import_different_capabilities() {
         use Capability::*;
         // Apps: everything except the network.
-        for c in [Storage, Ai, Notify, Schedule, Integrations] {
+        for c in [Storage, Ai, Notify, Schedule, Integrations, Files] {
             assert!(BuildKind::App.allows(c), "apps may use {c:?}");
         }
         assert!(!BuildKind::App.allows(Network));
-        // Tools: no notifications, no schedules; the network is theirs.
+        // Tools: no notifications, no schedules, no files; the network is theirs.
         for c in [Storage, Ai, Integrations, Network] {
             assert!(BuildKind::Tool.allows(c), "tools may use {c:?}");
         }
         assert!(!BuildKind::Tool.allows(Notify));
         assert!(!BuildKind::Tool.allows(Schedule));
+        assert!(!BuildKind::Tool.allows(Files));
         // `allowed` and `allows` agree, and nothing is in both exclusive sets.
         for k in [BuildKind::App, BuildKind::Tool] {
             for c in Capability::ALL {
                 assert_eq!(k.allowed().contains(&c), k.allows(c));
             }
         }
-        assert_eq!(BuildKind::App.allowed().len(), 5);
+        assert_eq!(BuildKind::App.allowed().len(), 6);
         assert_eq!(BuildKind::Tool.allowed().len(), 4);
     }
 }

@@ -175,11 +175,11 @@ async fn approvals_and_cancellation_are_routed_to_the_task() {
     assert_eq!(approval.kind, ApprovalKind::Destructive);
 
     // An answer for a task that is not running is refused, with the reason.
-    let stray = rt.cloud.push(Command::ResolveApproval { task_id: "tsk_nope".into(), approval_id: "apr_x".into(), decision: Decision::Approve });
+    let stray = rt.cloud.push(Command::ResolveApproval { task_id: "tsk_nope".into(), approval_id: "apr_x".into(), decision: Decision::Approve, answer: None });
     rt.until("a rejection", || rt.rejections().iter().any(|(id, _)| *id == stray.id)).await;
     assert!(rt.engine.replies().is_empty(), "the real approval is still waiting");
 
-    rt.cloud.push(Command::ResolveApproval { task_id: task.clone(), approval_id: approval.id.clone(), decision: Decision::Approve });
+    rt.cloud.push(Command::ResolveApproval { task_id: task.clone(), approval_id: approval.id.clone(), decision: Decision::Approve, answer: None });
     assert_ne!(rt.finished(&task).await.state, TaskState::Rejected);
     assert!(rt.engine.replies()[0].allow);
     assert!(rt.cloud.events_of(&task).iter().any(|e| matches!(&e.event, AgentEvent::ApprovalResolved { decision: Decision::Approve, .. })));
@@ -476,7 +476,9 @@ async fn a_revoked_token_stops_the_agent_with_a_clear_message() {
     assert!(matches!(rt.wait_exit().await.unwrap(), DaemonExit::Revoked(_)));
     let meta = TaskMeta::load(&rt.dev, &task).unwrap().unwrap();
     assert_eq!(meta.state, TaskState::Interrupted, "the task was stopped cleanly, its work kept");
-    assert_eq!(std::fs::read_to_string(rt.repo.join("src/app.txt")).unwrap(), "line one\nline two\nline three\n");
+    let kept = rt.repo.join(".chalk-worktrees").join(&task).join("src/app.txt");
+    assert_eq!(std::fs::read_to_string(kept).unwrap(), "line one\nline two\nline three\n", "the work stays in its worktree");
+    assert_eq!(std::fs::read_to_string(rt.repo.join("src/app.txt")).unwrap(), "line one\nline two\n", "the project was not touched by an unfinished task");
 }
 
 #[tokio::test]
@@ -546,7 +548,9 @@ async fn a_graceful_shutdown_interrupts_running_tasks_and_flushes_the_outbox() {
     let outcome = rt.cloud.finished(&task).expect("the interruption reached the cloud before the agent exited");
     assert_eq!(outcome.state, TaskState::Interrupted);
     assert_eq!(outcome.changed_files.len(), 1, "the work so far is reported");
-    assert_eq!(std::fs::read_to_string(rt.repo.join("src/app.txt")).unwrap(), "line one\nline two\nline three\n");
+    let kept = rt.repo.join(".chalk-worktrees").join(&task).join("src/app.txt");
+    assert_eq!(std::fs::read_to_string(kept).unwrap(), "line one\nline two\nline three\n", "the work stays in its worktree");
+    assert_eq!(std::fs::read_to_string(rt.repo.join("src/app.txt")).unwrap(), "line one\nline two\n", "the project was not touched by an unfinished task");
     assert_eq!(rt.engine.shutdowns(), 1);
     assert!(chalk_agent::tasklock::LockManager::new(&rt.dev).active(&rt.project_id).is_empty());
 }

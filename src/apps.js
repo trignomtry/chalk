@@ -219,6 +219,27 @@
   }
 
   // ───────────────────────── one app ─────────────────────────
+  /** Uploads one file to a bit's screen. Contents go straight to the server; Canvas events
+   *  only ever see the metadata this returns. */
+  async function uploadFile(id, file) {
+    const res = await fetch(`/api/apps/${id}/files`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+        'X-File-Name': encodeURIComponent(file.name),
+        'X-Chalk-TZ-Offset': String(-new Date().getTimezoneOffset()),
+      },
+      body: file,
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
+    if (!res.ok) throw new Error(data?.error || `Upload failed (${res.status}).`);
+    return data;
+  }
+
   async function openApp(id, { keep = false } = {}) {
     A.open = id;
     const host = $('apps-content');
@@ -239,6 +260,7 @@
       const stage = node('div', 'apps-stage');
       host.append(bar, stage);
       A.canvas = window.ChalkCanvas.mount(stage, r.canvas, {
+        onUpload: (file) => uploadFile(id, file),
         onEvent: async (ev) => {
           try {
             const reply = await api(`/api/apps/${id}/event`, { method: 'POST', body: ev });

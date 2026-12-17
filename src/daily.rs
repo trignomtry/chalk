@@ -155,9 +155,9 @@ async fn tick(st: Arc<AppState>) -> Result<(), String> {
     Ok(())
 }
 
-/// Put today's finished briefing into the main chat as a prominent card, once per day.
-/// The card carries only a title and the summary; opening it fetches the full custom view
-/// from `/api/today`, so the message never goes stale. Safe to call every tick.
+/// Put today's finished briefing into the main chat as a normal message, once per day.
+/// It carries the summary and a small block that opens the full custom view from
+/// `/api/today`, so the message never goes stale. Safe to call every tick.
 pub fn post_today_note(st: &Arc<AppState>, username: &str) {
     let _ = st.learners.update(username, move |d| {
         let day = crate::learner::today_for(d);
@@ -182,8 +182,8 @@ pub fn post_today_note(st: &Arc<AppState>, username: &str) {
             summary
         };
         let t = now();
-        // One segment: the card. `text` is there so an older client that doesn't know the
-        // card still shows the summary as a plain message.
+        // One segment: clients show `text` as the normal message body and add the compact
+        // block that opens the report; older clients still show the summary as a plain message.
         let segments = vec![json!({
             "type": "today",
             "text": text,

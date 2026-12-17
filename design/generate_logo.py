@@ -25,12 +25,7 @@ Outputs:
     design/chalk-icon.svg             rounded-square icon, 1024
     design/chalk-icon-1024.png        1024 icon, rounded corners
     design/logo-contact-sheet.png     three directions at 256/64/32/16
-    ios/Chalk/Assets.xcassets/AppIcon.appiconset/AppIcon.png
-                                      1024, full-bleed, no alpha
-    ios/Chalk/Assets.xcassets/ChalkMark.imageset/
-                                      transparent marks at 1x/2x/3x
-    mac/Chalk/AppIcon.icns            rounded icon, small transparent margin
-    mac/Chalk/ChalkMark.png           transparent mark for native headers
+    app/src-tauri/icons/icon.icns     rounded Mac icon, small transparent margin
     src/icon.png                     512
     src/icon-192.png                 192
     src/apple-touch-icon.png         180, full-bleed, no alpha
@@ -585,11 +580,9 @@ def make_icns(mac_svg, out_path):
 
 def main():
     DESIGN.mkdir(exist_ok=True)
-    ios = ROOT / "ios/Chalk/Assets.xcassets/AppIcon.appiconset"
-    ios_mark = ROOT / "ios/Chalk/Assets.xcassets/ChalkMark.imageset"
-    mac = ROOT / "mac/Chalk"
+    mac_icons = ROOT / "app/src-tauri/icons"
+    mac_icons.mkdir(parents=True, exist_ok=True)
     src = ROOT / "src"
-    ios_mark.mkdir(parents=True, exist_ok=True)
 
     chosen_svg = make_icon_svg(CHOSEN_STYLE, rounded=True)
     full_svg = make_icon_svg(CHOSEN_STYLE, rounded=False)
@@ -623,21 +616,13 @@ def main():
     jobs += [
         # Apple touch icons must be opaque; the OS supplies the mask.
         (full_svg, 180, src / "apple-touch-icon.png", True),
-        # iOS wants one opaque 1024 square; the system applies the squircle.
-        (full_svg, 1024, ios / "AppIcon.png", True),
-        # Transparent marks for the native clients' headers and sign-in screens.
-        (mark_svg, 512, ios_mark / "ChalkMark@3x.png", False),
-        (mark_svg, 341, ios_mark / "ChalkMark@2x.png", False),
-        (mark_svg, 170, ios_mark / "ChalkMark.png", False),
-        (mark_svg, 512, mac / "ChalkMark.png", False),
     ]
     render_svgs(jobs)
 
-    # Apple icons must not contain alpha. The full-bleed render is already
-    # opaque, but convert explicitly so the asset catalog is unambiguous.
-    for path in (src / "apple-touch-icon.png", ios / "AppIcon.png"):
-        Image.open(path).convert("RGB").save(path, format="PNG",
-                                             optimize=True, compress_level=9)
+    # Apple touch icons must not contain alpha.
+    path = src / "apple-touch-icon.png"
+    Image.open(path).convert("RGB").save(path, format="PNG",
+                                         optimize=True, compress_level=9)
 
     # Re-encode the other PNGs lightly; the grain otherwise carries browser
     # metadata and a little redundant entropy.
@@ -655,7 +640,7 @@ def main():
     for tmp in DESIGN.glob("_sheet-*.png"):
         tmp.unlink()
 
-    make_icns(mac_svg, mac / "AppIcon.icns")
+    make_icns(mac_svg, mac_icons / "icon.icns")
 
     print("chosen: Check-C — tapered c, deliberate chalk gap, mint check arm")
     print("wrote:")
@@ -664,12 +649,7 @@ def main():
         DESIGN / "chalk-icon.svg",
         DESIGN / "chalk-icon-1024.png",
         DESIGN / "logo-contact-sheet.png",
-        ios / "AppIcon.png",
-        ios_mark / "ChalkMark.png",
-        ios_mark / "ChalkMark@2x.png",
-        ios_mark / "ChalkMark@3x.png",
-        mac / "AppIcon.icns",
-        mac / "ChalkMark.png",
+        mac_icons / "icon.icns",
         src / "icon.png",
         src / "icon-192.png",
         src / "apple-touch-icon.png",

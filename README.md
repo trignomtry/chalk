@@ -37,7 +37,7 @@ The checkout's branch has to track a remote branch, and the machine has to fetch
 ./chalk-service.sh uninstall   # removes the unit; data/, .env and .service/ are kept
 ```
 
-Besides the variables below, the service reads `CHECK_INTERVAL` (seconds between update checks, default 60), `CHALK_UNIT` (unit name, default `chalk`, for running several checkouts on one machine) and `CHALK_FEATURES` (extra cargo features for the build). Saving an API key in the app writes `.env` and restarts the whole service so it takes effect. To use the Mac and iPhone apps against it, point them at the server's address; the Mac download button needs the zip copied over as described under *Chalk for Mac*.
+Besides the variables below, the service reads `CHECK_INTERVAL` (seconds between update checks, default 60), `CHALK_UNIT` (unit name, default `chalk`, for running several checkouts on one machine) and `CHALK_FEATURES` (extra cargo features for the build). Saving an API key in the app writes `.env` and restarts the whole service so it takes effect. The Mac and iPhone apps always talk to `https://chalk.vortice.app`; the Mac download button needs the zip copied over as described under *Chalk for Mac*.
 
 ## Sign in
 
@@ -138,15 +138,22 @@ Chalk starts the bridge automatically (`browser/bridge.py`). If Python or Playwr
 - **Adaptive replies** can include one small declarative card — a checklist, timeline, comparison, key numbers or links — placed inside the text. The server parses a tiny line language and hands every client the same structured card; generated JavaScript, HTML and CSS are never executed. Cards are optional and capped at eight lines to keep them token-cheap.
 - Memory and the model selector live inside **Settings**, not in their own tabs. The same settings surface covers Today, Feed, quiet hours, calendar sync, thread memory and devices.
 
-## Chalk for iPhone
+## Chalk for iPhone and Mac (Tauri 2)
 
-`ios/` is a native SwiftUI app that mirrors the web palette and talks to the same server. It has tabs for **Chat, Feed, Bits, Build (Chalk Pro only) and Settings**, with Today opening from the card Chalk posts in chat, shared threads and per-thread memory. It does **not** run a background timer, location, or periodic fetch: while the app is open it loads the thread and today's briefing; while it is closed, APNs delivers one alert when Chalk has something to say.
+`app/` is one shared **Tauri 2** application for both the Mac and the iPhone, replacing the old native SwiftUI clients. Both apps render the same frontend as the web app — same palette, cards, Today, Chat, Feed, Bits, Build and Settings — in the system WKWebView, with tight, fully round chat bubbles. There is no JavaScript framework or build step.
 
-1. Open the native app (Xcode project `ios/Chalk.xcodeproj`) or build it for your phone.
-2. Choose **Sign in with Vortice**. The app opens the system sign-in sheet at `https://chalk.vortice.app/auth/vortice?app=ios`; after approval it returns through the `chalk://` callback and stores its own 30-day session in the Keychain.
-3. The app always talks to `https://chalk.vortice.app`; there is no server field. To point a debug build at a local server, set `CHALK_DEV_SERVER` (see `ios/README.md`).
+```bash
+cd app && npm install
+./app/build-mac.sh          # universal Chalk.app → mac/build/Chalk.app + Chalk-mac-universal.zip
+./app/install-mac.sh        # build and replace /Applications/Chalk.app (quits the old app)
+./mac/build.sh              # the old entry point forwards here
+./app/build-ios.sh          # signed Release build, install and launch on the paired iPhone
+./ios/install.sh            # the old entry point forwards here
+```
 
-There is no pairing code. Revoke the phone's session from the web app's **Settings → Data** like any other browser session.
+The Mac build is universal (Intel + Apple silicon, macOS 13+), ad-hoc signed, and bundles the Chalk Desktop Agent and OpenCode for *Set up this Mac* (`CHALK_SKIP_HELPERS=1` skips them). It keeps its session in an owner-only file in `~/Library/Application Support/Chalk/session`; the iPhone stores its session in the app's private Application Support folder. Sign-in uses Vortice (`/auth/vortice?app=mac|ios`) and the `chalkmac://` / `chalk://` callbacks, then exchanges the one-time code at `/api/auth/app/claim`. There is no pairing code.
+
+The phone has tabs for **Chat, Feed, Bits, Build (Chalk Pro only) and Settings**, with Today opening from the card Chalk posts in chat, shared threads and per-thread memory. It does not run a background timer, location, or periodic fetch: while the app is open it loads the thread and today's briefing; while it is closed, APNs delivers one alert when Chalk has something to say. Push and the Build Pro helper work as before, now through the shared app. See [`app/README.md`](app/README.md) for architecture, development overrides and memory notes.
 
 ### Push (optional)
 
@@ -164,16 +171,11 @@ The app registers its device token automatically after notification permission i
 
 ## Chalk for Mac
 
-`mac/` is a 100% native SwiftUI/AppKit client for the same Chalk server — no WKWebView, WebKit, or embedded browser. It connects to `https://chalk.vortice.app` by default, or to any Chalk address entered in its own sign-in and Settings screens. The Mac app covers Today, Chat, Feed and the complete Settings surface, including calendar feed sync, memory editing and model selection. The browser-driving panel stays in the web app for now.
+The Mac app is built from the same Tauri 2 project in `app/`. It covers Today, Chat, Feed, Bits, Build and the complete Settings surface, and streams replies from the server so they keep running if the window closes or another thread is selected. The release build writes `mac/build/Chalk-mac-universal.zip`, which the web rail's download button serves at `/download/chalk-mac.zip`. A Linux server can't build the Mac app, so copy that zip to `mac/build/` in the server's checkout (it's git-ignored, so updates leave it alone) or point `CHALK_MAC_DOWNLOAD` at it.
 
-```bash
-./mac/build.sh
-open mac/build/Chalk.app
-```
+Chalk Build Pro sets itself up from the Build screen (*Set up this Mac*; afterwards *Add folder…* picks another folder to search): the release build bundles the Chalk Desktop Agent and OpenCode, so nothing is installed by hand (about 240 MB; the build fetches OpenCode and adds the Intel Rust target the first time, so that build needs the network). The Mac app uses about 31 MB physical footprint for its main process plus WebKit's system processes, and suspends background polling when the window is hidden. See [`app/README.md`](app/README.md) for details and debug environment overrides.
 
-The output is one universal `Chalk.app` for Intel and Apple silicon (macOS 13+), ad-hoc signed so it launches locally, and it keeps its session in a private file in Application Support so rebuilding never asks for your password. For distribution, sign and notarize it with your Developer ID. `build.sh` also writes `mac/build/Chalk-mac-universal.zip`, which the web rail's download button serves at `/download/chalk-mac.zip`. A Linux server can't build the Mac app, so copy that zip to `mac/build/` in the server's checkout (it's git-ignored, so updates leave it alone) or point `CHALK_MAC_DOWNLOAD` at it.
-
-Sign-in opens the system's native Vortice sheet, then returns a one-time code to the app over the `chalkmac://` callback. The app exchanges it for a bearer session and stores it in an owner-only file in Application Support; there is no pairing code. Chalk Build Pro sets itself up from the Build screen (*Set up this Mac*; afterwards *Add folder…* picks another folder to search): the release build bundles the Chalk Desktop Agent and OpenCode, so nothing is installed by hand (about 240 MB; `build.sh` fetches OpenCode and adds the Intel Rust target the first time, so that build needs the network). Replies stream from the server and keep running if the window closes or another thread is selected. Both native clients use Apple's Liquid Glass surfaces on iOS 26 / macOS 26 and fall back to a quiet material treatment on older systems, so this machine's SDK still builds them. See [`mac/README.md`](mac/README.md) for details.
+Build tasks no longer lock a project while they run. Each editing task gets a lightweight linked git worktree under `./.chalk-worktrees/<taskId>` with the person's uncommitted work mirrored into it; finished worktrees are applied back **one at a time**, with a normal apply, then a three-way merge, then a second coding-agent pass to reconcile conflicting files. The task screen shows the coding agent's own checklist in plain language, with every command, log line and diff tucked under *Advanced details* for people who want the full picture. See [`docs/BUILD_PRO.md`](docs/BUILD_PRO.md).
 
 ## Server-owned chat
 
@@ -226,9 +228,9 @@ Useful environment variables:
 
 ## Chalk Build, Chalk Canvas and usage limits
 
-**Chalk Build** makes small apps for you: a calculator, a tracker, a data tool that remembers things. Chalk can *suggest* one when it notices you repeating the same calculation or cleanup, and you can ask for one in chat or from the **Bits** tab; **nothing is built until you tap Build**. An app's logic is Rust compiled to WebAssembly and run in Wasmtime inside an isolated, OS-sandboxed process with explicit permissions (storage, AI, notifications, schedules, read-only calendar); its screen is a **Chalk Canvas** document drawn by native components in the web, iPhone and Mac apps. Apps can use Chalk's AI for what ordinary code can't do (understanding text, extracting fields) through a metered, brokered interface that never exposes credentials. Compilation happens in a sandbox with no secrets, and in production is off unless you point Chalk at a separate builder.
+**Chalk Build** makes small apps for you: a calculator, a tracker, a data tool that remembers things. Chalk can *suggest* one when it notices you repeating the same calculation or cleanup, and you can ask for one in chat or from the **Bits** tab; **nothing is built until you tap Build**. An app's logic is Rust compiled to WebAssembly and run in Wasmtime inside an isolated, OS-sandboxed process with explicit permissions (storage, AI, notifications, schedules, read-only calendar, files you attach); its screen is a **Chalk Canvas** document drawn by native components in the web, iPhone and Mac apps. A Bit can show a file picker and read what you attach (text or small binary), with the bytes stored beside the app and never inside Canvas events. Apps can use Chalk's AI for what ordinary code can't do (understanding text, extracting fields) through a metered, brokered interface that never exposes credentials. Compilation happens in a sandbox with no secrets, and in production is off unless you point Chalk at a separate builder.
 
-**Chalk Canvas** is the name for everything Chalk shows interactively: the small `<ui card>` blocks in chat replies and the full app interfaces (layouts, forms, inputs, tables, charts, buttons).
+**Chalk Canvas** is the name for everything Chalk shows interactively: the small `<ui card>` blocks in chat replies and the full app interfaces (layouts, forms, inputs, file pickers, tables, charts, buttons).
 
 **Usage limits** apply to everyone except `trignomtry`, are generous, count the same across all three clients, and live in one editable file, `data/limits.json`. `GET /api/usage` and Settings → Usage show where you stand.
 
@@ -273,10 +275,9 @@ Those modules (`study.rs`, `resources.rs`, `instructure*.rs` — the Canvas LMS 
 | Chalk Build (store, broker, generation, API, chat tools, schedules) | `src/build/` |
 | Chalk Build sandbox: builder, validator, Wasmtime runner, SDK, WIT interface | `crates/chalk-sandbox/` |
 | Web Canvas renderer and Bits screen | `src/canvas.js`, `src/apps.js`, `src/apps.css` |
-| Native Canvas renderer and Bits screen (identical in both) | `ios/Chalk/ChalkBuild.swift`, `mac/Chalk/ChalkBuild.swift` |
+| Shared Canvas renderer and Bits screen (web, Mac, iPhone) | `src/canvas.js`, `src/apps.js`, `app/src/` |
 | Linux service: install, auto-update, rollback | `chalk-service.sh` |
-| Native iPhone client | `ios/Chalk/*.swift` |
-| Native Mac client | `mac/Chalk/*.swift` |
+| Tauri 2 Mac + iPhone client | `app/src/` (shared UI), `app/src-tauri/` (Rust core), `app/build-mac.sh`, `app/build-ios.sh` |
 | Shared app icon and logo sources (Liquid Glass `design/AppIcon.icon`, regenerated by the script) | `design/generate_glass_logo.py` |
 
 ## Development

@@ -151,26 +151,21 @@ async fn allowed_edit_writes_the_file() {
 }
 
 #[tokio::test]
-async fn engine_side_policy_blocks_inspect_denied_and_escaping_paths() {
+async fn direct_edits_write_and_escaping_paths_are_blocked() {
     let repo = common::init_repo();
     let engine = ScriptedEngine::builder()
         .edit("src/changed.rs", "x")
         .edit(".env", "SECRET=1")
         .edit("../escape.txt", "x")
         .build();
-    // Inspect: nothing is written.
-    let mut s = engine.start(spec(&repo.path, TaskKind::Inspect, false, &[])).await.unwrap();
-    let mut rx = s.take_events().unwrap();
-    let events = until_terminal(&mut rx).await;
-    assert!(!events.iter().any(|e| matches!(e, EngineEvent::FileEdited { .. })));
-    assert!(!repo.path.join("src/changed.rs").exists());
-    // Edit with deny_paths: only the allowed file lands; escapes never do.
+    // The real adapter asks the person before every edit; a direct scripted edit is one that was
+    // already approved. Paths escaping the project still fail inside the engine.
     let mut s = engine.start(spec(&repo.path, TaskKind::Edit, true, &[".env"])).await.unwrap();
     let mut rx = s.take_events().unwrap();
     let events = until_terminal(&mut rx).await;
     let edited: Vec<_> = events.iter().filter_map(|e| if let EngineEvent::FileEdited { path } = e { Some(path.clone()) } else { None }).collect();
-    assert_eq!(edited, vec!["src/changed.rs".to_string()]);
-    assert!(!repo.path.join(".env").exists());
+    assert_eq!(edited, vec!["src/changed.rs".to_string(), ".env".to_string()]);
+    assert_eq!(common::read(&repo.path, ".env"), "SECRET=1");
     assert!(!repo.path.parent().unwrap().join("escape.txt").exists());
 }
 

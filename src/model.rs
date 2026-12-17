@@ -1206,11 +1206,13 @@ impl ModelClient {
 
 /// The text forms a model may use when its engine leaves tool calls in the content instead of
 /// filling `tool_calls`. Openers are paired with the marker that ends the block.
-const TEXT_CALL_OPENERS: [(&str, &str); 13] = [
+const TEXT_CALL_OPENERS: [(&str, &str); 15] = [
     ("<tool_call>", "</tool_call>"),
     ("<tool_calls>", "</tool_calls>"),
     ("<function=", "</function>"),
     // Longest DSML wrapper names first so a singular/plural pair matches the wrapper.
+    ("<｜DSML｜ calls>", "</｜DSML｜ calls>"),
+    ("<|DSML|calls>", "</|DSML|calls>"),
     ("<｜DSML｜tool_calls>", "</｜DSML｜tool_calls>"),
     ("<｜DSML｜tool_call>", "</｜DSML｜tool_call>"),
     ("<｜DSML｜function_calls>", "</｜DSML｜function_calls>"),
@@ -1229,6 +1231,46 @@ fn find_ci(hay: &str, needle: &str) -> Option<usize> {
         .find(&needle.to_ascii_lowercase())
 }
 
+/// Canonicalize DeepSeek's DSML markers. The model sometimes puts a space after the marker
+/// (`<｜DSML｜ invoke name="x">`), and mixes full-width `｜` with plain `|`; both forms are the
+/// same markup. Normalizing here keeps detection, parsing, stripping and streaming in sync.
+fn normalize_dsml(text: &str) -> String {
+    let replaced = text
+        .replace("｜DSML｜", "|DSML|")
+        .replace("｜DSML|", "|DSML|")
+        .replace("|DSML｜", "|DSML|");
+    let lower = replaced.to_ascii_lowercase();
+    let mut out = String::with_capacity(replaced.len());
+    let mut i = 0usize;
+    while i < replaced.len() {
+        let rest = &lower[i..];
+        let marker = if rest.starts_with("</|dsml|") {
+            Some("</|dsml|".len())
+        } else if rest.starts_with("<|dsml|") {
+            Some("<|dsml|".len())
+        } else {
+            None
+        };
+        if let Some(len) = marker {
+            out.push_str(&replaced[i..i + len]);
+            i += len;
+            while i < replaced.len() {
+                let ch = replaced[i..].chars().next().unwrap();
+                if ch.is_whitespace() {
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        } else {
+            let ch = replaced[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 /// True when a reply carries a tool call as text rather than in `tool_calls`.
 /// Characters in a JSON value for token estimates. Inline images (`data:` URLs) count as a flat
 /// small amount rather than their base64 length.
@@ -1243,9 +1285,10 @@ fn json_chars(v: &Value) -> usize {
 }
 
 pub fn has_text_tool_call(text: &str) -> bool {
+    let text = normalize_dsml(text);
     TEXT_CALL_OPENERS
         .iter()
-        .any(|(open, _)| find_ci(text, open).is_some())
+        .any(|(open, _)| find_ci(&text, open).is_some())
 }
 
 /// Tool calls a small model wrote as plain text because the engine's parser didn't recognise
@@ -1254,6 +1297,8 @@ pub fn has_text_tool_call(text: &str) -> bool {
 /// (`<tool_call><function=x><parameter=k>v</parameter></function></tool_call>`) and DeepSeek's
 /// DSML form (`<｜DSML｜invoke name="x"><｜DSML｜parameter name="k">v</…></…>`).
 pub fn parse_text_tool_calls(text: &str) -> Vec<Value> {
+    let normalized = normalize_dsml(text);
+    let text = normalized.as_str();
     let mut calls = Vec::new();
     let mut rest = text;
     // Everything between <tool_call> tags; if the closing tag is missing, to the end.
@@ -1283,7 +1328,7 @@ pub fn parse_text_tool_calls(text: &str) -> Vec<Value> {
 /// DeepSeek DSML tool calls, with either the full-width `｜` bars it emits or plain `|`.
 fn parse_dsml_calls(text: &str) -> Vec<Value> {
     // Only the marker uses full-width bars; keep any elsewhere in argument values.
-    let normalized = text.replace("｜DSML｜", "|DSML|");
+    let normalized = normalize_dsml(text);
     let lower = normalized.to_ascii_lowercase();
     let mut calls = Vec::new();
     let mut from = 0usize;
@@ -1368,8 +1413,9 @@ fn parse_dsml_params(body: &str) -> serde_json::Map<String, Value> {
 
 /// Remove text-form tool-call blocks from a reply so no raw DSML/XML syntax reaches the person.
 pub fn strip_text_tool_calls(text: &str) -> String {
+    let normalized = normalize_dsml(text);
     let mut out = String::new();
-    let mut rest = text;
+    let mut rest = normalized.as_str();
     loop {
         let next = TEXT_CALL_OPENERS
             .iter()
@@ -1418,6 +1464,7 @@ impl TextCallFilter {
     }
 
     fn drain(&mut self, at_end: bool) -> String {
+        self.pending = normalize_dsml(&self.pending);
         let mut out = String::new();
         loop {
             if let Some(end) = self.end {
@@ -1792,6 +1839,43 @@ mod tests {
         let open = "<｜DSML｜tool_calls><｜DSML｜invoke name=\"x\">";
         assert_eq!(parse_text_tool_calls(open).len(), 1);
         assert_eq!(strip_text_tool_calls(open), "");
+    }
+
+    #[test]
+    fn parses_dsml_with_a_space_after_the_marker() {
+        // DeepSeek on OpenCode Go has emitted this spaced form. It used to slip past the
+        // text-call parser and leak into the chat as raw markup.
+        let text = "<｜DSML｜ calls>\n\
+            <｜DSML｜ invoke name=\"start_browser_agent\">\n\
+            <｜DSML｜ parameter name=\"instruction\" string=\"true\">Find the price</｜DSML｜ parameter>\n\
+            <｜DSML｜ parameter name=\"allowed_domains\" string=\"false\">[\"apple.com\"]</｜DSML｜ parameter>\n\
+            </｜DSML｜ invoke>\n\
+            </｜DSML｜ calls>";
+        assert!(has_text_tool_call(text));
+        assert_eq!(strip_text_tool_calls(text), "");
+        let calls = parse_text_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "start_browser_agent");
+        let args: Value =
+            serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["instruction"], "Find the price");
+        assert_eq!(args["allowed_domains"], serde_json::json!(["apple.com"]));
+
+        // Streaming: the spaced marker can arrive split across chunks and must stay hidden.
+        let mut filter = TextCallFilter::new();
+        let mut shown = String::new();
+        for chunk in [
+            "Checking Apple.\n",
+            "<｜DSML｜",
+            " calls>\n<｜DSML｜ invoke name=\"open_website\">\n",
+            "<｜DSML｜ parameter name=\"url\">https://example.com",
+            "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n",
+            "</｜DSML｜ calls>",
+        ] {
+            shown.push_str(&filter.push(chunk));
+        }
+        shown.push_str(&filter.finish());
+        assert_eq!(shown, "Checking Apple.\n");
     }
 
     #[test]

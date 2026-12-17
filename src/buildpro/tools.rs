@@ -287,7 +287,6 @@ fn create_error_text(e: CreateError, project: &str) -> String {
             offline_explanation(&device)
         ),
         CreateError::Unavailable => format!("The folder for \"{project}\" is missing on the person's computer, so nothing was started. They need to reconnect it."),
-        CreateError::Busy { holder } => format!("Another task ({holder}) is already changing \"{project}\". Nothing was started; wait for it, or give the tasks different files."),
         CreateError::Usage(hit) => format!("{} Nothing was started.", hit.message()),
         CreateError::NoModel => "Build Pro's model isn't available right now, so nothing was started.".into(),
         CreateError::QueueFull => "Too many requests are waiting for that computer. Try again in a moment.".into(),

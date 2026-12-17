@@ -27,9 +27,11 @@ async fn cancelling_interrupts_the_engine_and_keeps_the_changes_so_far() {
     handle.cancel();
     let out = within(30, "cancel", join).await.unwrap();
     assert_eq!(out.state, TaskState::Cancelled, "{out:?}");
-    assert!(out.summary.contains("Cancelled") && out.summary.contains("left in place"), "{}", out.summary);
+    assert!(out.summary.contains("Cancelled") && out.summary.contains("separate copy"), "{}", out.summary);
     assert!(rt.engine.interrupts() >= 1 && rt.engine.shutdowns() == 1, "interrupt, then shutdown");
-    assert_eq!(rt.file("src/app.txt"), "line one\nline two\nline three\n", "nothing was undone");
+    assert_eq!(rt.file("src/app.txt"), "line one\nline two\n", "the project was not touched");
+    let kept = rt.repo.join(".chalk-worktrees").join(&task).join("src/app.txt");
+    assert_eq!(std::fs::read_to_string(kept).unwrap(), "line one\nline two\nline three\n", "the work is kept in its worktree");
     assert_eq!(out.changed_files.len(), 1, "the work so far is reported");
     assert!(out.diff.is_some());
     let states = rt.sink.states(&task);
@@ -84,8 +86,29 @@ async fn an_agent_shutdown_leaves_the_task_interrupted() {
     assert_eq!(out.state, TaskState::Interrupted, "{out:?}");
     assert!(out.summary.contains("stopped while this task was running"), "{}", out.summary);
     assert_eq!(out.changed_files.len(), 1);
-    assert_eq!(rt.file("src/app.txt"), "line one\nline two\nline three\n");
+    assert_eq!(rt.file("src/app.txt"), "line one\nline two\n", "the project was not touched");
+    let kept = rt.repo.join(".chalk-worktrees").join(&task).join("src/app.txt");
+    assert_eq!(std::fs::read_to_string(kept).unwrap(), "line one\nline two\nline three\n", "the work is kept in its worktree");
     assert_eq!(TaskMeta::load(&rt.dev, &task).unwrap().unwrap().state, TaskState::Interrupted);
+}
+
+#[tokio::test]
+async fn a_wrap_up_reminder_is_sent_before_the_time_limit() {
+    let engine = ScriptedEngine::builder().await_message().finish("Wrapped up cleanly.").build();
+    let mut rt = Rt::new(engine).await;
+    rt.config(|c| {
+        c.minute = Duration::from_millis(1200);
+        c.wrap_up_before = Duration::from_millis(400);
+    });
+    let mut start = rt.start(TaskKind::Edit, "x");
+    start.limits.max_minutes = 1;
+    let out = within(30, "wrap up", rt.run(start)).await;
+    assert_ne!(out.state, TaskState::Failed, "{out:?}");
+    let messages = rt.engine.messages();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("time limit is close"), "{}", messages[0]);
+    assert!(messages[0].contains("scratch files"), "{}", messages[0]);
+    assert_eq!(rt.engine.interrupts(), 0, "the engine finished on its own after the reminder");
 }
 
 #[tokio::test]
@@ -97,9 +120,9 @@ async fn the_time_limit_stops_a_task() {
     let out = within(30, "limit", rt.run(start)).await;
     assert_eq!(out.state, TaskState::Failed, "{out:?}");
     assert!(out.error.as_deref().unwrap_or("").contains("time limit"), "{:?}", out.error);
-    assert!(out.summary.contains("left in place"));
+    assert!(out.summary.contains("separate copy"));
     assert!(rt.engine.interrupts() >= 1);
-    assert_eq!(rt.file("src/app.txt"), "line one\nline two\nline three\n");
+    assert_eq!(rt.file("src/app.txt"), "line one\nline two\n", "the project was not touched");
 }
 
 #[tokio::test]
@@ -175,7 +198,9 @@ async fn a_restart_reports_running_tasks_as_interrupted() {
     assert_eq!(out.changed_files.len(), 1, "what was done so far is reported: {out:?}");
     assert!(out.diff.as_ref().unwrap().patch.contains("+line three"));
     assert_eq!(fresh_sink.states(&task), vec![TaskState::Interrupted]);
-    assert_eq!(rt.file("src/app.txt"), "line one\nline two\nline three\n", "the work was preserved");
+    assert_eq!(rt.file("src/app.txt"), "line one\nline two\n", "the project was not touched");
+    let kept = rt.repo.join(".chalk-worktrees").join(&task).join("src/app.txt");
+    assert_eq!(std::fs::read_to_string(kept).unwrap(), "line one\nline two\nline three\n", "the work was preserved in its worktree");
     assert_eq!(TaskMeta::load(&rt.dev, &task).unwrap().unwrap().state, TaskState::Interrupted);
     let reg = ctx.registry.lock().await;
     assert_eq!(reg.get(&rt.project_id).unwrap().previous_tasks.last().unwrap().state, Some(TaskState::Interrupted));
@@ -238,7 +263,16 @@ async fn the_agent_and_the_command_line_take_turns_on_the_registry() {
         let _held = rt.ctx.registry.lock().await;
         assert!(RegistryFileLock::try_acquire(&rt.dev).unwrap().is_none(), "the command line has to wait while the agent changes the registry");
     }
-    assert!(RegistryFileLock::try_acquire(&rt.dev).unwrap().is_some(), "and may go once the agent is done");
+    // flock release is immediate, but other tests run in parallel: give the OS a moment to see it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let free = loop {
+        if let Some(lock) = RegistryFileLock::try_acquire(&rt.dev).unwrap() {
+            break lock;
+        }
+        assert!(std::time::Instant::now() < deadline, "and may go once the agent is done");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    drop(free);
 
     // The other way round: the agent waits for the command line, then carries on with what it left.
     let cli = RegistryFileLock::acquire_blocking(&rt.dev, Duration::from_secs(1)).expect("free");

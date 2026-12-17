@@ -37,6 +37,7 @@ fn test_state(tag: &str) -> Arc<AppState> {
         buildpro: crate::buildpro::BuildProHub::for_tests(&dir),
 
         tool_hub: std::sync::Arc::new(crate::gentools::ToolHub::open(&dir.join("tools"))),
+        computer: std::sync::Arc::new(crate::computer::ComputerHub::default()),
     })
 }
 

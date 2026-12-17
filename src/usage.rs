@@ -142,6 +142,12 @@ pub struct Caps {
     pub build_storage_bytes_per_app: u64,
     /// Storage across all of a person's applications, in bytes.
     pub build_storage_bytes_total: u64,
+    /// Uploaded file bytes per application.
+    pub build_files_bytes_per_app: u64,
+    /// Largest single uploaded file, in bytes.
+    pub build_file_bytes: u64,
+    /// Uploaded files per application.
+    pub build_files_per_app: u64,
     /// Scheduled runs per application.
     pub build_schedules_per_app: u64,
     /// Notifications one application may send per day.
@@ -158,6 +164,9 @@ impl Default for Caps {
             build_pending_proposals: 10,
             build_storage_bytes_per_app: 5 * 1024 * 1024,
             build_storage_bytes_total: 64 * 1024 * 1024,
+            build_files_bytes_per_app: 10 * 1024 * 1024,
+            build_file_bytes: 5 * 1024 * 1024,
+            build_files_per_app: 20,
             build_schedules_per_app: 10,
             build_notifications_per_app_per_day: 12,
             tools: 60,
@@ -278,6 +287,9 @@ fn pro_defaults() -> Limits {
             build_pending_proposals: 25,
             build_storage_bytes_per_app: 25 * 1024 * 1024,
             build_storage_bytes_total: 512 * 1024 * 1024,
+            build_files_bytes_per_app: 50 * 1024 * 1024,
+            build_file_bytes: 20 * 1024 * 1024,
+            build_files_per_app: 100,
             build_schedules_per_app: 25,
             build_notifications_per_app_per_day: 30,
             tools: 300,

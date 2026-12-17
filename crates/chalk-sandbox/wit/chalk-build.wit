@@ -66,6 +66,20 @@ interface integrations {
   call: func(name: string, args: string) -> result<string, string>;
 }
 
+/// Capability `files`: files the person attached to this application's screen.
+/// Files are identified by opaque ids; their contents never travel through Canvas events.
+/// `list` and `info` return JSON metadata:
+/// {"id":"file_…","name":"statement.csv","size":1234,"type":"text/csv","createdAt":1700000000}
+/// `read-text` returns UTF-8 text, `read-base64` returns base64 for small binary files.
+/// Only files the person uploaded through this application are visible.
+interface files {
+  attached: func() -> result<string, string>;
+  info: func(id: string) -> result<string, string>;
+  read-text: func(id: string) -> result<string, string>;
+  read-base64: func(id: string) -> result<string, string>;
+  delete: func(id: string) -> result<_, string>;
+}
+
 /// Capability `network`: web requests, brokered by Chalk (tools only). Request JSON:
 /// {"method":"GET","url":"https://…","headers":{…}?,"body":"…"?,"connection":"<id>"?}
 /// Reply JSON: {"status":200,"headers":{…},"body":"<text>","truncated":false}.
@@ -91,6 +105,7 @@ world chalk-app {
   import notify;
   import schedule;
   import integrations;
+  import files;
   import http;
   export app;
 }

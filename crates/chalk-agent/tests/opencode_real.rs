@@ -269,12 +269,13 @@ async fn real_run_creates_and_edits_files_and_talks_only_to_chalk() {
     assert_eq!(turns.len(), 3);
     assert!(h.mock.requests().iter().all(|r| r.path == "/v1/chat/completions"));
     let prompt = turns[0].prompt_text();
-    assert!(prompt.contains("Stay inside this project directory"), "standing preamble is sent");
+    assert!(prompt.contains("full OpenCode toolset"), "standing preamble is sent");
+    assert!(prompt.contains("wrap-up reminder"), "time guidance is sent");
     assert!(prompt.contains("The project is a tiny Rust crate."), "context is sent as background");
     assert!(prompt.contains("Create hello.txt"));
     let tools = turns[0].tool_names();
-    for denied in ["grep", "question", "websearch", "webfetch", "subagent", "execute"] {
-        assert!(!tools.iter().any(|t| t == denied), "{denied} must not be offered to the model: {tools:?}");
+    for wanted in ["grep", "question", "subagent", "execute", "webfetch", "todowrite"] {
+        assert!(tools.iter().any(|t| t == wanted), "{wanted} must be offered to the model: {tools:?}");
     }
     assert!(tools.iter().any(|t| t == "write") && tools.iter().any(|t| t == "shell"));
 
@@ -387,29 +388,36 @@ async fn deny_paths_block_reads_and_edits_even_when_the_policy_would_allow() {
     ]);
     let spec = h.spec(TaskKind::Edit, true, &[".env", "**/.env", "*.pem"], "read everything");
     let (session, mut rx) = start(&engine(), spec).await;
-    // Even a policy that allows everything must not get the chance: the engine denies by rule.
-    let events = drive(&session, &mut rx, allow_all).await;
+    // Sensitive files ask instead of being silently denied. The policy denies those requests and
+    // the content search, so nothing leaks.
+    let events = drive(&session, &mut rx, |p| {
+        let secret = p.paths.iter().any(|x| x.contains(".env") || x.ends_with(".pem"));
+        let search = p.title.starts_with("Search the project");
+        if secret || search { (false, Some("No secrets for this run.".into())) } else { (true, None) }
+    })
+    .await;
     eprintln!("events: {}", dump(&events));
     assert!(matches!(events.last().unwrap(), EngineEvent::Finished { .. }), "{}", dump(&events));
     assert_eq!(common::read(&h.repo.path, ".env"), "SECRET=abc123\n", "the sensitive file was not changed");
     let all_results = h.mock.tool_results().join("\n");
     eprintln!("what the model was told:\n{all_results}");
-    assert!(all_results.contains("Permission denied"), "denied calls fail inside the engine: {all_results}");
+    assert!(all_results.contains("No secrets") || all_results.contains("Permission denied"), "denied calls fail inside the engine: {all_results}");
     for leaked in ["abc123", "nested456", "pem789", "OVERWRITTEN"] {
         assert!(!all_results.contains(leaked), "{leaked} leaked into the model's context: {all_results}");
     }
     assert!(all_results.contains("public notes"), "ordinary files stay readable: {all_results}");
-    // Only the ordinary read reached the runner; denied calls never produced a request.
+    // Every sensitive file read/edit and the content search reached the runner as an approval.
     let perms = permissions(&events);
-    assert_eq!(perms.len(), 1, "{}", dump(&events));
-    assert_eq!(perms[0].kind, PermissionKind::Read);
-    assert_eq!(perms[0].paths, vec!["notes.txt".to_string()]);
+    assert!(perms.iter().any(|p| p.kind == PermissionKind::Read && p.paths.iter().any(|x| x.contains(".env"))), "{}", dump(&events));
+    assert!(perms.iter().any(|p| p.kind == PermissionKind::Edit && p.paths.iter().any(|x| x.contains(".env"))), "{}", dump(&events));
+    assert!(perms.iter().any(|p| p.title.starts_with("Search the project")), "grep asks: {}", dump(&events));
+    assert!(perms.iter().any(|p| p.paths.iter().any(|x| x.contains("server.pem"))), "{}", dump(&events));
     assert!(edited(&events).is_empty());
     session.shutdown().await;
 }
 
 #[tokio::test]
-async fn outside_paths_ask_and_the_engines_own_directory_is_off_limits() {
+async fn outside_paths_and_the_engine_directory_ask_and_denying_keeps_them_unread() {
     require_engine!();
     let h = harness().await;
     // Make sure the database exists before the model tries to read it (it is created at startup).
@@ -421,10 +429,96 @@ async fn outside_paths_ask_and_the_engines_own_directory_is_off_limits() {
     assert!(matches!(events.last().unwrap(), EngineEvent::Finished { .. }));
     let perms = permissions(&events);
     assert!(perms.iter().any(|p| p.kind == PermissionKind::External || p.paths.iter().any(|x| x == "/etc/hosts")), "an outside path asks: {}", dump(&events));
-    assert!(!perms.iter().any(|p| p.paths.iter().any(|x| x.contains("opencode.db"))), "the engine's database is denied by rule, never asked: {}", dump(&events));
+    assert!(perms.iter().any(|p| p.paths.iter().any(|x| x.contains("data/opencode"))), "the engine's database asks too: {}", dump(&events));
     let told = h.mock.tool_results().join("\n");
     assert!(!told.contains("SQLite format"), "{told}");
     assert!(!told.contains("localhost"), "/etc/hosts was refused: {told}");
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_question_tool_asks_through_a_form_and_returns_the_answer() {
+    require_engine!();
+    let h = harness().await;
+    h.mock.script(vec![
+        Turn::tool(
+            "question",
+            json!({"questions":[{"header":"Colour","question":"Which colour?","options":[{"label":"Blue","description":"cool"},{"label":"Red"}],"multiple":false}]}),
+        ),
+        Turn::text("You chose blue."),
+    ]);
+    let (session, mut rx) = start(&engine(), h.edit_spec("ask me a question")).await;
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    loop {
+        let ev = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("no terminal event; events so far: {events:#?}"))
+            .expect("event channel open");
+        match &ev {
+            EngineEvent::Permission(p) => {
+                session.reply_permission(&p.id, true, None).await.expect("permission reply");
+            }
+            EngineEvent::Question { id, title, fields } => {
+                assert_eq!(title, "Questions");
+                assert_eq!(fields.len(), 1, "{fields:?}");
+                assert_eq!(fields[0].label, "Colour");
+                assert_eq!(fields[0].description.as_deref(), Some("Which colour?"));
+                assert_eq!(fields[0].kind, "string");
+                assert!(fields[0].custom);
+                assert_eq!(fields[0].options.len(), 2);
+                session.reply_question(id, Some(json!({ "q0": "Blue" }))).await.expect("answer accepted");
+            }
+            _ => {}
+        }
+        let done = ev.is_terminal();
+        events.push(ev);
+        if done {
+            break;
+        }
+    }
+    let EngineEvent::Finished { summary } = events.last().unwrap() else { panic!("expected Finished: {}", dump(&events)) };
+    assert!(summary.contains("blue"), "{summary}");
+    let told = h.mock.tool_results().join("\n");
+    assert!(told.contains("Blue"), "the model got the answer: {told}");
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn subagents_are_available_and_their_permission_requests_reach_the_runner() {
+    require_engine!();
+    let h = harness().await;
+    h.mock.script(vec![
+        Turn::tool("subagent", json!({"agent":"explore","description":"Look around","prompt":"Read README.md and report back."})),
+        Turn::text("The helper reported back."),
+    ]);
+    let (session, mut rx) = start(&engine(), h.edit_spec("use a helper")).await;
+    let events = drive(&session, &mut rx, allow_all).await;
+    eprintln!("events: {}", dump(&events));
+    assert!(matches!(events.last().unwrap(), EngineEvent::Finished { .. }), "{}", dump(&events));
+    let perms = permissions(&events);
+    assert!(perms.iter().any(|p| p.kind == PermissionKind::Other && p.title.contains("explore")), "starting a subagent asks: {}", dump(&events));
+    assert!(h.mock.turn_requests().len() >= 3, "the task waited for the background subagent and its wake-up turn: {}", h.mock.turn_requests().len());
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_message_sent_while_working_steers_the_next_model_call() {
+    require_engine!();
+    let h = harness().await;
+    h.mock.script(vec![
+        Turn::Slow(Duration::from_millis(1200), Box::new(Turn::shell("true"))),
+        Turn::text("Wrapped up after the reminder."),
+    ]);
+    let (session, mut rx) = start(&engine(), h.edit_spec("do a long job")).await;
+    // Wait until the first model call is in flight, then send the wrap-up reminder.
+    assert!(h.mock.wait_for_turn_requests(1, Duration::from_secs(30)).await);
+    session.send_message("Wrap up reminder from the time limit.").await.expect("steer accepted");
+    let events = drive(&session, &mut rx, allow_all).await;
+    assert!(matches!(events.last().unwrap(), EngineEvent::Finished { .. }), "{}", dump(&events));
+    let turns = h.mock.turn_requests();
+    assert!(turns.len() >= 2, "the run needed a second model call: {}", turns.len());
+    assert!(turns.last().unwrap().prompt_text().contains("Wrap up reminder from the time limit."), "the steer reached the model");
     session.shutdown().await;
 }
 
@@ -457,19 +551,19 @@ async fn inspect_tasks_cannot_edit() {
     ]);
     let spec = h.spec(TaskKind::Inspect, false, &[], "explain the project");
     let (session, mut rx) = start(&engine(), spec).await;
-    let events = drive(&session, &mut rx, allow_all).await;
+    let events = drive(&session, &mut rx, deny_all).await;
     assert!(matches!(events.last().unwrap(), EngineEvent::Finished { .. }), "{}", dump(&events));
     assert!(!h.repo.path.join("new.txt").exists());
     assert_eq!(common::read(&h.repo.path, "README.md"), readme_before);
     assert!(edited(&events).is_empty());
-    assert!(!permissions(&events).iter().any(|p| p.kind == PermissionKind::Edit), "edits are denied by rule, not asked: {}", dump(&events));
-    // Denied tools are not even offered; calling them anyway fails inside the engine.
+    assert!(permissions(&events).iter().any(|p| p.kind == PermissionKind::Edit), "edits ask instead of being denied: {}", dump(&events));
+    // All tools stay offered; the edit calls ask and fail only because the person said no.
     let offered = h.mock.turn_requests()[0].tool_names();
-    assert!(!offered.iter().any(|t| t == "write" || t == "edit"), "edit tools are removed for Inspect: {offered:?}");
+    assert!(offered.iter().any(|t| t == "write" || t == "edit"), "edit tools are offered for Inspect: {offered:?}");
     assert!(offered.iter().any(|t| t == "read"));
     let told = h.mock.tool_results().join("\n");
     eprintln!("what the model was told:\n{told}");
-    assert!(told.contains("No tool named"), "{told}");
+    assert!(told.contains("Chalk policy") || told.contains("Permission denied"), "{told}");
     assert!(h.mock.turn_requests()[0].prompt_text().contains("read-only task"));
     session.shutdown().await;
 }

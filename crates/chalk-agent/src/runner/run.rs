@@ -16,17 +16,18 @@ use crate::git;
 use crate::policy::{Access, AskInfo, PathGuard, Policy};
 use crate::registry::CommandKind;
 use crate::tasklock::{LeaseError, paths_overlap};
-use crate::util::{new_id, now_unix};
+use crate::util::{display_path, new_id, now_unix};
+use crate::worktree::{self, Worktree};
 use chalk_protocol::{
-    AgentEvent, ApprovalKind, ChangeKind, CheckResult, CheckStatus, Decision, DiffPayload, LlmEndpoint, LogStream,
-    MAX_DIFF_BYTES, Outcome, StartTask, TaskKind, TaskState, Verification,
+    AgentEvent, ApprovalForm, ApprovalKind, ChangeKind, CheckResult, CheckStatus, Decision, DiffPayload, LlmEndpoint, LogStream,
+    MAX_DIFF_BYTES, Outcome, PlanStatus, PlanStep, StartTask, TaskKind, TaskState, Verification,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio::time::{Instant, MissedTickBehavior, timeout};
+use tokio::time::{Instant, MissedTickBehavior, timeout, timeout_at};
 
 // ───────────────────────────── emitting events ─────────────────────────────
 
@@ -210,28 +211,40 @@ pub(super) async fn execute(ctx: &RunnerContext, start: StartTask, mut control: 
     };
     em.scrub = Scrubber::for_project(&prepared.project.path);
 
-    let Prepared { project, engine, engine_id, lease, baseline } = prepared;
-    let root = match std::fs::canonicalize(&project.path) {
+    let Prepared { project, engine, engine_id, lease, baseline, worktree, isolation_note } = prepared;
+    let main_root = match std::fs::canonicalize(&project.path) {
         Ok(r) => r,
         Err(_) => project.path.clone(),
     };
+    let source_branch = worktree.as_ref().and_then(|w| w.source_branch.clone()).or_else(|| baseline.branch().map(str::to_string));
+    let root = worktree.as_ref().map(|w| w.path.clone()).unwrap_or_else(|| main_root.clone());
     let guard = match PathGuard::new(&root) {
         Ok(g) => g,
         Err(e) => {
             drop(lease);
+            if let Some(wt) = &worktree {
+                wt.remove().await;
+            }
             return finish_rejected(ctx, &mut em, Some(&mut meta), &start, format!("The project folder can't be used: {e}"), started).await;
         }
     };
     meta.engine = Some(engine_id.clone());
-    meta.branch = baseline.branch().map(str::to_string);
+    meta.branch = source_branch.clone();
     meta.head_before = baseline.head().map(str::to_string);
     em.emit(AgentEvent::TaskAccepted {
         task_id: start.task_id.clone(),
-        branch: baseline.branch().map(str::to_string),
+        branch: source_branch.clone(),
         head: baseline.head().map(str::to_string),
         dirty_files: baseline.dirty_count(),
         engine: engine_id.clone(),
     });
+    if let Some(note) = isolation_note {
+        em.emit(AgentEvent::Log {
+            task_id: start.task_id.clone(),
+            stream: LogStream::System,
+            text: note,
+        });
+    }
 
     let monitor = ChangeMonitor::new(&baseline, &start.intent_paths);
     let spec = EngineRunSpec {
@@ -260,6 +273,11 @@ pub(super) async fn execute(ctx: &RunnerContext, start: StartTask, mut control: 
         baseline,
         monitor,
         lease: Some(lease),
+        engine: engine.clone(),
+        engine_id: engine_id.clone(),
+        main_root,
+        source_branch,
+        worktree,
         session: Box::new(DeadSession),
         events: closed_receiver(),
         events_closed: false,
@@ -332,18 +350,23 @@ fn engine_context(start: &StartTask) -> Option<String> {
     }
     let mut rules: Vec<String> = Vec::new();
     if start.kind == TaskKind::Inspect {
-        rules.push("This is a read-only task: look and explain, but do not change, create or delete any file.".to_string());
+        rules.push("This is a read-only task: prefer reading and explaining. An edit needs the person's approval and makes the task no longer count as unchanged.".to_string());
     }
     if !start.intent_paths.is_empty() {
         rules.push(format!("The files this task is expected to change: {}. Keep changes inside them where you can.", start.intent_paths.join(", ")));
     }
-    rules.push("Never read or change .env files, keys or other secrets, and never switch branches, reset, stash or clean the repository.".to_string());
+    rules.push("Reading or changing .env files, keys or other secrets, switching branches, resetting, stashing or cleaning the repository, installing software or changing settings outside the project all ask the person first. Wait for their answer and never try to bypass a refusal.".to_string());
+    rules.push("Prefer the built-in read, grep, glob, edit and write tools over shell commands for reading, searching and editing; use Code Mode or subagents for independent work in parallel. Use fast incremental checks while working and save slow release builds for the end.".to_string());
+    rules.push(format!(
+        "This task has a {} minute time limit. Near the end you will receive a wrap-up reminder: stop exploring, finish the current change, delete scratch files, rebuild generated artifacts, run the relevant checks and write your final summary.",
+        start.limits.max_minutes
+    ));
     parts.push(format!("Rules from Chalk for this task:\n- {}", rules.join("\n- ")));
     Some(parts.join("\n\n"))
 }
 
-/// Project-relative globs the engine must never read or edit: the usual secret names plus every
-/// sensitive file actually present in the project.
+/// Project-relative globs the engine must ask the person about before reading or editing: the usual
+/// secret names plus every sensitive file actually present in the project.
 pub(super) fn deny_paths(root: &std::path::Path) -> Vec<String> {
     let mut out: Vec<String> = [
         "**/.env",
@@ -427,6 +450,9 @@ impl EngineSession for DeadSession {
     fn reply_permission(&self, _id: &str, _allow: bool, _message: Option<&str>) -> BoxFuture<'_, Result<(), EngineError>> {
         Box::pin(async { Ok(()) })
     }
+    fn reply_question(&self, _id: &str, _answer: Option<serde_json::Value>) -> BoxFuture<'_, Result<(), EngineError>> {
+        Box::pin(async { Ok(()) })
+    }
     fn send_message(&self, _text: &str) -> BoxFuture<'_, Result<(), EngineError>> {
         Box::pin(async { Err(EngineError("the coding assistant is not running".to_string())) })
     }
@@ -444,8 +470,10 @@ impl EngineSession for DeadSession {
 // ───────────────────────────── the run ─────────────────────────────
 
 struct Pending {
-    /// The engine's own request id (none for the external-change pause).
+    /// The engine's own permission request id (none for the external-change pause or a question).
     engine_req: Option<String>,
+    /// The engine's form id when this approval is a question.
+    form_id: Option<String>,
     ask: AskInfo,
     effects: Effects,
     asked: Instant,
@@ -495,6 +523,15 @@ struct Run<'a> {
     baseline: Baseline,
     monitor: ChangeMonitor,
     lease: Option<crate::tasklock::Lease>,
+    /// The engine that ran this task, kept for an automatic merge pass if one is needed.
+    engine: Arc<dyn crate::engine::CodingEngine>,
+    engine_id: String,
+    /// The person's real project folder (the worktree lives under it).
+    main_root: std::path::PathBuf,
+    /// The branch the person had checked out.
+    source_branch: Option<String>,
+    /// The isolated worktree this task edits, when one was made.
+    worktree: Option<Worktree>,
     session: Box<dyn EngineSession>,
     events: mpsc::Receiver<EngineEvent>,
     events_closed: bool,
@@ -545,6 +582,12 @@ fn list_some(paths: &[String]) -> String {
     if more > 0 { format!("{} and {more} more", shown.join(", ")) } else { shown.join(", ") }
 }
 
+/// A file name that looks like a temporary probe or backup rather than part of the project.
+fn looks_like_scratch(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.starts_with(".tmp") || name.contains(".tmp-") || name.ends_with(".tmp") || name.ends_with(".bak") || name.ends_with(".orig") || name.ends_with(".rej")
+}
+
 impl Run<'_> {
     fn task_id(&self) -> String {
         self.start.task_id.clone()
@@ -587,8 +630,12 @@ impl Run<'_> {
     }
 
     fn activity(&mut self, label: String, tool: Option<String>, detail: Option<String>) {
+        self.activity_with_plan(label, tool, detail, None);
+    }
+
+    fn activity_with_plan(&mut self, label: String, tool: Option<String>, detail: Option<String>, plan: Option<Vec<PlanStep>>) {
         let task_id = self.task_id();
-        self.em.emit(AgentEvent::Activity { task_id, label, tool, detail });
+        self.em.emit(AgentEvent::Activity { task_id, label, tool, detail, plan });
     }
 
     /// Send buffered engine text as one log event. Unless `force`, only whole words are sent so a
@@ -666,8 +713,8 @@ impl Run<'_> {
         super::normalized_scopes(&self.start.intent_paths)
     }
 
-    /// Called when a request is about to be allowed: tell the change monitor about the edit and
-    /// widen the project lock if the task reaches beyond the files it declared.
+    /// Called when a request is about to be allowed: tell the change monitor about the edit and,
+    /// for a fallback task in the main tree, widen the lease if it reaches beyond its declared files.
     fn prepare_allow(&mut self, fx: &Effects) -> Result<(), String> {
         if fx.edited.is_empty() {
             return Ok(());
@@ -749,6 +796,19 @@ impl Run<'_> {
                 None
             }
             EngineEvent::Permission(req) => self.on_permission(req).await,
+            EngineEvent::Question { id, title, fields } => {
+                self.on_question(id, title, fields).await;
+                None
+            }
+            EngineEvent::Plan { steps } => {
+                let next = steps
+                    .iter()
+                    .find(|s| s.status == PlanStatus::InProgress)
+                    .or_else(|| steps.iter().find(|s| s.status == PlanStatus::Pending))
+                    .map(|s| s.title.clone());
+                self.activity_with_plan("Updated the checklist".to_string(), Some("plan".to_string()), next, Some(steps));
+                None
+            }
             EngineEvent::Usage { .. } => None,
             EngineEvent::Finished { summary } => {
                 let summary = if summary.trim().is_empty() { self.recent_text.clone() } else { summary };
@@ -880,13 +940,49 @@ impl Run<'_> {
         None
     }
 
+    /// The coding assistant asked the person a question: surface its form as an approval.
+    async fn on_question(&mut self, form_id: String, title: String, fields: Vec<chalk_protocol::ApprovalField>) {
+        if self.pause.is_some() {
+            self.answer_question(&form_id, None).await;
+            return;
+        }
+        let ask = AskInfo {
+            kind: ApprovalKind::Question,
+            capability: None,
+            reason: "The assistant needs your answer to continue.".to_string(),
+            rememberable: false,
+            command: String::new(),
+            paths: Vec::new(),
+        };
+        let id = new_id("apr");
+        let mut approval = ask.clone().into_approval(&id);
+        approval.title = title;
+        approval.form = Some(ApprovalForm { fields });
+        self.pending.insert(
+            id,
+            Pending { engine_req: None, form_id: Some(form_id), ask, effects: Effects::default(), asked: Instant::now(), external: false },
+        );
+        let task_id = self.task_id();
+        self.em.emit(AgentEvent::ApprovalRequested { task_id, approval });
+        self.refresh_state(None);
+    }
+
+    async fn answer_question(&mut self, form_id: &str, answer: Option<serde_json::Value>) {
+        let call = self.session.reply_question(form_id, answer);
+        match timeout(self.ctx.config.engine_call_timeout, call).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => self.log_system(format!("Could not answer the assistant's question: {e}")),
+            Err(_) => self.log_system("The coding assistant did not take the answer in time."),
+        }
+    }
+
     fn raise_approval(&mut self, engine_req: Option<String>, info: AskInfo, effects: Effects) {
         let id = new_id("apr");
         let mut approval = info.clone().into_approval(&id);
         if info.command.is_empty() {
             approval.command = None;
         }
-        self.pending.insert(id, Pending { engine_req, ask: info, effects, asked: Instant::now(), external: false });
+        self.pending.insert(id, Pending { engine_req, form_id: None, ask: info, effects, asked: Instant::now(), external: false });
         let task_id = self.task_id();
         self.em.emit(AgentEvent::ApprovalRequested { task_id, approval });
         self.refresh_state(None);
@@ -898,7 +994,7 @@ impl Run<'_> {
     }
 
     /// The person answered an approval.
-    async fn resolve(&mut self, approval_id: &str, decision: Decision) -> Option<End> {
+    async fn resolve(&mut self, approval_id: &str, decision: Decision, answer: Option<serde_json::Value>) -> Option<End> {
         let Some(p) = self.pending.remove(approval_id) else {
             self.log_system("An answer arrived for an approval that is no longer waiting; it was ignored.");
             return None;
@@ -912,6 +1008,22 @@ impl Run<'_> {
                 return Some(End::PauseDenied);
             }
             return self.resume_after_pause().await;
+        }
+        if let Some(form_id) = p.form_id.clone() {
+            if decision == Decision::Deny {
+                self.em.emit(AgentEvent::ApprovalResolved { task_id, approval_id: approval_id.to_string(), decision });
+                self.answer_question(&form_id, None).await;
+            } else {
+                let Some(answer) = answer else {
+                    self.pending.insert(approval_id.to_string(), p);
+                    self.log_system("An answer for the assistant's question arrived without any content; it is still waiting.");
+                    return None;
+                };
+                self.em.emit(AgentEvent::ApprovalResolved { task_id, approval_id: approval_id.to_string(), decision: Decision::Approve });
+                self.answer_question(&form_id, Some(answer)).await;
+            }
+            self.refresh_state(None);
+            return None;
         }
         let engine_req = p.engine_req.clone().unwrap_or_default();
         match decision {
@@ -945,11 +1057,18 @@ impl Run<'_> {
             let Some(p) = self.pending.remove(&id) else { continue };
             let task_id = self.task_id();
             self.em.emit(AgentEvent::ApprovalResolved { task_id, approval_id: id, decision: Decision::Deny });
-            self.log_system("Nobody answered in time, so the request was refused.");
             if p.external {
+                self.log_system("Nobody answered in time, so the request was refused.");
                 self.pause = None;
                 return Some(End::PauseDenied);
             }
+            if let Some(form_id) = p.form_id {
+                self.log_system("Nobody answered in time, so the question was dismissed.");
+                self.answer_question(&form_id, None).await;
+                self.refresh_state(None);
+                continue;
+            }
+            self.log_system("Nobody answered in time, so the request was refused.");
             if let Some(req) = p.engine_req {
                 self.deny(&req, "Nobody answered in time, so this was refused. Choose another way.").await;
             }
@@ -1112,7 +1231,7 @@ impl Run<'_> {
             command: String::new(),
             paths: paths.clone(),
         };
-        self.pending.insert(id.clone(), Pending { engine_req: None, ask, effects: Effects::default(), asked: Instant::now(), external: true });
+        self.pending.insert(id.clone(), Pending { engine_req: None, form_id: None, ask, effects: Effects::default(), asked: Instant::now(), external: true });
         self.pause = Some(Pause { changed: paths.into_iter().collect(), notes: vec![detail.clone()] });
         let task_id = self.task_id();
         self.em.emit(AgentEvent::ApprovalRequested { task_id, approval });
@@ -1213,9 +1332,31 @@ Do not overwrite changes you did not make.",
         None
     }
 
+    async fn request_wrap_up(&mut self, deadline: Instant) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let mins = remaining.as_secs().div_ceil(60).max(1);
+        let message = format!(
+            "The task's time limit is close: you have about {mins} minute(s) left. Stop exploring and do not start new work. Finish the change you are making, delete any temporary or scratch files you created, rebuild generated artifacts your changes affect, run the relevant build and tests, and then write your final summary of what you did and what you did not do. If something cannot be finished in time, leave the repository in a clean, working state and say what remains."
+        );
+        self.log_system(format!("Time check: about {mins} minute(s) left. Asking the assistant to wrap up, clean up and verify."));
+        self.activity("Wrapping up and checking the result".to_string(), None, None);
+        let call = self.session.send_message(&message);
+        match timeout(self.ctx.config.engine_call_timeout, call).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => self.log_system(format!("Could not send the wrap-up reminder: {e}")),
+            Err(_) => self.log_system("The coding assistant did not take the wrap-up reminder in time."),
+        }
+        // Give the engine's event loop a turn to react before the hard deadline is selected.
+        tokio::task::yield_now().await;
+    }
+
     async fn drive(&mut self, control: &mut mpsc::UnboundedReceiver<TaskControl>) -> End {
         let max_minutes = self.start.limits.max_minutes.max(1);
-        let deadline = Instant::now() + self.ctx.config.minute * max_minutes;
+        let limit = self.ctx.config.minute * max_minutes;
+        let deadline = Instant::now() + limit;
+        let wrap_span = self.ctx.config.wrap_up_before.min(limit / 3);
+        let wrap_up_at = deadline - wrap_span;
+        let mut wrap_up_pending = wrap_span > Duration::ZERO && wrap_up_at > Instant::now();
         let mut tick = tokio::time::interval(self.ctx.config.tick);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut events_open = true;
@@ -1225,8 +1366,8 @@ Do not overwrite changes you did not make.",
                 ctl = next_control(control) => match ctl {
                     TaskControl::Cancel => return End::Cancelled,
                     TaskControl::Shutdown => return End::ShutDown,
-                    TaskControl::Resolve { approval_id, decision } => {
-                        if let Some(end) = self.resolve(&approval_id, decision).await {
+                    TaskControl::Resolve { approval_id, decision, answer } => {
+                        if let Some(end) = self.resolve(&approval_id, decision, answer).await {
                             return end;
                         }
                     }
@@ -1250,6 +1391,10 @@ Do not overwrite changes you did not make.",
                         return end;
                     }
                 }
+                _ = tokio::time::sleep_until(wrap_up_at), if wrap_up_pending => {
+                    wrap_up_pending = false;
+                    self.request_wrap_up(deadline).await;
+                }
                 _ = tokio::time::sleep_until(deadline) => {
                     return End::Limit(format!("Stopped after reaching the time limit of {max_minutes} minutes."));
                 }
@@ -1262,7 +1407,9 @@ Do not overwrite changes you did not make.",
     async fn stop_engine(&mut self) {
         let pending = std::mem::take(&mut self.pending);
         for (_, p) in pending {
-            if let Some(req) = p.engine_req {
+            if let Some(form_id) = p.form_id {
+                self.answer_question(&form_id, None).await;
+            } else if let Some(req) = p.engine_req {
                 self.deny(&req, "The task is stopping.").await;
             }
         }
@@ -1278,6 +1425,7 @@ Do not overwrite changes you did not make.",
                 }
                 match timeout(remaining, self.events.recv()).await {
                     Ok(Some(EngineEvent::Permission(req))) => self.deny(&req.id, "The task is stopping.").await,
+                    Ok(Some(EngineEvent::Question { id, .. })) => self.answer_question(&id, None).await,
                     Ok(Some(EngineEvent::FileEdited { path })) => self.announce_edit(&path),
                     Ok(Some(EngineEvent::Finished { .. } | EngineEvent::Failed { .. } | EngineEvent::Interrupted)) => break,
                     Ok(Some(_)) => {}
@@ -1362,7 +1510,7 @@ impl Run<'_> {
         let decision = loop {
             tokio::select! {
                 ctl = next_control(control) => match ctl {
-                    TaskControl::Resolve { approval_id, decision } if approval_id == id => break decision,
+                    TaskControl::Resolve { approval_id, decision, .. } if approval_id == id => break decision,
                     TaskControl::Cancel => return Err(Stop::Cancel),
                     TaskControl::Shutdown => return Err(Stop::Shutdown),
                     TaskControl::Resolve { .. } => {}
@@ -1457,6 +1605,196 @@ impl Run<'_> {
             status: if res.ok { CheckStatus::Passed } else { CheckStatus::Failed },
             output_tail: Some(tail),
         })
+    }
+
+    /// Apply this task's worktree to the person's real project. One worktree lands at a time.
+    /// Returns the (possibly failed) state and error.
+    async fn apply_worktree(
+        &mut self,
+        state: TaskState,
+        error: Option<String>,
+        notes: &mut Vec<String>,
+        changed: &[String],
+    ) -> (TaskState, Option<String>) {
+        let Some(wt) = self.worktree.take() else {
+            return (state, error);
+        };
+        if !matches!(state, TaskState::Succeeded | TaskState::CompletedUnverified) {
+            notes.push(format!("The work is kept in a separate copy at {}.", display_path(&wt.path)));
+            return (state, error);
+        }
+        self.activity("Applying the changes to your project".to_string(), None, None);
+        let patch = match wt.patch().await {
+            Ok(p) => p,
+            Err(e) => {
+                return (
+                    TaskState::Failed,
+                    Some(format!(
+                        "The finished changes could not be prepared for your project ({e}). They are kept in {}.",
+                        display_path(&wt.path)
+                    )),
+                );
+            }
+        };
+        if patch.is_empty() {
+            wt.remove().await;
+            return (state, error);
+        }
+        // Only one worktree is merged into the project at a time, even across agent processes.
+        let apply_lock = self.ctx.apply_lock(&self.main_root);
+        let _guard = apply_lock.lock().await;
+        let _file_lock = match worktree::apply_lock(&self.main_root, Duration::from_secs(30 * 60)).await {
+            Ok(lock) => lock,
+            Err(e) => {
+                return (
+                    TaskState::Failed,
+                    Some(format!(
+                        "The finished changes could not be applied ({e}). They are kept in {}.",
+                        display_path(&wt.path)
+                    )),
+                );
+            }
+        };
+
+        // The patch is relative to the working tree as it was when the task began, including the
+        // person's uncommitted changes, so a plain apply is safe even over prior edits. If they
+        // changed a file while the task ran, it fails or conflicts and is reconciled below.
+        let result = worktree::apply_patch(&self.main_root, &patch).await;
+        match result {
+            Ok(r) if r.applied => {
+                if r.three_way {
+                    notes.push("The project had changed since the task began, so its changes were merged in.".to_string());
+                } else {
+                    notes.push("The changes are in your project now.".to_string());
+                }
+                wt.remove().await;
+            }
+            Ok(r) => {
+                let conflicts = if r.conflicts.is_empty() { changed.to_vec() } else { r.conflicts };
+                self.activity(
+                    "Merging conflicting changes".to_string(),
+                    None,
+                    Some(format!("{} file(s)", conflicts.len())),
+                );
+                match self.reconcile(&conflicts, &wt).await {
+                    Ok(()) => {
+                        notes.push(
+                            "Some files already had your own changes. A second AI pass merged them, and the result is in your project now."
+                                .to_string(),
+                        );
+                        wt.remove().await;
+                    }
+                    Err(e) => {
+                        return (
+                            TaskState::Failed,
+                            Some(format!(
+                                "The finished changes could not be applied automatically ({e}). They are kept in {}.",
+                                display_path(&wt.path)
+                            )),
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                return (
+                    TaskState::Failed,
+                    Some(format!(
+                        "The finished changes could not be applied ({e}). They are kept in {}.",
+                        display_path(&wt.path)
+                    )),
+                );
+            }
+        }
+        if let Ok(Some(head)) = git::head(&self.main_root).await {
+            self.meta.head_before = Some(head);
+        }
+        (state, error)
+    }
+
+    /// Ask a fresh coding pass to merge a finished task's files into the person's project.
+    /// Read and edit are allowed; commands are refused, so the merge is purely textual.
+    async fn reconcile(&mut self, files: &[String], wt: &Worktree) -> Result<(), String> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let llm = self.start.llm.clone().ok_or("there is no model available for the merge")?;
+        self.log_system(format!("Asking a second coding pass to merge {}.", list_some(files)));
+        let instruction = format!(
+            "Chalk finished the task \"{}\". Its complete result is in the separate worktree at {}; each changed file has its final version there.\n\
+             This project has conflicting changes: {}.\n\
+             Merge the finished work into the current files in this project. Keep the person's own uncommitted changes and the task's intent. Remove every conflict marker (`<<<<<<<`, `=======`, `>>>>>>>`). Do not commit, reset, stash, switch branches or run commands. Edit only the files listed above unless a file had to be renamed by the task.",
+            one_line(&self.start.instruction, 200),
+            wt.path.display(),
+            list_some(files)
+        );
+        let merge_id = format!("{}-merge", self.start.task_id);
+        let engine_home = self.ctx.dev.root().join("engines").join(&self.engine_id).join(&merge_id);
+        let _ = crate::devdir::create_dir_private(&engine_home);
+        let spec = EngineRunSpec {
+            task_id: merge_id,
+            project_root: self.main_root.clone(),
+            kind: TaskKind::Edit,
+            instruction,
+            context: None,
+            llm,
+            engine_home,
+            resume_session: None,
+            deny_paths: deny_paths(&self.main_root),
+            allow_edit: true,
+        };
+        let mut session = match timeout(self.ctx.config.engine_start_timeout, self.engine.start(spec)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(format!("the merge assistant could not start: {e}")),
+            Err(_) => return Err("the merge assistant did not start in time".to_string()),
+        };
+        let Some(mut events) = session.take_events() else {
+            let _ = session.shutdown().await;
+            return Err("the merge assistant did not report its work".to_string());
+        };
+        let deadline = Instant::now() + Duration::from_secs(5 * 60);
+        let mut failed = None;
+        loop {
+            let next = timeout_at(deadline, events.recv()).await;
+            match next {
+                Err(_) => {
+                    failed = Some("the merge assistant ran out of time".to_string());
+                    break;
+                }
+                Ok(None) => {
+                    failed = Some("the merge assistant stopped unexpectedly".to_string());
+                    break;
+                }
+                Ok(Some(EngineEvent::Finished { .. })) => break,
+                Ok(Some(EngineEvent::Failed { error })) => {
+                    failed = Some(error);
+                    break;
+                }
+                Ok(Some(EngineEvent::Interrupted)) => {
+                    failed = Some("the merge assistant was interrupted".to_string());
+                    break;
+                }
+                Ok(Some(EngineEvent::Permission(req))) => {
+                    let allow = matches!(req.kind, crate::engine::PermissionKind::Read | crate::engine::PermissionKind::Edit);
+                    let answer = session.reply_permission(
+                        &req.id,
+                        allow,
+                        (!allow).then_some("Only reading and editing files is allowed while merging. Choose another way."),
+                    );
+                    let _ = timeout(self.ctx.config.engine_call_timeout, answer).await;
+                }
+                Ok(Some(_)) => {}
+            }
+        }
+        let _ = session.shutdown().await;
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        let left = worktree::conflict_markers(&self.main_root, files);
+        if left.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("conflict markers remain in {}", list_some(&left)))
+        }
     }
 
     async fn finish(mut self, end: End, control: &mut mpsc::UnboundedReceiver<TaskControl>) -> Outcome {
@@ -1571,6 +1909,10 @@ impl Run<'_> {
         if !undeclared.is_empty() {
             notes.push("The task also changed files beyond the ones declared up front.".to_string());
         }
+        let scratch: Vec<String> = final_report.changed_files.iter().map(|f| f.path.clone()).filter(|p| looks_like_scratch(p)).collect();
+        if !scratch.is_empty() {
+            notes.push(format!("These look like temporary files left behind: {}.", list_some(&scratch)));
+        }
         if kind == TaskKind::Edit
             && engine_ok
             && stop.is_none()
@@ -1588,7 +1930,16 @@ impl Run<'_> {
             notes.push(format!("The comparison with the starting state failed: {e}"));
         }
 
-        let summary = match (&end, state) {
+        // Finished worktrees are merged into the real project one at a time. Failures here are
+        // reported honestly and the worktree is kept, never silently discarded.
+        let error_before_apply = error.clone();
+        (state, error) = self.apply_worktree(state, error, &mut notes, &changed_paths).await;
+        let apply_failed = error != error_before_apply;
+
+        let summary = if apply_failed && matches!(state, TaskState::Failed) {
+            error.clone().unwrap_or_default()
+        } else {
+            match (&end, state) {
             (End::Finished { summary }, _) => {
                 let s = summarize(summary, self.ctx.config.max_summary_chars);
                 if s.is_empty() {
@@ -1599,16 +1950,17 @@ impl Run<'_> {
             }
             (End::Failed { .. }, _) => "The coding assistant stopped with an error.".to_string(),
             (End::Cancelled, _) | (_, TaskState::Cancelled) if !matches!(end, End::PauseDenied) => {
-                "Cancelled. Changes made so far were left in place.".to_string()
+                "Cancelled. Changes made so far are kept in a separate copy of the project.".to_string()
             }
-            (End::PauseDenied, _) => "Stopped: the project changed outside the task and you chose not to continue. Changes made so far were left exactly as they are.".to_string(),
+            (End::PauseDenied, _) => "Stopped: the project changed outside the task and you chose not to continue. Nothing was overwritten.".to_string(),
             (End::ShutDown, _) | (_, TaskState::Interrupted) => {
-                "The Chalk Desktop Agent stopped while this task was running. Changes made so far were left in place.".to_string()
+                "The Chalk Desktop Agent stopped while this task was running. Changes made so far are kept in a separate copy of the project.".to_string()
             }
-            (End::Limit(m), _) => format!("{m} Changes made so far were left in place."),
-            (End::LockLost, _) => "The task was stopped when its project lock was lost. Changes made so far were left in place.".to_string(),
-            (End::EngineGone(_), _) => "The coding assistant stopped unexpectedly. Changes made so far were left in place.".to_string(),
+            (End::Limit(m), _) => format!("{m} Changes made so far are kept in a separate copy of the project."),
+            (End::LockLost, _) => "The task was stopped when its project lock was lost. Changes made so far are kept in a separate copy of the project.".to_string(),
+            (End::EngineGone(_), _) => "The coding assistant stopped unexpectedly. Changes made so far are kept in a separate copy of the project.".to_string(),
             _ => "The task ended.".to_string(),
+            }
         };
 
         let verification = Verification {
@@ -1620,6 +1972,7 @@ impl Run<'_> {
             external_changes: external,
             notes,
         };
+        let main_head_after = git::head(&self.main_root).await.ok().flatten();
         let mut outcome = Outcome {
             state,
             summary,
@@ -1629,9 +1982,9 @@ impl Run<'_> {
             diff: final_report.patch.clone().map(|p| DiffPayload { patch: p.patch, truncated: p.truncated, omitted_paths: p.omitted_paths }),
             commands_run: self.commands_run,
             duration_secs: self.started.elapsed().as_secs(),
-            branch: final_report.branch_after.clone(),
-            head_before: final_report.head_before.clone(),
-            head_after: final_report.head_after.clone(),
+            branch: self.source_branch.clone().or_else(|| final_report.branch_after.clone()),
+            head_before: self.baseline.head().map(str::to_string).or_else(|| final_report.head_before.clone()),
+            head_after: main_head_after.or_else(|| final_report.head_after.clone()),
         };
         if let Some(d) = &mut outcome.diff
             && d.patch.len() > MAX_DIFF_BYTES

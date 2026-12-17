@@ -271,6 +271,9 @@ async fn commit(st: &Arc<AppState>, user: &str, original: AppMeta, broker: RunBr
     if broker.schedules_changed {
         meta.schedules = broker.app.schedules.clone();
     }
+    for file_id in &broker.files_deleted {
+        store.delete_file(user, &id, file_id).map_err(|e| e.to_string())?;
+    }
     if !broker.notifications.is_empty() {
         meta.notify_log = broker.app.notify_log.clone();
         for _ in &broker.notifications {

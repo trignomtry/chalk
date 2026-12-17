@@ -1,0 +1,1024 @@
+/* Chalk native bridge for Tauri 2 (macOS + iPhone).
+ *
+ * The UI is the same single-page client the web app uses. This file only teaches it to
+ * speak to the native core: every /api request goes through Rust (bearer session, no
+ * CORS, streaming over an IPC channel), sign-in uses Vortice + the chalkmac:// / chalk://
+ * callback, and the few platform extras (share sheet, APNs, Build Pro helper, Call Chalk)
+ * are wired up here. No framework, no build step, no extra RAM. */
+(() => {
+  'use strict';
+  const T = window.__TAURI__;
+  const invoke = T && T.core && T.core.invoke;
+  if (!invoke) return;
+  const Channel = T.core.Channel;
+  const listen = T.event && T.event.listen;
+  const emit = T.event && T.event.emit;
+  const emitTo = T.event && T.event.emitTo;
+  const nativeFetch = window.fetch.bind(window);
+
+  const N = {
+    info: null,
+    ready: null,
+    platform: 'mac',
+    pushRequested: false,
+    authBusy: false,
+  };
+  window.__CHALK_NATIVE__ = N;
+
+  // ───────────────────────── base64 + fetch shim ─────────────────────────
+  function b64Encode(bytes) {
+    let s = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      s += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(s);
+  }
+  function b64Decode(str) {
+    const bin = atob(str);
+    const len = bin.length;
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function humanError(e) {
+    if (!e) return 'Something went wrong.';
+    if (typeof e === 'string') return e;
+    return e.message || 'Something went wrong.';
+  }
+
+  const encoder = new TextEncoder();
+
+  async function streamFetch(path, headers, signal) {
+    const channel = new Channel();
+    const meta = await invoke('stream_open', { path, headers, onLine: channel });
+    if (meta.status < 200 || meta.status >= 300) {
+      return new Response(meta.bodyText || '', {
+        status: meta.status,
+        headers: { 'Content-Type': meta.contentType || 'application/json' },
+      });
+    }
+    let ctrlRef = null;
+    const stream = new ReadableStream({
+      start(ctrl) {
+        ctrlRef = ctrl;
+        channel.onmessage = (line) => {
+          if (line === '\0end') {
+            try { ctrl.close(); } catch { /* already closed */ }
+            return;
+          }
+          if (typeof line === 'string' && line.startsWith('\0error:')) {
+            try { ctrl.error(new Error(line.slice(7))); } catch { /* ignore */ }
+            return;
+          }
+          try { ctrl.enqueue(encoder.encode(line + '\n')); } catch { /* closed */ }
+        };
+      },
+      cancel() {
+        invoke('stream_close', { id: meta.id }).catch(() => {});
+      },
+    });
+    const abort = () => {
+      invoke('stream_close', { id: meta.id }).catch(() => {});
+      try { ctrlRef?.error(new DOMException('Aborted', 'AbortError')); } catch { /* ignore */ }
+    };
+    if (signal) {
+      if (signal.aborted) {
+        abort();
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      signal.addEventListener('abort', abort, { once: true });
+    }
+    return new Response(stream, {
+      status: meta.status,
+      headers: { 'Content-Type': meta.contentType || 'application/x-ndjson' },
+    });
+  }
+
+  window.fetch = async function chalkFetch(input, init = {}) {
+    const raw = typeof input === 'string' ? input : (input && input.url) || '';
+    let url;
+    try { url = new URL(raw, location.href); } catch { return nativeFetch(input, init); }
+    const isApi = url.pathname.startsWith('/api/') && (
+      url.origin === location.origin
+      || (N.info && url.origin === N.info.server)
+      || url.hostname === 'chalk.vortice.app'
+    );
+    if (!isApi) return nativeFetch(input, init);
+
+    const path = url.pathname + url.search;
+    const method = String(init.method || (input && input.method) || 'GET').toUpperCase();
+    const headerMap = {};
+    try {
+      new Headers(init.headers || (input && input.headers) || {}).forEach((value, key) => {
+        headerMap[key] = value;
+      });
+    } catch { /* ignore malformed headers */ }
+    if (!headerMap['X-Chalk-TZ-Offset'] && !headerMap['x-chalk-tz-offset']) {
+      try { headerMap['X-Chalk-TZ-Offset'] = String(-new Date().getTimezoneOffset()); } catch { /* ignore */ }
+    }
+
+    if (method === 'GET' && (path.startsWith('/api/chat/turn/') || /^\/api\/buildpro\/tasks\/[^/]+\/events/.test(path))) {
+      try {
+        return await streamFetch(path, headerMap, init.signal);
+      } catch (e) {
+        if (e && e.name === 'AbortError') throw e;
+        throw new Error(humanError(e));
+      }
+    }
+
+    let bodyText;
+    let bodyB64;
+    let body = init.body;
+    if (body !== undefined && body !== null) {
+      try {
+        if (typeof body === 'string') bodyText = body;
+        else if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) bodyText = body.toString();
+        else if (typeof Blob !== 'undefined' && body instanceof Blob) bodyB64 = b64Encode(new Uint8Array(await body.arrayBuffer()));
+        else if (body instanceof ArrayBuffer) bodyB64 = b64Encode(new Uint8Array(body));
+        else if (ArrayBuffer.isView(body)) bodyB64 = b64Encode(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
+        else bodyText = String(body);
+      } catch (e) {
+        throw new Error(humanError(e));
+      }
+    }
+
+    let res;
+    try {
+      res = await invoke('api_request', {
+        req: { method, path, headers: headerMap, bodyText, bodyB64 },
+      });
+    } catch (e) {
+      throw new Error(humanError(e));
+    }
+    let payload;
+    if (res.status === 204 || res.status === 205 || res.status === 304) payload = null;
+    else if (res.bodyB64 != null) payload = b64Decode(res.bodyB64);
+    else payload = res.bodyText == null ? '' : res.bodyText;
+    return new Response(payload, {
+      status: res.status,
+      headers: { 'Content-Type': res.contentType || 'application/json' },
+    });
+  };
+
+  // ───────────────────────── small toast for native-only messages ─────────────────────────
+  function toast(message, kind = 'info', ms = 3600) {
+    if (window.ChalkShell && typeof window.ChalkShell.toast === 'function') {
+      window.ChalkShell.toast(message, kind, ms);
+      return;
+    }
+    const root = document.getElementById('toasts');
+    if (!root) return;
+    const node = document.createElement('div');
+    node.className = `toast ${kind === 'error' ? 'error' : kind === 'success' ? 'success' : ''}`;
+    node.textContent = message;
+    root.appendChild(node);
+    try { if (root.showPopover && !root.matches(':popover-open')) root.showPopover(); } catch { /* ignore */ }
+    setTimeout(() => {
+      node.style.opacity = '0';
+      node.style.transition = 'opacity .25s';
+      setTimeout(() => {
+        node.remove();
+        if (!root.children.length) {
+          try { if (root.hidePopover && root.matches(':popover-open')) root.hidePopover(); } catch { /* ignore */ }
+        }
+      }, 260);
+    }, ms);
+  }
+
+  // WKWebView has no built-in window.confirm panel, so the shared UI uses this small dialog.
+  function uiConfirm(message, { confirmLabel = 'Confirm', cancelLabel = 'Cancel', danger = false } = {}) {
+    return new Promise((resolve) => {
+      const dlg = document.createElement('dialog');
+      dlg.className = 'taui-confirm';
+      dlg.setAttribute('aria-label', 'Confirm');
+      const form = document.createElement('form');
+      form.method = 'dialog';
+      form.className = 'taui-confirm-inner';
+      const msg = document.createElement('p');
+      msg.className = 'taui-confirm-msg';
+      msg.textContent = String(message || '');
+      const actions = document.createElement('div');
+      actions.className = 'taui-confirm-actions';
+      const cancel = document.createElement('button');
+      cancel.type = 'submit';
+      cancel.value = 'cancel';
+      cancel.className = 'btn ghost';
+      cancel.textContent = cancelLabel;
+      const ok = document.createElement('button');
+      ok.type = 'submit';
+      ok.value = 'ok';
+      ok.className = `btn ${danger ? 'danger' : 'primary'}`;
+      ok.textContent = confirmLabel;
+      actions.append(cancel, ok);
+      form.append(msg, actions);
+      dlg.append(form);
+      dlg.addEventListener('click', (event) => { if (event.target === dlg) dlg.close('cancel'); });
+      dlg.addEventListener('close', () => {
+        const accepted = dlg.returnValue === 'ok';
+        dlg.remove();
+        resolve(accepted);
+      });
+      document.body.appendChild(dlg);
+      try { dlg.showModal(); } catch { dlg.setAttribute('open', ''); }
+      setTimeout(() => { try { (danger ? cancel : ok).focus(); } catch { /* ignore */ } }, 0);
+    });
+  }
+  window.uiConfirm = uiConfirm;
+
+  // ───────────────────────── external links, exports, lightbox ─────────────────────────
+  function filenameFor(path) {
+    if (path.startsWith('/api/calendar/export.ics')) return 'chalk-calendar.ics';
+    if (path === '/api/export' || path.startsWith('/api/export?')) return 'chalk-export.json';
+    const last = path.split('?')[0].split('/').filter(Boolean).pop() || 'chalk-export';
+    try { return decodeURIComponent(last); } catch { return last; }
+  }
+
+  async function saveExport(path) {
+    try {
+      const res = await invoke('save_export', { path, filename: filenameFor(path) });
+      toast(res.shared ? `Prepared ${res.name}` : `Saved to Downloads/${res.name}`, 'success');
+    } catch (e) {
+      toast(humanError(e), 'error');
+    }
+  }
+
+  function showLightbox(src) {
+    if (!/^data:image\//.test(src) && !/^https?:\/\//.test(src)) return;
+    const old = document.querySelector('.chalk-lightbox');
+    if (old) old.remove();
+    const box = document.createElement('div');
+    box.className = 'chalk-lightbox';
+    box.innerHTML = '<img alt="">';
+    box.querySelector('img').src = src;
+    box.addEventListener('click', () => box.remove());
+    document.body.appendChild(box);
+  }
+
+  window.open = function chalkOpen(url) {
+    const value = String(url || '');
+    if (value.startsWith('data:image/')) { showLightbox(value); return null; }
+    if (/^https?:\/\//i.test(value)) {
+      invoke('open_external', { url: value }).catch(() => {});
+      return null;
+    }
+    if (value && value !== 'about:blank') window.location.href = value;
+    return null;
+  };
+
+  document.addEventListener('click', (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+    const anchor = target.closest('a[href]');
+    if (!anchor) return;
+    const href = anchor.getAttribute('href') || '';
+    if (href.startsWith('/api/')) {
+      event.preventDefault();
+      saveExport(href);
+      return;
+    }
+    if (/^https?:\/\//i.test(href)) {
+      event.preventDefault();
+      invoke('open_external', { url: href }).catch(() => {});
+    }
+  }, true);
+
+  // ───────────────────────── auth ─────────────────────────
+  function handleAuthResult(result, cold) {
+    if (!result) return;
+    if (result.ok) {
+      window.__CHALK_AUTH_BUSY__ = false;
+      window.__CHALK_AUTH_NOTICE__ = '';
+      if (!cold) location.reload();
+      return;
+    }
+    const message = result.error || 'Sign-in was cancelled.';
+    window.__CHALK_AUTH_BUSY__ = false;
+    if (cold) {
+      window.__CHALK_AUTH_NOTICE__ = message;
+    } else {
+      window.dispatchEvent(new CustomEvent('chalk-auth-error', { detail: message }));
+    }
+  }
+
+  N.signIn = async () => {
+    try {
+      await invoke('auth_start');
+    } catch (e) {
+      throw new Error(humanError(e));
+    }
+  };
+  N.clearSession = async () => {
+    try { await invoke('clear_session'); } catch { /* ignore */ }
+  };
+  N.openExternal = (url) => invoke('open_external', { url }).catch(() => {});
+  N.requestPush = () => invoke('push_request').catch(() => {});
+  N.info = null;
+
+  // ───────────────────────── push ─────────────────────────
+  async function registerPush(token) {
+    if (!token || !token.trim()) return;
+    try {
+      const info = N.info || {};
+      const res = await window.fetch('/api/push/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          token: token.trim(),
+          environment: info.debug ? 'sandbox' : 'production',
+          bundleId: 'app.chalk.ios',
+          deviceName: info.deviceName || 'iPhone',
+        }),
+      });
+      if (res.ok) {
+        window.dispatchEvent(new CustomEvent('chalk-push-updated'));
+      }
+      try { await invoke('push_forget'); } catch { /* ignore */ }
+    } catch { /* keep going; next launch tries again */ }
+  }
+
+  async function maybeRequestPush() {
+    if (!N.info || N.info.platform !== 'ios' || N.info.skipNotifications || N.pushRequested) return;
+    const app = document.getElementById('app');
+    if (!app || app.hidden) return;
+    N.pushRequested = true;
+    try { await invoke('push_request'); } catch { /* ignore */ }
+  }
+
+  // ───────────────────────── local helper (Mac) ─────────────────────────
+  N.localAgent = {
+    status: () => invoke('local_agent_status'),
+    install: () => invoke('local_agent_install'),
+    pickFolder: () => invoke('local_agent_pick_folder'),
+    pair: (code, server) => invoke('local_agent_pair', { code, server: server || '' }),
+    addFolder: (path) => invoke('local_agent_add_folder', { path }),
+    installService: () => invoke('local_agent_install_service'),
+    restartService: () => invoke('local_agent_restart_service'),
+    refreshIfNeeded: () => invoke('local_agent_refresh_if_needed'),
+    installDevTools: () => invoke('local_agent_install_dev_tools'),
+  };
+
+  // ───────────────────────── Call Chalk ─────────────────────────
+  const ICON_MIC = '<svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8.5 21h7"/></svg>';
+  const ICON_MIC_OFF = '<svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 9v2a3 3 0 0 0 5.1 2.1M15 10V6a3 3 0 0 0-5.7-1.3"/><path d="M5 11a7 7 0 0 0 11.5 5.3M19 11a7 7 0 0 1-.4 2.3M12 18v3M8.5 21h7M4 4l16 16"/></svg>';
+  const ICON_PHONE_DOWN = '<svg viewBox="0 0 24 24" width="27" height="27" fill="currentColor" aria-hidden="true"><path d="M12 9.5c-2.6 0-5 .7-7 1.9-.9.6-1.3 1.6-1 2.7l.5 1.8c.3 1.1 1.4 1.8 2.5 1.6l2.6-.5c.9-.2 1.6-.9 1.7-1.8l.2-1.6c.2-.1.4 0 .5 0l.1 1.6c.1.9.8 1.6 1.7 1.8l2.6.5c1.1.2 2.2-.5 2.5-1.6l.5-1.8c.3-1.1-.1-2.1-1-2.7-2-1.2-4.4-1.9-7-1.9z"/></svg>';
+  const ICON_SPEAKER = '<svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6.5 9H3v6h3.5L11 19z"/><path d="M15.5 9.5a4 4 0 0 1 0 5M18 7a7.5 7.5 0 0 1 0 10"/></svg>';
+  const ICON_SPEAKER_OFF = '<svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6.5 9H3v6h3.5L11 19z"/><path d="m16 9.5 5 5M21 9.5l-5 5"/></svg>';
+
+  class SpeechChunker {
+    constructor() { this.buffer = ''; }
+    reset() { this.buffer = ''; }
+    push(text) {
+      this.buffer += text;
+      const out = [];
+      for (;;) {
+        const cut = this.nextCut();
+        if (cut < 0) break;
+        const head = this.buffer.slice(0, cut);
+        this.buffer = this.buffer.slice(cut);
+        const clean = spokenText(head);
+        if (clean) out.push(clean);
+      }
+      return out;
+    }
+    flush() {
+      const clean = spokenText(this.buffer);
+      this.buffer = '';
+      return clean || null;
+    }
+    nextCut() {
+      const b = this.buffer;
+      let count = 0;
+      let lastSoft = -1;
+      for (let i = 0; i < b.length; i++) {
+        const ch = b[i];
+        const next = i + 1;
+        count += 1;
+        if (ch === '\n' && count > 1) return next;
+        if ('.!?…'.includes(ch) && count >= 14 && next < b.length && (/\s/.test(b[next]) || b[next] === '"' || b[next] === '”')) return next;
+        if (',;:'.includes(ch) && count >= 90 && next < b.length) lastSoft = next;
+      }
+      if (count > 230 && lastSoft >= 0) return lastSoft;
+      return -1;
+    }
+  }
+
+  function spokenText(raw) {
+    let s = String(raw || '');
+    s = s.replace(/<ui[\s\S]*?(<\/ui>|$)/g, ' ');
+    s = s.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+    s = s.replace(/https?:\/\/\S+/g, ' ');
+    s = s.replace(/^\s{0,3}(#{1,6}|>|[-*•])\s+/gm, '');
+    s = s.replace(/[*_`#~|]/g, '');
+    try { s = s.replace(/\p{Extended_Pictographic}\uFE0F?/gu, ''); } catch { /* older JS engine */ }
+    s = s.replace(/\s+/g, ' ').trim();
+    return s;
+  }
+
+  function looksLikeEcho(heard, spoken) {
+    const words = (text) => String(text || '').toLowerCase().split(/[^a-z0-9]+/i).filter(Boolean);
+    const h = words(heard);
+    if (!h.length) return true;
+    const known = new Set(words(spoken));
+    const hits = h.filter((word) => known.has(word)).length;
+    return hits / h.length >= 0.8;
+  }
+
+  function callClock(seconds) {
+    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+  }
+
+  const C = {
+    active: false, phase: 'connecting', seconds: 0, thread: 'general', title: 'Chalk',
+    caption: '', reply: '', muted: false, speakerOn: true, notice: '', level: 0,
+    recognition: null, wantRecognition: false, restartTimer: null, endpointTimer: null,
+    clockTimer: null, fillerTimer: null, chunker: new SpeechChunker(),
+    accepting: false, turnDone: false, queued: 0, spokeReply: false, fillerQueued: false,
+    recentSpoken: '', root: null, els: null, voices: [], fallback: false, recognitionFailures: 0,
+    open: false, starting: false,
+  };
+
+  function usesCallWindow() {
+    return N.platform === 'mac';
+  }
+
+  function callBuildUi() {
+    if (C.root) return;
+    const root = document.createElement('div');
+    root.id = 'chalk-call';
+    root.className = 'chalk-call';
+    root.dataset.phase = 'idle';
+    root.dataset.open = 'false';
+    root.innerHTML = `
+      <div class="call-panel" role="group" aria-label="Call Chalk controls">
+        <div class="call-head">
+          <span class="call-status" role="status" aria-live="polite">Call Chalk</span>
+          <span class="call-clock" hidden></span>
+        </div>
+        <div class="call-transcript" aria-live="polite" hidden></div>
+        <form class="call-type" hidden><input type="text" placeholder="Type what you'd say…" aria-label="Type what you'd say" autocomplete="off"><button class="btn small primary" type="submit">Send</button></form>
+        <div class="call-controls">
+          <button type="button" class="call-btn call-mute" aria-label="Mute">${ICON_MIC}</button>
+          <button type="button" class="call-btn call-end" aria-label="End call">${ICON_PHONE_DOWN}</button>
+          <button type="button" class="call-btn call-speaker" aria-label="Speaker">${ICON_SPEAKER}</button>
+        </div>
+      </div>
+      <button type="button" class="call-fab" aria-label="Call Chalk" aria-expanded="false" title="Call Chalk">
+        <span class="call-fab-ring r1" aria-hidden="true"></span>
+        <span class="call-fab-ring r2" aria-hidden="true"></span>
+        <img src="/logo-mark.svg" alt="">
+        <span class="call-fab-dot" aria-hidden="true"></span>
+      </button>`;
+    document.body.appendChild(root);
+    const q = (sel) => root.querySelector(sel);
+    C.root = root;
+    C.els = {
+      clock: q('.call-clock'), status: q('.call-status'),
+      transcript: q('.call-transcript'), type: q('.call-type'), input: q('.call-type input'),
+      mute: q('.call-mute'), end: q('.call-end'), speaker: q('.call-speaker'),
+      fab: q('.call-fab'),
+    };
+    C.els.fab.addEventListener('click', () => {
+      if (!C.active) { callStart(); return; }
+      C.open = !C.open;
+      callPaint();
+    });
+    root.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && C.active && C.open) {
+        C.open = false;
+        callPaint();
+        C.els.fab.focus();
+      }
+    });
+    C.els.mute.addEventListener('click', () => callToggleMute());
+    C.els.end.addEventListener('click', () => callHangUp());
+    C.els.speaker.addEventListener('click', () => callToggleSpeaker());
+    C.els.type.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const text = C.els.input.value.trim();
+      if (!text || !C.active || C.phase !== 'denied') return;
+      C.els.input.value = '';
+      callCommit(text);
+    });
+  }
+
+  function callToggleMute() {
+    if (!C.active) return;
+    C.muted = !C.muted;
+    if (C.muted) stopRecognition();
+    else if (C.phase === 'listening' || C.phase === 'denied') startRecognition();
+    callPaint();
+  }
+
+  function callToggleSpeaker() {
+    if (!C.active) return;
+    C.speakerOn = !C.speakerOn;
+    callPaint();
+  }
+
+  function callRefreshVoices() {
+    try {
+      const list = window.speechSynthesis ? window.speechSynthesis.getVoices() : [];
+      if (list && list.length) C.voices = list;
+    } catch { /* ignore */ }
+  }
+
+  function callBestVoice() {
+    if (!C.voices.length) callRefreshVoices();
+    const lang = (navigator.language || 'en-US').replace('_', '-');
+    const prefix = lang.slice(0, 2).toLowerCase();
+    const candidates = C.voices.filter((v) => (v.lang || '').toLowerCase().startsWith(prefix));
+    const exact = candidates.find((v) => (v.lang || '').toLowerCase() === lang.toLowerCase());
+    return exact || candidates[0] || null;
+  }
+
+  function callStatePayload() {
+    const active = C.active;
+    const status = !active ? 'Call Chalk' : ({
+      connecting: 'Calling Chalk…',
+      listening: C.muted ? "You're muted" : (C.caption ? 'Go on…' : 'Listening'),
+      thinking: 'Thinking',
+      speaking: 'Chalk',
+      denied: "Can't listen",
+    }[C.phase] || '');
+    const text = !active || C.phase === 'denied'
+      ? (active ? C.notice : '')
+      : (C.phase === 'speaking' || (C.phase === 'thinking' && C.reply)) ? C.reply : C.caption;
+    return {
+      active,
+      phase: active ? C.phase : 'idle',
+      title: C.title,
+      status,
+      clockHidden: !active,
+      clock: !active ? '' : C.phase === 'connecting' ? 'Connecting…' : callClock(C.seconds),
+      transcript: text || '',
+      transcriptHidden: !text,
+      typeHidden: !active || C.phase !== 'denied',
+      controlsDisabled: C.phase === 'denied',
+      muted: C.muted,
+      speakerOn: C.speakerOn,
+    };
+  }
+
+  function callPaint() {
+    const active = C.active;
+    const payload = callStatePayload();
+    const button = document.getElementById('call-btn');
+    if (button) {
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', active ? 'true' : 'false');
+      button.setAttribute('aria-label', active ? 'Call Chalk controls' : 'Call Chalk');
+      button.title = active ? `${C.title} · Call Chalk` : 'Call Chalk';
+    }
+    if (usesCallWindow()) {
+      if (emitTo) {
+        try { Promise.resolve(emitTo('call', 'call-state', payload)).catch(() => {}); } catch { /* ignore */ }
+      }
+      return;
+    }
+    if (!C.els || !C.root) return;
+    C.root.dataset.phase = payload.phase;
+    C.root.dataset.open = C.open ? 'true' : 'false';
+    C.els.fab.classList.toggle('active', active);
+    C.els.fab.setAttribute('aria-label', active ? 'Call Chalk controls' : 'Call Chalk');
+    C.els.fab.setAttribute('aria-expanded', active && C.open ? 'true' : 'false');
+    C.els.fab.title = active ? `${C.title} · Call Chalk` : 'Call Chalk';
+    C.els.clock.hidden = !active;
+    C.els.clock.textContent = payload.clock;
+    C.els.status.textContent = payload.status;
+    C.els.transcript.textContent = payload.transcript;
+    C.els.transcript.hidden = !payload.transcript;
+    C.els.type.hidden = payload.typeHidden;
+    C.els.mute.disabled = payload.controlsDisabled;
+    C.els.speaker.disabled = payload.controlsDisabled;
+    C.els.mute.innerHTML = C.muted ? ICON_MIC_OFF : ICON_MIC;
+    C.els.mute.classList.toggle('on', C.muted);
+    C.els.mute.setAttribute('aria-label', C.muted ? 'Unmute' : 'Mute');
+    C.els.speaker.innerHTML = C.speakerOn ? ICON_SPEAKER : ICON_SPEAKER_OFF;
+    C.els.speaker.classList.toggle('on', !C.speakerOn);
+    C.els.speaker.setAttribute('aria-label', C.speakerOn ? 'Speaker on' : 'Speaker off');
+  }
+
+  function callUtteranceDone() {
+    if (!C.active) return;
+    C.queued = Math.max(0, C.queued - 1);
+    if (C.queued === 0) {
+      if (C.turnDone) callBackToListening();
+      else if (C.fillerQueued && !C.spokeReply) C.fillerQueued = false;
+    }
+  }
+
+  function callSay(text, isReply) {
+    if (!C.active || !text) return;
+    if (isReply) {
+      C.spokeReply = true;
+      if (C.fillerTimer) { clearTimeout(C.fillerTimer); C.fillerTimer = null; }
+      C.phase = 'speaking';
+      C.reply = text;
+    }
+    C.recentSpoken = (C.recentSpoken + ' ' + text).slice(-600);
+    C.queued += 1;
+    callPaint();
+    let synth = null;
+    try { synth = window.speechSynthesis; } catch { /* ignore */ }
+    if (synth && typeof SpeechSynthesisUtterance !== 'undefined') {
+      try {
+        const u = new SpeechSynthesisUtterance(text);
+        const voice = callBestVoice();
+        if (voice) u.voice = voice;
+        u.lang = (voice && voice.lang) || navigator.language || 'en-US';
+        u.rate = 1;
+        u.volume = C.speakerOn ? 1 : 0.35;
+        u.onend = () => callUtteranceDone();
+        u.onerror = () => callUtteranceDone();
+        synth.speak(u);
+        return;
+      } catch { /* fall through to timer */ }
+    }
+    setTimeout(() => callUtteranceDone(), Math.min(9000, 900 + text.length * 45));
+  }
+
+  function callStopSpeaking() {
+    try { if (window.speechSynthesis) window.speechSynthesis.cancel(); } catch { /* ignore */ }
+    C.queued = 0;
+  }
+
+  function callBackToListening() {
+    if (!C.active) return;
+    C.accepting = false;
+    C.reply = '';
+    C.caption = '';
+    if (C.fallback) {
+      // No microphone/speech recognition here: keep the type-to-talk box open.
+      C.phase = 'denied';
+      callPaint();
+      if (C.els) {
+        C.open = true;
+        callPaint();
+        C.els.input.focus();
+      }
+      return;
+    }
+    C.phase = 'listening';
+    callPaint();
+    if (!C.muted) startRecognition();
+  }
+
+  function callFallback(notice) {
+    C.fallback = true;
+    C.notice = notice;
+    C.phase = 'denied';
+    C.open = true;
+    stopRecognition();
+    callPaint();
+    if (C.els) C.els.input.focus();
+  }
+
+  function stopRecognition() {
+    C.wantRecognition = false;
+    if (C.restartTimer) { clearTimeout(C.restartTimer); C.restartTimer = null; }
+    const r = C.recognition;
+    C.recognition = null;
+    if (r) {
+      r.onresult = null; r.onerror = null; r.onend = null;
+      try { r.stop(); } catch { /* ignore */ }
+      try { r.abort(); } catch { /* ignore */ }
+    }
+  }
+
+  function startRecognition() {
+    if (!C.active || C.muted || C.phase !== 'listening') return;
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      callFallback('Voice input is not available here — type what you would say below, and Chalk will still answer out loud.');
+      return;
+    }
+    stopRecognition();
+    C.wantRecognition = true;
+    let rec;
+    try { rec = new SR(); } catch {
+      callFallback('Voice input is not available here — type what you would say below.');
+      return;
+    }
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = navigator.language || 'en-US';
+    let finalText = '';
+    rec.onresult = (event) => {
+      C.recognitionFailures = 0;
+      let interim = '';
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const result = event.results[i];
+        const piece = result[0] ? result[0].transcript : '';
+        if (result.isFinal) finalText += piece;
+        else interim += piece;
+      }
+      const text = (finalText + interim).trim();
+      if (text) callHeard(text, /\S/.test(finalText) && !interim.trim());
+    };
+    rec.onerror = (event) => {
+      const code = event && event.error;
+      if (code === 'not-allowed' || code === 'service-not-allowed') {
+        callFallback('Microphone or speech recognition is not allowed — type what you would say below, and Chalk will still answer out loud.');
+      } else if (code !== 'aborted' && code !== 'no-speech') {
+        C.recognitionFailures += 1;
+        if (C.recognitionFailures >= 2) {
+          callFallback('Voice input isn’t available here — type what you would say below, and Chalk will still answer out loud.');
+        } else {
+          callRestartRecognition(400);
+        }
+      }
+    };
+    rec.onend = () => {
+      if (C.active && C.wantRecognition && C.phase === 'listening' && !C.muted) callRestartRecognition(300);
+    };
+    C.recognition = rec;
+    try { rec.start(); } catch { callRestartRecognition(500); }
+  }
+
+  function callRestartRecognition(delay) {
+    if (C.restartTimer) clearTimeout(C.restartTimer);
+    C.restartTimer = setTimeout(() => {
+      C.restartTimer = null;
+      if (C.active && C.phase === 'listening' && !C.muted) startRecognition();
+    }, delay);
+  }
+
+  function callHeard(text, final) {
+    if (!C.active) return;
+    if (C.phase === 'speaking' || C.phase === 'thinking') {
+      const words = text.split(/\s+/).filter(Boolean).length;
+      if (words < 2 || looksLikeEcho(text, C.recentSpoken)) return;
+      callInterrupt();
+    }
+    if (C.phase !== 'listening') return;
+    C.caption = text;
+    callPaint();
+    if (C.endpointTimer) clearTimeout(C.endpointTimer);
+    if (final) { callCommit(text); return; }
+    const snapshot = text;
+    C.endpointTimer = setTimeout(() => {
+      if (C.active && C.caption === snapshot && C.phase === 'listening') callCommit(snapshot);
+    }, 950);
+  }
+
+  function callCommit(text) {
+    if (!C.active) return;
+    const clean = String(text || '').trim();
+    if (!clean) return;
+    if (C.phase !== 'listening' && C.phase !== 'denied') return;
+    if (C.endpointTimer) { clearTimeout(C.endpointTimer); C.endpointTimer = null; }
+    if (C.phase === 'listening') stopRecognition();
+    C.caption = clean;
+    C.phase = 'thinking';
+    C.reply = '';
+    C.accepting = true;
+    C.turnDone = false;
+    C.spokeReply = false;
+    C.fillerQueued = false;
+    C.chunker.reset();
+    callPaint();
+    if (C.fillerTimer) clearTimeout(C.fillerTimer);
+    C.fillerTimer = setTimeout(() => {
+      if (C.active && C.phase === 'thinking' && !C.spokeReply) {
+        C.fillerQueued = true;
+        callSay('One sec.', false);
+      }
+    }, 3600);
+    const thread = C.thread;
+    (async () => {
+      let tries = 0;
+      while (window.__chalk && window.__chalk.busy && tries < 25) {
+        await new Promise((r) => setTimeout(r, 160));
+        tries += 1;
+      }
+      try {
+        await window.ChalkShell.callSend(clean);
+      } catch (e) {
+        if (C.active && !C.spokeReply) {
+          callSay("Sorry, I couldn't get that through.", true);
+          C.turnDone = true;
+        }
+      }
+      if (C.active && C.phase === 'thinking' && !C.spokeReply && window.__chalk && !window.__chalk.busy) {
+        setTimeout(() => {
+          if (C.active && C.phase === 'thinking' && !C.spokeReply && !window.__chalk.busy) {
+            callSay("Sorry, I couldn't get that through.", true);
+            C.turnDone = true;
+          }
+        }, 1800);
+      }
+      if (thread !== C.thread) return;
+    })();
+  }
+
+  function callInterrupt() {
+    C.accepting = false;
+    if (C.fillerTimer) { clearTimeout(C.fillerTimer); C.fillerTimer = null; }
+    C.chunker.reset();
+    callStopSpeaking();
+    C.reply = '';
+    C.turnDone = false;
+    C.phase = 'listening';
+    callPaint();
+    if (window.__chalk && window.__chalk.busy && window.ChalkShell?.callStop) {
+      try { window.ChalkShell.callStop(); } catch { /* ignore */ }
+    }
+    callRestartRecognition(200);
+  }
+
+  function onCallContent(event) {
+    if (!C.active || !C.accepting || !event.detail || event.detail.thread !== C.thread) return;
+    for (const sentence of C.chunker.push(event.detail.text || '')) callSay(sentence, true);
+  }
+
+  function onCallFinished(event) {
+    if (!C.active || !C.accepting || !event.detail || event.detail.thread !== C.thread) return;
+    const rest = C.chunker.flush();
+    if (rest) callSay(rest, true);
+    if (!C.spokeReply) {
+      const messages = (window.__chalk && window.__chalk.messages) || [];
+      const last = [...messages].reverse().find((m) => m.role && m.role !== 'user' && m.role !== 'divider');
+      if (last) {
+        const text = spokenText(last.content || '');
+        if (text) callSay(text.slice(0, 400), true);
+      }
+    }
+    C.turnDone = true;
+    if (C.queued === 0) callBackToListening();
+  }
+
+  async function callHangUp() {
+    if (!C.active) return;
+    C.active = false;
+    C.accepting = false;
+    const thread = C.thread;
+    const length = C.seconds;
+    const wasBusy = !!(window.__chalk && window.__chalk.busy);
+    if (C.clockTimer) { clearInterval(C.clockTimer); C.clockTimer = null; }
+    if (C.endpointTimer) { clearTimeout(C.endpointTimer); C.endpointTimer = null; }
+    if (C.fillerTimer) { clearTimeout(C.fillerTimer); C.fillerTimer = null; }
+    stopRecognition();
+    callStopSpeaking();
+    C.open = false;
+    callPaint();
+    if (usesCallWindow()) {
+      try { await invoke('close_call_window'); } catch { /* ignore */ }
+    } else if (C.root) {
+      C.root.remove();
+      C.root = null;
+      C.els = null;
+    }
+    if (wasBusy && window.ChalkShell?.callStop) { try { window.ChalkShell.callStop(); } catch { /* ignore */ } }
+    try { await window.ChalkShell?.callEnd?.(thread, length); } catch { /* ignore */ }
+  }
+
+  function callStart() {
+    if (C.active) return;
+    if (!usesCallWindow()) callBuildUi();
+    callRefreshVoices();
+    try { window.speechSynthesis && window.speechSynthesis.addEventListener('voiceschanged', callRefreshVoices); } catch { /* ignore */ }
+    const state = window.__chalk || {};
+    C.thread = state.activeThread || 'general';
+    const thread = (state.threads || []).find((t) => t.id === C.thread);
+    C.title = thread ? (thread.title || (thread.main ? 'Chalk' : 'Untitled')) : 'Chalk';
+    C.active = true;
+    C.phase = 'connecting';
+    C.seconds = 0;
+    C.caption = '';
+    C.reply = '';
+    C.notice = '';
+    C.fallback = false;
+    C.recognitionFailures = 0;
+    C.muted = false;
+    C.speakerOn = true;
+    C.accepting = false;
+    C.turnDone = false;
+    C.queued = 0;
+    C.spokeReply = false;
+    C.fillerQueued = false;
+    C.recentSpoken = '';
+    C.chunker.reset();
+    C.open = !usesCallWindow();
+    callPaint();
+    C.clockTimer = setInterval(() => {
+      if (!C.active) return;
+      C.seconds += 1;
+      if (C.phase !== 'connecting') callPaint();
+    }, 1000);
+    setTimeout(() => {
+      if (!C.active) return;
+      if (C.phase === 'connecting') {
+        C.phase = 'listening';
+        C.notice = '';
+        callPaint();
+        if (!C.muted) startRecognition();
+      }
+      callSay("Hey. What's on your mind?", false);
+    }, 350);
+  }
+
+  window.addEventListener('chalk-stream-content', onCallContent);
+  window.addEventListener('chalk-turn-finished', onCallFinished);
+  window.addEventListener('chalk-auth-error', () => { /* handled by app.js */ });
+
+  function installCallBridge() {
+    if (!listen) return;
+    listen('call-control', (event) => {
+      const payload = (event && event.payload) || {};
+      if (payload.action === 'mute') callToggleMute();
+      else if (payload.action === 'speaker') callToggleSpeaker();
+      else if (payload.action === 'end') callHangUp();
+      else if (payload.action === 'say' && C.active && C.phase === 'denied') {
+        callCommit(String(payload.text || ''));
+      }
+    }).catch(() => {});
+    listen('call-ui-ready', () => {
+      if (C.active) callPaint();
+    }).catch(() => {});
+    listen('call-window-closed', () => {
+      if (C.active) callHangUp();
+    }).catch(() => {});
+  }
+
+  function installCallButton() {
+    const button = document.getElementById('call-btn');
+    if (!button) return;
+    button.addEventListener('click', async () => {
+      if (C.active) {
+        if (usesCallWindow()) {
+          try { await invoke('open_call_window'); } catch { /* ignore */ }
+          if (emitTo) {
+            try { await emitTo('call', 'call-reveal', {}); } catch { /* ignore */ }
+          }
+        } else if (C.root) {
+          C.open = !C.open;
+          callPaint();
+        }
+        return;
+      }
+      if (C.starting) return;
+      C.starting = true;
+      try {
+        if (usesCallWindow()) await invoke('open_call_window');
+        callStart();
+      } catch (e) {
+        toast(humanError(e), 'error');
+      } finally {
+        C.starting = false;
+      }
+    });
+  }
+
+  // ───────────────────────── boot ─────────────────────────
+  N.ready = (async () => {
+    try {
+      N.info = await invoke('native_info');
+      N.platform = N.info.platform || 'mac';
+      document.documentElement.classList.add(`taui-${N.platform}`);
+      document.documentElement.dataset.platform = N.platform;
+      if (N.info.debugBuild) document.documentElement.classList.add('taui-debug');
+      window.__CHALK_NATIVE_DEBUG__ = (N.info.startTab || N.info.startThread || N.info.settingsSection || N.info.devSend) ? {
+        startTab: N.info.startTab,
+        startThread: N.info.startThread,
+        settingsSection: N.info.settingsSection,
+        devSend: N.info.devSend,
+      } : null;
+    } catch (e) {
+      console.warn('native info failed', e);
+    }
+    try {
+      const pending = await invoke('auth_take_result');
+      if (pending) handleAuthResult(pending, true);
+    } catch { /* ignore */ }
+    if (listen) {
+      listen('auth-done', (event) => handleAuthResult(event.payload, false)).catch(() => {});
+      listen('push-token', (event) => {
+        const token = event.payload && event.payload.token;
+        if (token) registerPush(token);
+      }).catch(() => {});
+      listen('push-failed', () => { /* the next launch tries again */ }).catch(() => {});
+    }
+    try {
+      const push = await invoke('push_state');
+      if (push && push.token) registerPush(push.token);
+    } catch { /* ignore */ }
+    return N.info;
+  })();
+
+  document.addEventListener('DOMContentLoaded', () => {
+    installCallButton();
+    installCallBridge();
+    N.ready.then(async (info) => {
+      const app = document.getElementById('app');
+      if (app) {
+        const check = () => { maybeRequestPush(); };
+        new MutationObserver(check).observe(app, { attributes: true, attributeFilter: ['hidden'] });
+        check();
+      }
+      if (info && info.platform === 'mac' && info.localAgent && info.localAgent.available) {
+        try { await invoke('local_agent_refresh_if_needed'); } catch { /* ignore */ }
+      }
+    }).catch(() => {});
+  });
+})();

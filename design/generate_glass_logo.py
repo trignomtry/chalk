@@ -24,14 +24,11 @@ One geometry feeds everything:
     design/chalk-icon.svg           glass-styled flat approximation (favicon)
     design/chalk-logo.svg           transparent mark
     design/logo-contact-sheet.png   Default / Dark / Tinted / Clear + size ladder
-    ios/Chalk/Assets.xcassets/AppIcon.appiconset/AppIcon.png
-                                    full-bleed fallback for Xcode before 26
-    ios/Chalk/Assets.xcassets/ChalkMark.imageset/   transparent marks 1x/2x/3x
-    mac/Chalk/AppIcon.icns          pre-26 fallback (built by mac/make-icon.py)
-    mac/Chalk/ChalkMark.png         transparent mark for native headers
     src/icon.png, icon-192.png      rounded icon renders
     src/apple-touch-icon.png        180, full-bleed, no alpha
     src/favicon.svg, logo-mark.svg  web icon and mark
+    app/src-tauri/icons/            Mac + iPhone icons (via `tauri icon`; iOS icons
+                                    are flattened to opaque, full-bleed squares)
 
 Requirements: Xcode 26 or newer (ictool lives inside Icon Composer.app), Pillow, numpy.
 
@@ -692,8 +689,6 @@ def main():
     if icon_only:
         return
 
-    ios = ROOT / "ios/Chalk/Assets.xcassets"
-    mac = ROOT / "mac/Chalk"
     src = ROOT / "src"
 
     (DESIGN / "chalk-icon.svg").write_text(svg_icon(g), encoding="utf-8")
@@ -707,18 +702,29 @@ def main():
         save_png(rounded, DESIGN / "chalk-icon-1024.png")
         for size, name in ((512, "icon.png"), (192, "icon-192.png")):
             save_png(rounded.resize((size, size), Image.LANCZOS), src / name)
-        # Apple touch icons and the pre-26 iOS icon must be opaque, full-bleed squares.
+        # Apple touch icons must be opaque, full-bleed squares.
         save_png(full_bleed(icon, 180, tmp), src / "apple-touch-icon.png", rgb=True)
-        save_png(full_bleed(icon, 1024, tmp), ios / "AppIcon.appiconset/AppIcon.png", rgb=True)
         contact_sheet(icon, DESIGN / "logo-contact-sheet.png", tmp)
 
-    for size, name in ((512, "ChalkMark@3x.png"), (341, "ChalkMark@2x.png"), (170, "ChalkMark.png")):
-        save_png(raster_mark(g, size), ios / "ChalkMark.imageset" / name)
-    save_png(raster_mark(g, 512), mac / "ChalkMark.png")
+        npx = shutil.which("npx")
+        app_dir = ROOT / "app"
+        if npx and (app_dir / "node_modules/@tauri-apps/cli").exists():
+            subprocess.run(
+                [npx, "tauri", "icon", str(DESIGN / "chalk-icon-1024.png"), "-o", "src-tauri/icons"],
+                cwd=str(app_dir), check=True, stdout=subprocess.DEVNULL)
+            # iOS app icons must be opaque, full-bleed squares (no alpha).
+            ios_icons = app_dir / "src-tauri/icons/ios"
+            gen_icons = app_dir / "src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset"
+            for path in sorted(ios_icons.glob("AppIcon-*.png")):
+                size = Image.open(path).size[0]
+                save_png(full_bleed(icon, size, tmp), path, rgb=True)
+                if gen_icons.is_dir():
+                    shutil.copyfile(path, gen_icons / path.name)
+        else:
+            print("  Tauri icons not refreshed; run: cd app && npm install && "
+                  "npx tauri icon ../design/chalk-icon-1024.png -o src-tauri/icons")
 
-    subprocess.run([sys.executable, str(ROOT / "mac/make-icon.py")], check=True)
-
-    print("wrote the Liquid Glass icon, fallbacks, marks and web icons")
+    print("wrote the Liquid Glass icon, Tauri icons and web icons")
 
 
 if __name__ == "__main__":

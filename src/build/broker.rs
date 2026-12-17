@@ -55,12 +55,18 @@ pub struct RunBroker {
     pub notifications: Vec<(String, String)>,
     pub storage_changed: bool,
     pub schedules_changed: bool,
+    /// Files the app asked to delete; applied only when the run succeeds.
+    pub files_deleted: Vec<String>,
 }
 
 const MAX_KEY: usize = 128;
 const MAX_VALUE: usize = 256 * 1024;
 const MAX_KEYS: usize = 5000;
 const MAX_SCHEDULE_ID: usize = 48;
+/// Largest file the app may pull into its own memory in one call.
+const MAX_FILE_READ: usize = 2 * 1024 * 1024;
+/// Base64 inflates by 4/3; keep the encoded reply within the same budget.
+const MAX_FILE_BASE64_READ: usize = 1024 * 1024;
 
 fn control_free(s: &str) -> String {
     s.chars().filter(|c| !c.is_control() || *c == '\n').collect()
@@ -99,6 +105,7 @@ impl RunBroker {
             notifications: Vec::new(),
             storage_changed: false,
             schedules_changed: false,
+            files_deleted: Vec::new(),
         }
     }
 
@@ -210,6 +217,86 @@ impl RunBroker {
             "calendar.events" => calendar_events(&self.st, &self.user, args_json),
             other => BrokerReply::Err(format!("`{other}` is not an available integration.")),
         }
+    }
+
+    // ---- attached files ------------------------------------------------------------------------
+
+    /// Files currently attached, minus any this run asked to delete.
+    fn visible_files(&self) -> Vec<super::store::FileMeta> {
+        self.st
+            .build
+            .store
+            .list_files(&self.user, &self.app.id)
+            .into_iter()
+            .filter(|f| !self.files_deleted.iter().any(|id| id == &f.id))
+            .collect()
+    }
+
+    fn file_meta(&self, id: &str) -> Result<super::store::FileMeta, BrokerReply> {
+        if !super::store::valid_file_id(id) {
+            return Err(BrokerReply::Err("That file is not attached to this bit.".into()));
+        }
+        self.visible_files()
+            .into_iter()
+            .find(|f| f.id == id)
+            .ok_or_else(|| BrokerReply::Err("That file is not attached to this bit.".into()))
+    }
+
+    fn files_list(&self) -> BrokerReply {
+        if self.mode == Mode::Smoke {
+            return BrokerReply::Ok(Value::String("[]".into()));
+        }
+        let list: Vec<Value> = self.visible_files().iter().map(|f| json!(f)).collect();
+        BrokerReply::Ok(Value::String(Value::Array(list).to_string()))
+    }
+
+    fn files_info(&self, id: &str) -> BrokerReply {
+        if self.mode == Mode::Smoke {
+            return BrokerReply::Err("Files are not available while the bit is being tested.".into());
+        }
+        match self.file_meta(id) {
+            Ok(meta) => BrokerReply::Ok(Value::String(json!(meta).to_string())),
+            Err(e) => e,
+        }
+    }
+
+    fn files_read(&self, id: &str, base64: bool) -> BrokerReply {
+        if self.mode == Mode::Smoke {
+            return BrokerReply::Err("Files are not available while the bit is being tested.".into());
+        }
+        if let Err(e) = self.file_meta(id) {
+            return e;
+        }
+        let bytes = match self.st.build.store.read_file(&self.user, &self.app.id, id) {
+            Ok(b) => b,
+            Err(_) => return BrokerReply::Err("That file could not be read.".into()),
+        };
+        if base64 {
+            if bytes.len() > MAX_FILE_BASE64_READ {
+                return BrokerReply::Err("That file is too large to read as base64. Read text files with read-text.".into());
+            }
+            return BrokerReply::Ok(Value::String(base64::encode(bytes)));
+        }
+        if bytes.len() > MAX_FILE_READ {
+            return BrokerReply::Err(format!("That file is too large to read as text (limit {} KiB).", MAX_FILE_READ / 1024));
+        }
+        match String::from_utf8(bytes) {
+            Ok(text) => BrokerReply::Ok(Value::String(text)),
+            Err(_) => BrokerReply::Err("That file is not valid UTF-8 text. Read it as base64 instead.".into()),
+        }
+    }
+
+    fn files_delete(&mut self, id: &str) -> BrokerReply {
+        if self.mode == Mode::Smoke {
+            return BrokerReply::Err("Files are not available while the bit is being tested.".into());
+        }
+        if let Err(e) = self.file_meta(id) {
+            return e;
+        }
+        if !self.files_deleted.iter().any(|d| d == id) {
+            self.files_deleted.push(id.to_string());
+        }
+        BrokerReply::Ok(Value::Null)
     }
 
     // ---- AI -------------------------------------------------------------------------------------
@@ -427,6 +514,7 @@ impl Broker for RunBroker {
             Some("notify") => Capability::Notify,
             Some("schedule") => Capability::Schedule,
             Some("integrations") => Capability::Integrations,
+            Some("files") => Capability::Files,
             _ => return BrokerReply::Deny(format!("`{op}` is not an operation Chalk offers")),
         };
         if let Err(denied) = self.need(cap) {
@@ -462,6 +550,11 @@ impl Broker for RunBroker {
                 BrokerReply::Ok(Value::Null)
             }
             "integrations.call" => self.integration(Self::str_arg(args, "name"), Self::str_arg(args, "args")),
+            "files.list" => self.files_list(),
+            "files.info" => self.files_info(Self::str_arg(args, "id")),
+            "files.read-text" => self.files_read(Self::str_arg(args, "id"), false),
+            "files.read-base64" => self.files_read(Self::str_arg(args, "id"), true),
+            "files.delete" => self.files_delete(Self::str_arg(args, "id")),
             _ => BrokerReply::Deny(format!("`{op}` is not an operation Chalk offers")),
         }
     }

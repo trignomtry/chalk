@@ -309,7 +309,7 @@ pub(crate) async fn deliver_proactive(
                 d,
                 &format!("heartbeat:{}", t / 3600),
                 "heartbeat",
-                "A note from Chalk",
+                "Chalk",
                 &message_owned,
                 55,
             );

@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en" data-expanded="false" data-phase="connecting">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Call Chalk</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/call.css">
+</head>
+<body>
+<div class="call-stage">
+  <div class="call-dock" id="call-dock">
+    <button type="button" class="call-fab" id="call-fab" aria-label="Call Chalk controls" aria-expanded="false" title="Call Chalk">
+      <span class="call-fab-ring r1" aria-hidden="true"></span>
+      <span class="call-fab-ring r2" aria-hidden="true"></span>
+      <img src="/logo-mark.svg" alt="">
+      <span class="call-fab-dot" aria-hidden="true"></span>
+    </button>
+    <section class="call-panel" id="call-panel" role="group" aria-label="Call Chalk controls">
+      <div class="call-head">
+        <span class="call-status" id="call-status" role="status" aria-live="polite">Calling Chalk…</span>
+        <span class="call-clock" id="call-clock" hidden></span>
+      </div>
+      <div class="call-transcript" id="call-transcript" aria-live="polite" hidden></div>
+      <form class="call-type" id="call-type" hidden>
+        <input id="call-input" type="text" placeholder="Type what you'd say…" aria-label="Type what you'd say" autocomplete="off">
+        <button class="btn small primary" type="submit">Send</button>
+      </form>
+      <div class="call-controls">
+        <button type="button" class="call-btn call-mute" id="call-mute" aria-label="Mute">
+          <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8.5 21h7"/></svg>
+        </button>
+        <button type="button" class="call-btn call-end" id="call-end" aria-label="End call">
+          <svg viewBox="0 0 24 24" width="27" height="27" fill="currentColor" aria-hidden="true"><path d="M12 9.5c-2.6 0-5 .7-7 1.9-.9.6-1.3 1.6-1 2.7l.5 1.8c.3 1.1 1.4 1.8 2.5 1.6l2.6-.5c.9-.2 1.6-.9 1.7-1.8l.2-1.6c.2-.1.4 0 .5 0l.1 1.6c.1.9.8 1.6 1.7 1.8l2.6.5c1.1.2 2.2-.5 2.5-1.6l.5-1.8c.3-1.1-.1-2.1-1-2.7-2-1.2-4.4-1.9-7-1.9z"/></svg>
+        </button>
+        <button type="button" class="call-btn call-speaker" id="call-speaker" aria-label="Speaker on">
+          <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6.5 9H3v6h3.5L11 19z"/><path d="M15.5 9.5a4 4 0 0 1 0 5M18 7a7.5 7.5 0 0 1 0 10"/></svg>
+        </button>
+      </div>
+    </section>
+  </div>
+</div>
+<script src="/call.js"></script>
+</body>
+</html>

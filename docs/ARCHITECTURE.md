@@ -263,7 +263,7 @@ signed out, `403 pro_required` / `pro_suspended`), never with their own tier che
 work polls `EntitlementStore::is_active_pro`. `GET /api/plan` (and `plan` in `/api/me`,
 `/api/bootstrap` and `/api/usage`) is what clients display; they decide nothing.
 
-`src/routing.rs` maps *operation* (chat, memory, heartbeat, today, browser, build, buildPro) times
+`src/routing.rs` maps *operation* (chat, memory, heartbeat, today, browser, build, buildPro, safety) times
 *tier* to optional overrides of the server's model (`model`, `maxTokens`, `think`, `tokenWeight`,
 `provider`) from `data/routing.json`, hot-reloaded. `AppState::model_for_operation(user, op,
 selected)` applies the route for the person's tier and attaches the meter for the operation;

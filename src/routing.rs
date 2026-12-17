@@ -1,5 +1,8 @@
 //! Tier-aware model routing.
 //!
+//! Operations: chat, memory, heartbeat, today, browser, build, buildPro and safety (the small
+//! reviewer that checks AppleScript before computer control runs it).
+//!
 //! Which model answers a request depends on *what is being done* (an [`Operation`]) and *who is
 //! asking* (their [`Tier`]), and that mapping lives in a file, `data/routing.json` (override with
 //! `CHALK_ROUTING`), not in application code. The file is created with every default on first
@@ -67,10 +70,12 @@ pub enum Operation {
     Build,
     /// Build Pro, the desktop coding agent (Chalk Pro only).
     BuildPro,
+    /// The small safety reviewer that checks AppleScript before computer control runs it.
+    Safety,
 }
 
 impl Operation {
-    pub const ALL: [Operation; 7] = [
+    pub const ALL: [Operation; 8] = [
         Operation::Chat,
         Operation::Memory,
         Operation::Heartbeat,
@@ -78,6 +83,7 @@ impl Operation {
         Operation::Browser,
         Operation::Build,
         Operation::BuildPro,
+        Operation::Safety,
     ];
 
     pub fn id(self) -> &'static str {
@@ -89,6 +95,7 @@ impl Operation {
             Operation::Browser => "browser",
             Operation::Build => "build",
             Operation::BuildPro => "buildPro",
+            Operation::Safety => "safety",
         }
     }
 
@@ -106,6 +113,7 @@ impl Operation {
             Operation::Browser => "chalk-browser",
             Operation::Build => "chalk-build",
             Operation::BuildPro => "chalk-build-pro",
+            Operation::Safety => "chalk-safety",
         }
     }
 
@@ -460,6 +468,10 @@ mod tests {
         assert_eq!(Operation::Memory.metric(), Metric::ModelTokens);
         assert_eq!(Operation::BuildPro.feature(), Some(Feature::BuildPro));
         assert_eq!(Operation::Chat.feature(), None);
+        assert_eq!(t.operation_for_alias("chalk-safety"), Some(Operation::Safety));
+        assert_eq!(Operation::Safety.id(), "safety");
+        assert_eq!(Operation::Safety.metric(), Metric::ModelTokens);
+        assert_eq!(Operation::Safety.feature(), None);
     }
 
     #[test]

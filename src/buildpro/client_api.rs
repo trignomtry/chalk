@@ -145,6 +145,8 @@ fn task_summary(core: &Core, rec: &TaskRec, now: i64) -> Value {
         "updatedAt": rec.updated_at,
         "finishedAt": rec.finished_at,
         "changedFileCount": rec.changed_files.len(),
+        "planDone": rec.plan.iter().filter(|s| matches!(s.status, chalk_protocol::PlanStatus::Done | chalk_protocol::PlanStatus::Skipped)).count(),
+        "planTotal": rec.plan.len(),
         "summary": rec.outcome.as_ref().map(|o| clip(&o.summary, 300)).filter(|s| !s.is_empty()),
     }))
 }
@@ -196,6 +198,7 @@ fn task_view(core: &Core, rec: &TaskRec, now: i64) -> Value {
             "parentTaskId": rec.parent_task_id,
             "instruction": rec.instruction,
             "activity": rec.activity.as_ref().filter(|_| rec.is_live()).map(|a| compact(json!({ "label": a.label, "tool": a.tool, "at": a.at }))),
+            "plan": rec.plan,
             "pendingApprovals": approvals,
             "changedFiles": rec.changed_files,
             "outcome": outcome,
@@ -726,12 +729,6 @@ pub fn create_error_response(e: CreateError, st: &AppState) -> Response {
             "project_unavailable",
             "The folder for this project is missing on your computer. Reconnect it from the Chalk Desktop Agent, or find it again from the Projects page.",
         ),
-        CreateError::Busy { holder } => err_with(
-            StatusCode::CONFLICT,
-            "project_busy",
-            "Another task is already changing this project. Wait for it to finish, or give each task different files to work on.",
-            json!({ "holderTaskId": holder }),
-        ),
         CreateError::Usage(hit) => crate::limit_response(&hit),
         CreateError::NoModel => err(StatusCode::SERVICE_UNAVAILABLE, "model_unavailable", "Build Pro's model isn't available right now. Try again in a moment."),
         CreateError::QueueFull => err(StatusCode::TOO_MANY_REQUESTS, "queue_full", "Too many requests are waiting for this computer. Try again in a moment."),
@@ -884,6 +881,8 @@ pub async fn task_cancel(State(st): State<Arc<AppState>>, headers: HeaderMap, Pa
 #[derive(Deserialize)]
 pub struct ApprovalBody {
     decision: String,
+    #[serde(default)]
+    answer: Option<serde_json::Value>,
 }
 
 /// `POST /api/buildpro/tasks/{id}/approvals/{approvalId}`
@@ -909,7 +908,7 @@ pub async fn task_approval(
     if !valid_id("tsk", &id) {
         return not_found(NOT_FOUND_TASK);
     }
-    let (res, fx) = st.buildpro.run(|core, now| core.answer_approval(&user, &id, &approval, decision, now));
+    let (res, fx) = st.buildpro.run(|core, now| core.answer_approval(&user, &id, &approval, decision, body.answer, now));
     dispatch(&st, fx);
     match res {
         Ok(()) => task_response(&st, &user, &id),
@@ -921,6 +920,11 @@ pub async fn task_approval(
             StatusCode::BAD_REQUEST,
             "cannot_always_allow",
             "This kind of approval can't be remembered, because it deletes something or sends something out. Approve it just this once instead.",
+        ),
+        Err(ApprovalError::MissingAnswer) => err(
+            StatusCode::BAD_REQUEST,
+            "missing_answer",
+            "Send your answer to the assistant's question as an object keyed by field.",
         ),
         Err(ApprovalError::Unavailable) => err(StatusCode::CONFLICT, "agent_unavailable", "That computer is no longer connected."),
     }

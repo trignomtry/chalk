@@ -34,6 +34,7 @@ fn write_lease(t: &Tmp, project: &str, task: &str, pid: u32, kind: chalk_protoco
         pid,
         kind,
         scopes: s(scopes),
+        isolated: false,
         acquired_at: now() - heartbeat_age,
         heartbeat_at: now() - heartbeat_age,
         nonce: "foreign".into(),
@@ -228,6 +229,22 @@ fn heartbeat_widen_and_lost_leases() {
     assert!(matches!(a.touch(), Err(chalk_agent::tasklock::LeaseError::Lost)));
     drop(a);
     assert!(path.exists(), "a lost lease must not remove the file of its replacement");
+}
+
+#[test]
+fn isolated_worktree_tasks_do_not_block_each_other() {
+    let t = tmp();
+    let m = manager(&t);
+    let a = m.acquire_isolated("prj_wt", "task_a", Edit, &s(&["src/"])).unwrap();
+    let b = m.acquire_isolated("prj_wt", "task_b", Edit, &s(&["src/"])).unwrap();
+    let c = m.acquire_isolated("prj_wt", "task_c", Edit, &s(&["src/app.rs"])).unwrap();
+    assert_eq!(m.active("prj_wt").len(), 3);
+    // The same task still cannot run twice.
+    assert!(m.acquire_isolated("prj_wt", "task_a", Edit, &[]).is_err());
+    // A fallback edit in the main tree is not blocked by isolated tasks.
+    let d = m.acquire("prj_wt", "fallback", Edit, &s(&["src/"])).unwrap();
+    drop((a, b, c, d));
+    assert!(m.active("prj_wt").is_empty());
 }
 
 #[test]

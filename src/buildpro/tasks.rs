@@ -114,7 +114,7 @@ pub fn needs_attention(rec: &TaskRec) -> bool {
 
 /// Destructive operations, pushes and deploys can never be pre-approved for good.
 pub fn can_always_allow(kind: ApprovalKind) -> bool {
-    !matches!(kind, ApprovalKind::Destructive | ApprovalKind::Push | ApprovalKind::Deploy)
+    !matches!(kind, ApprovalKind::Destructive | ApprovalKind::Push | ApprovalKind::Deploy | ApprovalKind::Question)
 }
 
 fn reason_message(reason: Reason) -> &'static str {
@@ -163,34 +163,11 @@ pub enum CreateError {
     NoParent,
     Offline { device: String },
     Unavailable,
-    Busy { holder: String },
     Usage(LimitHit),
     /// No model can be served for Build Pro on this server right now.
     NoModel,
     QueueFull,
     Invalid(String),
-}
-
-fn norm_scope(p: &str) -> String {
-    p.trim_start_matches("./").to_ascii_lowercase()
-}
-
-/// Do two declared scopes touch the same files? A trailing `/` means a directory prefix; empty
-/// means "unknown", which overlaps with everything.
-pub fn scopes_overlap(a: &[String], b: &[String]) -> bool {
-    if a.is_empty() || b.is_empty() {
-        return true;
-    }
-    a.iter().any(|p| {
-        let p = norm_scope(p);
-        b.iter().any(|q| {
-            let q = norm_scope(q);
-            if p.trim_end_matches('/') == q.trim_end_matches('/') {
-                return true;
-            }
-            (p.ends_with('/') && q.starts_with(&p)) || (q.ends_with('/') && p.starts_with(&q))
-        })
-    })
 }
 
 pub fn validate_new(new: &mut NewTask) -> Result<(), CreateError> {
@@ -207,11 +184,6 @@ pub fn validate_new(new: &mut NewTask) -> Result<(), CreateError> {
     for p in &new.intent_paths {
         if !chalk_protocol::is_safe_relative_path(p) {
             return Err(CreateError::Invalid(format!("\"{}\" is not a path inside the project.", clip(p, 80))));
-        }
-        if chalk_protocol::is_sensitive_path(p) {
-            return Err(CreateError::Invalid(
-                "Chalk never reads or changes passwords, keys or .env files, so they can't be part of a task.".into(),
-            ));
         }
     }
     if let Some(parent) = &new.parent_task_id {
@@ -280,22 +252,6 @@ impl Core {
             })
     }
 
-    /// The live Edit task that stands in the way of a new one, if any (the oldest).
-    pub fn lock_holder(&self, device_id: &str, project_id: &str, scope: &[String]) -> Option<String> {
-        self.tasks
-            .values()
-            .map(|s| &s.rec)
-            .filter(|t| {
-                t.is_live()
-                    && t.kind == TaskKind::Edit
-                    && t.device_id == device_id
-                    && t.project_id == project_id
-                    && scopes_overlap(&t.intent_paths, scope)
-            })
-            .min_by_key(|t| (t.created_at, t.id.clone()))
-            .map(|t| t.id.clone())
-    }
-
     /// The live task of a project that is holding it, for the "active task" badge.
     pub fn active_task_of(&self, device_id: &str, project_id: &str) -> Option<&TaskRec> {
         self.tasks
@@ -329,11 +285,6 @@ impl Core {
         }
         if freshness == Freshness::Unavailable {
             return Err(CreateError::Unavailable);
-        }
-        if new.kind == TaskKind::Edit {
-            if let Some(holder) = self.lock_holder(&device_id, &new.project_id, &new.intent_paths) {
-                return Err(CreateError::Busy { holder });
-            }
         }
         for m in [Metric::BuildProTasks, Metric::BuildProMinutes, Metric::BuildProCommands, Metric::BuildProModelTokens] {
             deps.usage.check(&user, m, 1).map_err(CreateError::Usage)?;
@@ -407,6 +358,7 @@ impl Core {
             last_seq: 0,
             event_count: 0,
             activity: None,
+            plan: Vec::new(),
             approvals: Vec::new(),
             decisions: BTreeMap::new(),
             changed_files: Vec::new(),
@@ -754,9 +706,12 @@ impl Core {
                         r.state = reported;
                     }
                 }
-                E::Activity { label, tool, .. } => {
+                E::Activity { label, tool, plan, .. } => {
                     let r = self.rec_mut(id).ok_or("unknown task")?;
                     r.activity = Some(Activity { label, tool, at: now });
+                    if let Some(plan) = plan {
+                        r.plan = plan;
+                    }
                 }
                 E::Log { .. } => {}
                 E::FileChanged { change, .. } => {
@@ -944,6 +899,7 @@ impl Core {
         task_id: &str,
         approval_id: &str,
         decision: Decision,
+        answer: Option<serde_json::Value>,
         now: i64,
     ) -> Result<(), ApprovalError> {
         let rec = self.task_of(user, task_id).ok_or(ApprovalError::NoTask)?;
@@ -957,10 +913,21 @@ impl Core {
         if decision == Decision::ApproveAlways && !can_always_allow(approval.kind) {
             return Err(ApprovalError::CannotAlways);
         }
+        if approval.kind == ApprovalKind::Question && decision != Decision::Deny {
+            match &answer {
+                Some(serde_json::Value::Object(_)) => {}
+                _ => return Err(ApprovalError::MissingAnswer),
+            }
+        }
         let device_id = rec.device_id.clone();
         self.queue_command(
             &device_id,
-            Command::ResolveApproval { task_id: task_id.to_string(), approval_id: approval_id.to_string(), decision },
+            Command::ResolveApproval {
+                task_id: task_id.to_string(),
+                approval_id: approval_id.to_string(),
+                decision,
+                answer: if approval.kind == ApprovalKind::Question { answer } else { None },
+            },
             now,
             CONTROL_TTL_SECS,
             Some(task_id),
@@ -1248,6 +1215,8 @@ pub enum ApprovalError {
     AlreadyAnswered,
     /// `approve_always` for a destructive, push or deploy approval.
     CannotAlways,
+    /// A question approval was approved without an answer object.
+    MissingAnswer,
     Unavailable,
 }
 
@@ -1392,18 +1361,6 @@ mod unit_tests {
         let mut o = outcome(TaskState::Cancelled, true, Passed, Passed);
         verdict(TaskKind::Edit, &mut o);
         assert_eq!(o.state, TaskState::Cancelled);
-    }
-
-    #[test]
-    fn scopes_overlap_follows_the_lock_rule() {
-        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert!(scopes_overlap(&[], &s(&["a.rs"])), "unknown scope overlaps everything");
-        assert!(scopes_overlap(&s(&["src/"]), &s(&["src/a.rs"])));
-        assert!(scopes_overlap(&s(&["src/a.rs"]), &s(&["SRC/"])));
-        assert!(scopes_overlap(&s(&["a.rs"]), &s(&["a.rs"])));
-        assert!(!scopes_overlap(&s(&["src/"]), &s(&["docs/"])));
-        assert!(!scopes_overlap(&s(&["src/a.rs"]), &s(&["src/b.rs"])));
-        assert!(!scopes_overlap(&s(&["src/a"]), &s(&["src/ab/"])), "a prefix is not a directory");
     }
 
     #[test]

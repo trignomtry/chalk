@@ -92,7 +92,11 @@ pub fn describe_tool(root: &Path, tool: &str, title: &str, paths: &[String], com
         },
         "grep" | "glob" | "list" | "ls" | "find" | "search" | "codesearch" => "Searching the project".to_string(),
         "webfetch" | "websearch" | "fetch" => "Looking something up online".to_string(),
-        "task" | "agent" => "Working on a sub-task".to_string(),
+        "task" | "agent" | "subagent" => "Working on a sub-task".to_string(),
+        "question" => "Asking you a question".to_string(),
+        "execute" => "Using Code Mode".to_string(),
+        "skill" => "Loading a skill".to_string(),
+        "generate_image" => "Generating an image".to_string(),
         "todowrite" | "todoread" | "todo" | "plan" => "Planning the work".to_string(),
         _ => {
             let t = title.trim();

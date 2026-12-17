@@ -112,8 +112,8 @@ async fn denied_grants_reject_the_task_that_needs_them() {
 }
 
 #[tokio::test]
-async fn a_conflicting_edit_is_rejected_while_other_work_carries_on() {
-    let engine = ScriptedEngine::builder().delay_ms(1200).finish("done").build();
+async fn overlapping_edits_run_together_in_their_own_worktrees() {
+    let engine = ScriptedEngine::builder().delay_ms(800).finish("done").build();
     let rt = Rt::new(engine).await;
     // A second, unrelated project.
     let second_repo = plain_repo(&rt.tmp.path, "second");
@@ -128,43 +128,31 @@ async fn a_conflicting_edit_is_rejected_while_other_work_carries_on() {
     let (_h, first_join) = rt.spawn(first);
     rt.wait_state(&first_id, TaskState::Running).await;
 
-    // Overlapping scope in the same project: refused with the human explanation.
+    // The same file, the whole project, an inspection, a disjoint folder and another project all
+    // run beside each other: every edit has its own worktree.
     let mut clash = rt.start(TaskKind::Edit, "clash");
     clash.intent_paths = vec!["src/app.txt".into()];
-    let clash_id = clash.task_id.clone();
-    let out = within(30, "clash", rt.run(clash)).await;
-    assert_eq!(out.state, TaskState::Rejected, "{out:?}");
-    let reason = out.error.unwrap();
-    assert!(reason.contains("src/app.txt"), "{reason}");
-    assert!(rt.sink.has_state(&clash_id, TaskState::Rejected));
-
-    // Whole-project scope (unknown intent) also conflicts with a running edit.
-    let unknown = rt.start(TaskKind::Edit, "unknown scope");
-    let out = within(30, "unknown scope", rt.run(unknown)).await;
-    assert_eq!(out.state, TaskState::Rejected, "{out:?}");
-
-    // Inspect never conflicts; a disjoint edit scope and another project are unaffected.
-    let (_h1, inspect) = rt.spawn(rt.start(TaskKind::Inspect, "look"));
+    let (_h2, clash_join) = rt.spawn(clash);
+    let (_h3, unknown_join) = rt.spawn(rt.start(TaskKind::Edit, "unknown scope"));
+    let (_h4, inspect_join) = rt.spawn(rt.start(TaskKind::Inspect, "look"));
     let mut disjoint = rt.start(TaskKind::Edit, "docs");
     disjoint.intent_paths = vec!["docs/".into()];
-    let (_h2, disjoint) = rt.spawn(disjoint);
+    let (_h5, disjoint_join) = rt.spawn(disjoint);
     let mut other = rt.start(TaskKind::Edit, "elsewhere");
     other.project_id = second_id;
     other.intent_paths = vec!["src/app.txt".into()];
-    let (_h3, other) = rt.spawn(other);
-    for (name, join) in [("inspect", inspect), ("disjoint edit", disjoint), ("other project", other)] {
+    let (_h6, other_join) = rt.spawn(other);
+
+    for (name, join) in [("clash", clash_join), ("unknown scope", unknown_join), ("inspect", inspect_join), ("disjoint edit", disjoint_join), ("other project", other_join)] {
         let out = within(30, name, join).await.unwrap();
         assert!(!matches!(out.state, TaskState::Rejected | TaskState::Failed), "{name}: {out:?}");
     }
     let first_out = within(30, "first", first_join).await.unwrap();
     assert_ne!(first_out.state, TaskState::Rejected);
     assert!(rt.ctx.locks.active(&rt.project_id).is_empty());
-
-    // Once the first is done the same scope is free again.
-    let mut again = rt.start(TaskKind::Edit, "again");
-    again.intent_paths = vec!["src/app.txt".into()];
-    let out = within(30, "again", rt.run(again)).await;
-    assert_ne!(out.state, TaskState::Rejected, "{out:?}");
+    // Each task had its own worktree; the worktree folders are cleaned up after success.
+    let left = std::fs::read_dir(rt.repo.join(".chalk-worktrees")).map(|rd| rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("tsk_")).count()).unwrap_or(0);
+    assert_eq!(left, 0, "applied worktrees are removed");
 }
 
 #[tokio::test]

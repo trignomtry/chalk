@@ -1,3 +1,4 @@
+.DS_Store
 /target
 .ollama-serve.log
 /models
@@ -13,7 +14,19 @@ __pycache__/
 /mac/build
 /mac/vendor
 *.bak
+.chalk-worktrees/
 
 /crates/chalk-sandbox/target
 /crates/chalk-protocol/target
 /crates/chalk-agent/target
+
+# Tauri 2 app (macOS + iOS)
+/app/node_modules
+/app/build-ios
+/app/src-tauri/target
+/app/src-tauri/gen/schemas
+/app/src-tauri/gen/apple/build
+/app/src-tauri/gen/apple/Externals
+/app/src-tauri/gen/apple/.tauri
+/app/src-tauri/gen/apple/Pods
+/app/src-tauri/gen/apple/.xcodegen

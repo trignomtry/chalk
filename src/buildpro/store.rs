@@ -25,7 +25,7 @@ use std::{
 };
 
 use chalk_protocol::{
-    Approval, Capabilities, CommandEnvelope, Decision, DiscoveredProject, FileChange, Outcome, ProjectReport,
+    Approval, Capabilities, CommandEnvelope, Decision, DiscoveredProject, FileChange, Outcome, PlanStep, ProjectReport,
     TaskKind, TaskState,
 };
 use serde::{Deserialize, Serialize};
@@ -230,6 +230,9 @@ pub struct TaskRec {
     pub last_seq: u64,
     pub event_count: u64,
     pub activity: Option<Activity>,
+    /// The coding agent's own checklist, in plain language. Empty until it writes one.
+    #[serde(default)]
+    pub plan: Vec<PlanStep>,
     /// Approvals the agent is waiting on.
     pub approvals: Vec<Approval>,
     /// Decisions already relayed to the agent, by approval id (makes answering idempotent).
