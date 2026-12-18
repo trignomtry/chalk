@@ -2801,8 +2801,8 @@ async fn threads_list(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Re
         Ok(d) => d,
         Err(r) => return r,
     };
-    let with_build = has_build_thread(&st, &user.username);
-    Json(json!({ "threads": threads_json(&data, with_build) })).into_response()
+    // The Build planner lives in the Build tab, not among the chat threads.
+    Json(json!({ "threads": threads_json(&data, false) })).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -2819,6 +2819,9 @@ struct ThreadInput {
     /// The Build thread's project. Ignored by every other thread.
     #[serde(default)]
     project: Option<String>,
+    /// Build thread only: clear the conversation and start a fresh context (a new plan).
+    #[serde(default)]
+    reset: bool,
 }
 
 async fn thread_create(
@@ -2873,6 +2876,16 @@ async fn thread_patch(
             }
             meta.updated_at = now();
             let meta = meta.clone();
+            if body.reset {
+                let t = now();
+                let thread = d.thread_for_chat_mut(&meta.id);
+                thread.messages.clear();
+                thread.summary.clear();
+                thread.summary_upto = 0;
+                thread.context_started_at = t;
+                thread.context_epoch = thread.context_epoch.wrapping_add(1);
+                thread.updated_at = t;
+            }
             return Ok(thread_meta_json(d, &meta));
         }
         if !body.title.trim().is_empty() {

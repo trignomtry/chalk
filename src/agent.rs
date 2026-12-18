@@ -803,7 +803,7 @@ async fn run(ctx: AgentCtx, message: String, images: Vec<crate::learner::StoredI
             &ctx.thread_id,
             &message,
         );
-        system_prompt(
+        let mut s = system_prompt(
             &ctx,
             &data,
             &memory_block,
@@ -811,7 +811,9 @@ async fn run(ctx: AgentCtx, message: String, images: Vec<crate::learner::StoredI
             false,
             None,
             false,
-        )
+        );
+        s.push_str(&crate::buildpro::tools::main_chat_note(&ctx.st, &ctx.username));
+        s
     };
     let tool_ctx = ToolCtx {
         st: ctx.st.clone(),
@@ -2099,7 +2101,7 @@ fn trivial_hint(message: &str) -> bool {
 /// raises effort above what was configured.
 fn capped_think(client: Think, message: &str, thread_id: &str) -> Think {
     let cap = if thread_id == crate::learner::BUILD_THREAD {
-        1 // the Build relay just passes words through
+        3 // the Build planner has to think the change through
     } else if trivial_hint(message) {
         1
     } else if actionable_hint(message) {
@@ -2380,10 +2382,10 @@ mod tests {
         // Pure social one-liners are the only thing that gets capped.
         assert_eq!(capped_think(Think::Max, "thanks!", "general"), Think::Low);
         assert_eq!(capped_think(Think::Max, "ok cool", "general"), Think::Low);
-        // The Build relay never thinks hard, whatever the ask.
+        // The Build planner thinks changes through.
         assert_eq!(
             capped_think(Think::Max, "please compare these two laptops and explain why one is better for travel", "build"),
-            Think::Low
+            Think::Max
         );
         // A cap never raises effort above the configured level.
         assert_eq!(capped_think(Think::Off, "thanks", "general"), Think::Off);

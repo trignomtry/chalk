@@ -209,6 +209,7 @@
     reloadToday: () => loadToday({ quiet: true }),
     refreshToday: () => refreshToday(),
     rerenderToday: () => { if (S.todayOpen) renderToday(); },
+    renderMarkdown: (text) => renderMarkdown(text),
   };
 
   // ───────────────────────── markdown ─────────────────────────
@@ -498,19 +499,10 @@
     }
   }
 
-  /** Opens the Build thread in chat, optionally on a project, optionally with a message typed for the person. */
+  /** Opens a new task in the Build tab, optionally on a project, optionally with a message typed for the person. */
   async function openBuild({ project = '', prefill = '' } = {}) {
-    switchView('chat');
-    if (!buildMeta()) await loadThreads();
-    if (!buildMeta()) { toast('Build isn’t on your account.', 'info'); return; }
-    if (S.activeThread !== 'build') await selectThread('build');
-    if (project) await setBuildProject(project);
-    const input = $('composer-input');
-    if (input && prefill) {
-      input.value = prefill;
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    }
-    input?.focus();
+    if (!window.ChalkBuildPro) { toast('Build isn’t on your account.', 'info'); return; }
+    window.ChalkBuildPro.newTask({ project, prefill });
   }
 
   async function selectThread(id) {
@@ -989,6 +981,11 @@
     }
     if (kind === 'tool' && window.ChalkTools) {
       container.appendChild(window.ChalkTools.chatCard(a));
+      scrollFeed();
+      return;
+    }
+    if (kind === 'build_plan' && window.ChalkBuildPro?.planCard) {
+      container.appendChild(window.ChalkBuildPro.planCard(a));
       scrollFeed();
       return;
     }

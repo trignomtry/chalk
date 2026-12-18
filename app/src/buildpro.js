@@ -89,6 +89,10 @@
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
     pause: '<path d="M9 6v12M15 6v12"/>',
     search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/>',
+    play: '<path d="M7 5v14l11-7z"/>',
+    arrowUp: '<path d="M12 19V5M6 11l6-6 6 6"/>',
+    spark: '<path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5 18 18M6 18l2.5-2.5M15.5 8.5 18 6"/>',
+    cpu: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
     sliders: '<path d="M4 6h10M18 6h2M4 12h2M10 12h10M4 18h10M18 18h2"/><circle cx="16" cy="6" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="16" cy="18" r="2"/>',
   };
   function ic(name, size = 16) {
@@ -264,6 +268,7 @@
           B.sig = sig;
           if (B.route.page === 'home') renderHome();
           else if (B.route.page === 'task') refreshTaskLinks();
+          else if (B.route.page === 'new') refreshNewTask();
         }
       }
       renderBar();
@@ -346,6 +351,7 @@
     const host = $('bp-content');
     if (!host) return;
     if (B.route.page === 'task') renderTaskPage(host);
+    else if (B.route.page === 'new') renderNewTask(host);
     else renderHome();
   }
 
@@ -353,12 +359,12 @@
   function pageHead() {
     return h('header', { class: 'bp-head' },
       h('h2', null, 'Build'),
-      B.ov?.entitled ? btn('Message Build', { cls: 'primary', icon: 'chat', onclick: () => openBuildThread() }) : null);
+      B.ov?.entitled ? btn('New task', { cls: 'primary', icon: 'plus', onclick: () => openNewTask() }) : null);
   }
 
-  /** Chat with the Build thread. `project` picks it there; `prefill` is typed for the person, never sent. */
+  /** A new task in the Build tab. `project` is picked; `prefill` is typed for the person, never sent. */
   function openBuildThread({ project = '', prefill = '' } = {}) {
-    if (shell().openBuild) shell().openBuild({ project, prefill });
+    openNewTask({ project, prefill });
   }
 
   function renderHome() {
@@ -472,7 +478,7 @@
         h('strong', { class: 'bp-project-name' }, p.name),
         p.freshness && p.freshness !== 'current' ? freshChip(p) : null,
         h('span', { class: 'bp-spacer' }),
-        btn('Message', { cls: 'small', icon: 'chat', disabled: unavailable, title: unavailable ? 'Find this project again first' : undefined, onclick: () => openBuildThread({ project: p.id }) }),
+        btn('New task', { cls: 'small', icon: 'plus', disabled: unavailable, title: unavailable ? 'Find this project again first' : undefined, onclick: () => openBuildThread({ project: p.id }) }),
         menu(`Options for ${p.name}`, items)),
       h('div', { class: 'bp-meta' }, h('span', { class: 'bp-path' }, ic('folder', 13), p.displayPath), gitLine(p)),
       shown.length ? h('div', { class: 'bp-tasks' }, shown.map((t) => taskRow(t, { showProject: false }))) : null);
@@ -1271,7 +1277,7 @@
     if (live) {
       actions.append(btn(t.state === 'cancelling' ? 'Stopping…' : 'Stop task', { cls: 'danger small', icon: 'stop', disabled: t.state === 'cancelling', onclick: () => cancelTask(T) }));
     }
-    actions.append(btn(live ? 'Message Build' : 'Keep going', { cls: 'small', icon: 'chat', onclick: () => talkAboutTask(t) }));
+    if (!live) actions.append(btn('Keep going', { cls: 'small', icon: 'plus', onclick: () => talkAboutTask(t) }));
     fill(host,
       h('div', { class: 'bp-spread' }, h('div', { class: 'bp-row' }, stateChip(t), p && p.online === false && live ? h('span', { class: 'bp-chip bp-tone-sun' }, 'Computer offline') : null), actions),
       instr,
@@ -1520,10 +1526,9 @@
     } catch (e) { toast(errText(e), 'error'); }
   }
 
-  /** Continue or ask about a task in the Build thread. The Build manager reads the task id from the message. */
+  /** A follow-up task that continues this one (same project, its summary as background). */
   function talkAboutTask(t) {
-    const what = clip(oneLine(t.instruction), 80);
-    openBuildThread({ project: t.projectId, prefill: `About “${what}” (task ${t.id}): ` });
+    openNewTask({ project: t.projectId, parent: t.id, parentTitle: clip(oneLine(t.instruction), 80) });
   }
 
   // ── changed files ──
@@ -1828,6 +1833,312 @@
     fill(el, m[2] ? h('span', { class: 'bp-pulse', style: m[1] === 'sun' ? 'background:var(--sun)' : null, 'aria-hidden': 'true' }) : null, m[0]);
   }
 
+  // ───────────────────────── new task: an empty sub-chat ─────────────────────────
+  // A task starts as an empty conversation inside the Build tab. The person describes the change,
+  // then picks "Build it" (start now) or "Talk it through" (plan it with Chalk first, in a fresh
+  // context). The agreed plan comes back as a card with a "Build it" button that starts the task.
+  const P = { project: '', msgs: [], mode: 'idle', first: '', busy: false, abort: null, prefill: '', dom: null, parent: '', parentTitle: '' };
+
+  const usableProjects = () => (B.ov?.projects || []).filter((p) => p.freshness !== 'unavailable');
+  const projectName = (id) => (B.ov?.projects || []).find((p) => p.id === id)?.name || '';
+
+  function stopPlanStream() {
+    if (P.abort) { try { P.abort.abort(); } catch { /* already done */ } }
+    P.abort = null;
+    P.busy = false;
+  }
+
+  /** Open an empty new-task conversation, optionally in a project and with text typed in. */
+  function openNewTask({ project = '', prefill = '', parent = '', parentTitle = '' } = {}) {
+    stopPlanStream();
+    const list = usableProjects();
+    const keep = P.project && list.some((p) => p.id === P.project) ? P.project : '';
+    P.project = project || keep || (list.length === 1 ? list[0].id : '');
+    P.msgs = [];
+    P.mode = 'idle';
+    P.first = '';
+    P.prefill = prefill;
+    P.parent = parent;
+    P.parentTitle = parentTitle;
+    go({ page: 'new' });
+  }
+
+  // Project data can arrive after the screen opened (the chat jumps straight here):
+  // fill in the picker and empty state then, without losing what was typed.
+  function refreshNewTask() {
+    if (P.busy || !P.dom || !P.dom.host || !P.dom.host.isConnected) return;
+    const typed = P.dom.input ? P.dom.input.value : '';
+    if (!P.project) { const list = usableProjects(); if (list.length === 1) P.project = list[0].id; }
+    if (!P.prefill) P.prefill = typed;
+    renderNewTask(P.dom.host);
+  }
+
+  function renderNewTask(host) {
+    const list = usableProjects();
+    if (P.project && B.ov && !list.some((p) => p.id === P.project)) P.project = list.length === 1 ? list[0].id : '';
+    const sel = h('select', { class: 'bp-nt-project', 'aria-label': 'Project', onchange: (e) => { P.project = e.target.value; paintComposer(); } },
+      h('option', { value: '' }, list.length ? 'Pick a project' : 'No projects yet'),
+      list.map((p) => h('option', { value: p.id, selected: p.id === P.project }, p.name)));
+    if (P.project) sel.value = P.project;
+    const input = h('textarea', { class: 'bp-nt-input', rows: '1', placeholder: P.mode === 'talk' ? 'Reply…' : 'Describe what you want built or changed…', 'aria-label': 'Message' });
+    input.value = P.prefill || '';
+    P.prefill = '';
+    const send = h('button', { type: 'submit', class: 'bp-nt-send', 'aria-label': 'Send', title: 'Send' }, ic('arrowUp', 18));
+    const form = h('form', { class: 'bp-nt-composer', onsubmit: (e) => { e.preventDefault(); submitSub(); } }, input, send);
+    input.addEventListener('input', () => { autoGrow(input); paintComposer(); });
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submitSub(); }
+    });
+    const feed = h('div', { class: 'bp-nt-feed', role: 'log', 'aria-live': 'polite' });
+    P.dom = { host, sel, input, send, feed };
+    host.replaceChildren(h('div', { class: 'bp-nt' },
+      h('header', { class: 'bp-nt-head' },
+        btn('Build', { cls: 'ghost small bp-back', icon: 'back', onclick: () => { stopPlanStream(); goHome(); } }),
+        h('span', { class: 'bp-nt-title' }, P.mode === 'talk' ? 'Planning' : 'New task'),
+        h('span', { class: 'bp-spacer' }),
+        sel),
+      feed,
+      h('div', { class: 'bp-nt-foot' }, form)));
+    paintSub();
+    autoGrow(input);
+    paintComposer();
+    window.requestAnimationFrame(() => input.focus());
+  }
+
+  function autoGrow(t) { t.style.height = 'auto'; t.style.height = `${Math.min(t.scrollHeight, 200)}px`; }
+
+  function paintComposer() {
+    const d = P.dom;
+    if (!d?.input?.isConnected) return;
+    const offline = (B.ov?.agent?.state || 'none') === 'none';
+    d.input.disabled = P.busy || offline;
+    d.send.disabled = P.busy || offline || !d.input.value.trim();
+  }
+
+  function paintSub() {
+    const d = P.dom;
+    if (!d?.feed?.isConnected) return;
+    if (!P.msgs.length) { fill(d.feed, emptySub()); return; }
+    fill(d.feed, P.msgs.map((m) => (m.el = msgEl(m))));
+    scrollSub();
+  }
+
+  function scrollSub() {
+    const f = $('bp-scroll');
+    if (f) window.requestAnimationFrame(() => { f.scrollTop = f.scrollHeight; });
+  }
+
+  function emptySub() {
+    const ov = B.ov;
+    const state = ov?.agent?.state || 'none';
+    const list = usableProjects();
+    const hints = ['Fix a bug where…', 'Add a way to…', 'Explain how … works'];
+    let note = null;
+    if (ov && !ov.entitled) note = h('p', { class: 'bp-lede' }, ov.message || INVITE);
+    else if (state === 'none') note = h('div', { class: 'bp-row', style: 'justify-content:center' }, btn('Connect a computer', { cls: 'primary small', icon: 'laptop', onclick: () => openPairing() }));
+    else if (!list.length) note = h('div', { class: 'bp-row', style: 'justify-content:center' }, btn('Add project', { cls: 'primary small', icon: 'plus', disabled: state !== 'online', onclick: () => openDiscover({}) }));
+    else if (state === 'offline') note = h('p', { class: 'bp-small' }, `${ov.agent.deviceName || 'Your computer'} is offline. You can still plan; building starts when it is back.`);
+    return h('div', { class: 'bp-nt-empty' },
+      h('div', { class: 'bp-nt-mark', 'aria-hidden': 'true' }, ic('spark', 26)),
+      h('h2', null, P.parent ? 'What next?' : 'What should we build?'),
+      P.parent ? h('p', { class: 'bp-nt-follow' }, `Continues “${P.parentTitle || 'an earlier task'}”`) : null,
+      h('p', null, 'Describe a change in plain words. Build it right away, or talk it through first and Chalk will write the plan.'),
+      note || h('div', { class: 'bp-nt-hints' }, hints.map((t) => h('button', {
+        type: 'button', class: 'bp-nt-hint',
+        onclick: () => { const i = P.dom?.input; if (!i) return; i.value = t.replace('…', ' '); autoGrow(i); paintComposer(); i.focus(); },
+      }, t))));
+  }
+
+  function msgEl(m) {
+    if (m.role === 'user') return h('div', { class: 'bp-msg user' }, h('div', { class: 'bp-bubble' }, m.text));
+    if (m.role === 'choice') {
+      const done = !!m.picked;
+      return h('div', { class: 'bp-msg assistant' },
+        h('div', { class: 'bp-bubble' },
+          h('p', null, 'Should I build this now, or talk it through and plan it with you first?'),
+          h('div', { class: 'bp-choice' },
+            btn('Build it', { cls: `primary${m.picked === 'build' ? ' picked' : ''}`, icon: 'play', disabled: done, onclick: () => choose(m, 'build') }),
+            btn('Talk it through', { cls: m.picked === 'talk' ? 'picked' : '', icon: 'chat', disabled: done, onclick: () => choose(m, 'talk') }))));
+    }
+    const body = h('div', { class: 'bp-bubble' });
+    if (m.text) {
+      const md = shell().renderMarkdown;
+      const t = h('div', { class: 'bp-md' });
+      if (md) t.innerHTML = md(m.text); // the shell's renderer escapes everything it does not format
+      else t.textContent = m.text;
+      body.append(t);
+    }
+    if (m.status && !m.text) body.append(h('span', { class: 'bp-typing' }, h('i'), h('i'), h('i'), h('span', { class: 'bp-typing-label' }, m.status)));
+    else if (m.status) body.append(h('span', { class: 'bp-nt-status' }, m.status));
+    for (const a of m.artifacts || []) body.append(a.kind === 'build_plan' ? planCard(a) : taskChip(a));
+    for (const q of m.asks || []) {
+      body.append(h('div', { class: 'bp-choice' }, (q.options || []).filter(Boolean).map((o) =>
+        btn(o, { cls: 'small', disabled: P.busy || m !== P.msgs[P.msgs.length - 1], onclick: () => sendSub(o) }))));
+    }
+    if (m.error) body.append(h('p', { class: 'bp-nt-error', role: 'alert' }, m.error));
+    return h('div', { class: 'bp-msg assistant' }, body);
+  }
+
+  function taskChip(a) {
+    return h('button', { type: 'button', class: 'bp-task-chip', onclick: () => openTask(a.id) },
+      ic('cpu', 14), h('span', null, a.title || 'Build task'), h('span', { class: 'bp-small' }, a.subtitle || ''));
+  }
+
+  /** The plan Chalk proposes, with the button that hands it to Build. Shared with the main chat. */
+  function planCard(a) {
+    const steps = h('div', { class: 'bp-plan-body' });
+    const md = shell().renderMarkdown;
+    if (md) steps.innerHTML = md(a.plan || ''); else steps.textContent = a.plan || '';
+    const more = h('button', { type: 'button', class: 'bp-plan-more', onclick: () => { card.classList.toggle('open'); more.textContent = card.classList.contains('open') ? 'Show less' : 'Show the whole plan'; } }, 'Show the whole plan');
+    const go = btn('Build it', { cls: 'primary', icon: 'play' });
+    const status = h('span', { class: 'bp-small', role: 'status' });
+    const card = h('div', { class: 'bp-plan-card' },
+      h('div', { class: 'bp-plan-top' },
+        h('span', { class: 'bp-plan-ic', 'aria-hidden': 'true' }, ic('spark', 15)),
+        h('span', { class: 'bp-plan-titles' }, h('strong', null, a.title || 'Plan'), h('span', { class: 'bp-small' }, a.subtitle || projectName(a.projectId) || ''))),
+      steps,
+      (a.plan || '').length > 320 ? more : null,
+      h('div', { class: 'bp-row' }, go, status));
+    const started = sessionStorage.getItem(`bp-plan:${a.id}`);
+    if (started) {
+      go.textContent = 'Open task';
+      go.onclick = () => openTask(started);
+      status.textContent = 'Building';
+    } else {
+      go.onclick = async () => {
+        go.disabled = true;
+        status.textContent = 'Starting…';
+        const id = await startTask2(a.projectId, a.plan, a.title);
+        if (id) {
+          sessionStorage.setItem(`bp-plan:${a.id}`, id);
+          openTask(id);
+        } else {
+          go.disabled = false;
+          status.textContent = '';
+        }
+      };
+    }
+    return card;
+  }
+
+  /** Start a Build task. Returns its id, or '' after telling the person why not. */
+  async function startTask2(projectId, instruction, title = '') {
+    if (!projectId) { toast('Pick a project first.', 'info'); P.dom?.sel?.focus(); return ''; }
+    try {
+      const parentTaskId = P.parent && P.project === projectId ? P.parent : undefined;
+      const r = await api(`${BASE}/tasks`, { method: 'POST', body: { projectId, instruction, kind: 'edit', parentTaskId } });
+      later(() => loadOverview({ quiet: true }), 800);
+      return r?.task?.id || '';
+    } catch (e) {
+      if (e?.body?.code === 'agent_offline') {
+        const ok = await confirmDialog({ title: 'Your computer is offline', body: `${e.body?.error || 'Build can’t reach your computer.'} Start it when your computer is back (within 30 minutes)?`, confirmLabel: 'Start when it’s back' });
+        if (ok) {
+          try {
+            const parentTaskId = P.parent && P.project === projectId ? P.parent : undefined;
+            const r = await api(`${BASE}/tasks`, { method: 'POST', body: { projectId, instruction, kind: 'edit', queueIfOffline: true, parentTaskId } });
+            return r?.task?.id || '';
+          } catch (e2) { toast(errText(e2), 'error'); }
+        }
+        return '';
+      }
+      toast(errText(e), 'error');
+      return '';
+    }
+  }
+
+  function submitSub() {
+    const i = P.dom?.input;
+    const text = (i?.value || '').trim();
+    if (!text || P.busy) return;
+    i.value = '';
+    autoGrow(i);
+    sendSub(text);
+  }
+
+  function sendSub(text) {
+    if (P.mode === 'talk') { P.msgs.push({ role: 'user', text }); paintSub(); planTurn(text); return; }
+    if (P.mode === 'choosing') {
+      // More detail before choosing: keep it with the request.
+      P.first = `${P.first}\n\n${text}`;
+      const choice = P.msgs.pop();
+      P.msgs.push({ role: 'user', text }, choice);
+      paintSub();
+      return;
+    }
+    P.first = text;
+    P.mode = 'choosing';
+    P.msgs.push({ role: 'user', text }, { role: 'choice' });
+    paintSub();
+    paintComposer();
+  }
+
+  async function choose(m, how) {
+    if (m.picked) return;
+    if (!P.project) { toast('Pick a project first.', 'info'); P.dom?.sel?.focus(); return; }
+    m.picked = how;
+    paintSub();
+    if (how === 'build') {
+      const id = await startTask2(P.project, P.first);
+      if (id) { P.msgs = []; P.mode = 'idle'; openTask(id); return; }
+      m.picked = '';
+      paintSub();
+      return;
+    }
+    P.mode = 'talk';
+    const t = P.dom?.host?.querySelector('.bp-nt-title');
+    if (t) t.textContent = 'Planning';
+    if (P.dom?.input) P.dom.input.placeholder = 'Reply…';
+    try {
+      // A fresh context for every plan.
+      await api('/api/threads/build', { method: 'PATCH', body: { project: P.project, reset: true } });
+    } catch (e) {
+      P.msgs.push({ role: 'assistant', error: errText(e) });
+      paintSub();
+      return;
+    }
+    planTurn(`${P.first}\n\n(Let's talk this through and plan it before building.)`);
+  }
+
+  async function planTurn(text) {
+    const m = { role: 'assistant', text: '', status: 'Thinking', artifacts: [], asks: [] };
+    P.msgs.push(m);
+    P.busy = true;
+    paintSub();
+    paintComposer();
+    const turnId = `turn_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
+    const ctrl = new AbortController();
+    P.abort = ctrl;
+    const repaint = () => { if (m.el?.isConnected) { const n = msgEl(m); m.el.replaceWith(n); m.el = n; scrollSub(); } };
+    try {
+      const started = await api('/api/chat', { method: 'POST', body: { message: text, thread: 'build', images: [], turnId } });
+      const res = await fetch(`/api/chat/turn/${enc(started?.turnId || turnId)}?offset=0`, { credentials: 'same-origin', signal: ctrl.signal });
+      if (!res.ok) throw Object.assign(new Error('stream'), { status: res.status });
+      let dirty = false;
+      await readNdjson(res.body, (line) => {
+        let ev;
+        try { ev = JSON.parse(line); } catch { return; }
+        switch (ev.type) {
+          case 'content': if (ev.text) { m.text += ev.text; m.status = ''; dirty = true; } break;
+          case 'reset': m.text = ''; dirty = true; break;
+          case 'tool': m.status = ev.state === 'running' ? (ev.label || 'Working') : m.status; dirty = true; break;
+          case 'artifact': m.artifacts.push(ev); dirty = true; break;
+          case 'ask': m.asks.push(ev); if (ev.question && !m.text.includes(ev.question)) m.text += `${m.text ? '\n\n' : ''}${ev.question}`; dirty = true; break;
+          case 'error': m.error = ev.error || 'Something went wrong.'; dirty = true; break;
+          default: break;
+        }
+      }, () => { if (dirty) { dirty = false; repaint(); } });
+    } catch (e) {
+      if (e.name !== 'AbortError') m.error = m.error || errText(e);
+    } finally {
+      if (P.abort === ctrl) { P.abort = null; P.busy = false; }
+      m.status = '';
+      if (!m.text && !m.artifacts.length && !m.error) m.error = 'No reply came back. Try again.';
+      repaint();
+      paintComposer();
+      if (!P.busy) P.dom?.input?.focus();
+    }
+  }
+
   // ───────────────────────── public surface ─────────────────────────
-  window.ChalkBuildPro = { show, hide, init, openTask, renderBar, refresh: () => loadOverview({ quiet: true }) };
+  window.ChalkBuildPro = { show, hide, init, openTask, newTask: openNewTask, planCard, renderBar, refresh: () => loadOverview({ quiet: true }) };
 })();

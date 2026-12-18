@@ -78,6 +78,19 @@ pub fn definitions(ctx: &ToolCtx) -> Vec<Value> {
             }),
         ),
         tool(
+            "buildpro_propose_plan",
+            "Show the person the plan you agreed on, with a \"Build it\" button that hands it to Build Pro. Nothing starts until they tap it. Use it when you have talked a code change through and the plan is clear, instead of starting the task yourself.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Project id or name from buildpro_projects. Leave it out to use the project the person picked." },
+                    "title": { "type": "string", "description": "A short name for the change, under 60 characters." },
+                    "plan": { "type": "string", "description": "The complete plan for the build agent: what to change and why, what to keep, and how to check it. It starts with a fresh context, so include every decision you made together." }
+                },
+                "required": ["title", "plan"]
+            }),
+        ),
+        tool(
             "buildpro_cancel_task",
             "Stop a running Build Pro task at the person's request. What it already changed stays on their computer.",
             json!({
@@ -107,6 +120,7 @@ pub async fn execute(ctx: &ToolCtx, name: &str, args: &Value) -> Option<Outcome>
         "buildpro_start_task" => start_task(ctx, args),
         "buildpro_task_status" => task_status(ctx, args),
         "buildpro_cancel_task" => cancel_task(ctx, args),
+        "buildpro_propose_plan" => propose_plan(ctx, args),
         other => Outcome::err(format!("Unknown tool: {other}")),
     })
 }
@@ -277,6 +291,68 @@ fn start_task(ctx: &ToolCtx, args: &Value) -> Outcome {
     }
 }
 
+/// A plan card with a "Build it" button. The task starts only when the person taps it (the client
+/// calls `POST /api/buildpro/tasks` with the plan as the instruction).
+fn propose_plan(ctx: &ToolCtx, args: &Value) -> Outcome {
+    let asked = str_arg(args, "project").trim().to_string();
+    let query = if asked.is_empty() { picked_project(&ctx.st, &ctx.username) } else { asked };
+    let project = match ctx.st.buildpro.read(|core, _| resolve_project(core, &ctx.username, &query)) {
+        Ok(p) => p,
+        Err(e) => return Outcome::err(e),
+    };
+    let plan = str_arg(args, "plan").trim().to_string();
+    if plan.is_empty() {
+        return Outcome::err("Write out the plan first.");
+    }
+    let plan: String = plan.chars().take(7_500).collect();
+    let mut title: String = str_arg(args, "title").trim().chars().take(80).collect();
+    if title.is_empty() {
+        title = plan.lines().next().unwrap_or("Plan").chars().take(60).collect();
+    }
+    Outcome::ok(
+        format!("Plan ready for {}", project.1),
+        format!(
+            "The plan is shown to the person with a \"Build it\" button for \"{}\". Nothing has started. In one short sentence, ask whether it looks right; they tap Build it when it does.",
+            project.1
+        ),
+    )
+    .ui(json!({
+        "type": "artifact", "kind": "build_plan", "id": new_id("pln"), "title": title,
+        "subtitle": project.1, "projectId": project.0, "plan": plan
+    }))
+}
+
+/// A few lines for the main chat's system prompt: what Build Pro is doing right now, so Chalk can
+/// talk about running tasks without being asked to look them up. Empty without Pro or tasks.
+pub fn main_chat_note(st: &Arc<AppState>, username: &str) -> String {
+    if pro_state(&st.entitlements, username) != ProState::Active {
+        return String::new();
+    }
+    let lines = st.buildpro.read(|core, now| {
+        let mut rows: Vec<_> = core.tasks.values().map(|s| &s.rec).filter(|t| t.username == username).collect();
+        rows.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+        let recent = now - 6 * 3600;
+        rows.into_iter()
+            .filter(|t| t.is_live() || needs_attention(t) || t.created_at >= recent)
+            .take(5)
+            .map(|t| format!("- {}", task_line(core, t, now)))
+            .collect::<Vec<_>>()
+    });
+    let mut s = String::from(
+        "\n\n# Build (Chalk Pro)\nBuild Pro changes code on the person's own computer. For a code change, talk it through first: ask what is unclear and suggest an approach in a few sentences. When the plan is clear, call buildpro_propose_plan so they can tap Build it. Call buildpro_start_task directly only when they say to just build it. Use buildpro_task_status for details on a task.\n",
+    );
+    if lines.is_empty() {
+        s.push_str("No Build tasks right now.\n");
+    } else {
+        s.push_str("Build tasks now (newest first):\n");
+        for l in lines {
+            s.push_str(&l);
+            s.push('\n');
+        }
+    }
+    s
+}
+
 /// What the model is told when a start is refused. Honest about offline.
 fn create_error_text(e: CreateError, project: &str) -> String {
     match e {
@@ -406,16 +482,16 @@ pub fn manager_prompt(st: &Arc<AppState>, username: &str, name: &str) -> String 
         out
     });
     format!(
-        "You are Chalk's Build manager for {name}. You do not write or change code yourself. A separate build agent runs on {name}'s own computer and does the work. You pass {name}'s requests to it, tell {name} what it reports, and keep them posted.\n\
+        "You are Chalk's Build planner for {name}. You do not write or change code yourself: a separate build agent runs on {name}'s own computer and does the work. Your job is to agree on a clear plan with {name} and hand it over.\n\
          \n\
          How you work:\n\
-         - When {name} asks for a change, call buildpro_start_task with their request. Use their own words and the detail they gave; never add requirements of your own. Use kind \"inspect\" for questions about the code and \"edit\" for changes.\n\
-         - To keep going on something that already finished, start a new task with parent_task_id set to the finished one.\n\
-         - Use buildpro_task_status to say how a task is going. Never say a task is done until it reports so. Use buildpro_cancel_task to stop one when asked.\n\
-         - When a task waits for approval, say so in a few words and tell {name} to answer it on the Build page.\n\
+         - Talk the change through: understand what {name} wants, ask at most one or two short questions when something important is unclear, and suggest an approach in a few plain sentences. Use buildpro_project_context to see what the project is.\n\
+         - As soon as the plan is clear, call buildpro_propose_plan with a complete plan (the build agent starts with a fresh context, so include every decision). {name} taps Build it to start it.\n\
+         - If {name} says to just build it, or the request is already clear and small, propose the plan straight away without more questions.\n\
+         - Use buildpro_task_status to say how a task is going; never say a task is done until it reports so. Use buildpro_cancel_task to stop one when asked.\n\
          - If no project is picked and {name} has more than one, ask which. With one project, use it.\n\
-         - If their computer is offline, say so and offer to queue the task. Nothing starts until they agree.\n\
-         - Reply in one or two plain sentences. No code, no lists, no small talk, no explaining what you can't do.\n\
+         - If their computer is offline, say so; the plan can still be prepared.\n\
+         - Keep replies short and plain. No code.\n\
          \n\
          {state}\n\
          {}",
@@ -427,17 +503,17 @@ fn today_line() -> String {
     format!("Now: {}.", chrono::Local::now().format("%A %Y-%m-%d %H:%M"))
 }
 
-/// Adds a line from Build to the person's Build thread: a task ended or needs an answer.
+/// Adds a line from Build to the person's main conversation: a task ended or needs an answer.
 pub fn post_to_build_thread(st: &Arc<AppState>, note: &ThreadNote) {
     if pro_state(&st.entitlements, &note.user) != ProState::Active {
         return;
     }
     let artifact = json!({ "type": "artifact", "kind": "buildpro_task", "id": note.task_id, "title": note.title, "subtitle": note.subtitle });
     let text = note.text.clone();
+    // Into the main conversation: Build lives in the Build tab, and Chalk should know what it did.
     let _ = st.learners.update(&note.user, move |d| {
-        d.ensure_build_thread();
         let t = learner::now();
-        let thread = d.thread_for_chat_mut(BUILD_THREAD);
+        let thread = d.thread_for_chat_mut(learner::GENERAL_THREAD);
         thread.messages.push(StoredMessage {
             id: new_id("msg"),
             role: "assistant".into(),
