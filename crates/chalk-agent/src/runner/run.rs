@@ -6,7 +6,7 @@ use super::meta::{self, TaskMeta};
 use super::permissions::{Effects, JudgeEnv, Judgement, judge};
 use super::review::{self, Review};
 use super::scrub::Scrubber;
-use super::verify::{self, Facts, pick_command, run_shell, tail_chars};
+use super::verify::{self, Facts, pick_command, run_shell_env, tail_chars};
 use super::{Prepared, RunnerContext, TaskControl, one_line, plain_approval, state_label, summarize, task_ref};
 use crate::baseline::{AfterReport, Baseline, ChangeMonitor, ExternalSignal, ReportOptions};
 use crate::devdir::is_valid_id;
@@ -259,6 +259,7 @@ pub(super) async fn execute(ctx: &RunnerContext, start: StartTask, mut control: 
         resume_session: None,
         deny_paths: deny_paths(&root),
         allow_edit: start.kind == TaskKind::Edit,
+        env: worktree.as_ref().map(|w| w.build_env.clone()).unwrap_or_default(),
     };
     let _ = crate::devdir::create_dir_private(&spec.engine_home);
 
@@ -1510,6 +1511,15 @@ Do not overwrite changes you did not make.",
 
 // ── finishing: verify, decide, report ──
 
+/// How many tasks may run their build/test checks at the same time on this computer.
+fn check_slots() -> std::sync::Arc<tokio::sync::Semaphore> {
+    static SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1))).clone()
+}
+
+/// How many times a failed check is sent back to the coding engine before the task stops.
+const MAX_REPAIRS: usize = 3;
+
 fn not_run() -> CheckResult {
     CheckResult { command: None, status: CheckStatus::NotRun, output_tail: None }
 }
@@ -1544,7 +1554,7 @@ fn report_signature(report: &AfterReport) -> String {
 /// instead of the task stopping at the first failure.
 fn repair_prompt(build: &CheckResult, tests: &CheckResult) -> String {
     let mut s = String::from(
-        "Chalk ran the project's checks after your last turn, and they failed. Fix the problem, then finish with a short summary of what you changed. Do not reset, stash, switch branches or discard existing work.",
+        "Chalk ran the project's checks after your last turn, and they failed. Fix what your change broke, then finish with a short summary of what you changed. Do not reset, stash, switch branches or discard existing work. If a failure is clearly unrelated to your change (for example a timing-sensitive or flaky test, or a test that also fails without your change), do not rewrite unrelated code to make it pass: confirm it once with a quick targeted run, then stop and say so in your summary.",
     );
     for (name, r) in [("Build", build), ("Tests", tests)] {
         if r.status != CheckStatus::Failed {
@@ -1644,6 +1654,7 @@ impl Run<'_> {
     async fn run_check(
         &mut self,
         kind: CommandKind,
+        changed: &[String],
         control: &mut mpsc::UnboundedReceiver<TaskControl>,
         notes: &mut Vec<String>,
     ) -> Result<CheckResult, Stop> {
@@ -1664,75 +1675,121 @@ impl Run<'_> {
             notes.push(format!("No {word} command is known for this project, so that could not be checked."));
             return Ok(not_available());
         };
-        let policy = self.current_policy().await;
-        let (_, verdict) = policy.check_command(&command, &self.root, &self.root);
-        match verdict {
-            crate::policy::Verdict::Deny(why) => {
-                notes.push(format!("The {word} check was not run: {why}"));
+        let commands = match verify::plan_check(&command, word, &self.root, changed) {
+            verify::CheckPlan::Run(c) => c,
+            verify::CheckPlan::Skip(why) => {
+                notes.push(why.clone());
                 return Ok(CheckResult { command: Some(command), status: CheckStatus::NotRun, output_tail: Some(why) });
             }
-            crate::policy::Verdict::Ask(info) => {
-                let mut info = info;
-                let req = PermissionRequest {
-                    id: String::new(),
-                    kind: PermissionKind::Shell,
-                    title: format!("Run the project's {word} check"),
-                    command: Some(info.command.clone()),
-                    paths: info.paths.clone(),
-                };
-                let allowed = match self.review_flow(&req, &mut info).await {
-                    ReviewFlow::Allow => true,
-                    ReviewFlow::Deny(why) => {
-                        notes.push(format!("The {word} check was not run: {why}"));
-                        return Ok(CheckResult { command: Some(command), status: CheckStatus::NotRun, output_tail: Some(why) });
-                    }
-                    ReviewFlow::AskUser => self.ask_blocking(info, control).await?,
-                };
-                if !allowed {
-                    notes.push(format!("The {word} check was not run because it was not approved."));
-                    return Ok(CheckResult {
-                        command: Some(command),
-                        status: CheckStatus::NotRun,
-                        output_tail: Some("It was not approved.".to_string()),
-                    });
+        };
+        let shown = commands.join(" && ");
+        let policy = self.current_policy().await;
+        for one in &commands {
+            let (_, verdict) = policy.check_command(one, &self.root, &self.root);
+            match verdict {
+                crate::policy::Verdict::Deny(why) => {
+                    notes.push(format!("The {word} check was not run: {why}"));
+                    return Ok(CheckResult { command: Some(shown), status: CheckStatus::NotRun, output_tail: Some(why) });
                 }
+                crate::policy::Verdict::Ask(info) => {
+                    let mut info = info;
+                    let req = PermissionRequest {
+                        id: String::new(),
+                        kind: PermissionKind::Shell,
+                        title: format!("Run the project's {word} check"),
+                        command: Some(info.command.clone()),
+                        paths: info.paths.clone(),
+                    };
+                    let allowed = match self.review_flow(&req, &mut info).await {
+                        ReviewFlow::Allow => true,
+                        ReviewFlow::Deny(why) => {
+                            notes.push(format!("The {word} check was not run: {why}"));
+                            return Ok(CheckResult { command: Some(shown), status: CheckStatus::NotRun, output_tail: Some(why) });
+                        }
+                        ReviewFlow::AskUser => self.ask_blocking(info, control).await?,
+                    };
+                    if !allowed {
+                        notes.push(format!("The {word} check was not run because it was not approved."));
+                        return Ok(CheckResult {
+                            command: Some(shown),
+                            status: CheckStatus::NotRun,
+                            output_tail: Some("It was not approved.".to_string()),
+                        });
+                    }
+                }
+                crate::policy::Verdict::Allow => {}
             }
-            crate::policy::Verdict::Allow => {}
         }
-        self.activity(label.to_string(), None, Some(command.clone()));
-        let res = {
-            let run = run_shell(&command, &self.root, self.ctx.config.check_timeout);
-            tokio::pin!(run);
-            loop {
-                tokio::select! {
-                    r = &mut run => break r,
-                    ctl = next_control(control) => match ctl {
-                        TaskControl::Cancel => return Err(Stop::Cancel),
-                        TaskControl::Shutdown => return Err(Stop::Shutdown),
-                        TaskControl::Resolve { .. } => {}
-                    },
+        // Heavy builds of several tasks at once only slow each other down (and make timing
+        // sensitive tests fail), so the agent runs one task's checks at a time.
+        let permit = {
+            let slots = check_slots();
+            match slots.clone().try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    self.activity("Waiting for another task's checks to finish".to_string(), None, None);
+                    let wait = slots.acquire_owned();
+                    tokio::pin!(wait);
+                    loop {
+                        tokio::select! {
+                            p = &mut wait => match p {
+                                Ok(p) => break p,
+                                Err(_) => return Ok(not_run()),
+                            },
+                            ctl = next_control(control) => match ctl {
+                                TaskControl::Cancel => return Err(Stop::Cancel),
+                                TaskControl::Shutdown => return Err(Stop::Shutdown),
+                                TaskControl::Resolve { .. } => {}
+                            },
+                        }
+                    }
                 }
             }
         };
-        if let Some(e) = res.spawn_error {
-            notes.push(format!("The {word} check could not be started: {e}"));
-            return Ok(CheckResult { command: Some(command), status: CheckStatus::NotRun, output_tail: Some(e) });
+        self.activity(label.to_string(), None, Some(shown.clone()));
+        let env = self.worktree.as_ref().map(|w| w.build_env.clone()).unwrap_or_default();
+        let mut ok = true;
+        let mut tails = String::new();
+        for one in &commands {
+            let res = {
+                let run = run_shell_env(one, &self.root, self.ctx.config.check_timeout, &env);
+                tokio::pin!(run);
+                loop {
+                    tokio::select! {
+                        r = &mut run => break r,
+                        ctl = next_control(control) => match ctl {
+                            TaskControl::Cancel => return Err(Stop::Cancel),
+                            TaskControl::Shutdown => return Err(Stop::Shutdown),
+                            TaskControl::Resolve { .. } => {}
+                        },
+                    }
+                }
+            };
+            if let Some(e) = res.spawn_error {
+                notes.push(format!("The {word} check could not be started: {e}"));
+                return Ok(CheckResult { command: Some(shown), status: CheckStatus::NotRun, output_tail: Some(e) });
+            }
+            if res.timed_out {
+                tails.push_str(&format!("`{one}` did not finish within {} seconds and was stopped.\n", self.ctx.config.check_timeout.as_secs()));
+            }
+            tails.push_str(&res.tail);
+            if !res.ok {
+                ok = false;
+                break;
+            }
         }
-        let mut tail = tail_chars(&res.tail, 4000);
-        if res.timed_out {
-            tail = format!("The command did not finish within {} seconds and was stopped.\n{tail}", self.ctx.config.check_timeout.as_secs());
-        }
-        let tail = self.em.scrub.text(&tail);
+        drop(permit);
+        let tail = self.em.scrub.text(&tail_chars(&tails, 4000));
         if !tail.trim().is_empty() {
             self.log(LogStream::Stdout, tail_chars(&tail, 2000));
         }
         {
             let mut reg = self.ctx.registry.lock().await;
-            let _ = reg.record_command_result(&self.start.project_id, kind, &command, res.ok);
+            let _ = reg.record_command_result(&self.start.project_id, kind, &command, ok);
         }
         Ok(CheckResult {
-            command: Some(command),
-            status: if res.ok { CheckStatus::Passed } else { CheckStatus::Failed },
+            command: Some(shown),
+            status: if ok { CheckStatus::Passed } else { CheckStatus::Failed },
             output_tail: Some(tail),
         })
     }
@@ -1871,6 +1928,7 @@ impl Run<'_> {
             resume_session: None,
             deny_paths: deny_paths(&self.main_root),
             allow_edit: true,
+            env: Vec::new(),
         };
         let mut session = match timeout(self.ctx.config.engine_start_timeout, self.engine.start(spec)).await {
             Ok(Ok(s)) => s,
@@ -1959,12 +2017,22 @@ impl Run<'_> {
         let mut ran_checks = false;
         if kind == TaskKind::Edit && matches!(end, End::Finished { .. }) && report_error.is_none() {
             self.activity("Checking the result".to_string(), None, None);
+            let mut repairs = 0usize;
             loop {
                 let mut checked = true;
-                match self.run_check(CommandKind::Build, control, &mut notes).await {
+                let changed_now: Vec<String> = report.changed_files.iter().map(|f| f.path.clone()).collect();
+                // Notes from an earlier round are replaced by this round's.
+                notes.retain(|n| !n.contains("check was not run") && !n.contains("could not be checked"));
+                match self.run_check(CommandKind::Build, &changed_now, control, &mut notes).await {
                     Ok(b) => {
                         build = b;
-                        match self.run_check(CommandKind::Test, control, &mut notes).await {
+                        // A build that does not compile cannot be tested; send it back first.
+                        let tested = if build.status == CheckStatus::Failed {
+                            Ok(not_run())
+                        } else {
+                            self.run_check(CommandKind::Test, &changed_now, control, &mut notes).await
+                        };
+                        match tested {
                             Ok(t) => {
                                 tests = t;
                                 ran_checks = true;
@@ -1991,6 +2059,11 @@ impl Run<'_> {
                 if !matches!(end, End::Finished { .. }) || Instant::now() >= self.deadline {
                     break;
                 }
+                if repairs >= MAX_REPAIRS {
+                    self.log_system(format!("The checks still fail after {MAX_REPAIRS} attempts to fix them, so the task stops here."));
+                    break;
+                }
+                repairs += 1;
                 // Remember the current shape of the work tree before asking for a fix, so a turn
                 // that changes nothing does not loop forever.
                 if let Ok(after) = self.baseline.report_after(&ReportOptions::default()).await {

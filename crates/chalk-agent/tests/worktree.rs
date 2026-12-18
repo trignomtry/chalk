@@ -80,3 +80,34 @@ async fn ignored_build_caches_are_shared_from_the_main_project_and_stay_out_of_t
     assert!(wt.patch().await.unwrap().is_empty());
     wt.remove().await;
 }
+
+/// A Rust task gets its own copy-on-write clone of the project's Cargo build directory, so it
+/// starts warm but never shares Cargo's lock (or its fingerprints) with other tasks.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_rust_worktree_gets_a_private_warm_cargo_build_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    git(repo, &["init", "-q"]);
+    std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-qm", "base"]);
+    std::fs::create_dir_all(repo.join("target/debug")).unwrap();
+    std::fs::write(repo.join("target/debug/cached.bin"), "prebuilt\n").unwrap();
+
+    let wt = Worktree::create(repo, "tsk_abcdef0123456780").await.unwrap();
+    let dir = wt.build_env.iter().find(|(k, _)| k == "CARGO_BUILD_BUILD_DIR").map(|(_, v)| std::path::PathBuf::from(v));
+    let dir = dir.expect("a private Cargo build directory");
+    assert!(!dir.starts_with(&wt.path), "it lives outside the worktree, so it is never a change");
+    assert_eq!(std::fs::read_to_string(dir.join("debug/cached.bin")).unwrap(), "prebuilt\n");
+    // Writing to the clone leaves the person's own cache alone.
+    std::fs::write(dir.join("debug/cached.bin"), "task build\n").unwrap();
+    assert_eq!(std::fs::read_to_string(repo.join("target/debug/cached.bin")).unwrap(), "prebuilt\n");
+    assert!(std::fs::symlink_metadata(wt.path.join("target")).is_err(), "the shared target/ is not linked");
+    assert!(wt.patch().await.unwrap().is_empty());
+    wt.remove().await;
+    assert!(!dir.exists(), "removing the worktree removes its build directory");
+}

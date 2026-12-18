@@ -223,6 +223,15 @@ impl AppState {
         Some((op, client.with_meter_for(self.usage.clone(), username, op.metric(), weight)))
     }
 
+    /// The context window of the model a route alias resolves to for `username`, when it is known.
+    pub fn context_window_for_alias(&self, username: &str, alias: &str) -> Option<u32> {
+        let tier = self.entitlements.tier_of(username);
+        let table = self.routing.table();
+        let (op, client) =
+            routing::resolve_alias(&table, alias, tier, &self.model_for(""), Some(&self.inference))?;
+        routing::context_window(&table.route(op, tier), &client)
+    }
+
     /// The model a student chats with: their saved Ollama choice, else the server default.
     /// The in-process mistral.rs engine is server-wide, so its loaded model is used as-is.
     pub fn model_for(&self, selected: &str) -> ModelClient {

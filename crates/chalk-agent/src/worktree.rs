@@ -163,6 +163,9 @@ pub struct Worktree {
     pub task_id: String,
     /// The branch the person had checked out (the worktree itself is detached).
     pub source_branch: Option<String>,
+    /// Extra environment for everything that runs in this worktree (the engine and the checks).
+    /// For a Rust project this points Cargo at the task's own warm build directory.
+    pub build_env: Vec<(String, String)>,
 }
 
 impl Worktree {
@@ -189,13 +192,23 @@ impl Worktree {
             let _ = git(&root, &["worktree", "remove", "--force", &path.to_string_lossy()], None, 64 * 1024).await;
             let _ = std::fs::remove_dir_all(&path);
         }
+        let _ = std::fs::remove_dir_all(build_dir_of(&root, task_id));
         let path_s = path.to_string_lossy().to_string();
         let out = git(&root, &["worktree", "add", "--detach", "--force", &path_s, &base], None, 1024 * 1024).await?;
         if !out.ok() {
             return Err(failed(&out, "worktree add"));
         }
-        let mut wt = Worktree { repo: root, path, base, start_tree: String::new(), task_id: task_id.to_string(), source_branch };
+        let mut wt = Worktree {
+            repo: root,
+            path,
+            base,
+            start_tree: String::new(),
+            task_id: task_id.to_string(),
+            source_branch,
+            build_env: Vec::new(),
+        };
         wt.mirror_uncommitted().await?;
+        wt.private_cargo_dir().await;
         wt.link_shared_caches().await;
         wt.start_tree = wt.snapshot_tree().await?;
         Ok(wt)
@@ -205,6 +218,31 @@ impl Worktree {
     /// caches, …) into the worktree when they exist. Without this every task compiles every
     /// dependency from scratch; the caches are git-ignored so the worktree still stays clean and
     /// only source changes are ever applied back.
+    /// Give a Rust task its own Cargo build directory, cloned copy-on-write from the project's
+    /// existing one (APFS `clonefile`, or a reflink on Linux), so it starts warm, costs almost no
+    /// disk, and never waits on or invalidates another task's (or the person's own) build. A
+    /// symlinked shared `target/` made parallel tasks block on Cargo's lock and rebuild each
+    /// other's crates. When the file system cannot clone, the shared cache is linked as before.
+    async fn private_cargo_dir(&mut self) {
+        if !self.repo.join("Cargo.toml").is_file() {
+            return;
+        }
+        let Some(src) = cargo_build_dir(&self.repo).await else { return };
+        let dst = build_dir_of(&self.repo, &self.task_id);
+        let _ = std::fs::remove_dir_all(&dst);
+        if let Some(parent) = dst.parent()
+            && create_dir_private(parent).is_err()
+        {
+            return;
+        }
+        let ready = if src.is_dir() { clone_tree(&src, &dst).await } else { std::fs::create_dir_all(&dst).is_ok() };
+        if !ready {
+            let _ = std::fs::remove_dir_all(&dst);
+            return;
+        }
+        self.build_env.push(("CARGO_BUILD_BUILD_DIR".into(), dst.to_string_lossy().into_owned()));
+    }
+
     async fn link_shared_caches(&self) {
         const CACHE_DIRS: &[&str] = &[
             "target",
@@ -251,7 +289,13 @@ impl Worktree {
             }
         }
         found.sort();
+        let private_cargo = self.build_env.iter().any(|(k, _)| k == "CARGO_BUILD_BUILD_DIR");
         for rel in found {
+            // A task with its own Cargo build directory gets a fresh, private `target/` for final
+            // artifacts too, instead of writing into the person's.
+            if private_cargo && rel.file_name().is_some_and(|n| n == "target") {
+                continue;
+            }
             let src = self.repo.join(&rel);
             let dst = self.path.join(&rel);
             if dst.exists() || std::fs::symlink_metadata(&dst).is_ok() {
@@ -402,8 +446,59 @@ impl Worktree {
         if self.path.starts_with(self.repo.join(DIR)) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+        let _ = std::fs::remove_dir_all(build_dir_of(&self.repo, &self.task_id));
         let _ = git(&self.repo, &["worktree", "prune"], None, 1024 * 1024).await;
     }
+}
+
+/// Where a task's private Cargo build directory lives: beside the worktrees (outside the worktree
+/// itself, so it never shows up as a change), in a folder named `target` so sync tools and
+/// backups that skip `target/` skip it too.
+pub fn build_dir_of(repo: &Path, task_id: &str) -> PathBuf {
+    repo.join(DIR).join(".build").join(task_id).join("target")
+}
+
+/// The project's Cargo build directory (where intermediate artifacts live), which may be outside
+/// the project when the person configured a shared `build.build-dir`.
+async fn cargo_build_dir(repo: &Path) -> Option<PathBuf> {
+    let mut candidates = vec![PathBuf::from("cargo")];
+    if let Some(home) = crate::util::home_dir() {
+        candidates.push(home.join(".cargo").join("bin").join("cargo"));
+    }
+    for cargo in candidates {
+        let mut cmd = Command::new(&cargo);
+        cmd.args(["metadata", "--no-deps", "--format-version", "1", "--offline"])
+            .current_dir(repo)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .env_remove("CARGO_TARGET_DIR")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(60), cmd.output()).await else { continue };
+        if !out.status.success() {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+        let dir = v.get("build_directory").or_else(|| v.get("target_directory")).and_then(|d| d.as_str())?;
+        return Some(PathBuf::from(dir));
+    }
+    None
+}
+
+/// Copy-on-write clone of a directory tree; `false` when the file system cannot clone (a full copy
+/// of a build cache would be too slow and too big to be worth it).
+async fn clone_tree(src: &Path, dst: &Path) -> bool {
+    let mut cmd = Command::new("cp");
+    #[cfg(target_os = "macos")]
+    cmd.arg("-c").arg("-R");
+    #[cfg(target_os = "linux")]
+    cmd.arg("-R").arg("--reflink=always");
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    return false;
+    cmd.arg(src).arg(dst).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    matches!(tokio::time::timeout(Duration::from_secs(180), cmd.status()).await, Ok(Ok(s)) if s.success())
 }
 
 /// Best-effort symlink for a shared cache directory (skipped where symlinks are unavailable).

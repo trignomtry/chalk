@@ -70,6 +70,7 @@ impl Harness {
             resume_session: None,
             deny_paths: deny.iter().map(|s| s.to_string()).collect(),
             allow_edit,
+            env: Vec::new(),
         }
     }
     fn edit_spec(&self, instruction: &str) -> EngineRunSpec {

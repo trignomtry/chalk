@@ -98,6 +98,145 @@ pub fn pick_command(list: &[VerifiedCommand]) -> Option<String> {
     list.iter().enumerate().min_by_key(|(i, c)| (rank(c), *i)).map(|(_, c)| c.command.clone())
 }
 
+/// What to run for one check, after looking at what the task changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckPlan {
+    /// Run these commands in order (stop at the first failure).
+    Run(Vec<String>),
+    /// Nothing the command covers changed; the reason, in plain words.
+    Skip(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ecosystem {
+    Rust,
+    Js,
+    Python,
+    Go,
+    Unknown,
+}
+
+fn ecosystem(command: &str) -> Ecosystem {
+    match command.split_whitespace().next().unwrap_or("") {
+        "cargo" => Ecosystem::Rust,
+        "npm" | "pnpm" | "yarn" | "bun" | "npx" | "node" | "deno" => Ecosystem::Js,
+        "pytest" | "python" | "python3" | "uv" | "poetry" | "tox" | "hatch" => Ecosystem::Python,
+        "go" => Ecosystem::Go,
+        _ => Ecosystem::Unknown,
+    }
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn ext(path: &str) -> &str {
+    let name = file_name(path);
+    name.rsplit_once('.').map(|(_, e)| e).unwrap_or("")
+}
+
+fn touches(eco: Ecosystem, path: &str) -> bool {
+    let name = file_name(path);
+    match eco {
+        Ecosystem::Rust => {
+            matches!(ext(path), "rs" | "wit")
+                || matches!(name, "Cargo.toml" | "Cargo.lock" | "build.rs")
+                || name.starts_with("rust-toolchain")
+                || path.starts_with(".cargo/")
+                || path.contains("/.cargo/")
+        }
+        Ecosystem::Js => {
+            matches!(
+                ext(path),
+                "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" | "vue" | "svelte" | "astro" | "json" | "css" | "scss" | "html"
+            ) || name.starts_with(".babelrc")
+                || name.starts_with(".eslintrc")
+        }
+        Ecosystem::Python => {
+            matches!(ext(path), "py" | "pyi" | "cfg" | "toml" | "ini") || name.starts_with("requirements")
+        }
+        Ecosystem::Go => matches!(ext(path), "go") || matches!(name, "go.mod" | "go.sum"),
+        Ecosystem::Unknown => true,
+    }
+}
+
+fn language(eco: Ecosystem) -> &'static str {
+    match eco {
+        Ecosystem::Rust => "Rust",
+        Ecosystem::Js => "JavaScript or web",
+        Ecosystem::Python => "Python",
+        Ecosystem::Go => "Go",
+        Ecosystem::Unknown => "",
+    }
+}
+
+/// The folder (relative to `root`, `""` for the root) of the Cargo package that owns `path`.
+fn cargo_package_of(root: &Path, path: &str) -> Option<String> {
+    let mut dir = Path::new(path).parent();
+    while let Some(d) = dir {
+        let rel = d.to_string_lossy().replace('\\', "/");
+        if root.join(d).join("Cargo.toml").is_file() {
+            return Some(rel);
+        }
+        if rel.is_empty() {
+            break;
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+/// Decide what one check runs. Edits that cannot affect a command's language skip it (a CSS
+/// change does not need `cargo test`), and the project's own `cargo build` / `cargo test` are
+/// narrowed to the Cargo packages the task changed, each by its own manifest, so a change to a
+/// helper crate builds and tests that crate instead of the whole application.
+pub fn plan_check(command: &str, word: &str, root: &Path, changed: &[String]) -> CheckPlan {
+    let eco = ecosystem(command);
+    // Nothing changed: the check confirms the project is still healthy, as before.
+    if changed.is_empty() {
+        return CheckPlan::Run(vec![command.to_string()]);
+    }
+    let relevant: Vec<&String> = changed.iter().filter(|p| touches(eco, p)).collect();
+    if relevant.is_empty() {
+        return CheckPlan::Skip(format!("No {} files changed, so the {word} check was not run.", language(eco)));
+    }
+    let trimmed = command.trim();
+    if eco != Ecosystem::Rust || !matches!(trimmed, "cargo build" | "cargo test") {
+        return CheckPlan::Run(vec![command.to_string()]);
+    }
+    let mut packages: Vec<String> = Vec::new();
+    for p in &relevant {
+        match cargo_package_of(root, p) {
+            Some(pkg) => {
+                if !packages.contains(&pkg) {
+                    packages.push(pkg);
+                }
+            }
+            // A Rust file outside any package (or a root-level Cargo file): check everything.
+            None => return CheckPlan::Run(vec![command.to_string()]),
+        }
+    }
+    // The root package also depends on path crates; changing one can break the root's build.
+    if trimmed == "cargo build" && !packages.iter().any(String::is_empty) && root.join("Cargo.toml").is_file() {
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
+        if packages.iter().any(|p| manifest.contains(&format!("path = \"{p}\""))) {
+            packages.push(String::new());
+        }
+    }
+    packages.sort();
+    let mut commands = Vec::new();
+    for pkg in packages {
+        if pkg.is_empty() {
+            commands.push(trimmed.to_string());
+        } else if pkg.contains(['\'', '"', '\\', '$', '`']) {
+            return CheckPlan::Run(vec![command.to_string()]);
+        } else {
+            commands.push(format!("{trimmed} --manifest-path '{pkg}/Cargo.toml'"));
+        }
+    }
+    CheckPlan::Run(commands)
+}
+
 /// What running a shell command produced.
 #[derive(Debug, Clone)]
 pub struct ShellResult {
@@ -160,6 +299,12 @@ impl Drop for GroupKill {
 /// finishes). stdin is closed, the environment is told to be non-interactive and offline-minded,
 /// and the whole process group is killed on timeout or when the returned future is dropped.
 pub async fn run_shell(command: &str, cwd: &Path, timeout: Duration) -> ShellResult {
+    run_shell_env(command, cwd, timeout, &[]).await
+}
+
+/// [`run_shell`] with extra environment variables (for example the task's own Cargo build
+/// directory).
+pub async fn run_shell_env(command: &str, cwd: &Path, timeout: Duration, extra_env: &[(String, String)]) -> ShellResult {
     #[cfg(windows)]
     let mut cmd = {
         let mut c = tokio::process::Command::new("cmd");
@@ -187,6 +332,9 @@ pub async fn run_shell(command: &str, cwd: &Path, timeout: Duration) -> ShellRes
         .env("YARN_ENABLE_NETWORK", "0")
         .env("PIP_NO_INDEX", "1")
         .env("GOPROXY", "off");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     #[cfg(unix)]
     cmd.process_group(0);
     let mut child = match cmd.spawn() {
@@ -314,6 +462,36 @@ mod tests {
         assert_eq!(pick_command(&[c("a", Some(false)), c("b", None)]).as_deref(), Some("b"));
         assert_eq!(pick_command(&[c("a", Some(false))]).as_deref(), Some("a"));
         assert_eq!(pick_command(&[c("a", None), c("b", None)]).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn checks_only_cover_what_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"app\"\n[dependencies]\nproto = { path = \"crates/proto\" }\n").unwrap();
+        for c in ["crates/proto", "crates/agent"] {
+            std::fs::create_dir_all(root.join(c).join("src")).unwrap();
+            std::fs::write(root.join(c).join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        }
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // Web files only: no Rust check.
+        assert!(matches!(plan_check("cargo build", "build", root, &s(&["src/app.js", "src/style.css"])), CheckPlan::Skip(_)));
+        assert_eq!(plan_check("cargo test", "tests", root, &[]), CheckPlan::Run(s(&["cargo test"])));
+        // A helper crate with its own manifest is checked on its own.
+        assert_eq!(
+            plan_check("cargo test", "tests", root, &s(&["crates/agent/src/lib.rs", "README.md"])),
+            CheckPlan::Run(s(&["cargo test --manifest-path 'crates/agent/Cargo.toml'"]))
+        );
+        // A path dependency of the root also rebuilds the root.
+        assert_eq!(
+            plan_check("cargo build", "build", root, &s(&["crates/proto/src/lib.rs"])),
+            CheckPlan::Run(s(&["cargo build", "cargo build --manifest-path 'crates/proto/Cargo.toml'"]))
+        );
+        assert_eq!(plan_check("cargo test", "tests", root, &s(&["src/main.rs"])), CheckPlan::Run(s(&["cargo test"])));
+        // Commands Chalk does not understand still run whenever anything changed.
+        assert_eq!(plan_check("make check", "tests", root, &s(&["src/app.js"])), CheckPlan::Run(s(&["make check"])));
+        assert!(matches!(plan_check("npm test", "tests", root, &s(&["src/main.rs"])), CheckPlan::Skip(_)));
+        assert_eq!(plan_check("cargo build --release", "build", root, &s(&["src/main.rs"])), CheckPlan::Run(s(&["cargo build --release"])));
     }
 
     #[test]

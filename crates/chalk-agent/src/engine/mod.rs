@@ -39,6 +39,9 @@ pub struct EngineRunSpec {
     pub deny_paths: Vec<String>,
     /// Whether the engine may edit at all (false for `Inspect`).
     pub allow_edit: bool,
+    /// Extra environment for the engine and every command it runs (for example the task's own
+    /// Cargo build directory).
+    pub env: Vec<(String, String)>,
 }
 
 /// What kind of thing an engine is asking permission for.

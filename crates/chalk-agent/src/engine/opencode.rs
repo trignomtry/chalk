@@ -429,7 +429,8 @@ fn policy(action: &str, resource: &str, effect: &str) -> Value {
 pub fn build_config(spec: &EngineRunSpec, key_file: &Path, rules: &[Value]) -> Value {
     let alias = &spec.llm.model;
     let context = spec.llm.context_window.unwrap_or(128_000).max(4_096) as u64;
-    let output = (context / 4).clamp(1_024, 16_000);
+    // The proxy caps a Build Pro answer at 32k tokens; reasoning counts towards it.
+    let output = (context / 4).clamp(1_024, 32_000);
     let input_kinds = if spec.llm.supports_images { json!(["text", "image"]) } else { json!(["text"]) };
     json!({
         "model": format!("{PROVIDER_ID}/{alias}"),
@@ -489,8 +490,9 @@ pub fn build_prompt(spec: &EngineRunSpec) -> String {
         s.push_str("- This is a read-only task: prefer reading and explaining. An edit needs the person's approval and would mean the repository is no longer unchanged.\n");
     }
     s.push_str("- Start by writing a short checklist of the steps you will take with the todo tool (3 to 7 steps). Write each step for the person who asked, in plain everyday language, not developer jargon. Update the checklist as you go: mark a step in progress when you start it and done when it is finished. This checklist is shown to the person in Chalk.\n");
-    s.push_str("- Work efficiently: once you understand the problem, start making changes. Prefer fast incremental checks while you work; save slow release builds and the full test suite for the end.\n");
-    s.push_str("- Before you finish, remove temporary or scratch files you created, rebuild any generated files your changes affect (for example dist or wasm outputs), and run the relevant build and tests.\n");
+    s.push_str("- Work efficiently: read only what you need, then start making changes. Do not re-read files you have already read unless they changed.\n");
+    s.push_str("- When you finish, Chalk itself builds and tests the parts of the project you changed and sends any failure back to you, so do not run the whole test suite or slow release builds yourself unless the person asked for them. While you work, use quick targeted checks instead (one test, `cargo check` on the crate you changed, `node --check`).\n");
+    s.push_str("- Before you finish, remove temporary or scratch files you created and rebuild any generated files your changes affect (for example dist or wasm outputs).\n");
     s.push_str("- The task has a time limit. If you receive a wrap-up reminder, stop exploring, finish the current change, clean up, verify and report.\n");
     s.push_str("- When you finish, say plainly what you did, what you verified and what you did not do.\n");
     if let Some(ctx) = spec.context.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
@@ -686,7 +688,7 @@ fn engine_env(spec: &EngineRunSpec, opts: &OpenCodeOptions, password: &str, conf
             }
         }
     }
-    for (k, v) in &opts.extra_env {
+    for (k, v) in spec.env.iter().chain(opts.extra_env.iter()) {
         env.retain(|(ek, _)| ek != k);
         env.push((k.clone(), v.clone()));
     }
@@ -2371,6 +2373,7 @@ mod tests {
             resume_session: None,
             deny_paths: vec![".env".into(), "**/*.pem".into(), "secrets/".into()],
             allow_edit: true,
+            env: Vec::new(),
         }
     }
 

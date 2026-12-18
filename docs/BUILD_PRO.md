@@ -372,11 +372,25 @@ returns them as `memory[]`. If the memory store is not active for a person the s
   commits yet) falls back to the old behaviour: the task works directly in the folder and an
   overlapping edit waits for it.
 * A conflicting apply is reconciled by a second coding-agent pass. If no model is available for that
-  pass, the apply fails, the task says so, and the worktree is kept so nothing is lost. Ignored
-  build caches that already exist in the project (`target/`, `node_modules/`, Gradle/Next/etc.
-  caches) are symlinked into the worktree so builds and tests reuse them instead of compiling every
-  dependency from scratch; a cache that does not exist yet still has to be built or installed once.
+  pass, the apply fails, the task says so, and the worktree is kept so nothing is lost.
+* **Build caches.** A Rust task gets its own Cargo build directory: the project's existing one
+  (wherever `cargo metadata` says it is, including a shared `build.build-dir`) is cloned
+  copy-on-write (APFS `clonefile`, or a reflink on Linux) to `.chalk-worktrees/.build/<task>/target`
+  and handed to the engine and the checks as `CARGO_BUILD_BUILD_DIR`. It starts warm, costs almost
+  no disk, and never takes Cargo's lock away from the person or another task (a shared `target/`
+  made parallel tasks wait on each other and rebuild each other's crates). It is removed with the
+  worktree. Where the file system cannot clone, and for other ecosystems, ignored caches that
+  already exist (`target/`, `node_modules/`, Gradle/Next/etc.) are symlinked into the worktree.
   Sensitive ignored files such as `.env` are never linked.
+* **Checks cover what changed.** A check is skipped when no file of its language changed (a CSS
+  edit does not run `cargo test`), and the detected `cargo build` / `cargo test` are narrowed to
+  the Cargo packages the task touched (`--manifest-path`; a changed path dependency of the root
+  also rebuilds the root). One task's checks run at a time on a computer, and a failed check goes
+  back to the engine at most three times.
+* **Context window.** The cloud tells the agent the model's context window (`contextWindow` on the
+  route in `routing.json`, else the known size of the model), so the engine compacts its history
+  only when it is really full. Too small a window made it forget what it had just read, re-read
+  it, and compact again every minute.
 * The task token sits in the persisted command queue (`hub.json`, mode `0600`) until the agent acknowledges
   the command; it is task-scoped, hashed everywhere else, and short-lived.
 * State is one JSON snapshot rewritten on change behind one lock: fine for an invite-only tier, not meant for

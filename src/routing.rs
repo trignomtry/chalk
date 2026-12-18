@@ -150,6 +150,9 @@ pub struct Route {
     /// Engine to use instead of the server's: `opencode`, `ollama` or `mistralrs`. Only used when
     /// that engine is enabled and configured on this server; otherwise the server's is kept.
     pub provider: Option<String>,
+    /// The model's context window in tokens, told to coding agents so they only compact their
+    /// history when it is really full. `null` uses [`known_context_window`] for the model.
+    pub context_window: Option<u32>,
 }
 
 impl Route {
@@ -173,6 +176,9 @@ impl Route {
             if think_from_id(t).is_none() {
                 return Err(format!("`{t}` is not a reasoning level (off, low, medium or max)"));
             }
+        }
+        if self.context_window.is_some_and(|c| !(4_096..=10_000_000).contains(&c)) {
+            return Err("contextWindow must be between 4096 and 10000000".into());
         }
         if self.token_weight.is_some_and(|w| !(w.is_finite() && w > 0.0 && w <= 1_000.0)) {
             return Err("tokenWeight must be a positive number up to 1000".into());
@@ -380,6 +386,36 @@ pub fn apply_route(base: &ModelClient, route: &Route, engine: Option<&Arc<crate:
     client
 }
 
+/// The context window, in tokens, of well-known models (matched on the model id). Coding agents
+/// compact their history when it nears this size, so guessing too small makes them forget what
+/// they just read and read it again. `None` when the model is not known.
+pub fn known_context_window(model: &str) -> Option<u32> {
+    let m = model.trim().to_ascii_lowercase();
+    let m = m.rsplit('/').next().unwrap_or(&m);
+    let table: &[(&str, u32)] = &[
+        ("deepseek-v4", 1_000_000),
+        ("deepseek-v3", 128_000),
+        ("deepseek", 128_000),
+        ("kimi-k2", 262_144),
+        ("glm-5", 200_000),
+        ("glm-4.6", 200_000),
+        ("glm-4.5", 128_000),
+        ("qwen3-coder", 262_144),
+        ("minimax-m2", 196_608),
+        ("gpt-5", 400_000),
+        ("gpt-4.1", 1_000_000),
+        ("claude", 200_000),
+        ("gemini", 1_000_000),
+    ];
+    table.iter().find(|(prefix, _)| m.starts_with(prefix)).map(|(_, n)| *n)
+}
+
+/// The context window to tell a coding agent about for a route: the route's own setting, else the
+/// known size of the model it resolves to.
+pub fn context_window(route: &Route, client: &ModelClient) -> Option<u32> {
+    route.context_window.or_else(|| known_context_window(&client.model))
+}
+
 /// Resolves a route alias such as `chalk-build-pro` to the operation it names and the concrete
 /// model client to use for `tier`. `None` when the alias is unknown. Pure; the caller attaches
 /// the meter (see `AppState::model_for_alias`) and checks the operation's feature.
@@ -405,6 +441,20 @@ mod tests {
         build::{BuildHub, test_state},
         usage::{Limits, Meter},
     };
+
+    #[test]
+    fn context_windows_of_known_models() {
+        assert_eq!(known_context_window("deepseek-v4.1-flash"), Some(1_000_000));
+        assert_eq!(known_context_window("opencode-go/DeepSeek-V4.1-Flash"), Some(1_000_000));
+        assert_eq!(known_context_window("kimi-k2.5"), Some(262_144));
+        assert_eq!(known_context_window("some-local-model"), None);
+        let mut c = server_client();
+        c.model = "deepseek-v4.1-flash".into();
+        assert_eq!(context_window(&Route::default(), &c), Some(1_000_000));
+        let r = Route { context_window: Some(64_000), ..Route::default() };
+        assert_eq!(context_window(&r, &c), Some(64_000));
+        assert!(Route { context_window: Some(10), ..Route::default() }.check().is_err());
+    }
 
     fn server_client() -> ModelClient {
         let mut c = ModelClient::from_env(reqwest::Client::new());
@@ -486,6 +536,7 @@ mod tests {
                 think: Some("low".into()),
                 token_weight: Some(2.0),
                 provider: None,
+                context_window: None,
             },
         );
         let base = server_client();
@@ -514,6 +565,7 @@ mod tests {
             think: Some("sideways".into()),
             token_weight: None,
             provider: Some("openai".into()),
+            context_window: None,
         };
         let c = apply_route(&base, &odd, None);
         assert_eq!((c.model.as_str(), c.max_tokens, c.think, c.provider), ("server-model", 32_768, Think::Max, base.provider));
@@ -671,11 +723,11 @@ mod tests {
 
     #[test]
     fn a_route_never_carries_provider_secrets() {
-        // A route is only these five optional fields; there is nowhere to put a key.
+        // A route is only these six optional fields; there is nowhere to put a key.
         let v = serde_json::to_value(Route::default()).unwrap();
         let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["maxTokens", "model", "provider", "think", "tokenWeight"]);
+        assert_eq!(keys, ["contextWindow", "maxTokens", "model", "provider", "think", "tokenWeight"]);
         // An unknown field (say, someone pastes an apiKey into the file) is not read or kept.
         let t = RoutingTable::parse(r#"{ "routes": { "chat": { "pro": { "apiKey": "sk-secret-123" } } } }"#).unwrap();
         assert!(!serde_json::to_string(&t).unwrap().contains("sk-secret-123"));

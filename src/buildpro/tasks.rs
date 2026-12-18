@@ -152,6 +152,8 @@ pub struct StartArgs {
     pub context: Option<String>,
     /// `<public url>/api/agent/llm/v1`
     pub llm_base: String,
+    /// The model's context window, when known, so the agent's engine does not compact early.
+    pub context_window: Option<u32>,
     pub limits: TaskLimits,
 }
 
@@ -220,6 +222,7 @@ pub fn create_task(st: &Arc<AppState>, user: &str, mut new: NewTask) -> Result<T
         new,
         context,
         llm_base: format!("{}/api/agent/llm/v1", st.buildpro.public_url()),
+        context_window: st.context_window_for_alias(user, ALIAS),
         limits: TaskLimits::default(),
     };
     let (result, fx) = st.buildpro.run(|core, now| core.start_task(&deps, args, now));
@@ -264,7 +267,7 @@ impl Core {
     /// Creates and queues a task: ownership → device online → project usable → lock → usage →
     /// token and `StartTask` → record. Nothing is left half-done when a step refuses.
     pub fn start_task(&mut self, deps: &Deps, a: StartArgs, now: i64) -> Result<TaskRec, CreateError> {
-        let StartArgs { user, new, context, llm_base, limits } = a;
+        let StartArgs { user, new, context, llm_base, context_window, limits } = a;
         if !deps.pro_active(&user) {
             return Err(CreateError::Pro(pro_state(deps.ent, &user)));
         }
@@ -316,7 +319,7 @@ impl Core {
                 base_url: llm_base,
                 api_key: token,
                 model: ALIAS.to_string(),
-                context_window: None,
+                context_window,
                 supports_images: false,
                 expires_at: token_expires_at,
             }),
