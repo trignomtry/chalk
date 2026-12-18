@@ -25,6 +25,9 @@ OPENCODE_SHA256_ARM64="95a6c89aa5e6a73ba96ce74ac991c2a9069e15dee55b06abc3ef0b8c8
 OPENCODE_SHA256_X64="ecf2329ac511fa2f70931035a0e978c599d0c5691bcc6151275af1899c727129"
 VENDOR="$ROOT/mac/vendor/opencode-$OPENCODE_VERSION"
 
+# Proc macros built for macOS 12+ by the macOS 27 linker won't load; see macos-link.sh.
+export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$APP_DIR/macos-link.sh"
+
 for tool in xcodebuild lipo codesign ditto npm; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "Missing $tool. Install Xcode and Node.js." >&2
