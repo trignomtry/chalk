@@ -75,7 +75,8 @@ pub struct RunnerConfig {
     /// asked instead.
     pub review_timeout: Duration,
     /// Time limit of each verification command (build, tests). Zero means wait until it finishes;
-    /// the task's own time limit and cancellation still apply.
+    /// cancellation still applies. A command that runs out of time does not count as failed: the
+    /// result is reported as not verified.
     pub check_timeout: Duration,
     /// How long before the task's time limit the engine is told to wrap up.
     pub wrap_up_before: Duration,
@@ -97,16 +98,19 @@ impl Default for RunnerConfig {
         Self {
             tick: Duration::from_millis(250),
             // Comparison runs `git status` and is only a background check; keep it light so a
-            // big repository never slows the engine's own work and permission replies.
-            monitor_interval: Duration::from_secs(2),
+            // big repository (and several tasks at once) never slows the engine's own work.
+            monitor_interval: Duration::from_secs(10),
             external_grace: Duration::from_millis(1500),
             progress_interval: Duration::from_secs(15),
             log_flush_interval: Duration::from_millis(300),
             approval_timeout: Duration::from_secs(30 * 60),
-            review_timeout: Duration::from_secs(12),
-            // Large builds (cargo build/test on a cold cache) can take much longer than 15 minutes.
-            // Wait until the command finishes; the task's time limit and Cancel still stop it.
-            check_timeout: Duration::ZERO,
+            // A busy computer or a slow model answer must not turn ordinary work into a question
+            // for the person.
+            review_timeout: Duration::from_secs(30),
+            // Large builds (cargo build/test on a cold cache) can take a long time. Checks do not
+            // count against the task's time limit, but one command that runs this long is stuck
+            // or fighting for the machine; it is stopped and the result reported as not verified.
+            check_timeout: Duration::from_secs(30 * 60),
             wrap_up_before: Duration::from_secs(15 * 60),
             cancel_grace: Duration::from_secs(5),
             engine_call_timeout: Duration::from_secs(15),
@@ -271,6 +275,18 @@ pub async fn recover_interrupted(ctx: &RunnerContext) -> Vec<String> {
 
 // ───────────────────────────── preflight ─────────────────────────────
 
+fn save_worktree(dev: &DevDir, task_id: &str, wt: &Worktree) -> Result<(), crate::devdir::DevDirError> {
+    crate::devdir::write_json_atomic(&dev.task_dir(task_id)?.join("worktree.json"), wt)
+}
+
+/// The worktree a task left behind (its changes were not applied), if it is still there.
+pub(crate) fn kept_worktree(dev: &DevDir, task_id: &str) -> Option<Worktree> {
+    let path = dev.task_dir(task_id).ok()?.join("worktree.json");
+    let wt: Worktree = crate::devdir::read_json(&path).ok()??;
+    let inside = wt.path.starts_with(wt.repo.join(crate::worktree::DIR));
+    (inside && wt.path.is_dir()).then_some(wt)
+}
+
 /// What preflight produced.
 pub(crate) struct Prepared {
     pub project: Project,
@@ -400,6 +416,9 @@ pub(crate) async fn preflight(ctx: &RunnerContext, start: &StartTask) -> Result<
                             Ok(baseline) => {
                                 if let Err(e) = baseline.save(&ctx.dev, &start.task_id) {
                                     eprintln!("chalk-agent: could not save the baseline for {}: {e}", start.task_id);
+                                }
+                                if let Err(e) = save_worktree(&ctx.dev, &start.task_id, &wt) {
+                                    eprintln!("chalk-agent: could not save the worktree record for {}: {e}", start.task_id);
                                 }
                                 let engine_id = engine.id().to_string();
                                 return Ok(Prepared {

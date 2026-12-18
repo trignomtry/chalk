@@ -4396,27 +4396,40 @@ mod tests {
 
     #[test]
     fn a_few_megabytes_of_notes_search_quickly() {
-        let mut d = LearnerData::fresh("t");
-        d.subjects.push(subject("gov", "Government"));
-        for i in 0..30 {
-            let mut x = doc(
-                &format!("big{i}"),
-                Some("gov"),
-                &format!("Big document {i}"),
-                i,
-            );
-            x.content = long_text(300);
-            d.documents.push(x);
-        }
-        let total: usize = d.documents.iter().map(|x| x.content.len()).sum();
+        let build = |docs: usize| {
+            let mut d = LearnerData::fresh("t");
+            d.subjects.push(subject("gov", "Government"));
+            for i in 0..docs {
+                let mut x = doc(&format!("big{i}"), Some("gov"), &format!("Big document {i}"), i as i64);
+                x.content = long_text(300);
+                d.documents.push(x);
+            }
+            d
+        };
+        // The fastest of a few runs, so a busy computer (other builds, other tests) disturbs it less.
+        let time = |d: &LearnerData| {
+            (0..3)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    let hits = retrieve_passages(d, Some("gov"), "executive branch enforces laws", 5);
+                    assert_eq!(hits.len(), 5);
+                    t.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let (small, big) = (build(10), build(30));
+        let total: usize = big.documents.iter().map(|x| x.content.len()).sum();
         assert!(total > 2_000_000, "{total}");
-        let t = std::time::Instant::now();
-        let hits = retrieve_passages(&d, Some("gov"), "executive branch enforces laws", 5);
-        let took = t.elapsed();
-        assert_eq!(hits.len(), 5);
-        // Debug builds are ~10x slower than release; this is a generous regression guard.
-        assert!(took.as_secs_f32() < 8.0, "{took:?} for {total} bytes");
-        eprintln!("retrieval over {total} bytes took {took:?}");
+        let (t_small, t_big) = (time(&small), time(&big));
+        eprintln!("retrieval over {total} bytes took {t_big:?} ({t_small:?} for a third of it)");
+        // Wall-clock limits fail on a loaded computer, so the guard is relative: three times the notes
+        // must cost about three times as much, not nine (a quadratic regression). The slack covers
+        // scheduling noise on tiny timings.
+        assert!(
+            t_big.as_secs_f64() < t_small.as_secs_f64() * 6.0 + 0.25,
+            "{t_big:?} for {total} bytes vs {t_small:?} for a third of it"
+        );
     }
 
     #[test]

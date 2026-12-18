@@ -148,8 +148,10 @@ fn failed(out: &GitOut, what: &str) -> WorktreeError {
     WorktreeError::Git(detail)
 }
 
-/// A linked worktree that one task works in.
-#[derive(Debug, Clone)]
+/// A linked worktree that one task works in. Saved with the task (`worktree.json`), so a follow-up
+/// task can pick up the changes of one whose worktree was kept.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Worktree {
     /// The real project folder.
     pub repo: PathBuf,
@@ -393,6 +395,39 @@ impl Worktree {
             return Err(WorktreeError::Git("the finished changes are too large to apply automatically".into()));
         }
         Ok(out.stdout)
+    }
+
+    /// Apply `patch` (from [`Worktree::patch`] of another worktree of the same project) to this
+    /// worktree's files. Returns the paths it touched. Nothing is applied if any part does not fit.
+    pub async fn apply_into(&self, patch: &[u8]) -> Result<Vec<String>, WorktreeError> {
+        if patch.is_empty() {
+            return Ok(Vec::new());
+        }
+        let out = git(&self.path, &["apply", "--binary", "--whitespace=nowarn", "-"], Some(patch), 1024 * 1024).await?;
+        if !out.ok() {
+            return Err(failed(&out, "apply"));
+        }
+        let stat = git(&self.path, &["apply", "--numstat", "-z", "-"], Some(patch), 1024 * 1024).await?;
+        let mut paths = Vec::new();
+        if stat.ok() {
+            // `added\tdeleted\tpath\0`, or for a rename `added\tdeleted\t\0old\0new\0`.
+            let text = String::from_utf8_lossy(&stat.stdout).into_owned();
+            let mut parts = text.split('\0').filter(|p| !p.is_empty()).peekable();
+            while let Some(part) = parts.next() {
+                let fields: Vec<&str> = part.splitn(3, '\t').collect();
+                match fields.as_slice() {
+                    [_, _, path] if !path.is_empty() => paths.push(path.to_string()),
+                    [_, _, _] | [_, _] => {
+                        let _old = parts.next();
+                        if let Some(new) = parts.next() {
+                            paths.push(new.to_string());
+                        }
+                    }
+                    _ => paths.push(part.to_string()),
+                }
+            }
+        }
+        Ok(paths)
     }
 
     /// Remove the worktree after its changes were applied (or after it was abandoned).

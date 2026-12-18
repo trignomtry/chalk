@@ -250,6 +250,10 @@ pub struct TaskRec {
     pub elapsed_secs: u64,
     /// Seconds the server saw the task actively working (what `BuildProMinutes` is counted from).
     pub active_secs: u64,
+    /// Working time against the task's time limit, as the agent reports it (left out: waiting for
+    /// the person, the project's checks after the work, sleep). `None` from older agents.
+    #[serde(default)]
+    pub limit_secs: Option<u64>,
     pub minutes_metered: u64,
     pub last_account_at: i64,
     pub token_hash: String,

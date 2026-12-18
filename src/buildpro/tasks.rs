@@ -47,6 +47,21 @@ pub const INTERRUPT_AFTER_SECS: i64 = 10 * 60;
 pub const CANCEL_GRACE_SECS: i64 = 90;
 /// A task token outlives the task's maximum duration by this much (the watchdog stops it first).
 pub const TOKEN_GRACE_SECS: i64 = 10 * 60;
+/// The time limit counts working time only (not approvals, pauses, the project's own checks or
+/// sleep), so a task can take longer than its limit by the clock. It is still stopped once this
+/// many times its limit has passed by the clock, whatever it reports.
+pub const WALL_LIMIT_FACTOR: i64 = 3;
+/// The agent stops a task itself when its working time reaches the limit; the server only steps in
+/// if the task is still going this long after that.
+pub const LIMIT_GRACE_SECS: i64 = 120;
+/// How long a task the agent accepted but is holding until another task on that computer finishes
+/// may wait before the server gives up on it.
+pub const AGENT_QUEUE_HOLD_SECS: i64 = 4 * 60 * 60;
+
+/// The longest a task may run by the clock (the backstop above its working-time limit).
+fn wall_limit_secs(max_minutes: u32) -> i64 {
+    i64::from(max_minutes) * 60 * WALL_LIMIT_FACTOR
+}
 /// Most seconds one accounting step can add (a gap longer than this was not observed).
 const MAX_ACCOUNT_STEP_SECS: i64 = 300;
 const MAX_APPROVALS: usize = 50;
@@ -295,7 +310,7 @@ impl Core {
 
         let id = new_id("tsk");
         let wait = if online { START_TTL_ONLINE_SECS } else { QUEUE_WAIT_SECS };
-        let token_expires_at = now + wait + i64::from(limits.max_minutes) * 60 + TOKEN_GRACE_SECS;
+        let token_expires_at = now + wait + wall_limit_secs(limits.max_minutes) + TOKEN_GRACE_SECS;
         let (token, token_hash) = mint_token("ctt", &id);
         let mut context = context.unwrap_or_default();
         if let Some(sum) = parent_summary.filter(|s| !s.is_empty()) {
@@ -324,6 +339,7 @@ impl Core {
                 expires_at: token_expires_at,
             }),
             limits: limits.clone(),
+            parent_task_id: new.parent_task_id.clone(),
         };
         let env = self
             .queue_command(&device_id, Command::StartTask(start), now, wait, Some(&id))
@@ -375,6 +391,7 @@ impl Core {
             commands_metered: 0,
             elapsed_secs: 0,
             active_secs: 0,
+            limit_secs: None,
             minutes_metered: 0,
             last_account_at: now,
             token_hash,
@@ -560,7 +577,7 @@ impl Core {
         rec.finished_at = None;
         rec.lost_contact = false;
         rec.last_account_at = now;
-        let from_start = rec.started_at.unwrap_or(rec.created_at) + i64::from(rec.max_minutes) * 60 + TOKEN_GRACE_SECS;
+        let from_start = rec.started_at.unwrap_or(rec.created_at) + wall_limit_secs(rec.max_minutes) + TOKEN_GRACE_SECS;
         rec.token_expires_at = from_start.max(now + 60);
         let name = rec.device_name.clone();
         self.log_notice(id, &format!("Contact with {name} is back. The task was still running."), now);
@@ -688,7 +705,11 @@ impl Core {
                     r.branch = branch;
                     r.head_before = head;
                     r.engine = Some(engine);
-                    r.started_at.get_or_insert(now);
+                    if r.started_at.is_none() {
+                        r.started_at = Some(now);
+                        // The token's lifetime counts from the real start, not from a wait in a queue.
+                        r.token_expires_at = r.token_expires_at.max(now + wall_limit_secs(r.max_minutes) + TOKEN_GRACE_SECS);
+                    }
                     if r.state == TaskState::Queued {
                         r.state = TaskState::Preflight;
                     }
@@ -703,7 +724,16 @@ impl Core {
                         return Err("a task ends only with a finished event, which carries what was checked and what changed".into());
                     }
                     let r = self.rec_mut(id).ok_or("unknown task")?;
-                    r.started_at.get_or_insert(now);
+                    if reported == TaskState::Queued {
+                        // The agent took the task but holds it until another task on that computer
+                        // finishes. It has not started: no time counts yet, and it is not dropped as
+                        // never picked up.
+                        r.start_expires_at = r.start_expires_at.max(now + AGENT_QUEUE_HOLD_SECS);
+                    } else if r.started_at.is_none() {
+                        r.started_at = Some(now);
+                        // The token's lifetime counts from the real start, not from a wait in a queue.
+                        r.token_expires_at = r.token_expires_at.max(now + wall_limit_secs(r.max_minutes) + TOKEN_GRACE_SECS);
+                    }
                     // A stop that was asked for is not undone by a late "running".
                     if r.state != TaskState::Cancelling && reported != TaskState::Queued {
                         r.state = reported;
@@ -754,10 +784,13 @@ impl Core {
                         r.state = TaskState::Running;
                     }
                 }
-                E::Progress { commands_run, elapsed_secs, .. } => {
+                E::Progress { commands_run, elapsed_secs, limit_secs, .. } => {
                     let r = self.rec_mut(id).ok_or("unknown task")?;
                     r.commands_run = r.commands_run.max(commands_run);
                     r.elapsed_secs = r.elapsed_secs.max(elapsed_secs);
+                    if let Some(l) = limit_secs {
+                        r.limit_secs = Some(r.limit_secs.unwrap_or(0).max(l));
+                    }
                     self.account(deps, id, now, false);
                 }
                 E::Finished { outcome, .. } => {
@@ -1104,6 +1137,12 @@ impl Core {
             return;
         }
         if state == TaskState::Queued {
+            // A task the agent already took (it holds it until another task there finishes) still
+            // needs its computer: one that went silent will not start it.
+            let taken = self.rec(id).is_some_and(|r| r.delivered_at.is_some());
+            if taken && silent >= INTERRUPT_AFTER_SECS {
+                self.interrupt(deps, id, now, Reason::Offline, reason_message(Reason::Offline));
+            }
             return;
         }
         self.account(deps, id, now, false);
@@ -1121,9 +1160,14 @@ impl Core {
             }
             return;
         }
-        // 5. limits
+        // 5. limits. The time limit is about working time: the agent reports it (without waiting
+        // for the person, the project's own checks after the work, or sleep). For an older agent
+        // the server's own active time stands in (it already leaves out approvals and pauses).
+        // The clock is only a backstop.
         let started = rec.started_at.unwrap_or(rec.created_at);
-        if now - started >= i64::from(rec.max_minutes) * 60 {
+        let limit = i64::from(rec.max_minutes) * 60;
+        let worked = rec.limit_secs.unwrap_or(rec.active_secs) as i64;
+        if worked >= limit + LIMIT_GRACE_SECS || now - started >= wall_limit_secs(rec.max_minutes) {
             self.stop_task(deps, id, now, Reason::MaxDuration, reason_message(Reason::MaxDuration));
             return;
         }

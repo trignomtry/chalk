@@ -247,13 +247,33 @@ pub(super) async fn execute(ctx: &RunnerContext, start: StartTask, mut control: 
         });
     }
 
+    // A follow-up ("keep going") continues from the changes the earlier task left in its kept
+    // worktree, instead of starting over from the project as it is.
+    let mut carried: Vec<String> = Vec::new();
+    let mut parent_worktree: Option<Worktree> = None;
+    if let (Some(parent_id), Some(wt)) = (start.parent_task_id.as_deref(), worktree.as_ref()) {
+        let note = match carry_over(ctx, parent_id, &start.task_id, wt).await {
+            Ok(Some((pw, paths))) => {
+                let note = format!("Continuing from the earlier task's unfinished changes ({} file(s)).", paths.len());
+                carried = paths;
+                parent_worktree = Some(pw);
+                Some(note)
+            }
+            Ok(None) => None,
+            Err(e) => Some(format!("The earlier task's unfinished changes could not be carried over ({e}), so this task starts from your project as it is.")),
+        };
+        if let Some(text) = note {
+            em.emit(AgentEvent::Log { task_id: start.task_id.clone(), stream: LogStream::System, text });
+        }
+    }
+
     let monitor = ChangeMonitor::new(&baseline, &start.intent_paths);
     let spec = EngineRunSpec {
         task_id: start.task_id.clone(),
         project_root: root.clone(),
         kind: start.kind,
         instruction: start.instruction.clone(),
-        context: engine_context(&start),
+        context: engine_context(&start, &carried),
         llm: start.llm.clone().unwrap_or_else(placeholder_llm),
         engine_home: ctx.dev.root().join("engines").join(&engine_id).join(&start.task_id),
         resume_session: None,
@@ -272,6 +292,10 @@ pub(super) async fn execute(ctx: &RunnerContext, start: StartTask, mut control: 
         meta,
         started,
         deadline,
+        blocked_since: None,
+        not_counted: Duration::ZERO,
+        in_checks: false,
+        check_incomplete: false,
         wrap_up_sent: false,
         root,
         guard,
@@ -283,6 +307,7 @@ pub(super) async fn execute(ctx: &RunnerContext, start: StartTask, mut control: 
         main_root,
         source_branch,
         worktree,
+        parent_worktree,
         session: Box::new(DeadSession),
         events: closed_receiver(),
         events_closed: false,
@@ -316,9 +341,42 @@ pub(super) async fn execute(ctx: &RunnerContext, start: StartTask, mut control: 
         heartbeat_every,
         reported_monitor_error: false,
     };
+    for path in &carried {
+        run.announce_edit(path);
+    }
+    if !carried.is_empty() {
+        run.files_dirty = true;
+    }
     run.set_state(TaskState::Running, None);
 
+    // Starting a coding engine is heavy (a server, its tools, its database): several at once on one
+    // computer make each other miss their start-up time. They start one after another; the wait
+    // does not count against the task's time limit.
+    let waited = Instant::now();
+    let start_permit = {
+        let slots = engine_start_slots();
+        match slots.clone().try_acquire_owned() {
+            Ok(p) => Some(p),
+            Err(_) => {
+                run.activity("Waiting for another task's coding assistant to start".to_string(), None, None);
+                let wait = slots.acquire_owned();
+                tokio::pin!(wait);
+                loop {
+                    tokio::select! {
+                        p = &mut wait => break p.ok(),
+                        ctl = next_control(&mut control) => match ctl {
+                            TaskControl::Cancel => return run.finish(End::Cancelled, &mut control).await,
+                            TaskControl::Shutdown => return run.finish(End::ShutDown, &mut control).await,
+                            TaskControl::Resolve { .. } => {}
+                        },
+                    }
+                }
+            }
+        }
+    };
+    run.hold_time(waited.elapsed());
     let start_result = timeout(ctx.config.engine_start_timeout, engine.start(spec)).await;
+    drop(start_permit);
     let end = match start_result {
         Ok(Ok(mut session)) => match session.take_events() {
             Some(rx) => {
@@ -346,8 +404,30 @@ fn closed_receiver() -> mpsc::Receiver<EngineEvent> {
     rx
 }
 
+/// Apply the changes an earlier task left in its kept worktree to this task's worktree. `Ok(None)`
+/// when there is nothing to carry over (the earlier task's work was applied, or it changed nothing).
+async fn carry_over(ctx: &RunnerContext, parent_id: &str, own_id: &str, wt: &Worktree) -> Result<Option<(Worktree, Vec<String>)>, String> {
+    if !is_valid_id(parent_id) || parent_id == own_id {
+        return Ok(None);
+    }
+    let Ok(Some(meta)) = TaskMeta::load(&ctx.dev, parent_id) else { return Ok(None) };
+    if !meta.state.is_final() {
+        return Err("the earlier task is still running".to_string());
+    }
+    let Some(parent) = super::kept_worktree(&ctx.dev, parent_id) else { return Ok(None) };
+    if parent.repo != wt.repo {
+        return Ok(None);
+    }
+    let patch = parent.patch().await.map_err(|e| e.to_string())?;
+    if patch.is_empty() {
+        return Ok(None);
+    }
+    let paths = wt.apply_into(&patch).await.map_err(|e| e.to_string())?;
+    Ok(Some((parent, paths)))
+}
+
 /// Background for the engine: what Chalk remembered plus the rules of this task.
-fn engine_context(start: &StartTask) -> Option<String> {
+fn engine_context(start: &StartTask, carried: &[String]) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     if let Some(c) = &start.context
         && !c.trim().is_empty()
@@ -361,10 +441,16 @@ fn engine_context(start: &StartTask) -> Option<String> {
     if !start.intent_paths.is_empty() {
         rules.push(format!("The files this task is expected to change: {}. Keep changes inside them where you can.", start.intent_paths.join(", ")));
     }
+    if !carried.is_empty() {
+        rules.push(format!(
+            "This continues an earlier task that did not finish. Its changes are already in the files ({}): build on them instead of starting over, and check what still needs doing.",
+            list_some(carried)
+        ));
+    }
     rules.push("Reading or changing .env files, keys or other secrets, switching branches, resetting, stashing or cleaning the repository, installing software or changing settings outside the project all ask the person first. Wait for their answer and never try to bypass a refusal.".to_string());
     rules.push("Prefer the built-in read, grep, glob, edit and write tools over shell commands for reading, searching and editing; use Code Mode or subagents for independent work in parallel. Use fast incremental checks while working and save slow release builds for the end.".to_string());
     rules.push(format!(
-        "This task has a {} minute time limit. Near the end you will receive a wrap-up reminder: stop exploring, finish the current change, delete scratch files, rebuild generated artifacts, run the relevant checks and write your final summary.",
+        "This task has a {} minute time limit of working time (waiting for the person's answers does not count). Near the end you will receive a wrap-up reminder: stop exploring, finish the current change, delete scratch files, rebuild generated artifacts, run the relevant checks and write your final summary. Do not leave commands running in the background when you finish: Chalk stops them before it runs the project's own checks.",
         start.limits.max_minutes
     ));
     parts.push(format!("Rules from Chalk for this task:\n- {}", rules.join("\n- ")));
@@ -531,8 +617,17 @@ struct Run<'a> {
     em: Emitter,
     meta: TaskMeta,
     started: std::time::Instant,
-    /// The task's overall time limit (engine turns, verification and fix-up turns).
+    /// The task's overall time limit (engine turns and fix-up turns). It moves later by the time
+    /// that does not count: waiting for the person and running the project's own checks.
     deadline: Instant,
+    /// Since when the task is waiting for the person (an approval or a pause), if it is.
+    blocked_since: Option<Instant>,
+    /// Time so far that does not count against the limit.
+    not_counted: Duration,
+    /// The project's own checks are running: their time is counted as a whole, not per approval.
+    in_checks: bool,
+    /// A check ran out of time or was killed, so the result is not verified.
+    check_incomplete: bool,
     wrap_up_sent: bool,
     root: std::path::PathBuf,
     guard: PathGuard,
@@ -548,6 +643,9 @@ struct Run<'a> {
     source_branch: Option<String>,
     /// The isolated worktree this task edits, when one was made.
     worktree: Option<Worktree>,
+    /// The kept worktree of the earlier task this one continues; its changes were carried over and
+    /// it is removed once this task's changes are in the project.
+    parent_worktree: Option<Worktree>,
     session: Box<dyn EngineSession>,
     events: mpsc::Receiver<EngineEvent>,
     events_closed: bool,
@@ -617,6 +715,15 @@ impl Run<'_> {
         if self.state == state && message.is_none() {
             return;
         }
+        let blocked = matches!(state, TaskState::WaitingApproval | TaskState::Paused);
+        match (self.blocked_since, blocked) {
+            (None, true) if !self.in_checks => self.blocked_since = Some(Instant::now()),
+            (Some(since), false) => {
+                self.blocked_since = None;
+                self.hold_time(since.elapsed());
+            }
+            _ => {}
+        }
         self.state = state;
         self.meta.state = state;
         if let Err(e) = self.meta.save(&self.ctx.dev) {
@@ -624,6 +731,25 @@ impl Run<'_> {
         }
         let task_id = self.task_id();
         self.em.emit(AgentEvent::TaskState { task_id, state, message });
+    }
+
+    /// Time that does not count against the task's limit (waiting for the person, running the
+    /// project's checks): the limit moves later by as much.
+    fn hold_time(&mut self, d: Duration) {
+        self.not_counted += d;
+        self.deadline += d;
+    }
+
+    /// When the time limit is reached, counting a wait for the person that is still going on.
+    fn effective_deadline(&self) -> Instant {
+        self.deadline + self.blocked_since.map(|t| t.elapsed()).unwrap_or_default()
+    }
+
+    /// Seconds of working time so far (what the limit is about). `Instant` does not advance while
+    /// the computer sleeps, so sleep is left out as well.
+    fn limit_secs(&self) -> u64 {
+        let held = self.not_counted + self.blocked_since.map(|t| t.elapsed()).unwrap_or_default();
+        self.started.elapsed().saturating_sub(held).as_secs()
     }
 
     /// Running, waiting for an approval, or paused: whichever is true right now.
@@ -687,11 +813,27 @@ impl Run<'_> {
     // ── talking to the engine ──
 
     async fn reply(&mut self, id: &str, allow: bool, message: Option<&str>) {
-        let call = self.session.reply_permission(id, allow, message);
-        match timeout(self.ctx.config.engine_call_timeout, call).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => self.log_system(format!("Could not answer the coding assistant: {e}")),
-            Err(_) => self.log_system("The coding assistant did not take the answer in time."),
+        // A busy computer can drop the local connection to the engine; one more try is cheap, and an
+        // answer that never arrives leaves the engine waiting until its own watchdog gives up.
+        for attempt in 0..2 {
+            let call = self.session.reply_permission(id, allow, message);
+            let err = match timeout(self.ctx.config.engine_call_timeout, call).await {
+                Ok(Ok(())) => return,
+                Ok(Err(e)) => {
+                    let text = e.to_string();
+                    if text.contains("no longer pending") {
+                        self.log_system(format!("Could not answer the coding assistant: {text}"));
+                        return;
+                    }
+                    format!("Could not answer the coding assistant: {text}")
+                }
+                Err(_) => "The coding assistant did not take the answer in time.".to_string(),
+            };
+            if attempt == 1 {
+                self.log_system(err);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
 
@@ -1393,7 +1535,8 @@ Do not overwrite changes you did not make.",
         if now.duration_since(self.last_progress) >= self.ctx.config.progress_interval {
             self.last_progress = now;
             let task_id = self.task_id();
-            self.em.emit(AgentEvent::Progress { task_id, commands_run: self.commands_run, elapsed_secs: self.started.elapsed().as_secs() });
+            let limit_secs = Some(self.limit_secs());
+            self.em.emit(AgentEvent::Progress { task_id, commands_run: self.commands_run, elapsed_secs: self.started.elapsed().as_secs(), limit_secs });
         }
         None
     }
@@ -1419,13 +1562,14 @@ Do not overwrite changes you did not make.",
     async fn drive(&mut self, control: &mut mpsc::UnboundedReceiver<TaskControl>) -> End {
         let max_minutes = self.start.limits.max_minutes.max(1);
         let limit = self.ctx.config.minute * max_minutes;
-        let deadline = self.deadline;
         let wrap_span = self.ctx.config.wrap_up_before.min(limit / 3);
-        let wrap_up_at = deadline - wrap_span;
         let mut tick = tokio::time::interval(self.ctx.config.tick);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut events_open = !self.events_closed;
         loop {
+            // The limit moves while the task waits for the person, so it is read anew every time.
+            let deadline = self.effective_deadline();
+            let wrap_up_at = deadline.checked_sub(wrap_span).unwrap_or(deadline);
             let wrap_up_pending = !self.wrap_up_sent && wrap_span > Duration::ZERO;
             tokio::select! {
                 biased;
@@ -1458,11 +1602,18 @@ Do not overwrite changes you did not make.",
                     }
                 }
                 _ = tokio::time::sleep_until(wrap_up_at), if wrap_up_pending => {
-                    self.wrap_up_sent = true;
-                    self.request_wrap_up(deadline).await;
+                    let deadline = self.effective_deadline();
+                    if Instant::now() + wrap_span >= deadline {
+                        self.wrap_up_sent = true;
+                        self.request_wrap_up(deadline).await;
+                    }
                 }
                 _ = tokio::time::sleep_until(deadline) => {
-                    return End::Limit(format!("Stopped after reaching the time limit of {max_minutes} minutes."));
+                    if Instant::now() >= self.effective_deadline() {
+                        return End::Limit(format!(
+                            "Stopped after reaching the time limit of {max_minutes} minutes of work (time spent waiting for your answers and on Chalk's own checks did not count)."
+                        ));
+                    }
                 }
             }
         }
@@ -1509,6 +1660,12 @@ Do not overwrite changes you did not make.",
 }
 
 // ── finishing: verify, decide, report ──
+
+/// How many coding engines may be starting up at the same time on this computer.
+fn engine_start_slots() -> std::sync::Arc<tokio::sync::Semaphore> {
+    static SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1))).clone()
+}
 
 /// How many tasks may run their build/test checks at the same time on this computer.
 fn check_slots() -> std::sync::Arc<tokio::sync::Semaphore> {
@@ -1747,6 +1904,7 @@ impl Run<'_> {
         };
         self.activity(label.to_string(), None, Some(shown.clone()));
         let mut ok = true;
+        let mut incomplete: Option<String> = None;
         let mut tails = String::new();
         for one in &commands {
             let res = {
@@ -1767,10 +1925,19 @@ impl Run<'_> {
                 notes.push(format!("The {word} check could not be started: {e}"));
                 return Ok(CheckResult { command: Some(shown), status: CheckStatus::NotRun, output_tail: Some(e) });
             }
-            if res.timed_out {
-                tails.push_str(&format!("`{one}` did not finish within {} seconds and was stopped.\n", self.ctx.config.check_timeout.as_secs()));
-            }
             tails.push_str(&res.tail);
+            if res.timed_out || res.killed {
+                // Out of time or killed from outside (for example when memory ran out): that says
+                // nothing about the change, so it is neither a pass nor a failure to "fix".
+                let why = if res.timed_out {
+                    format!("`{one}` did not finish within {} minutes and was stopped", self.ctx.config.check_timeout.as_secs().div_ceil(60))
+                } else {
+                    format!("`{one}` was stopped by the system before it finished")
+                };
+                tails.push_str(&format!("\n{why}.\n"));
+                incomplete = Some(why);
+                break;
+            }
             if !res.ok {
                 ok = false;
                 break;
@@ -1780,6 +1947,11 @@ impl Run<'_> {
         let tail = self.em.scrub.text(&tail_chars(&tails, 4000));
         if !tail.trim().is_empty() {
             self.log(LogStream::Stdout, tail_chars(&tail, 2000));
+        }
+        if let Some(why) = incomplete {
+            self.check_incomplete = true;
+            notes.push(format!("The {word} check is not verified: {why}."));
+            return Ok(CheckResult { command: Some(shown), status: CheckStatus::NotRun, output_tail: Some(tail) });
         }
         {
             let mut reg = self.ctx.registry.lock().await;
@@ -2019,8 +2191,22 @@ impl Run<'_> {
                 let mut checked = true;
                 let changed_now: Vec<String> = report.changed_files.iter().map(|f| f.path.clone()).collect();
                 // Notes from an earlier round are replaced by this round's.
-                notes.retain(|n| !n.contains("check was not run") && !n.contains("could not be checked"));
-                match self.run_check(CommandKind::Build, &changed_now, control, &mut notes).await {
+                notes.retain(|n| !n.contains("check was not run") && !n.contains("could not be checked") && !n.contains("not verified"));
+                // Builds or test runs the assistant left going in the background would fight the
+                // checks for the processors and the build lock.
+                let stopped = {
+                    let call = self.session.stop_background();
+                    timeout(self.ctx.config.engine_call_timeout, call).await.unwrap_or(0)
+                };
+                if stopped > 0 {
+                    self.log_system(format!("Stopped {stopped} command(s) the assistant left running, so they do not slow down the checks."));
+                }
+                // The checks' time does not count against the task's limit.
+                let checks_started = Instant::now();
+                self.in_checks = true;
+                self.check_incomplete = false;
+                let checks = self.run_check(CommandKind::Build, &changed_now, control, &mut notes).await;
+                match checks {
                     Ok(b) => {
                         build = b;
                         // A build that does not compile cannot be tested; send it back first.
@@ -2045,6 +2231,8 @@ impl Run<'_> {
                         checked = false;
                     }
                 }
+                self.in_checks = false;
+                self.hold_time(checks_started.elapsed());
                 if !checked || stop.is_some() {
                     break;
                 }
@@ -2169,7 +2357,12 @@ impl Run<'_> {
             (_, Some(Stop::Shutdown)) => (TaskState::Interrupted, None),
             (End::Finished { .. }, None) => {
                 let d = verify::decide(&Facts { kind, engine_ok, repo_changed, changed: &changed_paths, build: build.status, tests: tests.status });
-                (d.state, d.error)
+                // A check that ran out of time proves nothing either way.
+                if d.state == TaskState::Succeeded && self.check_incomplete {
+                    (TaskState::CompletedUnverified, None)
+                } else {
+                    (d.state, d.error)
+                }
             }
             (End::Failed { error }, _) => (TaskState::Failed, Some(error.clone())),
             (End::Cancelled | End::PauseDenied, _) => (TaskState::Cancelled, None),
@@ -2234,6 +2427,14 @@ impl Run<'_> {
         let error_before_apply = error.clone();
         (state, error) = self.apply_worktree(state, error, &mut notes, &changed_paths).await;
         let apply_failed = error != error_before_apply;
+        if !apply_failed
+            && matches!(state, TaskState::Succeeded | TaskState::CompletedUnverified)
+            && self.worktree.is_none()
+            && let Some(parent) = self.parent_worktree.take()
+        {
+            // Its changes went into the project with this task's.
+            parent.remove().await;
+        }
 
         let summary = if apply_failed && matches!(state, TaskState::Failed) {
             error.clone().unwrap_or_default()

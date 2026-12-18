@@ -633,7 +633,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let ob = open(tmp.path());
         for i in 0..(MAX_EVENT_BATCH + 50) {
-            ob.push(AgentEvent::Progress { task_id: "t".into(), commands_run: i as u32, elapsed_secs: 0 });
+            ob.push(AgentEvent::Progress { task_id: "t".into(), commands_run: i as u32, elapsed_secs: 0, limit_secs: None });
         }
         let batch = ob.peek_batch(usize::MAX);
         assert_eq!(batch.len(), MAX_EVENT_BATCH);

@@ -420,6 +420,11 @@ pub fn permission_rules(spec: &EngineRunSpec) -> Vec<Value> {
     for action in ["read", "external_directory"] {
         rules.push(rule(action, &format!("{home}/data/opencode/shell/*"), "allow"));
     }
+    // The task's own temporary folder (`TMPDIR`): the engine keeps long tool output there and the
+    // assistant writes scratch files; it holds nothing of the person's and is removed with the task.
+    for action in ["read", "edit", "external_directory"] {
+        rules.push(rule(action, &format!("{home}/tmp/*"), "allow"));
+    }
     rules
 }
 
@@ -590,6 +595,106 @@ async fn terminate_group(pgid: i32, grace: Duration) {
     }
 }
 
+/// Every process below `root` (not `root` itself), as (pid, process group, command name).
+#[cfg(unix)]
+fn descendants(root: u32) -> Vec<(u32, i32, String)> {
+    let Ok(out) = std::process::Command::new("ps").args(["-A", "-o", "pid=,ppid=,pgid=,comm="]).output() else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut rows: Vec<(u32, u32, i32, String)> = Vec::new();
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(pid), Some(ppid), Some(pgid)) = (it.next(), it.next(), it.next()) else { continue };
+        let (Ok(pid), Ok(ppid), Ok(pgid)) = (pid.parse::<u32>(), ppid.parse::<u32>(), pgid.parse::<i32>()) else { continue };
+        rows.push((pid, ppid, pgid, it.collect::<Vec<_>>().join(" ")));
+    }
+    let mut found: Vec<(u32, i32, String)> = Vec::new();
+    let mut frontier = vec![root];
+    while let Some(parent) = frontier.pop() {
+        for (pid, ppid, pgid, comm) in &rows {
+            if *ppid == parent && *pid != root && !found.iter().any(|(p, _, _)| p == pid) {
+                found.push((*pid, *pgid, comm.clone()));
+                frontier.push(*pid);
+            }
+        }
+    }
+    found
+}
+#[cfg(not(unix))]
+fn descendants(_root: u32) -> Vec<(u32, i32, String)> {
+    Vec::new()
+}
+
+/// Send `sig` to one process (not its group).
+#[cfg(unix)]
+fn kill_pid(pid: u32, sig: i32) {
+    if pid > 1 {
+        // SAFETY: plain syscall with integer arguments.
+        unsafe {
+            libc::kill(pid as i32, sig);
+        }
+    }
+}
+#[cfg(not(unix))]
+fn kill_pid(_pid: u32, _sig: i32) {}
+
+/// Stop what the engine's shells left running: background builds, test runs, watchers. OpenCode
+/// runs each shell under its PTY helper in a process group of its own, so killing the server's
+/// group does not reach them. With `keep_helpers` the server's own OpenCode helpers (the PTY host)
+/// stay, so the engine can still run commands in a later turn.
+async fn stop_shells(server_pid: u32, server_pgid: i32, keep_helpers: bool, grace: Duration) -> usize {
+    let tree = descendants(server_pid);
+    if tree.is_empty() {
+        return 0;
+    }
+    let is_helper = |comm: &str| comm.rsplit('/').next().unwrap_or(comm).starts_with("opencode");
+    let own_pgid = {
+        #[cfg(unix)]
+        {
+            // SAFETY: no arguments, cannot fail.
+            unsafe { libc::getpgrp() }
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    };
+    let kept_groups: HashSet<i32> = tree
+        .iter()
+        .filter(|(_, _, comm)| keep_helpers && is_helper(comm))
+        .map(|(_, g, _)| *g)
+        .chain([server_pgid, own_pgid])
+        .collect();
+    let victims: Vec<(u32, i32)> =
+        tree.iter().filter(|(_, _, comm)| !(keep_helpers && is_helper(comm))).map(|(p, g, _)| (*p, *g)).collect();
+    if victims.is_empty() {
+        return 0;
+    }
+    let groups: HashSet<i32> = victims.iter().map(|(_, g)| *g).filter(|g| !kept_groups.contains(g)).collect();
+    let singles: Vec<u32> = victims.iter().filter(|(_, g)| kept_groups.contains(g)).map(|(p, _)| *p).collect();
+    for g in &groups {
+        killpg(*g, SIGTERM);
+    }
+    for p in &singles {
+        kill_pid(*p, SIGTERM);
+    }
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        if groups.iter().all(|g| !group_alive(*g)) && singles.iter().all(|p| !pid_alive(*p)) {
+            return victims.len();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for g in &groups {
+        killpg(*g, SIGKILL);
+    }
+    for p in &singles {
+        kill_pid(*p, SIGKILL);
+    }
+    victims.len()
+}
+
 /// Record of one run's process, for orphan cleanup after a crash.
 fn pid_record_path(run_dir: &Path, nonce: &str) -> PathBuf {
     run_dir.join(format!("serve-{nonce}.json"))
@@ -618,6 +723,7 @@ async fn reap_orphans(run_dir: &Path) {
         let pid = rec.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
         let pgid = rec.get("pgid").and_then(Value::as_i64).unwrap_or(0) as i32;
         if pid != 0 && pid_alive(pid) && command_of(pid).contains("serve --stdio") {
+            stop_shells(pid, pgid, false, Duration::from_millis(800)).await;
             terminate_group(pgid, Duration::from_millis(800)).await;
         }
         if let Some(k) = rec.get("keyFile").and_then(Value::as_str) {
@@ -672,9 +778,14 @@ fn engine_env(spec: &EngineRunSpec, opts: &OpenCodeOptions, password: &str, conf
         ("TERM".into(), "dumb".into()),
         ("NO_COLOR".into(), "1".into()),
         ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+        // A temporary folder of the task's own, inside its engine folder (allowed by the permission
+        // rules), instead of the system one that is outside every allowed path and so asked about.
+        ("TMPDIR".into(), p("tmp")),
+        ("TMP".into(), p("tmp")),
+        ("TEMP".into(), p("tmp")),
     ];
     let passthrough = [
-        "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "USER", "LOGNAME", "SHELL", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME",
+        "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "USER", "LOGNAME", "SHELL", "CARGO_HOME", "RUSTUP_HOME", "CARGO_BUILD_JOBS",
         "SystemRoot", "COMSPEC", "PATHEXT",
     ];
     for key in passthrough {
@@ -690,6 +801,11 @@ fn engine_env(spec: &EngineRunSpec, opts: &OpenCodeOptions, password: &str, conf
                 env.push((var.to_string(), real.join(dir).to_string_lossy().to_string()));
             }
         }
+    }
+    // Several tasks can build at once; each takes half the processors at most, so the computer
+    // (and the other tasks) stay usable.
+    if !env.iter().any(|(k, _)| k == "CARGO_BUILD_JOBS") {
+        env.push(("CARGO_BUILD_JOBS".into(), crate::runner::verify::check_jobs().to_string()));
     }
     for (k, v) in &opts.extra_env {
         env.retain(|(ek, _)| ek != k);
@@ -1003,6 +1119,17 @@ impl EngineSession for OpenCodeSession {
         Box::pin(async move { shutdown_inner(&inner).await })
     }
 
+    fn stop_background(&self) -> BoxFuture<'_, usize> {
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            let n = stop_shells(inner.pid, inner.pgid, true, Duration::from_secs(3)).await;
+            if n > 0 {
+                inner.log(&format!("stopped {n} leftover shell process(es) before the checks"));
+            }
+            n
+        })
+    }
+
     fn session_id(&self) -> Option<String> {
         Some(self.inner.session_id.clone())
     }
@@ -1070,6 +1197,9 @@ async fn shutdown_inner(inner: &Inner) {
     let first = !inner.shut.swap(true, Ordering::SeqCst);
     let _ = inner.shutdown_tx.send(true);
     if first {
+        // The shells run in groups of their own: stop them (and the PTY host) first, while the
+        // server is still there to find them by.
+        stop_shells(inner.pid, inner.pgid, false, inner.opts.shutdown_grace).await;
         // Closing stdin makes the server exit by itself; the signals handle everything it started.
         drop(inner.stdin.lock().await.take());
         terminate_group(inner.pgid, inner.opts.shutdown_grace).await;
@@ -1097,7 +1227,7 @@ async fn start_session(opts: OpenCodeOptions, spec: EngineRunSpec) -> Result<Ope
     }
 
     let home = spec.engine_home.clone();
-    for sub in ["", "home", "config", "config/opencode", "data", "state", "cache", "run", "logs"] {
+    for sub in ["", "home", "config", "config/opencode", "data", "state", "cache", "run", "logs", "tmp"] {
         private_dir(&home.join(sub)).map_err(|e| err(format!("Cannot prepare the engine directory {}: {e}", home.join(sub).display())))?;
     }
     let run_dir = home.join("run");
@@ -1395,6 +1525,9 @@ struct PumpState {
     last_text: String,
     usage: (u64, u64),
     last_activity: Option<Instant>,
+    /// The last moment the engine was seen waiting for an answer from Chalk (or the person). The
+    /// wait is not the engine stalling, so the stall clock starts again when the answer arrives.
+    last_waiting: Option<Instant>,
     sse_ok: bool,
 }
 
@@ -1898,7 +2031,12 @@ impl Pump {
             }
         }
         let waiting_on_answer = !self.inner.pending.lock().unwrap().is_empty();
-        if fail_reason.is_none() && !waiting_on_answer && quiet >= self.inner.opts.stall_timeout {
+        if waiting_on_answer {
+            self.st.last_waiting = Some(Instant::now());
+        }
+        // Quiet since the later of its last activity and the end of its last wait for an answer.
+        let stalled = self.st.last_waiting.map_or(quiet, |w| quiet.min(w.elapsed()));
+        if fail_reason.is_none() && !waiting_on_answer && stalled >= self.inner.opts.stall_timeout {
             let msg = format!(
                 "The coding engine made no progress for {} minutes and was stopped.",
                 (self.inner.opts.stall_timeout.as_secs() / 60).max(1)

@@ -139,4 +139,10 @@ pub trait EngineSession: Send + Sync {
     /// runner controls; engines must not leave orphan processes behind.
     fn shutdown(&self) -> BoxFuture<'_, ()>;
     fn session_id(&self) -> Option<String>;
+    /// Stop commands the engine left running in the background (builds, test runs, watchers) while
+    /// keeping the session usable for another turn. Called before Chalk runs the project's own
+    /// checks, so they do not compete with leftovers. Returns how many processes were stopped.
+    fn stop_background(&self) -> BoxFuture<'_, usize> {
+        Box::pin(async { 0 })
+    }
 }

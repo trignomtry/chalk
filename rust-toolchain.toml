@@ -1,3 +1,5 @@
 [toolchain]
 channel = "1.94.0"
 profile = "minimal"
+# rustfmt: the coding assistant formats the Rust files it edits; without it every edit reports an error.
+components = ["rustfmt"]

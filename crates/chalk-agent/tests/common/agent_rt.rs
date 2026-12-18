@@ -601,6 +601,7 @@ impl Rt {
             engine: Some("scripted".to_string()),
             llm: Some(llm()),
             limits: TaskLimits { max_minutes: 5, max_commands: 100 },
+            parent_task_id: None,
         }
     }
 
@@ -693,6 +694,7 @@ pub fn fast_daemon_config() -> DaemonConfig {
     DaemonConfig {
         server_url: None,
         max_concurrent_tasks: 3,
+        max_waiting_tasks: 5,
         client: ClientConfig {
             poll_wait: Duration::from_secs(1),
             poll_grace: Duration::from_secs(5),
@@ -710,6 +712,7 @@ pub fn fast_daemon_config() -> DaemonConfig {
         shutdown_task_wait: Duration::from_secs(10),
         shutdown_flush: Duration::from_secs(5),
         quiet: true,
+        keep_awake: false,
     }
 }
 
@@ -835,6 +838,7 @@ impl DaemonRt {
             engine: Some("scripted".into()),
             llm: Some(llm()),
             limits: TaskLimits { max_minutes: 5, max_commands: 100 },
+            parent_task_id: None,
         }
     }
 

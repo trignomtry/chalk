@@ -252,7 +252,7 @@ async fn questions_are_shown_as_approvals_and_the_answer_reaches_the_engine() {
         required: false,
         default: None,
     }];
-    let engine = ScriptedEngine::builder().ask_question("Questions", fields).finish("answered").build();
+    let engine = ScriptedEngine::builder().ask_question("Questions", fields).edit("notes.txt", "blue\n").finish("answered").build();
     let rt = Rt::new(engine).await;
     rt.verified(chalk_agent::registry::CommandKind::Test, "true", true).await;
     let start = rt.start(TaskKind::Edit, "ask me");
@@ -315,6 +315,7 @@ async fn safety_reviewer_allows_flagged_commands_quietly() {
     let engine = ScriptedEngine::builder()
         .ask_shell("git reset --hard HEAD", "ok")
         .ask_shell("npm install left-pad", "ok")
+        .edit("notes.txt", "done\n")
         .finish("done")
         .build();
     let rt = Rt::new(engine).await;
@@ -378,6 +379,7 @@ async fn repeated_network_reviews_are_only_sent_to_the_model_once() {
     let engine = ScriptedEngine::builder()
         .ask(PermissionKind::Network, "Fetch docs", Some("https://example.com/a"), &[])
         .ask(PermissionKind::Network, "Fetch more docs", Some("https://example.com/b"), &[])
+        .edit("notes.txt", "docs\n")
         .finish("done")
         .build();
     let rt = Rt::new(engine).await;

@@ -62,8 +62,11 @@ use tokio::sync::mpsc;
 pub struct DaemonConfig {
     /// Overrides the server of the stored credentials (`--server`, `CHALK_SERVER`).
     pub server_url: Option<String>,
-    /// How many tasks may run at once; further ones are refused (`Rejected`) with an explanation.
+    /// How many tasks may run at once. Further ones wait their turn (reported as `Queued`).
     pub max_concurrent_tasks: u32,
+    /// How many tasks may wait for a free slot; beyond that they are refused (`Rejected`) with an
+    /// explanation.
+    pub max_waiting_tasks: u32,
     pub client: ClientConfig,
     pub flush: FlushConfig,
     /// Pauses between reconnect attempts while the network or the server is failing.
@@ -84,13 +87,17 @@ pub struct DaemonConfig {
     pub shutdown_flush: Duration,
     /// Do not write the log to stderr (tests).
     pub quiet: bool,
+    /// Keep the computer from going to sleep while tasks run (macOS: `caffeinate -i`). A computer
+    /// that sleeps in the middle of a task loses contact with Chalk and the task stalls.
+    pub keep_awake: bool,
 }
 
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
             server_url: None,
-            max_concurrent_tasks: 3,
+            max_concurrent_tasks: default_max_tasks(),
+            max_waiting_tasks: 5,
             client: ClientConfig::default(),
             flush: FlushConfig::default(),
             reconnect: BackoffConfig::standard(),
@@ -103,8 +110,30 @@ impl Default for DaemonConfig {
             shutdown_task_wait: Duration::from_secs(20),
             shutdown_flush: Duration::from_secs(5),
             quiet: false,
+            keep_awake: true,
         }
     }
+}
+
+/// How many tasks this computer runs at once by default: one per 8 GB of memory, one to three. A
+/// coding assistant plus a Rust or web build easily takes several gigabytes, and a computer that
+/// starts swapping makes every task slower than running them one after another.
+pub fn default_max_tasks() -> u32 {
+    match physical_memory_bytes() {
+        Some(bytes) => ((bytes / (8 * 1024 * 1024 * 1024)) as u32).clamp(1, 3),
+        None => 2,
+    }
+}
+
+#[cfg(unix)]
+fn physical_memory_bytes() -> Option<u64> {
+    // SAFETY: sysconf only reads system configuration values.
+    let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+    (pages > 0 && size > 0).then(|| pages as u64 * size as u64)
+}
+#[cfg(not(unix))]
+fn physical_memory_bytes() -> Option<u64> {
+    None
 }
 
 /// Why the daemon returned normally.
@@ -372,6 +401,8 @@ struct Core {
     config: DaemonConfig,
     log: Logger,
     running: RunningTasks,
+    /// One permit per task that may run at once; tasks beyond that wait for one.
+    slots: Arc<tokio::sync::Semaphore>,
     sink: Arc<DaemonSink>,
     mirror: Mutex<Mirror>,
     status: Mutex<StatusState>,
@@ -426,6 +457,7 @@ where
     let running: RunningTasks = Arc::new(Mutex::new(BTreeMap::new()));
     let sink = Arc::new(DaemonSink { outbox: outbox.clone(), running: running.clone() });
     let ctx = RunnerContext::new(dev.clone(), registry, Arc::new(engines), sink.clone() as Arc<dyn EventSink>).with_config(config.runner.clone());
+    let config_slots = config.max_concurrent_tasks.max(1) as usize;
     let core = Arc::new(Core {
         ctx,
         outbox,
@@ -434,6 +466,7 @@ where
         config,
         log,
         running,
+        slots: Arc::new(tokio::sync::Semaphore::new(config_slots)),
         sink,
         mirror: Mutex::new(Mirror::default()),
         status: Mutex::new(StatusState { state: "starting".to_string(), message: None, last_contact_at: None, last_written: None }),
@@ -457,6 +490,7 @@ where
         _ = &mut shutdown => DaemonExit::Shutdown,
         exit = core.connection_loop() => exit,
         _ = core.mirror_loop() => DaemonExit::Shutdown,
+        _ = core.keep_awake_loop() => DaemonExit::Shutdown,
     };
 
     // Clean stop: tasks first (they report Interrupted), then deliver what is queued.
@@ -733,6 +767,36 @@ impl Core {
         }
     }
 
+    /// While any task runs (or waits), keep the computer from idle sleep; let it sleep again once
+    /// none is left. Never returns.
+    async fn keep_awake_loop(self: &Arc<Self>) {
+        #[cfg(target_os = "macos")]
+        if self.config.keep_awake {
+            let mut child: Option<tokio::process::Child> = None;
+            loop {
+                let busy = !guard(&self.running).is_empty();
+                if busy && child.is_none() {
+                    child = tokio::process::Command::new("/usr/bin/caffeinate")
+                        // -i: no idle sleep; -w: end by itself if the agent goes away.
+                        .args(["-i", "-w", &std::process::id().to_string()])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .kill_on_drop(true)
+                        .spawn()
+                        .ok();
+                    if child.is_some() {
+                        self.log.info("Keeping the computer awake while tasks run");
+                    }
+                } else if !busy && let Some(mut c) = child.take() {
+                    let _ = c.kill().await;
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
+        std::future::pending::<()>().await
+    }
+
     async fn start_task(self: &Arc<Self>, command_id: &str, start: StartTask) {
         let task_id = start.task_id.clone();
         if !is_valid_id(&task_id) || !is_valid_id(&start.project_id) {
@@ -744,11 +808,13 @@ impl Core {
         if runner::task_exists(&self.ctx.dev, &task_id) {
             return self.reject(command_id, "That task was already handled on this computer.");
         }
-        let (handle, rx) = task_channel();
+        let (handle, mut rx) = task_channel();
+        let max_running = self.config.max_concurrent_tasks.max(1) as usize;
         let busy = {
             let mut running = guard(&self.running);
-            if running.len() >= self.config.max_concurrent_tasks as usize {
-                Some(running.len())
+            // Running and waiting tasks together.
+            if running.len() >= max_running + self.config.max_waiting_tasks as usize {
+                Some(running.len().min(max_running))
             } else {
                 running.insert(task_id.clone(), Running { handle, project_id: start.project_id.clone() });
                 None
@@ -756,7 +822,7 @@ impl Core {
         };
         if let Some(n) = busy {
             let reason = format!(
-                "This computer is already running {n} task{}, which is as many as it takes at once. Try again when one has finished.",
+                "This computer is already running {n} task{} and has as many more waiting as it takes. Try again when one has finished.",
                 if n == 1 { "" } else { "s" }
             );
             runner::reject_task(&self.ctx, &start, &reason).await;
@@ -767,8 +833,51 @@ impl Core {
         let project_id = start.project_id.clone();
         let kind = start.kind;
         tokio::spawn(async move {
+            // Wait for a free slot. The task is reported as queued meanwhile (Chalk keeps it and
+            // counts no time), and it can still be cancelled.
+            let permit = match core.slots.clone().try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    core.log.info(&format!("Task {task_id} waits for another task on this computer to finish"));
+                    core.emit(AgentEvent::TaskState {
+                        task_id: task_id.clone(),
+                        state: TaskState::Queued,
+                        message: Some("Waiting for another task on this computer to finish.".to_string()),
+                    });
+                    let wait = core.slots.clone().acquire_owned();
+                    tokio::pin!(wait);
+                    let stopped = loop {
+                        tokio::select! {
+                            p = &mut wait => match p {
+                                Ok(p) => break Ok(p),
+                                Err(_) => break Err("The Chalk Desktop Agent stopped before this task could start. Nothing was changed."),
+                            },
+                            ctl = rx.recv() => match ctl {
+                                Some(runner::TaskControl::Cancel) => break Err("Cancelled before it started. Nothing was changed."),
+                                Some(runner::TaskControl::Shutdown) | None => {
+                                    break Err("The Chalk Desktop Agent stopped before this task could start. Nothing was changed.")
+                                }
+                                Some(runner::TaskControl::Resolve { .. }) => {}
+                            },
+                        }
+                    };
+                    match stopped {
+                        Ok(p) => p,
+                        Err(reason) => {
+                            runner::reject_task(&core.ctx, &start, reason).await;
+                            guard(&core.running).remove(&task_id);
+                            core.write_status();
+                            return;
+                        }
+                    }
+                }
+            };
             let ctx = core.ctx.clone();
-            let task = tokio::spawn(async move { runner::run_task_with_control(&ctx, start, rx).await });
+            let task = tokio::spawn(async move {
+                let outcome = runner::run_task_with_control(&ctx, start, rx).await;
+                drop(permit);
+                outcome
+            });
             match task.await {
                 Ok(outcome) => core.log.info(&format!("Task {task_id} ended: {:?}", outcome.state)),
                 Err(e) => core.task_crashed(&task_id, &project_id, kind, &e.to_string()),

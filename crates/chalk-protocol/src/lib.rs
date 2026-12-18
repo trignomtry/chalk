@@ -429,6 +429,11 @@ pub struct StartTask {
     pub engine: Option<String>,
     pub llm: Option<LlmEndpoint>,
     pub limits: TaskLimits,
+    /// The earlier task this one continues ("keep going", "finish it"). When that task's
+    /// unfinished changes are still kept in its own worktree, the agent starts from them instead
+    /// of from the project as it is. Absent for a fresh task (and from older servers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -706,7 +711,16 @@ pub enum AgentEvent {
     ApprovalRequested { task_id: String, approval: Approval },
     ApprovalResolved { task_id: String, approval_id: String, decision: Decision },
     /// Tokens or commands consumed so far, for cheap server-side accounting between proxy calls.
-    Progress { task_id: String, commands_run: u32, elapsed_secs: u64 },
+    /// `limit_secs` is the time that counts against the task's time limit: the agent leaves out
+    /// time spent waiting for the person (approvals, pauses), running the project's own checks
+    /// after the engine finished, and time the computer was asleep. Older agents omit it.
+    Progress {
+        task_id: String,
+        commands_run: u32,
+        elapsed_secs: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit_secs: Option<u64>,
+    },
     Finished { task_id: String, outcome: Box<Outcome> },
     // ── projects and device ──
     ProjectUpdated { project: Box<ProjectReport> },

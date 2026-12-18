@@ -186,15 +186,18 @@ fn cargo_package_of(root: &Path, path: &str) -> Option<String> {
     None
 }
 
-/// Decide what one check runs. Edits that cannot affect a command's language skip it (a CSS
-/// change does not need `cargo test`), and the project's own `cargo build` / `cargo test` are
-/// narrowed to the Cargo packages the task changed, each by its own manifest, so a change to a
-/// helper crate builds and tests that crate instead of the whole application.
+/// Decide what one check runs. A task that changed nothing has nothing to check, edits that cannot
+/// affect a command's language skip it (a CSS change does not need `cargo test`), and the
+/// project's own `cargo build` / `cargo test` are narrowed to the Cargo packages the task changed,
+/// each by its own manifest, so a change to a helper crate builds and tests that crate instead of
+/// the whole application. A plain `cargo build` becomes `cargo check`: it finds the same compile
+/// errors without generating code, and the tests that follow compile the code anyway.
 pub fn plan_check(command: &str, word: &str, root: &Path, changed: &[String]) -> CheckPlan {
     let eco = ecosystem(command);
-    // Nothing changed: the check confirms the project is still healthy, as before.
+    // Nothing changed: the task did not touch the project, so there is nothing of its own to check
+    // (and a full build of an unchanged project only takes time).
     if changed.is_empty() {
-        return CheckPlan::Run(vec![command.to_string()]);
+        return CheckPlan::Skip(format!("The task did not change any files, so the {word} check was not run."));
     }
     let relevant: Vec<&String> = changed.iter().filter(|p| touches(eco, p)).collect();
     if relevant.is_empty() {
@@ -224,14 +227,15 @@ pub fn plan_check(command: &str, word: &str, root: &Path, changed: &[String]) ->
         }
     }
     packages.sort();
+    let run = if trimmed == "cargo build" { "cargo check" } else { trimmed };
     let mut commands = Vec::new();
     for pkg in packages {
         if pkg.is_empty() {
-            commands.push(trimmed.to_string());
+            commands.push(run.to_string());
         } else if pkg.contains(['\'', '"', '\\', '$', '`']) {
             return CheckPlan::Run(vec![command.to_string()]);
         } else {
-            commands.push(format!("{trimmed} --manifest-path '{pkg}/Cargo.toml'"));
+            commands.push(format!("{run} --manifest-path '{pkg}/Cargo.toml'"));
         }
     }
     CheckPlan::Run(commands)
@@ -245,8 +249,22 @@ pub struct ShellResult {
     /// The last part of stdout and stderr together (raw: scrub before showing).
     pub tail: String,
     pub timed_out: bool,
+    /// The command was killed by a signal (for example by the system when memory ran out) rather
+    /// than exiting with a status of its own: its result says nothing about the change.
+    pub killed: bool,
     /// The command could not be started at all.
     pub spawn_error: Option<String>,
+}
+
+/// How many parallel compile jobs a check may use: half the processors, so a check leaves room for
+/// the rest of the computer (and for other tasks' coding assistants).
+pub fn check_jobs() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).div_ceil(2).max(1)
+}
+
+/// `nice` where it exists, so checks run below the person's own work.
+fn nice_binary() -> Option<&'static str> {
+    ["/usr/bin/nice", "/bin/nice"].into_iter().find(|p| Path::new(p).is_file())
 }
 
 const TAIL_BYTES: usize = 64 * 1024;
@@ -306,10 +324,17 @@ pub async fn run_shell(command: &str, cwd: &Path, timeout: Duration) -> ShellRes
         c
     };
     #[cfg(not(windows))]
-    let mut cmd = {
-        let mut c = tokio::process::Command::new("sh");
-        c.arg("-c").arg(command);
-        c
+    let mut cmd = match nice_binary() {
+        Some(nice) => {
+            let mut c = tokio::process::Command::new(nice);
+            c.args(["-n", "10", "sh", "-c"]).arg(command);
+            c
+        }
+        None => {
+            let mut c = tokio::process::Command::new("sh");
+            c.arg("-c").arg(command);
+            c
+        }
     };
     cmd.current_dir(cwd)
         .stdin(std::process::Stdio::null())
@@ -326,12 +351,16 @@ pub async fn run_shell(command: &str, cwd: &Path, timeout: Duration) -> ShellRes
         .env("YARN_ENABLE_NETWORK", "0")
         .env("PIP_NO_INDEX", "1")
         .env("GOPROXY", "off");
+    // Leave processors for the rest of the computer unless the project chose a number itself.
+    if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
+        cmd.env("CARGO_BUILD_JOBS", check_jobs().to_string());
+    }
     #[cfg(unix)]
     cmd.process_group(0);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            return ShellResult { ok: false, code: None, tail: String::new(), timed_out: false, spawn_error: Some(e.to_string()) };
+            return ShellResult { ok: false, code: None, tail: String::new(), timed_out: false, killed: false, spawn_error: Some(e.to_string()) };
         }
     };
     let mut guard = GroupKill {
@@ -394,6 +423,7 @@ pub async fn run_shell(command: &str, cwd: &Path, timeout: Duration) -> ShellRes
     ShellResult {
         ok: status.is_some_and(|s| s.success()) && !timed_out,
         code: status.and_then(|s| s.code()),
+        killed: !timed_out && status.is_some_and(|s| s.code().is_none()),
         tail: String::from_utf8_lossy(&bytes[start..]).into_owned(),
         timed_out,
         spawn_error: None,
@@ -467,16 +497,17 @@ mod tests {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         // Web files only: no Rust check.
         assert!(matches!(plan_check("cargo build", "build", root, &s(&["src/app.js", "src/style.css"])), CheckPlan::Skip(_)));
-        assert_eq!(plan_check("cargo test", "tests", root, &[]), CheckPlan::Run(s(&["cargo test"])));
+        // Nothing changed: nothing of the task's to check.
+        assert!(matches!(plan_check("cargo test", "tests", root, &[]), CheckPlan::Skip(_)));
         // A helper crate with its own manifest is checked on its own.
         assert_eq!(
             plan_check("cargo test", "tests", root, &s(&["crates/agent/src/lib.rs", "README.md"])),
             CheckPlan::Run(s(&["cargo test --manifest-path 'crates/agent/Cargo.toml'"]))
         );
-        // A path dependency of the root also rebuilds the root.
+        // A path dependency of the root also rebuilds the root; a plain build only needs `cargo check`.
         assert_eq!(
             plan_check("cargo build", "build", root, &s(&["crates/proto/src/lib.rs"])),
-            CheckPlan::Run(s(&["cargo build", "cargo build --manifest-path 'crates/proto/Cargo.toml'"]))
+            CheckPlan::Run(s(&["cargo check", "cargo check --manifest-path 'crates/proto/Cargo.toml'"]))
         );
         assert_eq!(plan_check("cargo test", "tests", root, &s(&["src/main.rs"])), CheckPlan::Run(s(&["cargo test"])));
         // Commands Chalk does not understand still run whenever anything changed.
@@ -500,7 +531,18 @@ mod tests {
         let r = run_shell("echo out; echo err 1>&2; exit 0", tmp.path(), Duration::from_secs(10)).await;
         assert!(r.ok && r.tail.contains("out") && r.tail.contains("err"), "{r:?}");
         let r = run_shell("echo boom; exit 3", tmp.path(), Duration::from_secs(10)).await;
-        assert!(!r.ok && r.code == Some(3) && r.tail.contains("boom"), "{r:?}");
+        assert!(!r.ok && r.code == Some(3) && r.tail.contains("boom") && !r.killed, "{r:?}");
+        // Killed by a signal: not a failure of the change, and told apart from one.
+        #[cfg(unix)]
+        {
+            let r = run_shell("kill -9 $$", tmp.path(), Duration::from_secs(10)).await;
+            assert!(!r.ok && r.killed && !r.timed_out && r.code.is_none(), "{r:?}");
+        }
+        // Checks leave processors for the rest of the computer.
+        let r = run_shell("echo jobs=$CARGO_BUILD_JOBS", tmp.path(), Duration::from_secs(10)).await;
+        if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
+            assert!(r.tail.contains(&format!("jobs={}", check_jobs())), "{r:?}");
+        }
         let started = std::time::Instant::now();
         let r = run_shell("sleep 30", tmp.path(), Duration::from_millis(300)).await;
         assert!(r.timed_out && !r.ok, "{r:?}");

@@ -412,20 +412,64 @@ pub async fn local_agent_restart_service(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Tasks the running agent is working on (or holding in its queue), from its `status.json`. Empty
+/// when no agent runs.
+fn agent_running_tasks() -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(home().join(".chalk/build-pro/status.json")) else { return Vec::new() };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return Vec::new() };
+    let pid = v.get("pid").and_then(|p| p.as_i64()).unwrap_or(0);
+    // SAFETY: signal 0 only checks that the process exists.
+    if pid <= 1 || unsafe { libc_kill(pid as i32, 0) } != 0 {
+        return Vec::new();
+    }
+    v.get("runningTasks")
+        .and_then(|t| t.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+/// Whether a refresh waits for running tasks already (so app launches don't start a second waiter).
+static REFRESH_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[tauri::command]
 pub async fn local_agent_refresh_if_needed(app: AppHandle) -> Result<bool, String> {
-    let status = status_inner(&app);
+    if !refresh_needed(&app)? {
+        return Ok(false);
+    }
+    // Updating restarts the agent, which interrupts every task it runs. Wait until it is idle.
+    if !agent_running_tasks().is_empty() {
+        if !REFRESH_WAITING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            tauri::async_runtime::spawn(async move {
+                while !agent_running_tasks().is_empty() {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+                REFRESH_WAITING.store(false, std::sync::atomic::Ordering::SeqCst);
+                if refresh_needed(&app).unwrap_or(false) {
+                    let _ = refresh_now(&app).await;
+                }
+            });
+        }
+        return Ok(false);
+    }
+    refresh_now(&app).await?;
+    Ok(true)
+}
+
+/// The installed agent or its login service is older than what this app carries.
+fn refresh_needed(app: &AppHandle) -> Result<bool, String> {
+    let status = status_inner(app);
     if !status.available || !status.paired_here || !status.service_installed {
         return Ok(false);
     }
-    let opencode = bundled_opencode(&app)?;
-    if status.helpers_current && service_plist_uses_opencode(&opencode) {
-        return Ok(false);
-    }
-    install_helpers(&app).await?;
-    let envs = service_envs(&app).await?;
+    let opencode = bundled_opencode(app)?;
+    Ok(!(status.helpers_current && service_plist_uses_opencode(&opencode)))
+}
+
+async fn refresh_now(app: &AppHandle) -> Result<(), String> {
+    install_helpers(app).await?;
+    let envs = service_envs(app).await?;
     run_agent(&["install-service".into(), "--enable".into()], &envs).await?;
-    Ok(true)
+    Ok(())
 }
 
 #[tauri::command]
@@ -443,4 +487,6 @@ pub async fn local_agent_install_dev_tools() -> Result<(), String> {
 extern "C" {
     #[link_name = "getuid"]
     fn libc_getuid() -> u32;
+    #[link_name = "kill"]
+    fn libc_kill(pid: i32, sig: i32) -> i32;
 }

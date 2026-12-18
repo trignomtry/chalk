@@ -83,8 +83,11 @@ is added to the repository's local exclude file, never to a tracked `.gitignore`
 `queued → preflight → running ⇄ waiting_approval / paused → applying → (final)`. Final states: `succeeded` (engine
 finished and every check that could run passed), `completed_unverified` (finished, but nothing could
 confirm it — no tests/build), `failed`, `cancelled`, `interrupted` (agent or connection lost; work so far is
-preserved), `rejected` (refused before starting). Verification commands run until they finish (there is no
-short fixed cut-off; the task's time limit and Cancel still apply). When the build or tests fail, the failure
+preserved), `rejected` (refused before starting). Before the checks run, the agent stops any command the
+engine left running in the background (its shells run in process groups of their own under OpenCode's PTY
+helper). Each verification command may run 30 minutes; one that runs out of time, or is killed by the system,
+is neither a pass nor a failure: the check is `not_run`, the note says why, and the task is at best
+`completed_unverified`. A task that changed no files runs no checks. When the build or tests fail, the failure
 output is sent back to the coding engine, which gets another turn to fix it and the checks run again; the task
 only ends as failed if the checks still fail when no further progress is made or the time limit is reached. A
 successful editing task spends its last moments applying its worktree to the real project before it reports
@@ -295,8 +298,9 @@ Chalk for Mac carries everything Build Pro needs, so a person never installs the
   linked worktree and applies finished worktrees to the real project one at a time, reconciling
   conflicts with a second coding-agent pass (see *Worktrees* above). `intentPaths` remain advisory:
   they tell the person and the change monitor what the task expected to touch.
-* **Task token.** `ctt.<task>.<secret>`, scoped to one task, valid until the task's time limit plus ten
-  minutes, dead the moment the task is final or its owner loses Chalk Pro. Only its hash is stored; the
+* **Task token.** `ctt.<task>.<secret>`, scoped to one task, valid until three times the task's time limit
+  (the clock backstop below) plus ten minutes from its start, dead the moment the task is final or its owner
+  loses Chalk Pro. Only its hash is stored; the
   plaintext travels once, inside the `start_task` command, and leaves the queue when the agent acknowledges it.
 * **Verdict guard.** The server does not repeat a claim the evidence does not support (see the Inspect/Edit
   rules above). A `Finished` event is the only way to a final state; a plain `task_state` of a final state
@@ -311,7 +315,12 @@ Chalk for Mac carries everything Build Pro needs, so a person never installs the
   A task that was never delivered is cancelled at once and its `start_task` is dropped.
 * **Watchdog** (every 10 s; `BuildProHub::tick` can be called directly with the hub clock moved). Per live
   task: stop at the maximum duration (90 min) or command count (800), or when a Build Pro minutes, commands or
-  model-token quota is exhausted (`offlineNote` says which); 15 minutes before the time limit the agent
+  model-token quota is exhausted (`offlineNote` says which). The maximum duration is **working time**: the
+  agent leaves out waiting for the person (approvals, pauses), waiting for another task's engine to start,
+  the project's own checks after the engine finished, and time the computer slept, and reports it as
+  `progress.limitSecs`; the agent stops the task itself when it runs out, and the server steps in two minutes
+  after that (older agents: the server's own active time). Whatever is reported, a task is stopped once three
+  times its limit has passed by the clock. 15 minutes before the time limit the agent
   sends the engine a wrap-up reminder to stop exploring, clean scratch files, rebuild generated artifacts,
   run checks and report; after 90 s of silence add a "lost contact" note
   (a running task is **not** declared dead while the agent may still be running it); after 10 minutes of
@@ -382,8 +391,22 @@ returns them as `memory[]`. If the memory store is not active for a person the s
 * **Checks cover what changed.** A check is skipped when no file of its language changed (a CSS
   edit does not run `cargo test`), and the detected `cargo build` / `cargo test` are narrowed to
   the Cargo packages the task touched (`--manifest-path`; a changed path dependency of the root
-  also rebuilds the root). One task's checks run at a time on a computer, and a failed check goes
-  back to the engine at most three times.
+  also rebuilds the root); a narrowed `cargo build` runs as `cargo check`, since the tests compile the
+  code anyway. One task's checks run at a time on a computer, under `nice`, with `CARGO_BUILD_JOBS` at half
+  the processors unless set, and a failed check goes back to the engine at most three times.
+* **Load.** By default the agent runs one task per 8 GB of memory (one to three) and holds up to five more
+  as `queued` (a `task_state` of `queued`: the server keeps it, counts no time and extends its start window);
+  a queued task can be cancelled before it starts. Coding engines start one at a time. While any task runs or
+  waits, macOS is kept from idle sleep (`caffeinate -i`), and the Mac app defers updating (and so restarting)
+  the agent until it has no tasks.
+* **Follow-ups.** `start_task.parentTaskId` names the task a follow-up continues. If that task's worktree was
+  kept (it failed, hit its limit or could not be applied), the agent applies its changes to the new worktree
+  before the engine starts and tells the engine so; once the follow-up's changes reach the project, the
+  earlier worktree is removed. A task whose changes were applied leaves nothing to carry over.
+* **Engine sandbox.** OpenCode gets a temporary folder of its own (`TMPDIR` inside the task's engine folder,
+  allowed without asking) and `CARGO_BUILD_JOBS` at half the processors. Its stall watchdog (20 minutes
+  without progress) restarts its clock after a wait for an answer, so an approval that took long does not
+  get the task stopped as stalled the moment it is answered.
 * **Context window.** The cloud tells the agent the model's context window (`contextWindow` on the
   route in `routing.json`, else the known size of the model), so the engine compacts its history
   only when it is really full. Too small a window made it forget what it had just read, re-read

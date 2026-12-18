@@ -891,7 +891,7 @@ async fn event_batches_apply_in_order_and_duplicates_change_nothing() {
             ]),
         }),
         e(5, AgentEvent::FileChanged { task_id: id.clone(), change: file("src/app.js") }),
-        e(6, AgentEvent::Progress { task_id: id.clone(), commands_run: 3, elapsed_secs: 12 }),
+        e(6, AgentEvent::Progress { task_id: id.clone(), commands_run: 3, elapsed_secs: 12, limit_secs: None }),
         e(7, AgentEvent::Log { task_id: id.clone(), stream: LogStream::Stdout, text: "ok".into() }),
     ];
     let v = h.events(&fx, batch.clone()).await;
@@ -913,7 +913,7 @@ async fn event_batches_apply_in_order_and_duplicates_change_nothing() {
     assert_eq!(h.st.buildpro.read(|c, _| c.tasks[&id].lines.clone().unwrap().len()), lines);
     // Old and new in one batch: only the new applies.
     let mut mixed = batch;
-    mixed.push(e(8, AgentEvent::Progress { task_id: id.clone(), commands_run: 4, elapsed_secs: 15 }));
+    mixed.push(e(8, AgentEvent::Progress { task_id: id.clone(), commands_run: 4, elapsed_secs: 15, limit_secs: None }));
     let v = h.events(&fx, mixed).await;
     assert_eq!((v["accepted"].as_u64(), v["duplicates"].as_u64()), (Some(1), Some(4)), "{v}");
     assert_eq!(h.used("pat", Metric::BuildProCommands), 4);
@@ -1530,39 +1530,103 @@ async fn a_cancel_the_agent_never_confirms_still_ends_the_task() {
 
 #[tokio::test]
 async fn the_watchdog_cancels_a_task_that_runs_past_its_maximum_duration() {
+    // The limit is working time as the agent reports it: waiting for the person does not count.
     let (h, fx, id) = running_task().await;
-    h.st.buildpro.run(|c, _| c.tasks.get_mut(&id).unwrap().rec.max_minutes = 1);
-    h.advance(30);
-    h.poll(&fx).await;
-    h.tick();
-    assert_eq!(h.task_state(&id), TaskState::Running, "not yet");
-    h.advance(31);
-    h.poll(&fx).await;
+    h.st.buildpro.run(|c, _| c.tasks.get_mut(&id).unwrap().rec.max_minutes = 2);
+    let step = |n: usize| {
+        let (h, fx) = (&h, &fx);
+        async move {
+            for _ in 0..n {
+                h.advance(30);
+                h.poll(fx).await;
+                h.tick();
+            }
+        }
+    };
+    step(5).await;
+    assert_eq!(h.task_state(&id), TaskState::Running, "past the limit by the clock, but the agent stops it itself first");
+    h.events(&fx, vec![e(4, AgentEvent::Progress { task_id: id.clone(), commands_run: 3, elapsed_secs: 150, limit_secs: Some(40) })]).await;
+    step(4).await;
+    assert_eq!(h.task_state(&id), TaskState::Running, "most of the time went to waiting for the person: {:?}", h.task(&fx, &id).await);
+    h.events(&fx, vec![e(5, AgentEvent::Progress { task_id: id.clone(), commands_run: 3, elapsed_secs: 270, limit_secs: Some(245) })]).await;
     h.tick();
     assert_eq!(h.task_state(&id), TaskState::Cancelling);
     let cmds = h.take(&fx).await;
     assert!(cmds.iter().any(|c| c["command"]["type"] == "cancel_task"), "the agent is asked to stop: {cmds:?}");
-    h.events(&fx, vec![e(4, finished(&id, outcome(TaskState::Cancelled, true, CheckStatus::NotRun, CheckStatus::NotRun)))]).await;
+    h.events(&fx, vec![e(6, finished(&id, outcome(TaskState::Cancelled, true, CheckStatus::NotRun, CheckStatus::NotRun)))]).await;
     let t = h.task(&fx, &id).await;
     assert_eq!(t["stateLabel"], "Stopped: it reached the time limit");
     assert!(t["offlineNote"].as_str().unwrap().contains("time limit"));
+
+    // An agent that reports no working time: the server's own active time counts, after the grace.
     // Had the agent not answered, the server closes it itself.
     let (h, fx, id) = running_task().await;
     h.st.buildpro.run(|c, _| c.tasks.get_mut(&id).unwrap().rec.max_minutes = 1);
-    h.advance(61);
-    h.poll(&fx).await;
-    h.tick();
+    for _ in 0..3 {
+        h.advance(30);
+        h.poll(&fx).await;
+        h.tick();
+    }
+    assert_eq!(h.task_state(&id), TaskState::Running, "within the grace after the limit");
+    for _ in 0..3 {
+        h.advance(30);
+        h.poll(&fx).await;
+        h.tick();
+    }
     assert_eq!(h.task_state(&id), TaskState::Cancelling);
     h.advance(91);
     h.tick();
     assert_eq!(h.task_state(&id), TaskState::Interrupted);
     assert_eq!(h.task(&fx, &id).await["stateLabel"], "Stopped: it reached the time limit");
+
+    // Whatever the agent reports, three times the limit by the clock is the end.
+    let (h, fx, id) = running_task().await;
+    h.st.buildpro.run(|c, _| c.tasks.get_mut(&id).unwrap().rec.max_minutes = 1);
+    h.events(&fx, vec![e(4, AgentEvent::Progress { task_id: id.clone(), commands_run: 1, elapsed_secs: 5, limit_secs: Some(5) })]).await;
+    for _ in 0..5 {
+        h.advance(30);
+        h.poll(&fx).await;
+        h.tick();
+    }
+    assert_eq!(h.task_state(&id), TaskState::Running);
+    h.advance(31);
+    h.poll(&fx).await;
+    h.tick();
+    assert_eq!(h.task_state(&id), TaskState::Cancelling);
+}
+
+#[tokio::test]
+async fn a_task_the_agent_holds_in_its_queue_is_kept_and_counts_no_time() {
+    let h = harness().await;
+    let fx = h.fx("pat").await;
+    // Delivered but not started: the agent reports that it waits for another task to finish.
+    let (queued, _) = h.run_task(&fx, json!({})).await;
+    h.events(&fx, vec![e(1, AgentEvent::TaskState { task_id: queued.clone(), state: TaskState::Queued, message: Some("Waiting".into()) })]).await;
+    for _ in 0..20 {
+        h.advance(60);
+        h.poll(&fx).await;
+        h.tick();
+    }
+    assert_eq!(h.task_state(&queued), TaskState::Queued, "held past the normal pick-up window");
+    let ((expires, started), _) = h.st.buildpro.run(|c, _| {
+        let r = &c.tasks.get(&queued).unwrap().rec;
+        (r.token_expires_at, r.started_at)
+    });
+    assert!(started.is_none());
+    // Once it starts, its token lives from the real start.
+    h.events(&fx, vec![e(2, AgentEvent::TaskState { task_id: queued.clone(), state: TaskState::Running, message: None })]).await;
+    let ((expires_after, started), _) = h.st.buildpro.run(|c, _| {
+        let r = &c.tasks.get(&queued).unwrap().rec;
+        (r.token_expires_at, r.started_at)
+    });
+    assert!(started.is_some());
+    assert!(expires_after > expires, "{expires_after} > {expires}");
 }
 
 #[tokio::test]
 async fn the_command_limit_of_a_task_stops_it() {
     let (h, fx, id) = running_task().await;
-    h.events(&fx, vec![e(4, AgentEvent::Progress { task_id: id.clone(), commands_run: 800, elapsed_secs: 10 })]).await;
+    h.events(&fx, vec![e(4, AgentEvent::Progress { task_id: id.clone(), commands_run: 800, elapsed_secs: 10, limit_secs: None })]).await;
     h.tick();
     assert_eq!(h.task_state(&id), TaskState::Cancelling);
     h.events(&fx, vec![e(5, finished(&id, outcome(TaskState::Cancelled, true, CheckStatus::NotRun, CheckStatus::NotRun)))]).await;
@@ -1699,8 +1763,8 @@ async fn usage_is_metered_from_the_servers_clock_and_from_progress_without_doubl
     }
     assert_eq!(h.used("pat", Metric::BuildProMinutes), 5);
     // Commands come from what the agent reports, once.
-    h.events(&fx, vec![e(5, AgentEvent::Progress { task_id: id.clone(), commands_run: 7, elapsed_secs: 400 })]).await;
-    h.events(&fx, vec![e(5, AgentEvent::Progress { task_id: id.clone(), commands_run: 7, elapsed_secs: 400 })]).await;
+    h.events(&fx, vec![e(5, AgentEvent::Progress { task_id: id.clone(), commands_run: 7, elapsed_secs: 400, limit_secs: None })]).await;
+    h.events(&fx, vec![e(5, AgentEvent::Progress { task_id: id.clone(), commands_run: 7, elapsed_secs: 400, limit_secs: None })]).await;
     assert_eq!(h.used("pat", Metric::BuildProCommands), 7);
     h.events(&fx, vec![e(6, finished(&id, outcome(TaskState::Cancelled, true, CheckStatus::NotRun, CheckStatus::NotRun)))]).await;
     assert_eq!(h.used("pat", Metric::BuildProCommands), 7, "the final report (5 commands) does not add to the 7 already counted");
@@ -1925,9 +1989,10 @@ async fn the_task_token_dies_when_the_task_ends() {
     assert_eq!(h.task_state(&id), TaskState::Succeeded);
     let (s, _, v) = h.proxy(Some(&token), chat()).await;
     assert_eq!((s, v["code"].as_str()), (401, Some("invalid_token")), "{v}");
-    // A token past its expiry is dead too, even while the task is live.
+    // A token past its expiry is dead too, even while the task is live. It lives until the clock
+    // backstop (three times the 90-minute limit) plus ten minutes.
     let (id2, token2) = h.task_token(&fx).await;
-    h.advance(3600 + 2400 + 700);
+    h.advance(3 * 90 * 60 + 600 + 700);
     let (s, _, _) = h.proxy(Some(&token2), chat()).await;
     assert_eq!(s, 401);
     let _ = id2;

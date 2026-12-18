@@ -204,6 +204,7 @@ async fn the_concurrency_cap_and_duplicate_task_ids_are_enforced() {
     let engine = ScriptedEngine::builder().delay_ms(1200).finish("done").build();
     let mut rt = DaemonRt::prepare(engine).await;
     rt.config.max_concurrent_tasks = 1;
+    rt.config.max_waiting_tasks = 0;
     rt.start();
     rt.connected().await;
     let first = rt.start_command(TaskKind::Inspect, &[]);
@@ -230,6 +231,48 @@ async fn the_concurrency_cap_and_duplicate_task_ids_are_enforced() {
     rt.until("the late duplicate to be rejected", || rt.rejections().iter().any(|(id, _)| *id == late.id)).await;
     assert!(rt.rejections().iter().any(|(id, r)| *id == late.id && r.contains("already handled")), "{:?}", rt.rejections());
     assert_eq!(rt.cloud.count(|e| matches!(e, AgentEvent::TaskAccepted { task_id, .. } if *task_id == first_id)), 1);
+    rt.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_task_beyond_the_cap_waits_its_turn_and_can_be_cancelled_while_it_waits() {
+    let engine = ScriptedEngine::builder().delay_ms(1500).finish("done").build();
+    let mut rt = DaemonRt::prepare(engine).await;
+    rt.config.max_concurrent_tasks = 1;
+    rt.config.max_waiting_tasks = 2;
+    rt.start();
+    rt.connected().await;
+    let first = rt.start_command(TaskKind::Inspect, &[]);
+    let first_id = first.task_id.clone();
+    rt.cloud.push(Command::StartTask(first));
+    rt.until("the first task to run", || rt.cloud.events_of(&first_id).iter().any(|e| matches!(e.event, AgentEvent::TaskAccepted { .. }))).await;
+
+    // The second waits (reported as queued, not started) and runs once the first is done.
+    let second = rt.start_command(TaskKind::Inspect, &[]);
+    let second_id = second.task_id.clone();
+    rt.cloud.push(Command::StartTask(second));
+    rt.until("the second task to be queued", || {
+        rt.cloud.events_of(&second_id).iter().any(|e| matches!(e.event, AgentEvent::TaskState { state: TaskState::Queued, .. }))
+    })
+    .await;
+    assert!(!rt.cloud.events_of(&second_id).iter().any(|e| matches!(e.event, AgentEvent::TaskAccepted { .. })));
+
+    // A third waits too, and is cancelled before it starts.
+    let third = rt.start_command(TaskKind::Inspect, &[]);
+    let third_id = third.task_id.clone();
+    rt.cloud.push(Command::StartTask(third));
+    rt.until("the third task to be queued", || {
+        rt.cloud.events_of(&third_id).iter().any(|e| matches!(e.event, AgentEvent::TaskState { state: TaskState::Queued, .. }))
+    })
+    .await;
+    rt.cloud.push(Command::CancelTask { task_id: third_id.clone() });
+    let cancelled = rt.finished(&third_id).await;
+    assert_eq!(cancelled.state, TaskState::Rejected);
+    assert!(cancelled.summary.contains("Cancelled before it started"), "{cancelled:?}");
+
+    assert_eq!(rt.finished(&first_id).await.state, TaskState::Succeeded);
+    assert_eq!(rt.finished(&second_id).await.state, TaskState::Succeeded);
+    assert_eq!(rt.cloud.count(|e| matches!(e, AgentEvent::TaskAccepted { task_id, .. } if *task_id == third_id)), 0);
     rt.stop().await.unwrap();
 }
 
