@@ -299,12 +299,6 @@ impl Drop for GroupKill {
 /// finishes). stdin is closed, the environment is told to be non-interactive and offline-minded,
 /// and the whole process group is killed on timeout or when the returned future is dropped.
 pub async fn run_shell(command: &str, cwd: &Path, timeout: Duration) -> ShellResult {
-    run_shell_env(command, cwd, timeout, &[]).await
-}
-
-/// [`run_shell`] with extra environment variables (for example the task's own Cargo build
-/// directory).
-pub async fn run_shell_env(command: &str, cwd: &Path, timeout: Duration, extra_env: &[(String, String)]) -> ShellResult {
     #[cfg(windows)]
     let mut cmd = {
         let mut c = tokio::process::Command::new("cmd");
@@ -332,9 +326,6 @@ pub async fn run_shell_env(command: &str, cwd: &Path, timeout: Duration, extra_e
         .env("YARN_ENABLE_NETWORK", "0")
         .env("PIP_NO_INDEX", "1")
         .env("GOPROXY", "off");
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
     #[cfg(unix)]
     cmd.process_group(0);
     let mut child = match cmd.spawn() {

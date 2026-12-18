@@ -28,7 +28,6 @@ fn spec(root: &Path, kind: TaskKind, allow_edit: bool, deny: &[&str]) -> EngineR
         resume_session: None,
         deny_paths: deny.iter().map(|s| s.to_string()).collect(),
         allow_edit,
-        env: Vec::new(),
     }
 }
 

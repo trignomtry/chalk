@@ -373,15 +373,11 @@ returns them as `memory[]`. If the memory store is not active for a person the s
   overlapping edit waits for it.
 * A conflicting apply is reconciled by a second coding-agent pass. If no model is available for that
   pass, the apply fails, the task says so, and the worktree is kept so nothing is lost.
-* **Build caches.** A Rust task gets its own Cargo build directory: the project's existing one
-  (wherever `cargo metadata` says it is, including a shared `build.build-dir`) is cloned
-  copy-on-write (APFS `clonefile`, or a reflink on Linux) to `.chalk-worktrees/.build/<task>/target`
-  and handed to the engine and the checks as `CARGO_BUILD_BUILD_DIR`. It starts warm, costs almost
-  no disk, and never takes Cargo's lock away from the person or another task (a shared `target/`
-  made parallel tasks wait on each other and rebuild each other's crates). It is removed with the
-  worktree. Where the file system cannot clone, and for other ecosystems, ignored caches that
-  already exist (`target/`, `node_modules/`, Gradle/Next/etc.) are symlinked into the worktree.
-  Sensitive ignored files such as `.env` are never linked.
+* **Build caches.** Ignored caches that already exist in the project (`target/`,
+  `node_modules/`, Gradle/Next/etc.) are symlinked into the task's worktree so it starts warm.
+  Sensitive ignored files such as `.env` are never linked. Chalk does not manage Cargo build
+  directories itself: if several tasks build the same Rust project at once they share Cargo's lock,
+  so a machine that runs many agents in parallel may want its own per-worktree `build-dir` setup.
 * **Checks cover what changed.** A check is skipped when no file of its language changed (a CSS
   edit does not run `cargo test`), and the detected `cargo build` / `cargo test` are narrowed to
   the Cargo packages the task touched (`--manifest-path`; a changed path dependency of the root

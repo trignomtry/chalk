@@ -6,7 +6,7 @@ use super::meta::{self, TaskMeta};
 use super::permissions::{Effects, JudgeEnv, Judgement, judge};
 use super::review::{self, Review};
 use super::scrub::Scrubber;
-use super::verify::{self, Facts, pick_command, run_shell_env, tail_chars};
+use super::verify::{self, Facts, pick_command, run_shell, tail_chars};
 use super::{Prepared, RunnerContext, TaskControl, one_line, plain_approval, state_label, summarize, task_ref};
 use crate::baseline::{AfterReport, Baseline, ChangeMonitor, ExternalSignal, ReportOptions};
 use crate::devdir::is_valid_id;
@@ -259,7 +259,6 @@ pub(super) async fn execute(ctx: &RunnerContext, start: StartTask, mut control: 
         resume_session: None,
         deny_paths: deny_paths(&root),
         allow_edit: start.kind == TaskKind::Edit,
-        env: worktree.as_ref().map(|w| w.build_env.clone()).unwrap_or_default(),
     };
     let _ = crate::devdir::create_dir_private(&spec.engine_home);
 
@@ -1747,12 +1746,11 @@ impl Run<'_> {
             }
         };
         self.activity(label.to_string(), None, Some(shown.clone()));
-        let env = self.worktree.as_ref().map(|w| w.build_env.clone()).unwrap_or_default();
         let mut ok = true;
         let mut tails = String::new();
         for one in &commands {
             let res = {
-                let run = run_shell_env(one, &self.root, self.ctx.config.check_timeout, &env);
+                let run = run_shell(one, &self.root, self.ctx.config.check_timeout);
                 tokio::pin!(run);
                 loop {
                     tokio::select! {
@@ -1928,7 +1926,6 @@ impl Run<'_> {
             resume_session: None,
             deny_paths: deny_paths(&self.main_root),
             allow_edit: true,
-            env: Vec::new(),
         };
         let mut session = match timeout(self.ctx.config.engine_start_timeout, self.engine.start(spec)).await {
             Ok(Ok(s)) => s,

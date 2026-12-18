@@ -688,7 +688,7 @@ fn engine_env(spec: &EngineRunSpec, opts: &OpenCodeOptions, password: &str, conf
             }
         }
     }
-    for (k, v) in spec.env.iter().chain(opts.extra_env.iter()) {
+    for (k, v) in &opts.extra_env {
         env.retain(|(ek, _)| ek != k);
         env.push((k.clone(), v.clone()));
     }
@@ -2373,7 +2373,6 @@ mod tests {
             resume_session: None,
             deny_paths: vec![".env".into(), "**/*.pem".into(), "secrets/".into()],
             allow_edit: true,
-            env: Vec::new(),
         }
     }
 
