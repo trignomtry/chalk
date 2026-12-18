@@ -2,16 +2,16 @@
 //!
 //! Real: the `chalk` server process (its own sign-in data, admin API, client API, agent API,
 //! watchdog and metered model proxy), the `chalk-agent` binary (paired with the exact command the
-//! server prints, driven by its real daemon), and OpenCode as the coding engine. The only scripted
+//! server prints, driven by its real daemon), and the native Rust coding engine built into the
+//! agent. The only scripted
 //! part is the upstream LLM provider behind Chalk's proxy (`common/mock_model.rs`), and a recording
 //! TCP tap between the agent and the server so the test can see what really crossed the wire.
 //!
-//! Run (the first two are needed; without them the tests print SKIPPED and pass):
+//! Run (the server binary is needed; without it the tests print SKIPPED and pass):
 //!
 //! ```text
 //! cargo build --locked                              # in the repo root: target/debug/chalk
-//! CHALK_OPENCODE_BIN=/path/to/opencode \
-//!   [CHALK_SERVER_BIN=/path/to/chalk] [CHALK_E2E_KEEP=1] \
+//! [CHALK_SERVER_BIN=/path/to/chalk] [CHALK_E2E_KEEP=1] \
 //!   cargo test --locked --test e2e_real_cloud -- --nocapture --test-threads=3
 //! ```
 //!
@@ -147,9 +147,12 @@ fn check_the_wire(w: &World) {
     assert!(!up.is_empty(), "the model provider was never called");
     for (i, r) in up.iter().enumerate() {
         assert_eq!(r.bearer().as_deref(), Some(PROVIDER_KEY), "upstream call #{i} must carry the proxy's provider key and nothing else");
-        assert_eq!(r.model().as_deref(), Some(ROUTED_MODEL), "upstream call #{i} must name the model the route chose, not the agent's alias");
+        let review = !r.has_tools() && r.prompt_text().contains("permission reviewer");
+        let want = if review { SERVER_DEFAULT_MODEL } else { ROUTED_MODEL };
+        assert_eq!(r.model().as_deref(), Some(want), "upstream call #{i} must name the model the route chose, not the agent's alias");
         let cap = r.body.get("max_tokens").or_else(|| r.body.get("max_completion_tokens")).and_then(Value::as_u64);
-        assert!(matches!(cap, Some(c) if c <= 2048), "upstream call #{i}: the route's output cap must apply, saw {cap:?}");
+        let cap_limit = if review { 512 } else { 2048 };
+        assert!(matches!(cap, Some(c) if c <= cap_limit), "upstream call #{i}: the route's output cap must apply, saw {cap:?}");
         assert!(!r.body.to_string().contains(ENV_SECRET), "upstream call #{i} carried the .env secret");
     }
     let calls = w.tap.llm_calls();
@@ -158,7 +161,8 @@ fn check_the_wire(w: &World) {
         let bearer = c.bearer().unwrap_or_default();
         assert!(bearer.starts_with("ctt."), "agent call #{i} must use a short-lived task token, not {bearer:?}");
         assert_ne!(bearer, PROVIDER_KEY);
-        assert_eq!(c.req_json()["model"], ALIAS, "agent call #{i} must use the alias");
+        let model = c.req_json()["model"].as_str().unwrap_or("").to_string();
+        assert!(model == ALIAS || model == "chalk-safety", "agent call #{i} must use a Chalk alias, saw {model:?}");
     }
     for e in w.tap.all() {
         assert!(!String::from_utf8_lossy(&e.req_body).contains(PROVIDER_KEY), "the provider key was sent by the agent to {}", e.path);
@@ -227,7 +231,7 @@ async fn build_pro_end_to_end() {
     assert!(!device["agentVersion"].as_str().unwrap_or("").is_empty());
     assert!(!device["platform"].as_str().unwrap_or("").is_empty());
     let engines = device["engines"].as_array().unwrap();
-    assert!(engines.iter().any(|e| e["id"] == "opencode" && e["available"] == true && !e["version"].as_str().unwrap_or("").is_empty()), "{engines:?}");
+    assert!(engines.iter().any(|e| e["id"] == "native" && e["available"] == true && !e["version"].as_str().unwrap_or("").is_empty()), "{engines:?}");
     let ws = w.workspace.display().to_string();
     assert_eq!(device["authorizedRoots"], json!([ws]), "hello reports the folders the person authorised");
     let o = w.ada.overview().await;
@@ -262,7 +266,7 @@ async fn build_pro_end_to_end() {
     }
     assert_eq!(fixme_p["deviceName"], "Test Laptop");
 
-    // ── 4. A real edit task: real OpenCode, scripted provider ─────────────────────────────────
+    // ── 4. A real edit task: the native Rust engine, scripted provider ──────────────────────────
     let head_before = git(&fixme, &["rev-parse", "HEAD"]);
     w.upstream.script(vec![
         Turn::read(".env"), // the model tries to read the secret file
@@ -311,9 +315,17 @@ async fn build_pro_end_to_end() {
     assert_eq!(w.meter("buildProTasks").await, 1);
     let minutes = w.meter("buildProMinutes").await;
     assert!((1..=2).contains(&minutes), "minutes used: {minutes}");
+    // Every Build Pro model call is counted at the route's weight; the small safety reviewer's
+    // call uses the safety route (weight 1) but is recorded under the same Build Pro meter.
+    let expected_tokens = |w: &World| -> u64 {
+        let requests = w.upstream.requests();
+        let engine = requests.iter().filter(|r| r.has_tools()).count() as u64;
+        let review = requests.len() as u64 - engine;
+        engine * MOCK_TOKENS_PER_CALL * TOKEN_WEIGHT + review * MOCK_TOKENS_PER_CALL
+    };
     let tokens = loop_until("model tokens to be counted", Duration::from_secs(10), || async {
         let t = w.meter("buildProModelTokens").await;
-        (t == w.upstream.requests().len() as u64 * MOCK_TOKENS_PER_CALL * TOKEN_WEIGHT).then_some(t)
+        (t == expected_tokens(&w)).then_some(t)
     })
     .await;
     assert!(tokens > 0);
@@ -485,9 +497,12 @@ async fn build_pro_end_to_end() {
     assert_absent("the .env secret", ENV_SECRET, &hay);
     let hay = haystack(&mut w, &ids, false).await;
     assert_absent("the provider key", PROVIDER_KEY, &hay);
+    let requests = w.upstream.requests();
+    let engine_calls = requests.iter().filter(|r| r.has_tools()).count() as u64;
+    let review_calls = requests.len() as u64 - engine_calls;
     assert_eq!(
         w.meter("buildProModelTokens").await,
-        w.upstream.requests().len() as u64 * MOCK_TOKENS_PER_CALL * TOKEN_WEIGHT,
+        engine_calls * MOCK_TOKENS_PER_CALL * TOKEN_WEIGHT + review_calls * MOCK_TOKENS_PER_CALL,
         "tokens are counted from what the provider reported, once per call, with the route's weight"
     );
     assert_eq!(w.meter("buildProTasks").await, ids.len() as u64);
@@ -638,14 +653,22 @@ async fn a_killed_agent_is_reported_honestly_and_its_task_is_closed_when_it_retu
     loop_until("the model call to be in flight", Duration::from_secs(30), || async { w.tap.llm_calls().into_iter().find(|e| !e.is_done()) }).await;
     let agent_pid = w.agent.pid().unwrap();
     let engine_pids = descendants(agent_pid);
-    assert!(!engine_pids.is_empty(), "the agent has started OpenCode as a child process");
+    // The native coding engine runs inside chalk-agent itself: there is no child engine process.
+    for pid in &engine_pids {
+        let comm = std::process::Command::new("ps")
+            .args(["-o", "comm=", "-p", &pid.to_string()])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase())
+            .unwrap_or_default();
+        assert!(!comm.contains("opencode"), "no OpenCode child process exists: {pid} {comm}");
+    }
 
     // The computer dies: SIGKILL, no goodbye.
     w.agent.kill9();
     let t_kill = Instant::now();
     let last_seen = w.ada.overview().await["devices"][0]["lastSeenAt"].as_i64().unwrap();
     assert!(!process_alive(agent_pid));
-    eprintln!("engine processes left behind by the killed agent: {:?}", engine_pids.iter().map(|p| (*p, process_alive(*p))).collect::<Vec<_>>());
+    eprintln!("child processes left behind by the killed agent: {:?}", engine_pids.iter().map(|p| (*p, process_alive(*p))).collect::<Vec<_>>());
 
     // Right away the server cannot know: the task is still shown as running, not as finished.
     let t = w.ada.task(&id).await;
@@ -696,7 +719,7 @@ async fn a_killed_agent_is_reported_honestly_and_its_task_is_closed_when_it_retu
     assert_ne!(t["outcome"]["state"], "succeeded");
     assert_eq!(read(&fixme, "greeting.txt"), "hello wrold\n", "nothing was changed");
     assert_eq!(git(&fixme, &["status", "--porcelain"]), "");
-    eprintln!("engine processes still alive after the agent restarted: {:?}", engine_pids.iter().map(|p| (*p, process_alive(*p))).collect::<Vec<_>>());
+    eprintln!("child processes still alive after the agent restarted: {:?}", engine_pids.iter().map(|p| (*p, process_alive(*p))).collect::<Vec<_>>());
 
     // And it is usable again: the project is not stuck behind the dead task.
     w.upstream.script(vec![Turn::edit("greeting.txt", "wrold", "world"), Turn::text("Fixed the typo.")]);

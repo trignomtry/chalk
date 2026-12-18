@@ -601,7 +601,10 @@ impl Core {
         if working && online {
             rec.active_secs += step;
         }
-        let whole = if finishing { rec.active_secs.div_ceil(60) } else { rec.active_secs / 60 };
+        // A task that actually ran for part of a minute is billed for that minute (the fast native
+        // engine often finishes inside the same server second it started in).
+        let worked_secs = if finishing && working && online { rec.active_secs.max(1) } else { rec.active_secs };
+        let whole = if finishing { worked_secs.div_ceil(60) } else { worked_secs / 60 };
         let minutes = whole.saturating_sub(rec.minutes_metered);
         rec.minutes_metered += minutes;
         let commands = u64::from(rec.commands_run.saturating_sub(rec.commands_metered));

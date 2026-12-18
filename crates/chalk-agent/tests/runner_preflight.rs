@@ -157,7 +157,7 @@ async fn overlapping_edits_run_together_in_their_own_worktrees() {
 
 #[tokio::test]
 async fn an_unavailable_or_unknown_engine_is_rejected_honestly() {
-    let rt = Rt::new(ScriptedEngine::builder().unavailable("opencode is not installed on this computer").finish("x").build()).await;
+    let rt = Rt::new(ScriptedEngine::builder().unavailable("the engine is not installed on this computer").finish("x").build()).await;
     let start = rt.start(TaskKind::Edit, "x");
     let task = start.task_id.clone();
     let out = within(30, "unavailable", rt.run(start)).await;

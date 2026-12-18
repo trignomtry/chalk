@@ -25,7 +25,7 @@ app/
 │   │   ├── auth.rs          Vortice app sign-in, claim, owner-only session storage, exports
 │   │   ├── native.rs        platform glue (Safari sheet, APNs, share sheet, open URL)
 │   │   ├── voice/           Call Chalk's on-device voice: Whisper hears, Kokoro speaks
-│   │   └── local_agent.rs   Build Pro "Set up this Mac" (helper install, pairing, launchd service)
+│   │   └── local_agent.rs   Build Pro "Set up this Mac" (native-engine helper install, pairing, launchd service)
 │   ├── tauri.conf.json      Mac bundle (app.chalk.mac), overlay title bar, background throttling
 │   ├── tauri.ios.conf.json  iOS bundle id (app.chalk.ios) and team
 │   ├── Info.plist           macOS URL scheme chalkmac, ATS local networking, usage strings
@@ -60,7 +60,7 @@ open mac/build/Chalk.app
 The old entry points `./mac/build.sh` and `./ios/install.sh` now forward here. The Mac build
 still writes `mac/build/Chalk-mac-universal.zip`, which is what the web download button serves
 at `/download/chalk-mac.zip`. Set `CHALK_SKIP_HELPERS=1` for a fast build without the bundled
-Chalk Desktop Agent and OpenCode (~240 MB smaller).
+Chalk Desktop Agent (~25 MB smaller; the native Rust coding engine is compiled into it).
 
 ```bash
 ./build-ios.sh                 # Release build, install and launch on the paired iPhone
@@ -87,12 +87,12 @@ portrait only, dark appearance.
   session callback) hands to `auth.rs`. The one-time code is claimed at
   `/api/auth/app/claim`, the session is saved to `~/Library/Application Support/Chalk/session`
   (0600) on Mac or the app's private Application Support folder on iPhone, and the UI reloads.
-- **Build Pro on Mac:** the release app bundles `Contents/Helpers/` (the agent and a universal
-  OpenCode binary). *Set up this Mac* copies only the agent to
-  `~/Library/Application Support/Chalk/Agent` and points the launchd service at the bundled
-  OpenCode, pairs via `/api/buildpro/devices/pair`, allows the chosen folder and enables the
-  launchd service, all from Rust with no Terminal. *Add folder…* and *Restart helper* are in the
-  computer menu.
+- **Build Pro on Mac:** the release app bundles `Contents/Helpers/chalk-agent` (a universal
+  binary with the native Rust coding engine built in; no external engine process or data is
+  needed). *Set up this Mac* copies the agent to `~/Library/Application Support/Chalk/Agent`,
+  pairs via `/api/buildpro/devices/pair`, allows the chosen folder and enables the launchd
+  service, all from Rust with no Terminal. *Add folder…* and *Restart helper* are in the computer
+  menu.
 - **Push (iPhone):** the Objective-C++ bridge registers the app delegate for APNs and shows
   alerts in the foreground. The hex device token is posted to `/api/push/register` with
   `environment`, `bundleId` and `deviceName`. Notifications still come from the server's

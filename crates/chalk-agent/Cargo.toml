@@ -27,10 +27,12 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "process", "io-util", "signal"] }
 # Cross-platform filesystem events (FSEvents on macOS, inotify on Linux, ReadDirectoryChanges on Windows).
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
+# In-process grep for the native coding engine (no child process, no shell).
+regex = "1"
 # OS randomness for project ids and lease nonces (no `rand` needed).
 getrandom = "0.3"
-# Outbound HTTPS to Chalk Cloud and the local engine server; `stream` for SSE / streamed bodies.
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "http2", "stream"] }
+# Outbound HTTPS to Chalk Cloud and Chalk's metered model proxy; `stream` for SSE / streamed bodies.
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "http2", "stream", "query"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]

@@ -305,7 +305,7 @@ fn hello_body(projects: Vec<ProjectReport>, running: &[&str]) -> Value {
         protocol: PROTOCOL_VERSION,
         device_name: "Test Mac".into(),
         capabilities: Capabilities {
-            engines: vec![EngineInfo { id: "opencode".into(), name: "OpenCode".into(), version: Some("1".into()), available: true, note: None }],
+            engines: vec![EngineInfo { id: "native".into(), name: "Chalk Native".into(), version: Some("1".into()), available: true, note: None }],
             features: vec!["git".into()],
             os: "macos".into(),
             arch: "arm64".into(),
@@ -406,7 +406,7 @@ impl H {
                 fx,
                 vec![
                     e(1, AgentEvent::TaskState { task_id: id.into(), state: TaskState::Preflight, message: None }),
-                    e(2, AgentEvent::TaskAccepted { task_id: id.into(), branch: Some("main".into()), head: Some("abc123".into()), dirty_files: 0, engine: "opencode".into() }),
+                    e(2, AgentEvent::TaskAccepted { task_id: id.into(), branch: Some("main".into()), head: Some("abc123".into()), dirty_files: 0, engine: "native".into() }),
                     e(3, AgentEvent::TaskState { task_id: id.into(), state: TaskState::Running, message: None }),
                 ],
             )
@@ -765,7 +765,7 @@ async fn devices_can_be_renamed_and_report_what_they_can_do() {
     for k in ["id", "name", "platform", "agentVersion", "online", "lastSeenAt", "createdAt", "engines", "authorizedRoots"] {
         assert!(d.get(k).is_some(), "Device.{k}");
     }
-    assert_eq!((d["online"].clone(), d["engines"][0]["id"].clone(), d["authorizedRoots"][0].clone()), (json!(true), json!("opencode"), json!("~/dev")));
+    assert_eq!((d["online"].clone(), d["engines"][0]["id"].clone(), d["authorizedRoots"][0].clone()), (json!(true), json!("native"), json!("~/dev")));
     assert!(d.get("revokedAt").is_none());
     // Offline after a minute of silence.
     h.advance(61);

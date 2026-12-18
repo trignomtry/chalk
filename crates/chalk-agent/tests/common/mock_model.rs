@@ -49,11 +49,11 @@ impl Turn {
     pub fn tool(name: &str, args: Value) -> Turn {
         Turn::Tools(vec![(name.into(), args)])
     }
-    /// OpenCode's `write` tool: `{path, content}`.
+    /// The native engine's `write` tool: `{path, content}`.
     pub fn write(path: &str, content: &str) -> Turn {
         Turn::tool("write", json!({ "path": path, "content": content }))
     }
-    /// OpenCode's `edit` tool: `{path, oldString, newString}`.
+    /// The native engine's `edit` tool: `{path, oldString, newString}`.
     pub fn edit(path: &str, old: &str, new: &str) -> Turn {
         Turn::tool("edit", json!({ "path": path, "oldString": old, "newString": new }))
     }
@@ -140,6 +140,7 @@ impl MockModel {
         let inner = Arc::new(Inner::default());
         let app = Router::new()
             .route("/v1/chat/completions", post(completions))
+            .route("/v1/images/generations", post(image_generations))
             .route("/v1/models", get(models))
             .with_state(inner.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind the mock model");
@@ -223,6 +224,12 @@ impl MockModel {
 
 async fn models() -> impl IntoResponse {
     axum::Json(json!({ "object": "list", "data": [{ "id": "mock", "object": "model" }] }))
+}
+
+async fn image_generations(axum::Json(body): axum::Json<Value>) -> impl IntoResponse {
+    let _ = body.get("prompt").and_then(Value::as_str);
+    // base64 of "hello image\n"
+    axum::Json(json!({ "created": 1, "data": [{ "b64_json": "aGVsbG8gaW1hZ2UK" }] }))
 }
 
 fn chunk(model: &str, delta: Value, finish: Option<&str>) -> Value {

@@ -1,13 +1,13 @@
 //! # `ScriptedEngine`: a deterministic [`CodingEngine`] for tests
 //!
-//! Lets the runner (and anything else built on the engine traits) be tested without OpenCode or a
+//! Lets the runner (and anything else built on the engine traits) be tested without an external engine or a
 //! model. A script is an ordered list of [`Step`]s; every `start` runs a copy of it and streams the
 //! matching [`EngineEvent`]s. It behaves like the real adapter where that matters to the runner:
 //!
 //! * events begin with `Started{session_id}` and each turn ends with exactly one terminal event;
 //! * a permission step emits [`EngineEvent::Permission`] and **blocks until `reply_permission`**,
 //!   records the answer, then runs the allow or deny branch (a denied tool call fails, the run
-//!   continues, like OpenCode);
+//!   continues, like the native engine);
 //! * `edit` steps **really write the file** under `spec.project_root`, report `ToolStarted`,
 //!   `ToolFinished` and `FileEdited`. A direct edit is treated as one the person already approved;
 //!   use `ask_edit` to ask first. Paths escaping the project never write.
@@ -635,7 +635,7 @@ impl ScriptRun {
         if escapes || path.is_empty() {
             return Err("Permission denied: path is outside the project".into());
         }
-        // The real OpenCode adapter asks instead of hard-denying; tests that want the old
+        // The real native engine asks instead of hard-denying; tests that want the old
         // misbehaving-engine case use `edit_ignoring_policy`.
         let _ = ignore_policy;
         let full: PathBuf = self.spec.project_root.join(rel);

@@ -10,6 +10,6 @@ open build/Chalk.app
 ```
 
 The release build also writes `build/Chalk-mac-universal.zip`, which the web app serves at
-`/download/chalk-mac.zip`, and bundles the Chalk Desktop Agent and OpenCode for Build Pro's
+`/download/chalk-mac.zip`, and bundles the Chalk Desktop Agent (with the native Rust coding engine) for Build Pro's
 *Set up this Mac*. See [`../app/README.md`](../app/README.md) for architecture, session storage,
 debug environment variables and memory notes.

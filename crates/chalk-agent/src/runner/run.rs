@@ -447,8 +447,8 @@ fn engine_context(start: &StartTask, carried: &[String]) -> Option<String> {
             list_some(carried)
         ));
     }
-    rules.push("Reading or changing .env files, keys or other secrets, switching branches, resetting, stashing or cleaning the repository, installing software or changing settings outside the project all ask the person first. Wait for their answer and never try to bypass a refusal.".to_string());
-    rules.push("Prefer the built-in read, grep, glob, edit and write tools over shell commands for reading, searching and editing; use Code Mode or subagents for independent work in parallel. Use fast incremental checks while working and save slow release builds for the end.".to_string());
+    rules.push("All tools are enabled like the OpenCode desktop Build agent; reading .env or .env.* files (except .env.example) asks the person first. Chalk's local safety checks may also ask before destructive or risky actions; wait for the answer when asked and never try to get around a refusal.".to_string());
+    rules.push("Prefer the built-in read, grep, glob, edit and write tools over shell commands for reading, searching and editing; use parallel tool calls, Code Mode or subagents for independent work at once.".to_string());
     rules.push(format!(
         "This task has a {} minute time limit of working time (waiting for the person's answers does not count). Near the end you will receive a wrap-up reminder: stop exploring, finish the current change, delete scratch files, rebuild generated artifacts, run the relevant checks and write your final summary. Do not leave commands running in the background when you finish: Chalk stops them before it runs the project's own checks.",
         start.limits.max_minutes
@@ -662,8 +662,8 @@ struct Run<'a> {
     shell_reqs: BTreeMap<String, String>,
     /// Commands that were refused; the engine may still report them as (failed) tool calls.
     denied_shell: VecDeque<String>,
-    /// Shell tools counted when they started, before any permission request named them (OpenCode
-    /// announces the tool first and asks second): command and tool id. The answer to the request
+    /// Shell tools counted when they started, before any permission request named them (the native
+    /// engine announces the tool first and asks second): command and tool id. The answer to the request
     /// finds them here, so each command is counted once, and a refused one is not counted at all.
     started_unmatched: Vec<(String, String)>,
     shell_running: BTreeMap<String, ShellInfo>,

@@ -3,8 +3,8 @@
 //! Nothing here stands in for a Chalk component. It starts the **real `chalk` server binary** on a
 //! loopback port with an isolated data directory, drives it through its public HTTP API with
 //! sessions that live in the server's own data file, runs the **real `chalk-agent` binary** (its
-//! own process, its own `CHALK_AGENT_HOME`) and lets the **real OpenCode** be the coding engine.
-//! The only invented parts are
+//! own process, its own `CHALK_AGENT_HOME`) with the **real native Rust coding engine** built into
+//! `chalk-agent`. The only invented parts are
 //!
 //! * the upstream LLM provider (`mock_model::MockModel`, an OpenAI-compatible scripted server the
 //!   Chalk server's metered proxy forwards to), and
@@ -52,7 +52,6 @@ pub const ENV_SECRET: &str = "sk-live-ENV-SECRET-do-not-leak-4242";
 pub struct Prereqs {
     pub server_bin: PathBuf,
     pub agent_bin: PathBuf,
-    pub opencode: PathBuf,
 }
 
 /// The binaries this test needs, or `None` (after saying so loudly) when they are not there.
@@ -61,12 +60,6 @@ pub fn prereqs() -> Option<Prereqs> {
         eprintln!("SKIPPED (e2e_real_cloud): {why}");
         None
     };
-    let Some(opencode) = std::env::var_os("CHALK_OPENCODE_BIN").filter(|v| !v.is_empty()).map(PathBuf::from) else {
-        return skip("set CHALK_OPENCODE_BIN to a real OpenCode 2.x binary".into());
-    };
-    if !opencode.exists() {
-        return skip(format!("CHALK_OPENCODE_BIN={} does not exist", opencode.display()));
-    }
     let server_bin = std::env::var_os("CHALK_SERVER_BIN")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -77,7 +70,7 @@ pub fn prereqs() -> Option<Prereqs> {
             server_bin.display()
         ));
     };
-    Some(Prereqs { server_bin, agent_bin: PathBuf::from(env!("CARGO_BIN_EXE_chalk-agent")), opencode })
+    Some(Prereqs { server_bin, agent_bin: PathBuf::from(env!("CARGO_BIN_EXE_chalk-agent")) })
 }
 
 // ───────────────────────────── small helpers ─────────────────────────────
@@ -409,7 +402,7 @@ impl Tap {
         self.all().into_iter().filter(|e| e.path.starts_with(prefix)).collect()
     }
 
-    /// The model calls of the agent (what OpenCode sent to Chalk's proxy).
+    /// The model calls of the agent (what the native engine sent to Chalk's proxy).
     pub fn llm_calls(&self) -> Vec<Arc<Exchange>> {
         self.with_prefix("/api/agent/llm/v1/chat/completions")
     }
@@ -754,7 +747,6 @@ pub struct Agent {
     pub home: PathBuf,
     user_home: PathBuf,
     bin: PathBuf,
-    opencode: PathBuf,
     child: Option<Child>,
     pub stderr_log: PathBuf,
     orphans: Vec<u32>,
@@ -768,7 +760,6 @@ impl Agent {
             home: root.join(format!("{name}-agent-home")),
             user_home,
             bin: p.agent_bin.clone(),
-            opencode: p.opencode.clone(),
             child: None,
             stderr_log: root.join(format!("{name}-agent.stderr")),
             orphans: Vec::new(),
@@ -781,7 +772,6 @@ impl Agent {
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", &self.user_home)
             .env("CHALK_AGENT_HOME", &self.home)
-            .env("CHALK_OPENCODE_BIN", &self.opencode)
             .args(args)
             .stdin(Stdio::null());
         c

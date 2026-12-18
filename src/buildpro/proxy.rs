@@ -67,6 +67,7 @@ const ALLOWED: &[&str] = &[
     "response_format",
     "parallel_tool_calls",
     "reasoning_effort",
+    "thinking",
     "frequency_penalty",
     "presence_penalty",
     "seed",
@@ -146,6 +147,12 @@ fn build_upstream_body(req: &Map<String, Value>, model: &str, cap: u32) -> Resul
     if let Some(e) = out.get("reasoning_effort") {
         if !e.as_str().is_some_and(|s| matches!(s, "none" | "minimal" | "low" | "medium" | "high" | "max")) {
             out.remove("reasoning_effort");
+        }
+    }
+    if let Some(t) = out.get("thinking") {
+        let ok = t.get("type").and_then(Value::as_str).is_some_and(|s| matches!(s, "enabled" | "disabled" | "adaptive"));
+        if !ok {
+            out.remove("thinking");
         }
     }
     let stream = out.get("stream").and_then(Value::as_bool).unwrap_or(false);
@@ -263,6 +270,7 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
             obj.insert("max_tokens".into(), json!(n.min(512)));
         }
         obj.remove("reasoning_effort");
+        obj.remove("thinking");
         if client.provider == crate::model::Provider::OpenCode {
             obj.insert("thinking".into(), json!({ "type": "disabled" }));
         }
@@ -459,6 +467,26 @@ mod unit_tests {
         let (body, _) = build_upstream_body(&r, "m", 8000).unwrap();
         assert_eq!(body["max_completion_tokens"], 10);
         assert!(body.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn max_reasoning_fields_are_forwarded_and_validated() {
+        let r = req(json!({
+            "messages": [{"role": "user", "content": "x"}],
+            "reasoning_effort": "max",
+            "thinking": {"type": "enabled"}
+        }));
+        let (body, _) = build_upstream_body(&r, "m", 4096).unwrap();
+        assert_eq!(body["reasoning_effort"], "max");
+        assert_eq!(body["thinking"], json!({"type": "enabled"}));
+        let bad = req(json!({
+            "messages": [{"role": "user", "content": "x"}],
+            "reasoning_effort": "extreme",
+            "thinking": {"type": "always"}
+        }));
+        let (body, _) = build_upstream_body(&bad, "m", 4096).unwrap();
+        assert!(body.get("reasoning_effort").is_none());
+        assert!(body.get("thinking").is_none());
     }
 
     #[test]

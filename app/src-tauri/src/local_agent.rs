@@ -1,6 +1,6 @@
-//! One-click Build Pro setup on the Mac. The app carries the Chalk Desktop Agent and OpenCode
-//! in `Contents/Helpers`; these commands copy the agent to Application Support, point the login
-//! service at the bundled OpenCode, pair this Mac, allow a folder, and install the login service.
+//! One-click Build Pro setup on the Mac. The app carries the Chalk Desktop Agent (with the native
+//! coding engine built in) in `Contents/Helpers`; these commands copy the agent to Application
+//! Support, pair this Mac, allow a folder, and install the login service.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -10,7 +10,9 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager};
 
 const AGENT_LABEL: &str = "app.vortice.chalk-agent";
-const OPENCODE_ENV: &str = "CHALK_OPENCODE_BIN";
+/// Older Chalk builds pointed the login service at a bundled OpenCode binary. Seeing this key in
+/// the plist tells us to rewrite the service for the native engine.
+const LEGACY_ENGINE_ENV: &str = "CHALK_OPENCODE_BIN";
 
 #[derive(Serialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
@@ -48,7 +50,7 @@ fn service_plist() -> PathBuf {
 }
 
 fn has_helpers(candidate: &Path) -> bool {
-    candidate.join("chalk-agent").is_file() && candidate.join("opencode").is_file()
+    candidate.join("chalk-agent").is_file() && candidate.join("helpers.json").is_file()
 }
 
 fn bundled_helpers(app: &AppHandle) -> Option<PathBuf> {
@@ -100,33 +102,13 @@ fn helpers_current(bundled: &Path, target: &Path) -> bool {
     };
     bundled_manifest == installed_manifest
         && is_executable(&target.join("chalk-agent"))
-        && is_executable(&bundled.join("opencode"))
 }
 
-fn bundled_opencode(app: &AppHandle) -> Result<PathBuf, String> {
-    let bundled = bundled_helpers(app).ok_or_else(|| {
-        "This copy of Chalk doesn't include the Build Pro helper. Download the latest Chalk for Mac from the Chalk website.".to_string()
-    })?;
-    let opencode = bundled.join("opencode");
-    if !is_executable(&opencode) {
-        return Err(format!("The coding engine is missing from {}. Reinstall Chalk for Mac.", opencode.display()));
-    }
-    Ok(opencode)
-}
-
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
-}
-
-fn service_plist_uses_opencode(opencode: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(service_plist()) else {
-        return false;
-    };
-    let entry = format!(
-        "<key>{OPENCODE_ENV}</key>\n        <string>{}</string>",
-        xml_escape(&opencode.to_string_lossy())
-    );
-    text.contains(&entry)
+/// The login service still carries the old bundled-engine path from a pre-native build.
+fn service_plist_has_legacy_engine() -> bool {
+    std::fs::read_to_string(service_plist())
+        .map(|text| text.contains(LEGACY_ENGINE_ENV))
+        .unwrap_or(false)
 }
 
 fn paired_device_id() -> Option<String> {
@@ -216,8 +198,8 @@ fn install_helpers_blocking(app: &AppHandle) -> Result<(), String> {
             .map_err(|e| format!("Couldn't finish installing the helper: {e}"))?;
     }
 
-    // Older versions unpacked OpenCode into Application Support. It now runs from the app bundle,
-    // so remove the stale copy and any interrupted unpack folder.
+    // Older versions carried an external coding engine beside the agent. The native engine is
+    // built into chalk-agent, so remove stale copies and interrupted unpack folders.
     let _ = std::fs::remove_file(target.join("opencode"));
     let _ = std::fs::remove_dir_all(target.join("engine-unpack"));
     Ok(())
@@ -310,13 +292,12 @@ async fn install_helpers(app: &AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())?
 }
 
-async fn service_envs(app: &AppHandle) -> Result<Vec<(String, String)>, String> {
-    let opencode = bundled_opencode(app)?;
-    let mut envs = vec![(OPENCODE_ENV.to_string(), opencode.to_string_lossy().into_owned())];
+async fn service_envs() -> Vec<(String, String)> {
+    let mut envs = Vec::new();
     if let Some(path) = login_shell_path().await {
         envs.push(("PATH".to_string(), path));
     }
-    Ok(envs)
+    envs
 }
 
 // ───────────────────────── commands ─────────────────────────
@@ -385,7 +366,7 @@ pub async fn local_agent_add_folder(app: AppHandle, path: String) -> Result<(), 
 #[tauri::command]
 pub async fn local_agent_install_service(app: AppHandle) -> Result<(), String> {
     install_helpers(&app).await?;
-    let envs = service_envs(&app).await?;
+    let envs = service_envs().await;
     run_agent(
         &["install-service".into(), "--enable".into()],
         &envs,
@@ -397,8 +378,7 @@ pub async fn local_agent_install_service(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub async fn local_agent_restart_service(app: AppHandle) -> Result<(), String> {
     install_helpers(&app).await?;
-    let opencode = bundled_opencode(&app)?;
-    if service_plist().is_file() && service_plist_uses_opencode(&opencode) {
+    if service_plist().is_file() && !service_plist_has_legacy_engine() {
         let uid = unsafe { libc_getuid() };
         let label = format!("gui/{uid}/{AGENT_LABEL}");
         if let Ok(out) = run_cmd("/bin/launchctl", &["kickstart".into(), "-k".into(), label], &[], 30).await {
@@ -407,7 +387,7 @@ pub async fn local_agent_restart_service(app: AppHandle) -> Result<(), String> {
             }
         }
     }
-    let envs = service_envs(&app).await?;
+    let envs = service_envs().await;
     run_agent(&["install-service".into(), "--enable".into()], &envs).await?;
     Ok(())
 }
@@ -461,13 +441,12 @@ fn refresh_needed(app: &AppHandle) -> Result<bool, String> {
     if !status.available || !status.paired_here || !status.service_installed {
         return Ok(false);
     }
-    let opencode = bundled_opencode(app)?;
-    Ok(!(status.helpers_current && service_plist_uses_opencode(&opencode)))
+    Ok(!(status.helpers_current && !service_plist_has_legacy_engine()))
 }
 
 async fn refresh_now(app: &AppHandle) -> Result<(), String> {
     install_helpers(app).await?;
-    let envs = service_envs(app).await?;
+    let envs = service_envs().await;
     run_agent(&["install-service".into(), "--enable".into()], &envs).await?;
     Ok(())
 }

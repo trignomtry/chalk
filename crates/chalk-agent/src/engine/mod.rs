@@ -1,11 +1,11 @@
-//! The coding-engine abstraction. The task runner talks only to these traits, so OpenCode can be
-//! replaced by another engine without touching the runner, the policy layer or the cloud protocol.
+//! The coding-engine abstraction. The task runner talks only to these traits, so the coding engine
+//! can be replaced without touching the runner, the policy layer or the cloud protocol.
 //!
 //! An engine does the *thinking and editing* for one task inside one project directory. It never
 //! decides policy: every action that needs a decision arrives as an [`EngineEvent::Permission`]
 //! and waits for [`EngineSession::reply_permission`]. The runner (using `crate::policy`) answers.
 
-pub mod opencode;
+pub mod native;
 pub mod scripted;
 
 use chalk_protocol::{ApprovalField, EngineInfo, LlmEndpoint, PlanStep, TaskKind};
@@ -48,7 +48,7 @@ pub enum PermissionKind {
     Edit,
     Shell,
     Network,
-    /// A content search inside the project (for example OpenCode's grep tool). The engine may not
+    /// A content search inside the project (for example the grep tool). The engine may not
     /// name every file it will scan, so the runner checks the search folder for sensitive files.
     Search,
     /// A path outside the project directory.
@@ -113,7 +113,7 @@ impl std::error::Error for EngineError {}
 
 /// A coding engine that can be started for a task.
 pub trait CodingEngine: Send + Sync {
-    /// Stable id reported to the cloud (`opencode`).
+    /// Stable id reported to the cloud (`native`).
     fn id(&self) -> &'static str;
     /// Is it installed and a supported version? Never errors: unavailability is data.
     fn info(&self) -> BoxFuture<'_, EngineInfo>;

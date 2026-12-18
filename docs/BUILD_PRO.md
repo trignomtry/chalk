@@ -11,7 +11,7 @@ agent is the Rust crate `crates/chalk-protocol` (the source of truth for those t
  phone / web / Mac client ──HTTPS──▶ Chalk Cloud (src/buildpro/) ◀──outbound HTTPS── Chalk Desktop Agent
    start a task, watch, approve        auth · entitlements · usage         (crates/chalk-agent)
                                         projects metadata · task history     registry · policy · worktrees
-                                        task queue · event log               engine adapter → OpenCode
+                                        task queue · event log               native Rust engine (in-process)
                                         model proxy (keys stay here)         runs git, tests, edits locally
 ```
 
@@ -38,7 +38,7 @@ is added to the repository's local exclude file, never to a tracked `.gitignore`
 |---|---|---|
 | **Chalk Cloud** `src/buildpro/` | sign-in, Pro entitlement checks, usage metering, device pairing and tokens, project *metadata* mirror, task queue/orchestration, task + event history, the model proxy, push notifications, memory coordination | execute code, touch the user's files, hold provider keys in the agent's reach |
 | **Desktop Agent** `crates/chalk-agent` | local workspace authorization, project registry, path/command policy, worktrees and apply, change monitoring, running the engine, git/test verification, diffs | listen on a port, accept commands except from Chalk Cloud over its own outbound connection, widen its own permissions remotely |
-| **Engine adapter** `chalk-agent::engine` | start/stream/cancel one coding run behind a trait; the OpenCode implementation | decide policy (the agent does) |
+| **Engine adapter** `chalk-agent::engine` | start/stream/cancel one coding run behind a trait; the native Rust implementation (`engine::native`) | decide policy (the agent does) |
 | **Project registry** `chalk-agent::registry` | cached project identity and knowledge (path, git identity, language, commands, summaries, freshness) | act as the source of truth: the filesystem and Git always win |
 | **Memory** `src/memstore/` | durable summaries/decisions per project (`project` category) | store source code |
 | **Clients** | start, watch, approve, review | execute anything |
@@ -54,7 +54,7 @@ is added to the repository's local exclude file, never to a tracked `.gitignore`
   path, and widening a grant happen locally (CLI) on the computer.
 * Remote clients can connect only repositories *discovered inside folders the person authorised*.
 * Ordinary work inside the project (reads, searches that cannot see a sensitive file, edits,
-  builds, tests and everyday shell commands) runs quietly in OpenCode without a permission
+  builds, tests and everyday shell commands) runs quietly in the native engine without a permission
   round-trip or prompt. A `grep`-style search into a folder that contains sensitive files is flagged
   instead of running silently.
 * Anything the fast local checks flag — sensitive files (`.env`, keys, credentials), writes outside
@@ -68,7 +68,7 @@ is added to the repository's local exclude file, never to a tracked `.gitignore`
   remembered and their content stays redacted from logs, events and diffs (listed as "changed
   (content hidden)"). The only hard refusals are the project's own grants set to `deny` (and a
   reviewer's clear refusal).
-* Nothing is hard-denied by the engine. All of OpenCode's tools are enabled (`read`, `glob`, `grep`,
+* Nothing is hard-denied by the engine. All of the native engine's tools are enabled (`read`, `glob`, `grep`,
   `edit`/`write`/`patch`, `shell`, `webfetch`, `websearch`, `generate_image`, `skill`, `subagent`, Code
   Mode `execute`, the todo checklist and the question tool).
 * Push/deploy/destructive approvals and questions can never be pre-approved forever: the person is
@@ -84,8 +84,8 @@ is added to the repository's local exclude file, never to a tracked `.gitignore`
 finished and every check that could run passed), `completed_unverified` (finished, but nothing could
 confirm it — no tests/build), `failed`, `cancelled`, `interrupted` (agent or connection lost; work so far is
 preserved), `rejected` (refused before starting). Before the checks run, the agent stops any command the
-engine left running in the background (its shells run in process groups of their own under OpenCode's PTY
-helper). Each verification command may run 30 minutes; one that runs out of time, or is killed by the system,
+engine left running in the background (its shells run in process groups of their own and are tracked by
+the native engine). Each verification command may run 30 minutes; one that runs out of time, or is killed by the system,
 is neither a pass nor a failure: the check is `not_run`, the note says why, and the task is at best
 `completed_unverified`. A task that changed no files runs no checks. When the build or tests fail, the failure
 output is sent back to the coding engine, which gets another turn to fix it and the checks run again; the task
@@ -203,23 +203,22 @@ See that crate's docs for the registry, policy, worktrees and engine details.
 
 ### One-click setup on a Mac
 
-Chalk for Mac carries everything Build Pro needs, so a person never installs the agent or OpenCode:
+Chalk for Mac carries everything Build Pro needs, so a person never installs the agent or an engine:
 
-* `mac/build.sh` builds `chalk-agent` (both architectures, `lipo`ed) and downloads the pinned OpenCode
-  release for each architecture (SHA-256 checked, cached in the git-ignored `mac/vendor/`). The
-  release build puts a universal (`lipo`ed) `opencode` binary directly into the app as
-  `Contents/Helpers/opencode`, beside `Contents/Helpers/chalk-agent` and `helpers.json`. A debug
-  build leaves the helpers out unless you pass `--with-helpers`; `CHALK_SKIP_HELPERS=1` leaves them
-  out of a release build. Building the Intel half adds the `x86_64-apple-darwin` Rust target for you
-  the first time (it needs the network).
-* *Set up this Mac* (`app/src-tauri/src/local_agent.rs`) copies only `chalk-agent` to
-  `~/Library/Application Support/Chalk/Agent/`; OpenCode runs straight from `Chalk.app` and the
-  LaunchAgent is given its bundled path as `CHALK_OPENCODE_BIN` (so no 236 MB copy or unzip in
-  Application Support). It pairs the device through the same pairing API, asks for the projects
-  folder with the standard Open panel (that choice is the authorisation, exactly like `roots add`),
-  and runs `chalk-agent install-service --enable` so it starts at login. The LaunchAgent gets a
-  `PATH` that includes the usual git/Node/Homebrew locations. Opening Chalk later refreshes the
-  agent and rewrites the service if the app moved or has a newer version.
+* `app/build-mac.sh` builds `chalk-agent` (both architectures, `lipo`ed) with the native Rust
+  coding engine compiled in and places it at `Contents/Helpers/chalk-agent` beside
+  `Contents/Helpers/helpers.json`. There is no external engine binary to download, unpack or copy.
+  A debug build leaves the helper out unless you pass `--with-helpers`; `CHALK_SKIP_HELPERS=1`
+  leaves it out of a release build. Building the Intel half adds the `x86_64-apple-darwin` Rust
+  target for you the first time (it needs the network).
+* *Set up this Mac* (`app/src-tauri/src/local_agent.rs`) copies `chalk-agent` to
+  `~/Library/Application Support/Chalk/Agent/` (removing stale copies of the old external engine
+  and rewriting a legacy service file that named it). It pairs the device through the same pairing
+  API, asks for the projects folder with the standard Open panel (that choice is the
+  authorisation, exactly like `roots add`), and runs `chalk-agent install-service --enable` so it
+  starts at login. The LaunchAgent gets a `PATH` that includes the usual git/Node/Homebrew
+  locations. Opening Chalk later refreshes the agent and rewrites the service if the app moved or
+  has a newer version.
 * The Mac app is ad-hoc signed, so macOS shows its normal "background item added" notice for the
   login helper. A Developer ID signed and notarized build removes the Gatekeeper warnings.
 
@@ -403,10 +402,26 @@ returns them as `memory[]`. If the memory store is not active for a person the s
   kept (it failed, hit its limit or could not be applied), the agent applies its changes to the new worktree
   before the engine starts and tells the engine so; once the follow-up's changes reach the project, the
   earlier worktree is removed. A task whose changes were applied leaves nothing to carry over.
-* **Engine sandbox.** OpenCode gets a temporary folder of its own (`TMPDIR` inside the task's engine folder,
-  allowed without asking) and `CARGO_BUILD_JOBS` at half the processors. Its stall watchdog (20 minutes
-  without progress) restarts its clock after a wait for an answer, so an approval that took long does not
-  get the task stopped as stalled the moment it is answered.
+* **Native coding engine.** `chalk-agent::engine::native` runs the whole coding loop inside the
+  agent process: one streaming HTTP/2 chat-completions call at a time to Chalk's metered proxy, and
+  in-process tools (`read`, `write`, `edit`, `patch`, `glob`, `grep`, `shell`, `webfetch`,
+  `websearch`, `todowrite`/`todoread`, `question`, `subagent`, `skill`, `execute` Code Mode and
+  `generate_image`) with no child engine, no loopback server, no SSE reconnect protocol, no PTY
+  helper and no per-run database. Requests run at maximum reasoning (`reasoning_effort: max`,
+  matching the OpenCode desktop default), and the main agent plus its `general` / `explore`
+  subagents follow OpenCode desktop's default agent restrictions (tools enabled by default;
+  `.env`/`.env.*` reads outside `.env.example` ask first; `explore` is read-only and `general`
+  helpers cannot ask the person directly). Independent tool calls in one model turn run in
+  parallel, and a pooled HTTP/2 client is shared across tasks. File tools use direct Rust I/O
+  (grep uses an in-process regex; glob walks without spawning `find`), so ordinary tasks pay no
+  process-startup cost and stay off the CPU between model chunks. Sessions are event-driven and
+  idle with no timers or polling. The task token lives only in memory, is never in a shell
+  environment and is redacted from events and logs; conversation state is saved mode 0600 under
+  the task's engine folder. Shells run in their own process groups with `TMPDIR` inside the task's
+  engine folder, `CARGO_BUILD_JOBS` at half the processors, and are stopped on interrupt/shutdown/
+  `stop_background`. The stall watchdog (20 minutes without progress) restarts its clock after a
+  wait for an answer, so an approval that took long does not get the task stopped as stalled the
+  moment it is answered.
 * **Context window.** The cloud tells the agent the model's context window (`contextWindow` on the
   route in `routing.json`, else the known size of the model), so the engine compacts its history
   only when it is really full. Too small a window made it forget what it had just read, re-read

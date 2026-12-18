@@ -520,8 +520,8 @@ fn service_files_keep_the_agent_from_restarting_in_a_loop_after_unpairing() {
     assert!(plist.contains("<key>PathState</key>") && plist.contains(dev.credentials_path().to_str().unwrap()), "{plist}");
     assert!(plist.contains("<key>ThrottleInterval</key>") && plist.contains("<string>--quiet</string>"), "{plist}");
     assert!(!plist.contains(chalk_agent::devdir::HOME_ENV), "the default folder needs no override");
-    // A login service starts with a bare PATH; the plist gives it the agent's own folder (so the
-    // OpenCode beside it is found) and the usual places projects keep their tools.
+    // A login service starts with a bare PATH; the plist gives it the agent's own folder and
+    // the usual places projects keep their tools.
     assert!(plist.contains("<key>PATH</key>") && plist.contains("/usr/local/bin") && plist.contains("/opt/homebrew/bin"), "{plist}");
     assert!(cli::launchd_plist(exe, &dev, true).contains(chalk_agent::devdir::HOME_ENV));
     let unit = cli::systemd_unit(exe, &dev, false);
