@@ -3,6 +3,7 @@ mod auth;
 mod call;
 mod computer;
 mod native;
+mod voice;
 #[cfg(target_os = "macos")]
 mod local_agent;
 #[cfg(not(target_os = "macos"))]
@@ -236,6 +237,11 @@ pub fn run() {
             call::open_call_window,
             call::call_window_set_expanded,
             call::close_call_window,
+            voice::voice_available,
+            voice::voice_prepare,
+            voice::voice_listen,
+            voice::voice_speak,
+            voice::voice_hang_up,
             local_agent::local_agent_status,
             local_agent::local_agent_install,
             local_agent::local_agent_pick_folder,
@@ -287,6 +293,7 @@ pub fn run() {
             let _ = GLOBAL.set(inner.clone());
             let computer_inner = inner.clone();
             app.manage(AppState { inner });
+            app.manage(voice::VoiceState::default());
             native::install_push();
             computer::spawn(computer_inner);
             Ok(())

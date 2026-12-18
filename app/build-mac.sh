@@ -72,6 +72,28 @@ build_agent() {
   echo "$AGENT_DIR/target/$triple/release/chalk-agent"
 }
 
+extract_opencode() {
+  local arch="$1" out="$2" scratch
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/chalk-opencode-$arch.XXXXXX")"
+  ditto -x -k "$VENDOR/opencode-darwin-$arch.zip" "$scratch"
+  cp "$scratch/opencode" "$out"
+  rm -rf "$scratch"
+  chmod 755 "$out"
+  codesign --force --sign - "$out" >/dev/null
+}
+
+bundle_opencode_universal() {
+  local out="$1" arm x64
+  arm="$(mktemp -d "${TMPDIR:-/tmp}/chalk-opencode-arm64.XXXXXX")"
+  x64="$(mktemp -d "${TMPDIR:-/tmp}/chalk-opencode-x64.XXXXXX")"
+  ditto -x -k "$VENDOR/opencode-darwin-arm64.zip" "$arm"
+  ditto -x -k "$VENDOR/opencode-darwin-x64.zip" "$x64"
+  lipo -create "$arm/opencode" "$x64/opencode" -output "$out"
+  rm -rf "$arm" "$x64"
+  chmod 755 "$out"
+  codesign --force --sign - "$out" >/dev/null
+}
+
 # bundle_helpers <app> <universal|host>
 bundle_helpers() {
   local app="$1" mode="$2" helpers="$1/Contents/Helpers"
@@ -86,20 +108,21 @@ bundle_helpers() {
     lipo -create "$a" "$b" -output "$helpers/chalk-agent"
     fetch_opencode arm64 "$OPENCODE_SHA256_ARM64"
     fetch_opencode x64 "$OPENCODE_SHA256_X64"
-    cp "$VENDOR/opencode-darwin-arm64.zip" "$helpers/opencode-arm64.zip"
-    cp "$VENDOR/opencode-darwin-x64.zip" "$helpers/opencode-x64.zip"
+    echo "    opencode (arm64, x86_64)"
+    bundle_opencode_universal "$helpers/opencode"
   else
     local host triple
     host="$(uname -m)"
     if [ "$host" = "arm64" ]; then triple="aarch64-apple-darwin"; else triple="x86_64-apple-darwin"; fi
     echo "    chalk-agent ($host)"
     cp "$(build_agent "$triple")" "$helpers/chalk-agent"
+    echo "    opencode ($host)"
     if [ "$host" = "arm64" ]; then
       fetch_opencode arm64 "$OPENCODE_SHA256_ARM64"
-      cp "$VENDOR/opencode-darwin-arm64.zip" "$helpers/opencode-arm64.zip"
+      extract_opencode arm64 "$helpers/opencode"
     else
       fetch_opencode x64 "$OPENCODE_SHA256_X64"
-      cp "$VENDOR/opencode-darwin-x64.zip" "$helpers/opencode-x64.zip"
+      extract_opencode x64 "$helpers/opencode"
     fi
   fi
   chmod 755 "$helpers/chalk-agent"

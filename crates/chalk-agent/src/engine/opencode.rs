@@ -172,8 +172,11 @@ impl Default for OpenCodeOptions {
     fn default() -> Self {
         Self {
             binary: None,
-            version_timeout: Duration::from_secs(10),
-            startup_timeout: Duration::from_secs(40),
+            // macOS verifies a newly installed binary on its first launch, and the 476 MB
+            // universal engine can take half a minute just to start under memory/CPU pressure.
+            // Leave generous room before calling it dead.
+            version_timeout: Duration::from_secs(60),
+            startup_timeout: Duration::from_secs(120),
             stall_timeout: Duration::from_secs(20 * 60),
             max_model_retries: 30,
             sse_idle_timeout: Duration::from_secs(45),

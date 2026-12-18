@@ -110,7 +110,9 @@ impl Default for RunnerConfig {
             wrap_up_before: Duration::from_secs(15 * 60),
             cancel_grace: Duration::from_secs(5),
             engine_call_timeout: Duration::from_secs(15),
-            engine_start_timeout: Duration::from_secs(60),
+            // Must stay above the OpenCode adapter's startup timeout so its own error (with the
+            // engine log path) is reported instead of a generic runner timeout.
+            engine_start_timeout: Duration::from_secs(180),
             minute: Duration::from_secs(60),
             max_summary_chars: 1500,
             allow_missing_llm: false,

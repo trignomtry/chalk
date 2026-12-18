@@ -3,7 +3,7 @@ name = "chalk-app"
 version = "3.0.0"
 edition = "2021"
 description = "Chalk for Mac and iPhone — one shared Tauri 2 client"
-rust-version = "1.85"
+rust-version = "1.92"
 
 [lib]
 name = "chalk_app"
@@ -29,3 +29,13 @@ percent-encoding = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tauri-plugin-dialog = "2"
+
+# Call Chalk's on-device voice (Apple silicon only: ONNX Runtime ships no prebuilt
+# library for Intel Macs, and whisper.cpp's Metal backend wants Apple GPUs).
+# whisper-rs builds whisper.cpp from source, which needs cmake at build time.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+whisper-rs = { version = "0.16", features = ["metal"] }
+loqui-kokoro = "0.4"
+loqui-g2p = "0.4"
+cpal = "0.18"
+sha2 = "0.10"

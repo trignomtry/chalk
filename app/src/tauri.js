@@ -436,7 +436,123 @@
     accepting: false, turnDone: false, queued: 0, spokeReply: false, fillerQueued: false,
     recentSpoken: '', root: null, els: null, voices: [], fallback: false, recognitionFailures: 0,
     open: false, starting: false,
+    // On-device voice (Whisper hears, Kokoro speaks) on Apple-silicon Macs; see voice/ in src-tauri.
+    native: false, callId: 0, prepPct: null, wantListen: false, sentListen: false, listenPump: null,
+    speakEpoch: 0, synthChain: Promise.resolve(), playChain: Promise.resolve(), sources: new Set(),
+    audioCtx: null, gain: null,
   };
+
+  let voiceSupport = null;
+  function voiceSupported() {
+    if (!voiceSupport) {
+      voiceSupport = (N.platform === 'mac' && invoke)
+        ? Promise.resolve(invoke('voice_available')).then((ok) => !!ok, () => false)
+        : Promise.resolve(false);
+    }
+    return voiceSupport;
+  }
+
+  /** Creates (and wakes) the call's AudioContext; call it inside the click that starts a call. */
+  function callAudio() {
+    if (!C.audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      try {
+        C.audioCtx = new AC();
+        C.gain = C.audioCtx.createGain();
+        C.gain.connect(C.audioCtx.destination);
+      } catch { C.audioCtx = null; return null; }
+    }
+    if (C.audioCtx.state === 'suspended') C.audioCtx.resume().catch(() => {});
+    return C.audioCtx;
+  }
+
+  function callApplyVolume() {
+    if (C.gain) C.gain.gain.value = C.speakerOn ? 1 : 0.35;
+  }
+
+  /** Asks Rust to hear or stop hearing. Requests go one at a time and only the latest wish
+   * is sent, so a quick pause-then-resume can never land out of order. */
+  function voiceListen(on) {
+    C.wantListen = !!on;
+    if (C.listenPump) return C.listenPump;
+    C.listenPump = (async () => {
+      while (C.sentListen !== C.wantListen) {
+        const target = C.wantListen;
+        try {
+          await invoke('voice_listen', { on: target });
+        } catch (e) {
+          if (target && C.active && C.native) {
+            C.wantListen = false;
+            callFallback(`${humanError(e)} — type what you would say below, and Chalk will still answer out loud.`);
+          }
+        }
+        C.sentListen = target;
+      }
+      C.listenPump = null;
+    })();
+    return C.listenPump;
+  }
+
+  /** Plays a WAV from Kokoro; resolves when it ends or is cut off. */
+  async function callPlayWav(bytes, epoch) {
+    const ctx = callAudio();
+    if (!ctx) return;
+    const buffer = bytes instanceof ArrayBuffer ? bytes : new Uint8Array(bytes).buffer;
+    let audio;
+    try { audio = await ctx.decodeAudioData(buffer); } catch (e) { console.warn('[call] could not decode speech', e); return; }
+    if (epoch !== C.speakEpoch || !C.active) return;
+    if (ctx.state === 'suspended') { try { await ctx.resume(); } catch { /* ignore */ } }
+    callApplyVolume();
+    await new Promise((resolve) => {
+      const src = ctx.createBufferSource();
+      src.buffer = audio;
+      src.connect(C.gain);
+      let guard = null;
+      const done = () => { clearTimeout(guard); C.sources.delete(src); resolve(); };
+      src.onended = done;
+      src._done = done;
+      C.sources.add(src);
+      guard = setTimeout(done, audio.duration * 1000 + 1500);
+      src.start();
+    });
+  }
+
+  /** The WebView's own voice, for a sentence Kokoro could not say. */
+  function callSpeakWeb(text) {
+    return new Promise((resolve) => {
+      let synth = null;
+      try { synth = window.speechSynthesis; } catch { /* ignore */ }
+      if (!synth || typeof SpeechSynthesisUtterance === 'undefined') { resolve(); return; }
+      try {
+        const u = new SpeechSynthesisUtterance(text);
+        const voice = callBestVoice();
+        if (voice) u.voice = voice;
+        u.volume = C.speakerOn ? 1 : 0.35;
+        u.onend = () => resolve();
+        u.onerror = () => resolve();
+        synth.speak(u);
+      } catch { resolve(); }
+    });
+  }
+
+  /** Kokoro says `text` after everything queued before it. Synthesis of the next sentence
+   * overlaps playback of the current one. */
+  function callSayNative(text) {
+    const epoch = C.speakEpoch;
+    const synth = C.synthChain.then(() => (epoch === C.speakEpoch && C.active ? invoke('voice_speak', { text }) : null));
+    C.synthChain = synth.then(() => {}, () => {});
+    C.playChain = C.playChain
+      .then(async () => {
+        let bytes = null;
+        try { bytes = await synth; } catch (e) { console.warn('[call] Kokoro could not speak', e); }
+        if (epoch !== C.speakEpoch || !C.active) return;
+        if (bytes) await callPlayWav(bytes, epoch);
+        else await callSpeakWeb(text);
+      })
+      .catch(() => {})
+      .then(() => { if (epoch === C.speakEpoch) callUtteranceDone(); });
+  }
 
   function usesCallWindow() {
     return N.platform === 'mac';
@@ -513,6 +629,7 @@
   function callToggleSpeaker() {
     if (!C.active) return;
     C.speakerOn = !C.speakerOn;
+    callApplyVolume();
     callPaint();
   }
 
@@ -550,7 +667,9 @@
       title: C.title,
       status,
       clockHidden: !active,
-      clock: !active ? '' : C.phase === 'connecting' ? 'Connecting…' : callClock(C.seconds),
+      clock: !active ? '' : C.phase === 'connecting'
+        ? (C.prepPct != null ? `Downloading voice · ${C.prepPct}%` : 'Connecting…')
+        : callClock(C.seconds),
       transcript: text || '',
       transcriptHidden: !text,
       typeHidden: !active || C.phase !== 'denied',
@@ -605,6 +724,7 @@
     if (C.queued === 0) {
       if (C.turnDone) callBackToListening();
       else if (C.fillerQueued && !C.spokeReply) C.fillerQueued = false;
+      else if (C.native && C.phase === 'listening' && !C.muted) startRecognition();
     }
   }
 
@@ -619,6 +739,12 @@
     C.recentSpoken = (C.recentSpoken + ' ' + text).slice(-600);
     C.queued += 1;
     callPaint();
+    if (C.native) {
+      // Never hear Chalk's own voice: stop listening while it talks.
+      if (C.phase === 'listening') voiceListen(false);
+      callSayNative(text);
+      return;
+    }
     let synth = null;
     try { synth = window.speechSynthesis; } catch { /* ignore */ }
     if (synth && typeof SpeechSynthesisUtterance !== 'undefined') {
@@ -640,6 +766,14 @@
 
   function callStopSpeaking() {
     try { if (window.speechSynthesis) window.speechSynthesis.cancel(); } catch { /* ignore */ }
+    C.speakEpoch += 1;
+    C.synthChain = Promise.resolve();
+    C.playChain = Promise.resolve();
+    for (const src of C.sources) {
+      try { src.onended = null; src.stop(); } catch { /* ignore */ }
+      if (src._done) src._done();
+    }
+    C.sources.clear();
     C.queued = 0;
   }
 
@@ -675,6 +809,7 @@
   }
 
   function stopRecognition() {
+    if (C.native) voiceListen(false);
     C.wantRecognition = false;
     if (C.restartTimer) { clearTimeout(C.restartTimer); C.restartTimer = null; }
     const r = C.recognition;
@@ -688,6 +823,10 @@
 
   function startRecognition() {
     if (!C.active || C.muted || C.phase !== 'listening') return;
+    if (C.native) {
+      if (C.queued === 0) voiceListen(true);
+      return;
+    }
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) {
       callFallback('Voice input is not available here — type what you would say below, and Chalk will still answer out loud.');
@@ -744,7 +883,7 @@
     }, delay);
   }
 
-  function callHeard(text, final) {
+  function callHeard(text, final, native = false) {
     if (!C.active) return;
     if (C.phase === 'speaking' || C.phase === 'thinking') {
       const words = text.split(/\s+/).filter(Boolean).length;
@@ -756,6 +895,7 @@
     callPaint();
     if (C.endpointTimer) clearTimeout(C.endpointTimer);
     if (final) { callCommit(text); return; }
+    if (native) return; // Rust's endpointer sends the final text when the person stops.
     const snapshot = text;
     C.endpointTimer = setTimeout(() => {
       if (C.active && C.caption === snapshot && C.phase === 'listening') callCommit(snapshot);
@@ -860,6 +1000,13 @@
     if (C.fillerTimer) { clearTimeout(C.fillerTimer); C.fillerTimer = null; }
     stopRecognition();
     callStopSpeaking();
+    if (C.native) {
+      C.native = false;
+      const pump = voiceListen(false);
+      Promise.resolve(pump).then(() => invoke('voice_hang_up')).catch(() => {});
+    }
+    C.prepPct = null;
+    C.callId += 1;
     C.open = false;
     callPaint();
     if (usesCallWindow()) {
@@ -900,22 +1047,69 @@
     C.recentSpoken = '';
     C.chunker.reset();
     C.open = !usesCallWindow();
+    C.native = false;
+    C.prepPct = null;
+    C.wantListen = false;
+    C.sentListen = false;
+    C.callId += 1;
+    const callId = C.callId;
     callPaint();
     C.clockTimer = setInterval(() => {
       if (!C.active) return;
       C.seconds += 1;
       if (C.phase !== 'connecting') callPaint();
     }, 1000);
-    setTimeout(() => {
-      if (!C.active) return;
+    const minWait = new Promise((r) => setTimeout(r, 350));
+    (async () => {
+      // Whisper + Kokoro when this Mac can run them; the first call downloads them.
+      let native = false;
+      if (await voiceSupported()) {
+        try {
+          await invoke('voice_prepare');
+          native = true;
+        } catch (e) {
+          console.warn('[call] on-device voice unavailable; using the WebView voice', e);
+        }
+      }
+      await minWait;
+      if (!C.active || callId !== C.callId) return;
+      C.native = native;
+      C.prepPct = null;
       if (C.phase === 'connecting') {
         C.phase = 'listening';
         C.notice = '';
         callPaint();
+        if (native) {
+          callSay("Hey. What's on your mind?", false);
+          if (!C.muted) startRecognition();
+          return;
+        }
         if (!C.muted) startRecognition();
       }
       callSay("Hey. What's on your mind?", false);
-    }, 350);
+    })();
+  }
+
+  function installVoiceEvents() {
+    if (!listen) return;
+    listen('voice-heard', (event) => {
+      const p = (event && event.payload) || {};
+      if (!C.active || !C.native || !p.text) return;
+      callHeard(String(p.text), !!p.final, true);
+    }).catch(() => {});
+    listen('voice-error', (event) => {
+      const p = (event && event.payload) || {};
+      if (!C.active || !C.native || C.fallback) return;
+      callFallback(`${p.message || 'Chalk can’t hear the microphone.'} Type what you would say below, and Chalk will still answer out loud.`);
+    }).catch(() => {});
+    listen('voice-models', (event) => {
+      const p = (event && event.payload) || {};
+      if (!C.active || C.phase !== 'connecting') return;
+      const total = Number(p.total) || 0;
+      const done = Number(p.done) || 0;
+      C.prepPct = total && done < total ? Math.floor((done * 100) / total) : null;
+      callPaint();
+    }).catch(() => {});
   }
 
   window.addEventListener('chalk-stream-content', onCallContent);
@@ -959,6 +1153,7 @@
       }
       if (C.starting) return;
       C.starting = true;
+      if (N.platform === 'mac') callAudio();
       try {
         if (usesCallWindow()) await invoke('open_call_window');
         callStart();
@@ -1009,6 +1204,7 @@
   document.addEventListener('DOMContentLoaded', () => {
     installCallButton();
     installCallBridge();
+    installVoiceEvents();
     N.ready.then(async (info) => {
       const app = document.getElementById('app');
       if (app) {

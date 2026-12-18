@@ -24,6 +24,7 @@ app/
 │   │   ├── api.rs           HTTP client, NDJSON streaming over IPC, strict /api path check
 │   │   ├── auth.rs          Vortice app sign-in, claim, owner-only session storage, exports
 │   │   ├── native.rs        platform glue (Safari sheet, APNs, share sheet, open URL)
+│   │   ├── voice/           Call Chalk's on-device voice: Whisper hears, Kokoro speaks
 │   │   └── local_agent.rs   Build Pro "Set up this Mac" (helper install, pairing, launchd service)
 │   ├── tauri.conf.json      Mac bundle (app.chalk.mac), overlay title bar, background throttling
 │   ├── tauri.ios.conf.json  iOS bundle id (app.chalk.ios) and team
@@ -36,8 +37,9 @@ app/
 
 ## Build
 
-Prerequisites: Node 20+ and Rust (rustup), Xcode 16+ for the Apple SDKs, and XcodeGen
-(`brew install xcodegen`, used to regenerate the iOS project). For a fresh machine without the
+Prerequisites: Node 20+ and Rust (rustup), Xcode 16+ for the Apple SDKs, XcodeGen
+(`brew install xcodegen`, used to regenerate the iOS project), and CMake (`brew install
+cmake`, which `whisper-rs` uses to build whisper.cpp for Call Chalk's voice). For a fresh machine without the
 iOS Rust targets, run once:
 
 ```bash
@@ -85,10 +87,12 @@ portrait only, dark appearance.
   session callback) hands to `auth.rs`. The one-time code is claimed at
   `/api/auth/app/claim`, the session is saved to `~/Library/Application Support/Chalk/session`
   (0600) on Mac or the app's private Application Support folder on iPhone, and the UI reloads.
-- **Build Pro on Mac:** the release app bundles `Contents/Helpers/` (agent + OpenCode zips).
-  *Set up this Mac* installs them under `~/Library/Application Support/Chalk/Agent`, pairs via
-  `/api/buildpro/devices/pair`, allows the chosen folder and enables the launchd service, all
-  from Rust with no Terminal. *Add folder…* and *Restart helper* are in the computer menu.
+- **Build Pro on Mac:** the release app bundles `Contents/Helpers/` (the agent and a universal
+  OpenCode binary). *Set up this Mac* copies only the agent to
+  `~/Library/Application Support/Chalk/Agent` and points the launchd service at the bundled
+  OpenCode, pairs via `/api/buildpro/devices/pair`, allows the chosen folder and enables the
+  launchd service, all from Rust with no Terminal. *Add folder…* and *Restart helper* are in the
+  computer menu.
 - **Push (iPhone):** the Objective-C++ bridge registers the app delegate for APNs and shows
   alerts in the foreground. The hex device token is posted to `/api/push/register` with
   `environment`, `bundleId` and `deviceName`. Notifications still come from the server's
@@ -97,8 +101,12 @@ portrait only, dark appearance.
   tiny transparent always-on-top window with the Chalk mark in the top-right of the screen;
   hovering expands the controls (mute, end, speaker, and type-to-talk when voice input is not
   available). On iPhone the call controls appear in-app. Calls use the same chat turn with
-  `voice: true`, stream sentences into on-device text-to-speech, and support interruption by
-  voice when the WebView offers speech recognition.
+  `voice: true` and stream Chalk's reply sentence by sentence into speech. On Apple-silicon
+  Macs both directions run on the Mac: Whisper (`whisper-rs`, Metal) transcribes the
+  microphone and Kokoro-82M (`loqui-kokoro` on ONNX Runtime) speaks. The models (about
+  312 MB) download on the first call and are checked by SHA-256; see
+  [docs/CALL_VOICE.md](../docs/CALL_VOICE.md). Intel Macs and iPhone use the WebView's
+  speech recognition and system voice, as before.
 - **Exports:** `.ics` and account export links are fetched in Rust and saved to Downloads on
   Mac or handed to the iOS share sheet.
 - **Dialogs:** WKWebView has no native `confirm()` panel, so confirmations use a small styled

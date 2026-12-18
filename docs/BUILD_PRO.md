@@ -203,19 +203,20 @@ See that crate's docs for the registry, policy, worktrees and engine details.
 Chalk for Mac carries everything Build Pro needs, so a person never installs the agent or OpenCode:
 
 * `mac/build.sh` builds `chalk-agent` (both architectures, `lipo`ed) and downloads the pinned OpenCode
-  release for each architecture (SHA-256 checked, cached in the git-ignored `mac/vendor/`). They go
-  into the app as `Contents/Helpers/chalk-agent`, `opencode-*.zip` and `helpers.json`. OpenCode ships
-  as a zip (about 120 MB each) and is unpacked on first use, which keeps the app near 240 MB instead
-  of twice that. A debug build leaves the helpers out unless you pass `--with-helpers`;
-  `CHALK_SKIP_HELPERS=1` leaves them out of a release build. Building the Intel half adds the
-  `x86_64-apple-darwin` Rust target for you the first time (it needs the network).
-* *Set up this Mac* (`app/src-tauri/src/local_agent.rs`) copies the helpers to
-  `~/Library/Application Support/Chalk/Build Pro/`, unpacks OpenCode there, pairs the device through
-  the same pairing API, asks for the projects folder with the standard Open panel (that choice is the
-  authorisation, exactly like `roots add`), and runs `chalk-agent install-service --enable` so it
-  starts at login. The LaunchAgent gets a `PATH` that includes the usual git/Node/Homebrew locations
-  and the agent looks for `opencode` next to its own binary first. Opening Chalk later refreshes the
-  helpers when the app has a newer version.
+  release for each architecture (SHA-256 checked, cached in the git-ignored `mac/vendor/`). The
+  release build puts a universal (`lipo`ed) `opencode` binary directly into the app as
+  `Contents/Helpers/opencode`, beside `Contents/Helpers/chalk-agent` and `helpers.json`. A debug
+  build leaves the helpers out unless you pass `--with-helpers`; `CHALK_SKIP_HELPERS=1` leaves them
+  out of a release build. Building the Intel half adds the `x86_64-apple-darwin` Rust target for you
+  the first time (it needs the network).
+* *Set up this Mac* (`app/src-tauri/src/local_agent.rs`) copies only `chalk-agent` to
+  `~/Library/Application Support/Chalk/Agent/`; OpenCode runs straight from `Chalk.app` and the
+  LaunchAgent is given its bundled path as `CHALK_OPENCODE_BIN` (so no 236 MB copy or unzip in
+  Application Support). It pairs the device through the same pairing API, asks for the projects
+  folder with the standard Open panel (that choice is the authorisation, exactly like `roots add`),
+  and runs `chalk-agent install-service --enable` so it starts at login. The LaunchAgent gets a
+  `PATH` that includes the usual git/Node/Homebrew locations. Opening Chalk later refreshes the
+  agent and rewrites the service if the app moved or has a newer version.
 * The Mac app is ad-hoc signed, so macOS shows its normal "background item added" notice for the
   login helper. A Developer ID signed and notarized build removes the Gatekeeper warnings.
 

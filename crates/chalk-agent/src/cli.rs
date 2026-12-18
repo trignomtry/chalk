@@ -11,6 +11,7 @@
 
 use crate::daemon::{self, DaemonConfig, DaemonError, DaemonExit};
 use crate::devdir::{Credentials, DevDir, HOME_ENV};
+use crate::engine::opencode::ENV_BIN as OPENCODE_ENV;
 use crate::policy::{AuthorizedRoots, LocalAuthority};
 use crate::registry::{ConnectOptions, DiscoveryLimits, RefreshOutcome, Registry};
 use crate::runner::{EngineSet, REGISTRY_LOCK_WAIT, RegistryFileLock, unfinished_tasks};
@@ -977,13 +978,21 @@ pub fn service_path(exe: &Path) -> String {
 /// The macOS LaunchAgent that runs `chalk-agent run`. It only keeps the agent alive while the
 /// credentials file exists, so an unpaired or revoked computer does not restart in a loop.
 pub fn launchd_plist(exe: &Path, dev: &DevDir, home_override: bool) -> String {
+    launchd_plist_with_opencode(exe, dev, home_override, None)
+}
+
+/// The LaunchAgent with an explicit OpenCode binary (the copy bundled inside Chalk.app).
+pub fn launchd_plist_with_opencode(exe: &Path, dev: &DevDir, home_override: bool, opencode: Option<&Path>) -> String {
     let home_entry = if home_override {
         format!("        <key>{HOME_ENV}</key>\n        <string>{}</string>\n", xml_escape(&dev.root().to_string_lossy()))
     } else {
         String::new()
     };
+    let opencode_entry = opencode
+        .map(|p| format!("        <key>{OPENCODE_ENV}</key>\n        <string>{}</string>\n", xml_escape(&p.to_string_lossy())))
+        .unwrap_or_default();
     let env_block = format!(
-        "    <key>EnvironmentVariables</key>\n    <dict>\n        <key>PATH</key>\n        <string>{}</string>\n{home_entry}    </dict>\n",
+        "    <key>EnvironmentVariables</key>\n    <dict>\n        <key>PATH</key>\n        <string>{}</string>\n{home_entry}{opencode_entry}    </dict>\n",
         xml_escape(&service_path(exe))
     );
     format!(
@@ -1023,8 +1032,19 @@ pub fn launchd_plist(exe: &Path, dev: &DevDir, home_override: bool) -> String {
 
 /// The Linux systemd *user* unit that runs `chalk-agent run`.
 pub fn systemd_unit(exe: &Path, dev: &DevDir, home_override: bool) -> String {
+    systemd_unit_with_opencode(exe, dev, home_override, None)
+}
+
+fn systemd_unit_with_opencode(exe: &Path, dev: &DevDir, home_override: bool, opencode: Option<&Path>) -> String {
     let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
-    let env_line = if home_override { format!("Environment={}\n", quote(&format!("{HOME_ENV}={}", dev.root().to_string_lossy()))) } else { String::new() };
+    let mut env_lines = Vec::new();
+    if home_override {
+        env_lines.push(format!("Environment={}\n", quote(&format!("{HOME_ENV}={}", dev.root().to_string_lossy()))));
+    }
+    if let Some(opencode) = opencode {
+        env_lines.push(format!("Environment={}\n", quote(&format!("{OPENCODE_ENV}={}", opencode.to_string_lossy()))));
+    }
+    let env_line = env_lines.concat();
     format!(
         "[Unit]
 Description=Chalk Desktop Agent
@@ -1061,9 +1081,10 @@ fn service_text(env: &CliEnv, os: &str) -> Result<String, CliError> {
         None => std::env::current_exe().map_err(|e| fail(format!("The path of this program could not be found: {e}")))?,
     };
     let home_override = std::env::var(HOME_ENV).is_ok() || DevDir::default_path().map(|d| d != env.dev.root()).unwrap_or(true);
+    let opencode = std::env::var_os(OPENCODE_ENV).filter(|v| !v.is_empty()).map(PathBuf::from);
     match os {
-        "macos" => Ok(launchd_plist(&exe, &env.dev, home_override)),
-        "linux" => Ok(systemd_unit(&exe, &env.dev, home_override)),
+        "macos" => Ok(launchd_plist_with_opencode(&exe, &env.dev, home_override, opencode.as_deref())),
+        "linux" => Ok(systemd_unit_with_opencode(&exe, &env.dev, home_override, opencode.as_deref())),
         other => Err(fail(format!("Starting the agent automatically is not set up for {other} yet. Run `chalk-agent run` yourself."))),
     }
 }
@@ -1222,6 +1243,8 @@ mod tests {
         assert!(plist.contains("PathState") && plist.contains("credentials.json"));
         let unit = systemd_unit(Path::new("/opt/chalk-agent"), &dev, false);
         assert!(unit.contains("ExecStart=\"/opt/chalk-agent\" run") && unit.contains("RestartPreventExitStatus=3"));
+        let plist = launchd_plist_with_opencode(Path::new("/opt/chalk-agent"), &dev, false, Some(Path::new("/Applications/Chalk & Co.app/Contents/Helpers/opencode")));
+        assert!(plist.contains("<key>CHALK_OPENCODE_BIN</key>") && plist.contains("/Applications/Chalk &amp; Co.app/Contents/Helpers/opencode"), "{plist}");
         assert_eq!(service_file(Path::new("/home/a"), "linux").unwrap(), PathBuf::from("/home/a/.config/systemd/user/chalk-agent.service"));
         assert!(service_file(Path::new("/home/a"), "windows").is_none());
     }
