@@ -1715,3 +1715,258 @@ body.today-is-open { overflow: hidden; }
   .today-card, .today-card-open { transition: none; }
 }
 .today-sheet .today-head { padding-right: 48px; }
+
+/* ── Mobile layout pass ─────────────────────────────────────────────────────
+   Phone-first containment and wrapping. Everything here is scoped to <=760px
+   (and <=560px for very narrow phones) so the desktop layout is untouched. */
+@media (max-width: 760px) {
+  /* Containment: nothing inside the shell should create page-level sideways scroll. */
+  html, body { max-width: 100%; overflow-x: hidden; }
+  .app, .app-body, .main, .view, .chat-shell, .feed, .view-scroll, .feed-wrap, .settings-scroll,
+  .dlg-inner, .sheet-inner, .today-sheet, .today-inner { min-width: 0; max-width: 100%; }
+  .view-scroll, .feed-wrap, .settings-scroll, .dlg-inner, .today-sheet .view-scroll { overflow-x: hidden; }
+  .app-body { padding-top: env(safe-area-inset-top); }
+  .view-scroll, .feed-wrap, .dlg-inner, .settings-scroll { overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+
+  /* Readable wrapping for prose and long identifiers. */
+  .bubble-text, .panel-card, .today-card, .reader, .reader-note, .reader-sources, .note-main,
+  .setting-title, .setting-desc, .model-name, .model-note, .device-card h3, .device-card p,
+  .settings-note, .foot-note, .empty-welcome p, .feed-state-card p, .chooser-item, .ask-q,
+  .next-main strong, .focus-cues, .m-entry, .section-head p {
+    overflow-wrap: anywhere;
+  }
+  .panel-card, .today-card, .artifacts, .reader-wrap { max-width: 100%; }
+  .bubble-images img, .reader-img, .story-img img { max-width: 100%; }
+  .msg-row { max-width: 100%; }
+  .msg-row.user .msg-main { max-width: 88%; min-width: 0; }
+  .msg-row.assistant .msg-main { max-width: 100%; min-width: 0; }
+  .msg-row.assistant .bubble-text { max-width: 100%; }
+  .msg-row.user .bubble { max-width: 100%; }
+  .artifact-title, .artifact-sub { white-space: normal; overflow-wrap: anywhere; }
+  .source-pill { max-width: 100%; min-width: 0; }
+  .source-pill-label { white-space: normal; overflow-wrap: anywhere; }
+  .topic-divider .td-label { white-space: normal; overflow-wrap: anywhere; max-width: 74%; }
+
+  /* iOS Safari zooms into inputs below 16px; keep form controls at 16px on phones. */
+  body input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+  body select, body textarea { font-size: 16px; }
+  .interest-add { max-width: 100%; }
+  .interest-add input { min-width: 0; }
+  .interest-chip button { width: 32px; height: 32px; }
+  .field, .field input, .field textarea, .field select, .input { max-width: 100%; }
+  .settings-form .field { max-width: 100%; }
+  .composer textarea { font-size: 16px; }
+  .memory-editor { font-size: 16px; width: 100%; max-width: 100%; }
+  .memory-stats { white-space: normal; padding: 0; }
+  .memory-path { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+  .memory-toolbar .field { min-width: 0; width: 100%; }
+  .memory-toolbar, .memory-footer { min-width: 0; }
+  .memory-footer .btn, .memory-toolbar .btn { max-width: 100%; }
+
+  /* Top bar */
+  .topbar { gap: 8px; padding-left: 12px; padding-right: 12px; }
+  .topbar .brand { flex: 1 1 auto; min-width: 0; overflow: hidden; }
+  .brand-text { flex: 1 1 auto; min-width: 0; }
+  .identity-status { max-width: 100%; white-space: nowrap; }
+  .top-actions { gap: 0; }
+  .top-actions .icon-btn, .top-actions .avatar-btn { margin-left: 0; }
+
+  /* Thread bar: wrap chips instead of a horizontal scroller. */
+  .thread-bar { flex-wrap: wrap; row-gap: 4px; padding: 6px 10px; }
+  .thread-chips {
+    order: 1; flex: 1 1 100%; width: 100%; flex-wrap: wrap; align-items: center;
+    gap: 5px 4px; overflow: visible; padding-bottom: 0;
+  }
+  .thread-chip-wrap { max-width: 100%; min-width: 0; }
+  .thread-select { min-height: 44px; max-width: min(100%, 72vw); }
+  .thread-add { order: 2; min-width: 44px; min-height: 44px; }
+  .thread-bar-spacer { order: 3; }
+  .thread-action { order: 4; min-height: 44px; padding: 8px 10px; }
+  .thread-action.icon-only { min-width: 44px; min-height: 44px; padding: 8px; }
+  .thread-more { min-width: 40px; min-height: 40px; width: 40px; height: 40px; }
+  .build-bar { padding: 8px 10px; gap: 8px; }
+  .build-bar select { max-width: 100%; flex: 1 1 180px; min-width: 0; }
+
+  /* Feed: topics wrap instead of scrolling sideways; story rows stay fluid. */
+  .feed-topics { flex-wrap: wrap; overflow: visible; padding-bottom: 0; gap: 6px; margin: 18px 0 14px; }
+  .feed-topic { flex: 0 1 auto; max-width: 100%; min-height: 44px; white-space: normal; }
+  .story { gap: 8px 12px; }
+  .story-meta { white-space: normal; overflow: visible; flex-wrap: wrap; row-gap: 2px; }
+  .story-source { max-width: 100%; }
+  .story-foot { flex-wrap: wrap; }
+  .story-topic { max-width: 100%; overflow-wrap: anywhere; }
+  .story h2, .story.hero h2, .reader h1 { overflow-wrap: anywhere; }
+  .story.hero:not(.has-img) { padding: 22px 18px 20px; border-radius: 20px; }
+  .reader-bar { gap: 8px; margin: 0 -2px 14px; padding: 10px 2px; }
+  .reader-tldr { padding: 16px 16px 14px; border-radius: 16px; }
+  .reader-sec.callout { padding: 14px 15px; border-radius: 15px; }
+  .reader-foot-row { gap: 12px; }
+  .reader-orig { max-width: 100%; overflow-wrap: anywhere; }
+  .vote-btn { min-width: 44px; min-height: 44px; }
+  .load-earlier { min-height: 44px; }
+
+  /* Today widgets / agenda */
+  .today-inner { padding-top: calc(26px + env(safe-area-inset-top)); padding-bottom: calc(36px + env(safe-area-inset-bottom)); }
+  .today-sheet .today-head { padding-right: 56px; }
+  .row-time { width: 58px; }
+  .widget.hero .row-agenda .row-time { width: 64px; }
+  .t-agenda .row-time { width: 64px; }
+  .row-agenda, .row-check, .row-bullet { min-width: 0; }
+  .row-text, .row-detail { overflow-wrap: anywhere; }
+  .next-main { flex-wrap: wrap; row-gap: 2px; }
+  .next-main > * { min-width: 0; }
+  .next-when { margin-left: auto; }
+  .suggest { align-items: flex-start; }
+  .suggest > * { min-width: 0; max-width: 100%; }
+  .t-cue-actions { flex-wrap: wrap; }
+  .t-cue-more { gap: 8px; }
+  .focus-opts { flex-wrap: wrap; }
+  .focus-clock { font-size: 46px; }
+  .focus-add { flex-wrap: wrap; }
+  .focus-add input { min-width: 0; flex: 1 1 160px; }
+  .focus-add .btn { flex: none; }
+  .t-form { min-width: 0; }
+  .t-form label { min-width: 0; }
+  .t-row { grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr)); }
+  .t-inline { flex-wrap: wrap; }
+  .t-inline .btn { flex: 1 1 auto; }
+  .chooser-item { flex-wrap: wrap; align-items: flex-start; }
+  .chooser-item span { flex-basis: 100%; }
+  .m-actions { flex-wrap: wrap; }
+  .today-card { gap: 8px; padding: 7px 8px 7px 9px; }
+  .today-card-open { min-height: 40px; padding: 8px 12px; }
+  .today-card-title, .today-card-count { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+  .today-card .today-card-main { min-width: 0; }
+  .today-heading h1, .today-summary, .widget-title-wrap h2 { overflow-wrap: anywhere; }
+  .preparing-card { padding: 22px 18px; }
+  .preparing-card p { max-width: 100%; }
+  .feed-head h1 { overflow-wrap: anywhere; }
+
+  /* Chat activity / composer */
+  .activity-line { padding-left: 14px; padding-right: 14px; }
+  .composer-wrap { padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+  .composer-box { min-width: 0; }
+  .suggestions { min-width: 0; }
+  .suggestion { max-width: 100%; min-height: 44px; white-space: normal; text-align: left; }
+  .attach-chip .attach-remove { width: 30px; height: 30px; }
+  .drop-card { padding: 22px 24px; max-width: calc(100vw - 44px); }
+
+  /* Full-screen sheets and dialogs with safe areas */
+  .sheet, .dlg {
+    position: fixed; inset: 0; width: 100vw; max-width: 100vw;
+    height: 100dvh; max-height: 100dvh; margin: 0; border-radius: 0;
+  }
+  .sheet-inner { height: 100%; max-height: 100%; border-radius: 0; border: 0; }
+  .sheet-head { padding-top: calc(17px + env(safe-area-inset-top)); }
+  .sheet-title, .dlg-head > div, .sheet-head > div { min-width: 0; }
+  .sheet-title h2, .sheet-title p, .dlg-head h2, .dlg-head p { overflow-wrap: anywhere; }
+  .sheet-head, .dlg-head { gap: 12px; }
+  .dlg-inner {
+    height: 100%; max-height: 100%; border-radius: 0; border: 0;
+    padding: 16px; padding-top: calc(16px + env(safe-area-inset-top));
+    padding-bottom: calc(22px + env(safe-area-inset-bottom));
+  }
+  .dlg-actions { justify-content: stretch; }
+  .dlg-actions .btn { flex: 1 1 auto; }
+  .dlg-actions .actions-spacer { display: none; }
+  .thread-form .dlg-actions .btn { flex: 1 1 100%; }
+
+  /* Settings on phones: no sideways tab strip; a 2-column wrapping grid. */
+  .settings-nav {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px;
+    overflow: visible; padding: 8px 12px; border-bottom: 1px solid var(--line);
+    align-items: stretch; flex: none;
+  }
+  .settings-nav button {
+    width: 100%; white-space: normal; text-align: left; line-height: 1.25;
+    padding: 10px 11px; min-height: 44px; border-radius: 10px; font-size: 12.5px;
+  }
+  .settings-layout, .settings-form, .settings-section { min-width: 0; max-width: 100%; }
+  .settings-scroll { padding: 20px 16px calc(44px + env(safe-area-inset-bottom)); }
+  .settings-form .field, .settings-form input, .settings-form textarea, .settings-form select { max-width: 100%; }
+  .setting-toggle { align-items: flex-start; gap: 12px; }
+  .setting-copy { flex: 1 1 auto; }
+  .switch { margin-top: 1px; }
+  .setting-inline { flex-wrap: wrap; gap: 8px 12px; }
+  .setting-inline > * { min-width: 0; }
+  .setting-actions .btn, .data-actions .btn { max-width: 100%; }
+  .settings-connect { min-width: 0; padding: 14px; }
+  .settings-connect-head { flex-wrap: wrap; }
+  .settings-pill { white-space: normal; }
+  .model-list-head { flex-wrap: wrap; }
+  .model-search { flex: 1 1 100%; max-width: none; }
+  .model-list { max-height: min(46vh, 340px); }
+  .model-row { align-items: flex-start; flex-wrap: wrap; }
+  .model-action { margin-left: 40px; max-width: calc(100% - 40px); }
+  .model-action .btn { max-width: 100%; white-space: normal; }
+  .opencode-block { padding: 14px; }
+  .opencode-head { min-width: 0; }
+  .opencode-head > * { min-width: 0; }
+  .opencode-row .field { min-width: 0; }
+  .device-row { min-width: 0; overflow-wrap: anywhere; }
+  .device-card { min-width: 0; }
+  .settings-tools-embed { min-width: 0; }
+  .sheet-foot { flex-wrap: wrap; gap: 8px; }
+
+  /* Menus, popovers, toasts */
+  .menu { min-width: min(188px, calc(100vw - 12px)); max-width: calc(100vw - 12px); }
+  .menu-label { white-space: normal; max-width: 100%; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+  .menu-item { white-space: normal; text-align: left; }
+  #toasts { left: 12px; right: 12px; transform: none; align-items: center; }
+  #toasts[popover] { left: 12px; right: 12px; width: auto; max-width: none; transform: none; margin: 0; }
+  .toast { max-width: 100%; overflow-wrap: anywhere; }
+
+  /* Tap targets */
+  .btn { white-space: normal; text-align: center; max-width: 100%; min-height: 44px; }
+  .btn.small { min-height: 40px; }
+  .icon-btn, .avatar-btn, .dlg-close, .today-close, .vote-btn, .thread-more, .thread-add,
+  .composer-attach, .send-btn, .stop-btn, .call-btn { min-width: 44px; min-height: 44px; }
+  .composer-attach, .send-btn, .stop-btn { width: 44px; height: 44px; }
+  .reader-back, .refresh-btn, .feed-topic, .suggestion { min-height: 44px; }
+  .provider-tabs button { min-height: 44px; }
+  .check-row { min-height: 44px; }
+  .color-swatch { min-height: 44px; }
+  .interest-chip button { min-width: 36px; min-height: 36px; }
+
+  /* Auth */
+  .auth-form-wrap { padding-top: calc(18px + env(safe-area-inset-top)); }
+  .auth-card { width: 100%; max-width: 390px; }
+}
+
+@media (max-width: 560px) {
+  .topbar { padding-left: 10px; padding-right: 10px; }
+  .brand-name { font-size: 16px; }
+  .brand-mark { width: 25px; height: 25px; }
+  .today-inner, .interest-feed { padding-left: 14px; padding-right: 14px; }
+  .today-inner { padding-top: calc(24px + env(safe-area-inset-top)); }
+  .today-heading h1 { font-size: 32px; }
+  .feed-head h1 { font-size: 32px; }
+  .today-summary { font-size: 13.5px; }
+  .interest-feed { padding-top: 22px; }
+  .story { grid-template-columns: minmax(0, 1fr) 84px; gap: 6px 10px; padding: 16px 0; }
+  .story-img { width: 84px; height: 84px; border-radius: 11px; }
+  .story.hero { grid-template-columns: 1fr; }
+  .story.hero .story-img { width: 100%; height: auto; }
+  .feed-wrap { padding: 12px 10px 4px; }
+  .thread-bar { padding: 6px 8px; }
+  .thread-select { max-width: min(100%, 74vw); }
+  .build-bar { padding: 8px; }
+  .composer-wrap { padding-left: 8px; padding-right: 8px; }
+  .msg-row.user .msg-main { max-width: 92%; }
+  .settings-scroll { padding-left: 14px; padding-right: 14px; }
+  .settings-nav { padding: 7px 10px; }
+  .settings-nav button { padding: 9px 9px; font-size: 12px; }
+  .sheet-head { padding-left: 14px; padding-right: 14px; }
+  .dlg-inner { padding-left: 14px; padding-right: 14px; }
+  .t-row { grid-template-columns: 1fr; }
+  .model-action { margin-left: 0; max-width: 100%; }
+  .model-row { align-items: flex-start; }
+  .device-card p { max-width: 100%; }
+  .reader h1 { font-size: 27px; }
+  .reader-tldr p { font-size: 16px; }
+  .reader-sec p { font-size: 15px; }
+  .focus-clock { font-size: 42px; }
+  .today-close { top: calc(10px + env(safe-area-inset-top)); right: 10px; width: 44px; height: 44px; }
+  .today-sheet .today-head { padding-right: 52px; }
+  .menu { min-width: min(188px, calc(100vw - 12px)); }
+}

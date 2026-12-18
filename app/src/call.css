@@ -101,3 +101,15 @@ html[data-expanded="true"] .call-panel { display: flex; }
 @media (prefers-reduced-motion: reduce) {
   .call-fab-ring, .call-fab img { animation: none !important; }
 }
+
+/* Stay inside the Call Chalk window on narrow or touch displays. */
+.call-panel { width: min(252px, calc(100vw - 16px)); max-width: calc(100vw - 16px); }
+@media (pointer: coarse), (max-width: 480px) {
+  .call-head { align-items: flex-start; gap: 8px; }
+  .call-status { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+  .call-type input { font-size: 16px; min-height: 44px; }
+  .call-type .btn { min-height: 44px; }
+  .call-controls { gap: 16px; }
+  .call-btn { width: 44px; height: 44px; }
+  .call-btn.call-end { width: 48px; height: 48px; }
+}

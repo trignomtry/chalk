@@ -553,3 +553,121 @@ form.ov-redo { text-align: left; margin-top: 0; padding-top: 0; border-top: 0; }
 .ov-mode-title { font-size: 13.5px; font-weight: 650; }
 .ov-mode-sub { font-size: 11.5px; color: var(--muted); line-height: 1.35; }
 @media (max-width: 720px) { .ov-modes { grid-template-columns: 1fr; } }
+
+/* ── Mobile layout pass ─────────────────────────────────────────────────────
+   Phone-first containment, wrapping and touch targets. Scoped to <=760px so
+   the desktop layout is untouched. */
+@media (max-width: 760px) {
+  .ov-root {
+    --ov-pad: 16px; max-width: 100%; overflow-x: clip; overflow-wrap: anywhere;
+    padding: max(14px, env(safe-area-inset-top)) 16px calc(28px + env(safe-area-inset-bottom));
+  }
+  .ov-root .ov-view, .ov-root .ov-pane, .ov-root .ov-sugg, .ov-root .ov-card, .ov-root .ov-surface,
+  .ov-root .ov-tech, .ov-root .ov-hyp, .ov-root .ov-mem, .ov-root .ov-guide-sec, .ov-root .ov-item,
+  .ov-root .ov-ev, .ov-root .ov-cal, .ov-root .ov-reader, .ov-root .ov-tile, .ov-root .ov-str > li {
+    min-width: 0; max-width: 100%;
+  }
+  .ov-root :is(input[type=text], input[type=search], input[type=url], input[type=date], input[type=time], input[type=number], select, textarea) {
+    font-size: 16px; min-height: 44px; max-width: 100%;
+  }
+  .ov-root textarea { font-size: 16px; }
+  .ov-root input[type=checkbox], .ov-root input[type=radio] { width: 18px; height: 18px; }
+  .ov-root .ov-field { min-width: 0; }
+  .ov-root .ov-fields { grid-template-columns: 1fr; }
+  .ov-root .btn { white-space: normal; max-width: 100%; min-height: 44px; }
+  .ov-root .btn.small { min-height: 40px; }
+  .ov-root .ov-ibtn, .ov-root .ov-ibtn.small { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
+  .ov-root .ov-ibtn.ov-armed { width: auto; }
+  .ov-root .ov-link { min-height: 32px; padding: 4px 0; }
+  .ov-root .ov-more > summary { min-height: 44px; }
+  .ov-root .ov-back { min-height: 44px; }
+  .ov-root .ov-chip { white-space: normal; max-width: 100%; overflow-wrap: anywhere; }
+
+  /* Segmented controls wrap instead of scrolling sideways. */
+  .ov-root .ov-seg { display: flex; flex-wrap: wrap; width: auto; max-width: 100%; overflow: visible; }
+  .ov-root .ov-seg > label, .ov-root .ov-seg > button { flex: 1 1 auto; min-width: 0; }
+  .ov-root .ov-seg > label > span, .ov-root .ov-seg > button {
+    display: flex; align-items: center; justify-content: center; text-align: center;
+    white-space: normal; padding: 9px 12px; min-height: 40px;
+  }
+  .ov-root .ov-docform .ov-seg { width: auto; max-width: 100%; }
+
+  /* Plan */
+  .ov-root .ov-plan-top { gap: 8px 10px; }
+  .ov-root .ov-nav { width: 100%; }
+  .ov-root .ov-nav-label { min-width: 0; flex: 1 1 auto; }
+  .ov-root .ov-nav-label h3 { white-space: normal; overflow-wrap: anywhere; }
+  .ov-root .ov-hdr-actions { margin-left: auto; gap: 4px; }
+  .ov-root .ov-hdr-actions .btn { min-width: 44px; min-height: 44px; }
+  .ov-root .ov-prop { grid-template-columns: 1fr; }
+  .ov-root .ov-prop-actions { justify-content: flex-start; }
+  .ov-root .ov-day-head { flex-wrap: wrap; row-gap: 2px; }
+  .ov-root .ov-day.is-today { margin-left: 0; margin-right: 0; padding-left: 8px; padding-right: 8px; }
+  .ov-root .ov-ev { padding: 4px 6px 4px 2px; }
+  .ov-root .ov-ev-time { width: auto; min-width: 54px; }
+  .ov-root .ov-tick, .ov-root .ov-tick-gap { width: 40px; height: 40px; }
+  .ov-root .ov-cal-cell { min-height: 48px; padding: 4px 3px 4px 4px; }
+  .ov-root .ov-cal-n { width: 22px; height: 22px; font-size: 11.5px; }
+  .ov-root .ov-cal-wd span { font-size: 9.5px; letter-spacing: .02em; padding: 6px 1px; }
+
+  /* Study */
+  .ov-root .ov-card { padding: 20px 16px 22px; min-height: 200px; }
+  .ov-root .ov-card-foot { flex-wrap: wrap; }
+  .ov-root .ov-card-foot .btn { flex: 1 1 auto; }
+  .ov-root .ov-grades { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ov-root .ov-grade { min-height: 48px; padding: 8px 6px; }
+  .ov-root .ov-opt { min-height: 48px; }
+  .ov-root .ov-run-ctrl { flex-wrap: wrap; }
+  .ov-root .ov-run-ctrl .btn { flex: 1 1 130px; min-height: 44px; }
+  .ov-root .ov-log input { flex-basis: 100%; }
+  .ov-root .ov-log .btn { flex: 1 1 auto; }
+  .ov-root .ov-guide-nav { flex-wrap: wrap; overflow: visible; gap: 6px; }
+  .ov-root .ov-guide-tab { flex: 0 1 auto; white-space: normal; min-height: 38px; padding: 6px 11px; }
+  .ov-root .ov-guide-sec { padding: 14px; }
+  .ov-root .ov-guide-title { font-size: 21px; }
+  .ov-root .ov-guide-actions { flex-wrap: wrap; }
+  .ov-root .ov-guide-actions .btn { flex: 1 1 auto; }
+  .ov-root .ov-modes { grid-template-columns: 1fr; }
+
+  /* Doc */
+  .ov-root .ov-find { flex-wrap: wrap; }
+  .ov-root .ov-find .ov-find-in { flex: 1 1 100%; }
+  .ov-root .ov-find-count { min-width: 0; text-align: left; }
+  .ov-root .ov-reader { max-height: min(64vh, 560px); padding: 14px; max-width: 100%; }
+  .ov-root .ov-md { max-width: 100%; }
+  .ov-root .ov-md table { display: block; max-width: 100%; overflow-x: auto; }
+  .ov-root .ov-md pre, .ov-root .ov-reader pre { max-width: 100%; overflow-x: auto; }
+
+  /* Knows */
+  .ov-root .ov-tabs { flex-wrap: wrap; gap: 4px; }
+  .ov-root .ov-tabs > button { flex: 1 1 auto; min-height: 40px; }
+  .ov-root .ov-facts { grid-template-columns: 1fr; }
+  .ov-root .ov-radios { grid-template-columns: 1fr; }
+  .ov-root .ov-addgoal input[type=text] { flex: 1 1 100%; }
+  .ov-root .ov-addgoal input[type=date] { flex: 1 1 auto; width: auto; }
+  .ov-root .ov-addgoal .btn { flex: 1 1 auto; }
+  .ov-root .ov-mem-actions { margin-left: 0; }
+  .ov-root .ov-mem-actions .ov-ibtn { min-width: 40px; min-height: 40px; width: 40px; height: 40px; }
+  .ov-root .ov-mem-foot { align-items: flex-start; }
+  .ov-root .ov-fchip { min-height: 40px; }
+  .ov-root .ov-tech-head { flex-wrap: wrap; }
+  .ov-root .ov-tech-head .ov-chip { flex: 0 1 auto; }
+  .ov-root .ov-tech-actions { flex-wrap: wrap; }
+  .ov-root .ov-tech-actions .btn { flex: 1 1 auto; }
+  .ov-root .ov-tiles { grid-template-columns: 1fr; }
+  .ov-root .ov-tile { flex-direction: row; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
+  .ov-root .ov-tile span { flex-basis: 100%; }
+  .ov-root .ov-forecast { height: 130px; gap: 4px; padding: 10px 6px 6px; }
+  .ov-root .ov-str-head { flex-wrap: wrap; }
+  .ov-root .ov-actions-sticky {
+    margin-left: calc(var(--ov-pad) * -1); margin-right: calc(var(--ov-pad) * -1);
+    padding-left: var(--ov-pad); padding-right: var(--ov-pad);
+    padding-bottom: calc(14px + env(safe-area-inset-bottom));
+  }
+}
+
+@media (max-width: 420px) {
+  .ov-root { --ov-pad: 12px; padding-left: 12px; padding-right: 12px; }
+  .ov-root .ov-guide-sec { padding: 12px; }
+  .ov-root .ov-tabs > button { padding: 7px 6px; font-size: 12px; }
+}

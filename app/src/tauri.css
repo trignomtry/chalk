@@ -9,7 +9,10 @@
   box-shadow: 0 0 0 2px rgba(152, 210, 186, 0.18);
 }
 
-/* Tight, compact chat messages: smaller type, less padding, less dead space. */
+/* Tight, compact chat messages: smaller type, less padding, less dead space.
+   Desktop/tablet only — on phones the shared style.css mobile pass takes over
+   so bubbles, chips and tap targets follow the phone layout. */
+@media (min-width: 761px) {
 .feed-wrap { padding: clamp(10px, 2.2vh, 20px) clamp(12px, 3vw, 32px) 4px; }
 .feed { max-width: 780px; padding-bottom: 4px; }
 .msg-row { gap: 5px; margin-bottom: 3px; }
@@ -58,6 +61,7 @@
 .ask { margin-top: 9px; padding-top: 8px; }
 .ask-q { font-size: 12.5px; margin-bottom: 6px; }
 .ask-opt { min-height: 32px; padding: 6px 11px; font-size: 12px; }
+}
 
 /* macOS: the topbar and rail sit behind the hidden title bar; traffic lights live top-left. */
 html.taui-mac, html.taui-ios { background: #0a0b0c; }
@@ -239,3 +243,20 @@ dialog.taui-confirm::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter
 .taui-confirm-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 .taui-confirm-actions .btn.danger { color: var(--coral); border-color: rgba(231, 165, 143, 0.32); background: transparent; }
 .taui-confirm-actions .btn.danger:hover { background: var(--coral-soft); border-color: rgba(231, 165, 143, 0.48); }
+
+/* Phone-width tuning for the Tauri-only surfaces (Call Chalk, confirm, lightbox). */
+@media (max-width: 760px) {
+  .call-panel { padding: 12px 14px; max-width: calc(100vw - 48px); }
+  .call-head { align-items: flex-start; gap: 8px; }
+  .call-status { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+  .call-type input { font-size: 16px; min-height: 44px; }
+  .call-type .btn { min-height: 44px; }
+  .call-controls { gap: 16px; }
+  .call-btn { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
+  .call-btn.call-end { width: 48px; height: 48px; }
+  dialog.taui-confirm { width: calc(100vw - 24px); max-width: calc(100vw - 24px); }
+  .taui-confirm-inner { padding: 20px 16px calc(18px + env(safe-area-inset-bottom)); }
+  .taui-confirm-actions .btn { flex: 1 1 auto; }
+  .chalk-lightbox { padding: 12px; }
+  .chalk-lightbox img { max-width: 96vw; max-height: 88vh; }
+}
