@@ -865,17 +865,13 @@ button:focus:not(:focus-visible), a:focus:not(:focus-visible) { outline: none; }
 .artifact-arrow { color: var(--muted); flex: none; }
 .artifact:hover .artifact-arrow { color: var(--mint); }
 .sources { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
-.source-chip {
+.source-pill {
   display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 6px 10px;
   border: 1px solid var(--line); border-radius: 99px; background: var(--surface);
-  font-size: 11px; color: var(--ink-soft); text-decoration: none;
+  font-size: 11px; color: var(--ink-soft);
 }
-.source-chip:hover { border-color: var(--mint); }
-.source-fav {
-  width: 14px; height: 14px; border-radius: 99px; background: var(--mint-soft); color: var(--mint);
-  display: grid; place-items: center; font-size: 8px; font-weight: 800; flex: none;
-}
-.source-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
+.source-pill-ic { width: 15px; height: 15px; display: grid; place-items: center; color: var(--mint); flex: none; }
+.source-pill-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ask { margin-top: 13px; padding-top: 12px; border-top: 1px dashed var(--line-strong); }
 .ask-q { font-weight: 650; font-size: 13px; margin-bottom: 9px; }
 .ask-opts { display: flex; flex-wrap: wrap; gap: 6px; }

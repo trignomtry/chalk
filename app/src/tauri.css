@@ -54,7 +54,7 @@
 .artifacts { margin-top: 8px; gap: 5px; }
 .artifact { padding: 7px 9px; border-radius: 11px; gap: 8px; }
 .sources { margin-top: 7px; gap: 5px; }
-.source-chip { padding: 5px 9px; font-size: 11px; }
+.source-pill { padding: 5px 9px; font-size: 11px; }
 .ask { margin-top: 9px; padding-top: 8px; }
 .ask-q { font-size: 12.5px; margin-bottom: 6px; }
 .ask-opt { min-height: 32px; padding: 6px 11px; font-size: 12px; }

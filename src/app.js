@@ -1013,19 +1013,24 @@
     scrollFeed();
   }
 
+  const sourceUrls = new WeakMap();
   function addSources(container, items) {
-    const seen = new Set();
+    if (!container) return;
+    let seen = sourceUrls.get(container);
+    if (!seen) { seen = new Set(); sourceUrls.set(container, seen); }
     for (const item of items || []) {
       const href = safeUrl(item?.url);
-      if (!href || seen.has(href)) continue;
-      seen.add(href);
-      let host = hostOf(href) || 'web';
-      const a = el(`<a class="source-chip" target="_blank" rel="noopener noreferrer"><span class="source-fav"></span><span></span></a>`);
-      a.href = href;
-      a.querySelector('.source-fav').textContent = (host[0] || 'w').toUpperCase();
-      a.querySelector('span:last-child').textContent = item.title || host;
-      container.appendChild(a);
+      if (href) seen.add(href);
     }
+    if (!seen.size) return;
+    let pill = container.querySelector('.source-pill');
+    if (!pill) {
+      pill = el(`<span class="source-pill"><span class="source-pill-ic"></span><span class="source-pill-label"></span></span>`);
+      pill.querySelector('.source-pill-ic').innerHTML = icon('globe', 13);
+      container.appendChild(pill);
+    }
+    const count = seen.size;
+    pill.querySelector('.source-pill-label').textContent = `Looked through ${count} ${count === 1 ? 'website' : 'websites'}`;
     scrollFeed();
   }
 
