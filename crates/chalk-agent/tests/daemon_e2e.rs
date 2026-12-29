@@ -10,7 +10,8 @@ use chalk_agent::policy::{AuthorizedRoots, LocalAuthority};
 use chalk_agent::registry::{CommandKind, Registry};
 use chalk_agent::runner::TaskMeta;
 use chalk_protocol::{
-    AgentEvent, ApprovalKind, Capability, Command, Decision, DiscoveredProject, GrantMode, ProjectReport, TaskKind, TaskState, default_grants,
+    AgentEvent, ApprovalKind, Capability, Command, ContinueTask, Decision, DiscoveredProject, GrantMode, ProjectReport, TaskKind,
+    TaskLimits, TaskState, default_grants,
 };
 use common::agent_rt::*;
 use std::time::Duration;
@@ -196,6 +197,67 @@ async fn approvals_and_cancellation_are_routed_to_the_task() {
     assert_eq!(rt.finished(&task).await.state, TaskState::Cancelled);
     let unknown = rt.cloud.push(Command::CancelTask { task_id: task.clone() });
     rt.until("a rejection of the late cancel", || rt.rejections().iter().any(|(id, _)| *id == unknown.id)).await;
+    rt.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn messages_steer_a_live_task_and_continue_it_after_it_ended() {
+    let engine = ScriptedEngine::builder().text("Waiting for a message.").await_message().finish("Turn done.").build();
+    let mut rt = DaemonRt::new(engine).await;
+    rt.connected().await;
+    let start = rt.start_command(TaskKind::Inspect, &[]);
+    let task = start.task_id.clone();
+    rt.cloud.push(Command::StartTask(start));
+    rt.until("the task running", || {
+        rt.cloud
+            .events_of(&task)
+            .iter()
+            .any(|e| matches!(e.event, AgentEvent::TaskState { state: TaskState::Running, .. }))
+    })
+    .await;
+    rt.cloud.push(Command::SteerTask { task_id: task.clone(), message: "Steer the first turn".into() });
+    rt.until("the first turn to end", || {
+        rt.cloud.events_of(&task).iter().filter(|e| matches!(e.event, AgentEvent::Finished { .. })).count() == 1
+    })
+    .await;
+    assert_eq!(rt.engine.messages(), vec!["Steer the first turn".to_string()]);
+
+    let cont = ContinueTask {
+        task_id: task.clone(),
+        project_id: rt.project_id.clone(),
+        kind: TaskKind::Inspect,
+        message: "Keep going in the same chat.".into(),
+        context: None,
+        intent_paths: vec![],
+        expected_branch: None,
+        engine: Some("scripted".into()),
+        llm: Some(llm()),
+        limits: TaskLimits { max_minutes: 5, max_commands: 100 },
+    };
+    rt.cloud.push(Command::ContinueTask(cont));
+    rt.until("the continuation to start", || {
+        rt.cloud
+            .events_of(&task)
+            .iter()
+            .filter(|e| matches!(e.event, AgentEvent::TaskState { state: TaskState::Running, .. }))
+            .count()
+            >= 2
+    })
+    .await;
+    rt.cloud.push(Command::SteerTask { task_id: task.clone(), message: "Steer the second turn".into() });
+    rt.until("the second turn to end", || {
+        rt.cloud.events_of(&task).iter().filter(|e| matches!(e.event, AgentEvent::Finished { .. })).count() == 2
+    })
+    .await;
+    assert_eq!(
+        rt.engine.messages(),
+        vec!["Steer the first turn".to_string(), "Steer the second turn".to_string()]
+    );
+    // The second engine run resumed the session id the first one reported.
+    let ids = rt.engine.session_ids();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1], "continuation resumed the same coding session");
+    assert!(rt.rejections().is_empty(), "{:?}", rt.rejections());
     rt.stop().await.unwrap();
 }
 

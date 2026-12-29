@@ -1,5 +1,6 @@
 //! The chat tools of Build Pro: `buildpro_projects`, `buildpro_project_context`,
-//! `buildpro_start_task`, `buildpro_task_status` and `buildpro_cancel_task`.
+//! `buildpro_start_task`, `buildpro_task_status`, `buildpro_send_message`, `buildpro_cancel_task`
+//! and `buildpro_propose_plan`.
 //!
 //! They are offered to the model only for people on Chalk Pro, **and every call re-checks that**:
 //! a model that names a tool it was not shown, or a person who lost Pro mid-conversation, reaches
@@ -16,7 +17,7 @@ use super::{
     client_api::offline_explanation,
     devices::is_online,
     store::Core,
-    tasks::{CreateError, NewTask, create_task, needs_attention, pending_approvals, state_label},
+    tasks::{CreateError, NewMessage, NewTask, SendError, create_task, needs_attention, pending_approvals, send_message, state_label},
 };
 use crate::life_tools::{Outcome, ToolCtx, str_arg, tool};
 use crate::{
@@ -91,6 +92,19 @@ pub fn definitions(ctx: &ToolCtx) -> Vec<Value> {
             }),
         ),
         tool(
+            "buildpro_send_message",
+            "Send a chat message to a Build Pro task. While it is running this steers the coding assistant before its next step; after it finished, failed or stopped it continues the same task, coding session and saved work in the same conversation. Use it when the person wants to change course, add a detail, retry, or keep going.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string", "description": "Task id (tsk_…) from a previous artifact or buildpro_task_status." },
+                    "message": { "type": "string", "description": "What the person wants to say to the build agent, in their words." },
+                    "wait_if_offline": { "type": "boolean", "description": "For a finished task on an offline computer, queue the message for up to 30 minutes. Only when the person agreed to wait." }
+                },
+                "required": ["task_id", "message"]
+            }),
+        ),
+        tool(
             "buildpro_cancel_task",
             "Stop a running Build Pro task at the person's request. What it already changed stays on their computer.",
             json!({
@@ -111,7 +125,7 @@ pub async fn execute(ctx: &ToolCtx, name: &str, args: &Value) -> Option<Outcome>
     if !entitled(ctx) {
         return Some(Outcome::err(NOT_ENTITLED));
     }
-    if ctx.internal && matches!(name, "buildpro_start_task" | "buildpro_cancel_task") {
+    if ctx.internal && matches!(name, "buildpro_start_task" | "buildpro_cancel_task" | "buildpro_send_message") {
         return Some(Outcome::err("Build Pro tasks are only started or stopped when the person asks in chat."));
     }
     Some(match name {
@@ -119,6 +133,7 @@ pub async fn execute(ctx: &ToolCtx, name: &str, args: &Value) -> Option<Outcome>
         "buildpro_project_context" => project_context(ctx, args),
         "buildpro_start_task" => start_task(ctx, args),
         "buildpro_task_status" => task_status(ctx, args),
+        "buildpro_send_message" => send_task_message(ctx, args),
         "buildpro_cancel_task" => cancel_task(ctx, args),
         "buildpro_propose_plan" => propose_plan(ctx, args),
         other => Outcome::err(format!("Unknown tool: {other}")),
@@ -288,6 +303,71 @@ fn start_task(ctx: &ToolCtx, args: &Value) -> Outcome {
             }))
         }
         Err(e) => Outcome::err(create_error_text(e, &project.1)),
+    }
+}
+
+/// Send a chat message to a task through the same path as the Build page: steer while live, or
+/// continue the same session/worktree after it ended.
+fn send_task_message(ctx: &ToolCtx, args: &Value) -> Outcome {
+    let task_id = str_arg(args, "task_id").trim().to_string();
+    let message = str_arg(args, "message").trim().to_string();
+    if task_id.is_empty() {
+        return Outcome::err("Say which Build Pro task to message (use buildpro_task_status to see them).");
+    }
+    if message.is_empty() {
+        return Outcome::err("Write the message for the build agent first.");
+    }
+    let new = NewMessage {
+        task_id,
+        message,
+        queue_if_offline: args.get("wait_if_offline").and_then(Value::as_bool).unwrap_or(false),
+    };
+    match send_message(&ctx.st, &ctx.username, new) {
+        Ok(rec) => {
+            let (label, online) = ctx.st.buildpro.read(|core, now| {
+                let online = core.devices.get(&rec.device_id).is_some_and(|d| is_online(d, now));
+                (state_label(&rec, online), online)
+            });
+            let waiting = rec.state == TaskState::Queued && rec.delivered_at.is_none();
+            let model_text = if waiting && !online {
+                format!(
+                    "Queued your message for task {} on \"{}\": the computer is offline, so it will be delivered within 30 minutes if it comes online. Tell the person plainly.",
+                    rec.id, rec.project_name
+                )
+            } else if rec.is_live() {
+                format!(
+                    "Sent your message to the running task {} on \"{}\" ({}). It steers the coding assistant before its next step; use buildpro_task_status to follow it.",
+                    rec.id, rec.project_name, label
+                )
+            } else {
+                format!(
+                    "Reopened task {} on \"{}\" with your message ({}). It continues the same coding session and saved work; use buildpro_task_status to follow it.",
+                    rec.id, rec.project_name, label
+                )
+            };
+            let title: String = rec.instruction.chars().take(80).collect();
+            Outcome::ok("Sent message to Build Pro task", model_text).ui(json!({
+                "type": "artifact", "kind": "buildpro_task", "id": rec.id, "title": title, "subtitle": format!("{} · {label}", rec.project_name)
+            }))
+        }
+        Err(e) => Outcome::err(send_error_text(e)),
+    }
+}
+
+fn send_error_text(e: SendError) -> String {
+    match e {
+        SendError::Pro(_) => NOT_ENTITLED.to_string(),
+        SendError::NoTask => "No Build Pro task matches that id. Check buildpro_task_status first.".into(),
+        SendError::Offline { device } => format!(
+            "The message was not sent. {} Offer to queue it for a finished task with wait_if_offline.",
+            offline_explanation(&device)
+        ),
+        SendError::Unavailable => "That project isn't connected on the person's computer any more, so the message was not sent.".into(),
+        SendError::Usage(hit) => format!("{} Nothing was sent.", hit.message()),
+        SendError::NoModel => "Build Pro's model isn't available right now, so the message was not sent.".into(),
+        SendError::QueueFull => "Too many requests are waiting for that computer. Try again in a moment.".into(),
+        SendError::Stopping => "That task is stopping, so it can't take a message right now.".into(),
+        SendError::Invalid(msg) => msg,
     }
 }
 
@@ -488,7 +568,7 @@ pub fn manager_prompt(st: &Arc<AppState>, username: &str, name: &str) -> String 
          - Talk the change through: understand what {name} wants, ask at most one or two short questions when something important is unclear, and suggest an approach in a few plain sentences. Use buildpro_project_context to see what the project is.\n\
          - As soon as the plan is clear, call buildpro_propose_plan with a complete plan (the build agent starts with a fresh context, so include every decision). {name} taps Build it to start it.\n\
          - If {name} says to just build it, or the request is already clear and small, propose the plan straight away without more questions.\n\
-         - Use buildpro_task_status to say how a task is going; never say a task is done until it reports so. Use buildpro_cancel_task to stop one when asked.\n\
+         - Use buildpro_task_status to say how a task is going; never say a task is done until it reports so. Use buildpro_send_message to steer a running task or continue one that finished, failed or stopped when {name} wants to change course, retry or keep going. Use buildpro_cancel_task to stop one when asked.\n\
          - If no project is picked and {name} has more than one, ask which. With one project, use it.\n\
          - If their computer is offline, say so; the plan can still be prepared.\n\
          - Keep replies short and plain. No code.\n\

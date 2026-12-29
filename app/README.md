@@ -1,9 +1,9 @@
 # Chalk for Mac and iPhone (Tauri 2)
 
 One Tauri 2 application builds both the Mac app and the iPhone app from a single shared
-frontend. The UI is the exact same dark Chalk interface as the web app — same palette, same
-cards, same Today popup, Chat, Feed, Bits, Build and Settings — with tight, fully round chat
-bubbles and a responsive layout that becomes the bottom tab bar on the phone.
+frontend. The UI is the web client itself:
+`sync-ui.sh` copies it from `../src` before every build, so **edit `../src`, not the copies here**. On the
+phone the sidebar becomes a drawer.
 
 The frontend is plain HTML, CSS and JavaScript with **no framework and no build step**; Tauri
 renders it in the operating system's own WKWebView, so the app stays small and light on RAM.
@@ -12,10 +12,8 @@ renders it in the operating system's own WKWebView, so the app stays small and l
 
 ```
 app/
-├── src/                     shared UI (copied from src/ + Tauri bridge)
-│   ├── index.html
-│   ├── style.css …          same palette/components as the web app
-│   ├── app.js …             same screens/features as the web app, patched for native auth
+├── sync-ui.sh               copies the web client from ../src into src/
+├── src/                     the copy, plus the app-only files:
 │   ├── tauri.js             fetch bridge → Rust, sign-in, pull-to-register APNs, Call Chalk, local helper
 │   └── tauri.css            macOS title bar, iPhone safe areas, confirm dialog, call orb
 ├── src-tauri/
@@ -24,6 +22,7 @@ app/
 │   │   ├── api.rs           HTTP client, NDJSON streaming over IPC, strict /api path check
 │   │   ├── auth.rs          Vortice app sign-in, claim, owner-only session storage, exports
 │   │   ├── native.rs        platform glue (Safari sheet, APNs, share sheet, open URL)
+│   │   ├── offline.rs       runs llama-server with a model on this Mac
 │   │   ├── voice/           Call Chalk's on-device voice: Whisper hears, Kokoro speaks
 │   │   └── local_agent.rs   Build Pro "Set up this Mac" (native-engine helper install, pairing, launchd service)
 │   ├── tauri.conf.json      Mac bundle (app.chalk.mac), overlay title bar, background throttling
@@ -97,7 +96,7 @@ portrait only, dark appearance.
   alerts in the foreground. The hex device token is posted to `/api/push/register` with
   `environment`, `bundleId` and `deviceName`. Notifications still come from the server's
   existing APNs sender.
-- **Call Chalk:** a small button next to Today in the topbar starts a call. On Mac it opens a
+- **Call Chalk:** a small button in the topbar starts a call. On Mac it opens a
   tiny transparent always-on-top window with the Chalk mark in the top-right of the screen;
   hovering expands the controls (mute, end, speaker, and type-to-talk when voice input is not
   available). On iPhone the call controls appear in-app. Calls use the same chat turn with
@@ -107,6 +106,11 @@ portrait only, dark appearance.
   312 MB) download on the first call and are checked by SHA-256; see
   [docs/CALL_VOICE.md](../docs/CALL_VOICE.md). Intel Macs and iPhone use the WebView's
   speech recognition and system voice, as before.
+- **Offline (Mac):** `offline.rs` starts Homebrew's `llama-server` on a random local port with a one-time
+  key, using `-ngl 99 --n-cpu-moe 8 -fa on -c 8192 --cache-type-k q4_0 --cache-type-v q4_0`. It starts when
+  the connection drops (or when *Use this Mac* is picked from the model button), stops when the
+  connection returns, when idle, and on quit. Models are `.gguf` files found in Downloads, or any file
+  you choose. Recent messages, memory and calendar are cached in the app for it, and cleared on sign-out.
 - **Exports:** `.ics` and account export links are fetched in Rust and saved to Downloads on
   Mac or handed to the iOS share sheet.
 - **Dialogs:** WKWebView has no native `confirm()` panel, so confirmations use a small styled
@@ -119,7 +123,7 @@ and Tauri uses the system WKWebView process (shared WebKit framework) rather tha
 browser. The release binary is ~20 MB and the main process has a physical footprint of about
 31 MB at idle; the remaining memory belongs to WebKit's system processes. Timers and polling
 are suspended when the window is hidden (`backgroundThrottling: "Suspend"`), and the app only
-keeps the active thread, today view and feed in memory.
+keeps the active thread, and feed in memory.
 
 ## Development tips
 

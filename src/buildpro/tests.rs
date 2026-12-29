@@ -1206,6 +1206,82 @@ async fn the_event_stream_replays_from_an_offset_resumes_follows_live_and_ends_w
     assert_eq!(s, 404);
 }
 
+#[tokio::test]
+async fn messages_steer_live_tasks_and_reopen_finished_ones_as_continuations() {
+    let (h, fx, id) = running_task().await;
+    // A live task takes a steering message: the agent gets a steer_task command and the chat log
+    // records the person's message right away.
+    let (s, v) = h.call(Method::POST, &format!("/api/buildpro/tasks/{id}/messages"), Some(&fx.session), Some(json!({ "message": "Also add tests for the prices." }))).await;
+    assert_eq!(s, 202, "{v}");
+    assert_eq!(v["task"]["state"], "running");
+    let cmds = h.take(&fx).await;
+    let steer = cmds.iter().find(|c| c["command"]["type"] == "steer_task").expect("steer command");
+    assert_eq!(steer["command"], json!({ "type": "steer_task", "taskId": id, "message": "Also add tests for the prices." }));
+    let lines = h.st.buildpro.read(|c, _| c.tasks[&id].lines.clone().unwrap());
+    assert!(lines.iter().any(|l| l.contains("\"type\":\"user_message\"") && l.contains("Also add tests")), "{lines:?}");
+
+    // Offline is refused honestly and queues nothing new.
+    h.advance(61);
+    let (s, v) = h.call(Method::POST, &format!("/api/buildpro/tasks/{id}/messages"), Some(&fx.session), Some(json!({ "message": "hello?" }))).await;
+    assert_eq!((s, v["code"].as_str()), (409, Some("agent_offline")), "{v}");
+    assert!(h.poll(&fx).await.iter().all(|c| c["command"]["type"] != "steer_task"), "the offline message was not queued");
+
+    // Empty messages, other accounts' tasks and bad ids are refused.
+    assert_eq!(h.call(Method::POST, &format!("/api/buildpro/tasks/{id}/messages"), Some(&fx.session), Some(json!({ "message": "   " }))).await.0, 400);
+    assert_eq!(h.call(Method::POST, "/api/buildpro/tasks/tsk_0000000000000000/messages", Some(&fx.session), Some(json!({ "message": "x" }))).await.0, 404);
+    h.make_pro("sam", None);
+    let sam = h.sign_in("sam");
+    assert_eq!(h.call(Method::POST, &format!("/api/buildpro/tasks/{id}/messages"), Some(&sam), Some(json!({ "message": "x" }))).await.0, 404);
+
+    // Finish the first turn, then message again: the task reopens in place with a new token,
+    // the same event history/sequence watermark and a continue_task command.
+    let first = outcome(TaskState::Succeeded, true, CheckStatus::Passed, CheckStatus::NotAvailable);
+    h.events(&fx, vec![e(4, finished(&id, first.clone()))]).await;
+    assert_eq!(h.task_state(&id), TaskState::Succeeded);
+    let old_turns = h.task(&fx, &id).await["turnCount"].clone();
+    assert_eq!(old_turns, json!(1));
+    let (s, v) = h.call(Method::POST, &format!("/api/buildpro/tasks/{id}/messages"), Some(&fx.session), Some(json!({ "message": "Now tweak the wording." }))).await;
+    assert_eq!(s, 202, "{v}");
+    assert_eq!((v["task"]["state"].as_str(), v["task"]["turnCount"].clone()), (Some("queued"), json!(2)), "{v}");
+    assert!(v["task"].get("outcome").is_none(), "the previous outcome is cleared while the next turn runs");
+    let cmds = h.take(&fx).await;
+    let cont = cmds.iter().find(|c| c["command"]["type"] == "continue_task").expect("continue command");
+    assert_eq!(cont["command"]["taskId"], id.as_str());
+    assert_eq!(cont["command"]["message"], "Now tweak the wording.");
+    assert_eq!(cont["command"]["kind"], "edit");
+    assert!(cont["command"]["llm"]["apiKey"].as_str().unwrap().starts_with("ctt."));
+    assert_eq!(cont["command"]["llm"]["model"], super::ALIAS);
+
+    // New events continue the sequence after the old finish; old sequence numbers stay deduped.
+    h.events(&fx, vec![e(4, finished(&id, first))]).await;
+    h.events(&fx, vec![
+        e(5, AgentEvent::TaskState { task_id: id.clone(), state: TaskState::Preflight, message: None }),
+        e(6, AgentEvent::TaskAccepted { task_id: id.clone(), branch: Some("main".into()), head: Some("abc123".into()), dirty_files: 0, engine: "native".into() }),
+        e(7, AgentEvent::TaskState { task_id: id.clone(), state: TaskState::Running, message: None }),
+    ]).await;
+    assert_eq!(h.task_state(&id), TaskState::Running);
+    let second = outcome(TaskState::Succeeded, true, CheckStatus::Passed, CheckStatus::NotAvailable);
+    h.events(&fx, vec![e(8, finished(&id, second))]).await;
+    let t = h.task(&fx, &id).await;
+    assert_eq!((t["state"].as_str(), t["turnCount"].clone()), (Some("succeeded"), json!(2)), "{t}");
+    assert!(t["outcome"]["summary"].as_str().unwrap().contains("price formatter"));
+    // Continuing the same chat does not count as another task, only the work it does.
+    assert_eq!(h.used("pat", Metric::BuildProTasks), 1);
+}
+
+#[tokio::test]
+async fn a_continuation_the_agent_refuses_ends_the_turn_with_its_reason() {
+    let (h, fx, id) = running_task().await;
+    h.events(&fx, vec![e(4, finished(&id, outcome(TaskState::Failed, true, CheckStatus::Failed, CheckStatus::NotRun)))]).await;
+    let (s, _) = h.call(Method::POST, &format!("/api/buildpro/tasks/{id}/messages"), Some(&fx.session), Some(json!({ "message": "Try again" }))).await;
+    assert_eq!(s, 202);
+    let cmd = h.take(&fx).await.into_iter().find(|c| c["command"]["type"] == "continue_task").expect("continue command");
+    h.events(&fx, vec![e(0, AgentEvent::CommandRejected { command_id: cmd["id"].as_str().unwrap().into(), reason: "no saved session for this task".into() })]).await;
+    let t = h.task(&fx, &id).await;
+    assert_eq!(t["state"], "failed", "{t}");
+    assert!(t["offlineNote"].as_str().unwrap_or("").contains("no saved session"), "{t}");
+}
+
 // ======================================================================================================
 // creating tasks: offline, queueing, locks, unavailable projects, limits
 // ======================================================================================================
@@ -2345,7 +2421,7 @@ async fn chat_tools_are_offered_only_to_pro_and_rechecked_on_every_call() {
     let h = harness().await;
     let fx = h.fx("pat").await;
     h.sign_in("free");
-    let want = ["buildpro_projects", "buildpro_project_context", "buildpro_start_task", "buildpro_task_status", "buildpro_cancel_task"];
+    let want = ["buildpro_projects", "buildpro_project_context", "buildpro_start_task", "buildpro_task_status", "buildpro_send_message", "buildpro_cancel_task"];
     let pro = names(&crate::life_tools::definitions(&tool_ctx(&h, "pat")));
     for w in want {
         assert!(pro.contains(&w.to_string()), "{w} missing from {pro:?}");

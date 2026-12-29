@@ -490,84 +490,6 @@ pub struct ChatThread {
     pub updated_at: i64,
 }
 
-/// One line inside a Today widget. The row vocabulary is deliberately tiny and declarative
-/// so every client can render the same thing without executing generated code.
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct TodayWidgetRow {
-    /// check, bullet, agenda, stat, link, progress, note, heading, action, divider
-    #[serde(default)]
-    pub kind: String,
-    #[serde(default)]
-    pub text: String,
-    #[serde(default)]
-    pub value: String,
-    #[serde(default)]
-    pub detail: String,
-    #[serde(default)]
-    pub url: String,
-    #[serde(default)]
-    pub done: bool,
-    #[serde(default)]
-    pub progress: f32,
-    /// Prompt sent to Chalk when the row is tapped.
-    #[serde(default)]
-    pub action: String,
-    /// The thing this row stands for (calendar event, task, memory entry), so a client can open it.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub id: String,
-    /// event, task, memory or focus. Empty for rows that are only text.
-    #[serde(default, rename = "ref", skip_serializing_if = "String::is_empty")]
-    pub ref_kind: String,
-    /// For a memory row: where Chalk learned it.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub learned: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct TodayWidget {
-    pub id: String,
-    /// agenda, focus, tasks, note, stat, links, idea, routine
-    #[serde(default)]
-    pub kind: String,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub subtitle: String,
-    /// mint, coral, lilac or sun.
-    #[serde(default)]
-    pub accent: String,
-    /// wide, tall or small. Clients may adapt this to the screen.
-    #[serde(default)]
-    pub size: String,
-    #[serde(default)]
-    pub rows: Vec<TodayWidgetRow>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct TodayView {
-    /// The local day this view is for (YYYY-MM-DD).
-    #[serde(default)]
-    pub date: String,
-    #[serde(default)]
-    pub generated_at: i64,
-    #[serde(default)]
-    pub ready_at: i64,
-    #[serde(default)]
-    pub notified_at: i64,
-    #[serde(default)]
-    pub attempted_at: i64,
-    /// generating, ready, failed
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
-    pub summary: String,
-    #[serde(default)]
-    pub widgets: Vec<TodayWidget>,
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct FeedItem {
@@ -1080,6 +1002,10 @@ pub struct LifeState {
     /// One-time migration so the life assistant can write to the calendar by default.
     #[serde(default)]
     pub calendar_write_migrated: bool,
+    /// Routines Chalk has suggested, by id: `accepted` or `declined`. Either one means it is
+    /// never suggested again (see `suggest.rs`).
+    #[serde(default)]
+    pub suggestions: HashMap<String, String>,
 }
 
 impl Default for LifeState {
@@ -1102,6 +1028,7 @@ impl Default for LifeState {
             calendar_feed_last_sync: 0,
             calendar_feed_status: String::new(),
             calendar_write_migrated: false,
+            suggestions: HashMap::new(),
         }
     }
 }
@@ -1151,18 +1078,12 @@ pub struct Settings {
     /// Topics the person wants in their feed. Empty means Chalk uses a calm general mix.
     #[serde(default)]
     pub interests: Vec<String>,
-    /// Prepare a Today view during quiet hours and show it as the app's home.
-    #[serde(default = "crate::workspace::default_true")]
-    pub today_enabled: bool,
     /// Include an interest feed in every client.
     #[serde(default = "crate::workspace::default_true")]
     pub feed_enabled: bool,
     /// Let Chalk add small, token-cheap visual cards to replies.
     #[serde(default = "crate::workspace::default_true")]
     pub adaptive_ui: bool,
-    /// Send one phone notification when the Today view is ready.
-    #[serde(default = "crate::workspace::default_true")]
-    pub today_notify: bool,
     /// Minutes east of UTC, as reported by the person's device. `None` means the server's
     /// own clock before a client has checked in.
     #[serde(default)]
@@ -1184,10 +1105,8 @@ impl Default for Settings {
             heartbeat_enabled: true,
             heartbeat_minutes: default_heartbeat_minutes(),
             interests: Vec::new(),
-            today_enabled: true,
             feed_enabled: true,
             adaptive_ui: true,
-            today_notify: true,
             tz_offset_minutes: None,
         }
     }
@@ -1215,13 +1134,6 @@ pub struct LearnerData {
     /// Named sub-threads beside the main conversation. The main thread is implicit.
     #[serde(default)]
     pub chat_threads: Vec<ChatThread>,
-    /// Chalk-made briefing for today, prepared during quiet hours.
-    #[serde(default)]
-    pub today: TodayView,
-    /// The next day's briefing, prepared during quiet hours without hiding today's view.
-    /// It is promoted into `today` when the local date turns over.
-    #[serde(default)]
-    pub today_next: TodayView,
     /// Personalised interest feed.
     #[serde(default)]
     pub feed: FeedState,
@@ -1282,12 +1194,6 @@ pub struct LearnerData {
     /// Life-assistant runtime state: context window, heartbeat, calendar feed.
     #[serde(default)]
     pub life: LifeState,
-    /// The running focus block and the finished ones.
-    #[serde(default)]
-    pub focus: crate::focus::FocusState,
-    /// What the person chose as Today's one thing, until it is done or they let it go.
-    #[serde(default)]
-    pub one_thing: Option<crate::today_live::OnePin>,
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]

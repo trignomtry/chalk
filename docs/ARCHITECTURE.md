@@ -7,19 +7,16 @@ data is not.
 ## The one screen
 
 ```
-┌ rail ┬ header: one abstract Chalk mark · server-owned status · actions ──────────┐
-│      ├──────────────────────────────────────────────┬──────────────────────────┤
-│ chat │ CHAT                                          │ TODAY                    │
-│ cal  │  compact text cards (no per-message avatars)  │  greeting / date         │
-│ mem  │  inline activity rows + result cards          │  mini calendar           │
-│ +    │  server activity line while working           │  next 7 days             │
-│      │  composer pill                                │  memory preview          │
-└──────┴──────────────────────────────────────────────┴──────────────────────────┘
+┌ sidebar ────┬ who you're talking to · status · actions ─┬ side chat ──────┐
+│ Side chat   │                                           │ (when open;     │
+│ Feed        │  the conversation, as text messages       │  forgotten on   │
+│ Bits        │                                           │  close)         │
+│ Upcoming    │                                           │                 │
+│ threads     │  message box                              │  message box    │
+└─────────────┴───────────────────────────────────────────┴─────────────────┘
 ```
 
-There is exactly one Chalk avatar: a small abstract chalk-stroke mark in the header. It is not
-anthropomorphic — no face, eyes or wandering character — and it is not repeated in messages,
-typing indicators or the side panel.
+Messages carry no avatars. The abstract chalk-stroke mark appears in the sidebar and the header.
 
 The server owns the model's activity. `GET /api/activity` returns the running turn and its
 `{phase, label, updatedAt}`. The header and the activity line render that snapshot; the browser
@@ -100,7 +97,7 @@ are in [MEMORY.md](MEMORY.md); the shape of it:
   core profile; the main thread also finds other threads' notes on demand; background runs read
   main and shared only; `sealed` entries are returned to their own thread and nowhere else.
 - `src/memory.rs` is the facade the rest of the server calls (`chat_context`,
-  `background_context`, `briefing_context`, `append_*`, `forget_scoped`, `fold_*`, capture, view
+  `background_context`, `append_*`, `forget_scoped`, `fold_*`, capture, view
   and export). It falls back to the legacy `memory.md` code until a person's migration validates.
 - Migration is lazy and non-destructive: every old `memory/<user>.md` and `<user>.<scope>.md` is
   imported verbatim, validated bullet by bullet, and kept untouched as a backup. Until it validates,
@@ -174,16 +171,10 @@ becomes an approval proposal. Relative dates are resolved on the server (`tomorr
 ISO timestamps and natural times), and an update whose id no longer exists falls back to the
 supplied title so a stale id does not dead-end the person.
 
-## Today and Feed
+## Feed
 
-`src/daily.rs`:
+`src/feed.rs`, refreshed on a timer by `src/feed_clock.rs`:
 
-- the server prepares tomorrow's Today view during the person's quiet hours, in a `todayNext`
-  slot so tonight's briefing never replaces the day the person is still living;
-- at local midnight the ready view is promoted into `today`; after quiet hours end the person
-  gets one APNs notification when the briefing is ready;
-- a briefing is a short summary plus 3–5 declarative widgets whose rows use the same tiny DSL as
-  adaptive chat cards. Only real calendar, follow-up, goal and memory data is used;
 - the interest feed searches Google News RSS for fresh headlines (`when:7d`) and falls back to
   DuckDuckGo HTML search. Local cards from the calendar and goals sit alongside the links;
 - manual refresh always rebuilds the requested view; a background lock prevents duplicate work.
@@ -245,7 +236,7 @@ inherits it); an invite can add per-person overrides on top. `UsageStore::limits
 resolved answer and `check`/`consume`/`snapshot` use it; the tier comes through a `PlanSource`
 (the entitlement store) injected at start-up, so `usage.rs` never reads accounts or HTTP state.
 Model use is metered inside `ModelClient` by a `Meter` that counts under one metric (clients made by
-`AppState::model_for_operation`, or `model_for_user` for chat), so chat, heartbeats, Today/Feed, the
+`AppState::model_for_operation`, or `model_for_user` for chat), so chat, heartbeats, the feed, the
 browser sub-agent and Chalk Build are all counted by construction, and Build Pro traffic is counted
 apart from chat. The server enforces everything, so the web, iPhone and Mac clients share one
 quota; `GET /api/usage` feeds all three Settings screens. See `docs/CHALK_PRO.md` for the metric
@@ -263,7 +254,7 @@ signed out, `403 pro_required` / `pro_suspended`), never with their own tier che
 work polls `EntitlementStore::is_active_pro`. `GET /api/plan` (and `plan` in `/api/me`,
 `/api/bootstrap` and `/api/usage`) is what clients display; they decide nothing.
 
-`src/routing.rs` maps *operation* (chat, memory, heartbeat, today, browser, build, buildPro, safety) times
+`src/routing.rs` maps *operation* (chat, memory, heartbeat, feed, browser, build, buildPro, safety) times
 *tier* to optional overrides of the server's model (`model`, `maxTokens`, `think`, `tokenWeight`,
 `provider`) from `data/routing.json`, hot-reloaded. `AppState::model_for_operation(user, op,
 selected)` applies the route for the person's tier and attaches the meter for the operation;
@@ -290,13 +281,11 @@ worker is not spawned. See `README.md` for the full list.
 
 ## Clients
 
-- `src/index.html`, `src/app.js`, `src/canvas.js`, `src/apps.js`, `src/pro.js`, `src/style.css`, `src/apps.css`: the responsive web client, compiled into the
-  server binary (or read from disk with `CHALK_DEV_STATIC`). It is the visual source of truth.
-- `ios/`: a native SwiftUI iPhone client with Today, Chat, Feed and Settings. Vortice sign-in uses
-  `ASWebAuthenticationSession` and the `chalk://` callback; the session lives in the Keychain.
-- `mac/`: a native SwiftUI/AppKit Mac client with Today, Chat, Feed, Bits, Build and Settings and no WebKit. It uses the
-  `chalkmac://` callback, an owner-only session file in Application Support and AppKit windows; Liquid Glass is used on
-  macOS 26+ with a visual-effect fallback on older systems.
+- `src/*.js`, `src/*.css`, `src/index.html`: the client, compiled into the server binary (or read from
+  disk with `CHALK_DEV_STATIC`).
+- `app/`: the Tauri 2 Mac and iPhone app. `app/sync-ui.sh` copies the client into `app/src/`, so edit
+  `src/`, never the copies. Only `tauri.js`, `tauri.css` and the call window live there. On the Mac,
+  `offline.rs` runs `llama-server` on a random local port for `src/offline.js`.
 - Clients never execute model-generated code. Chalk Canvas cards are the declarative row DSL in
   `docs/API_SURFACE.md`, parsed on the server; Chalk Build screens are resolved Canvas trees of
   concrete values drawn by trusted native components (`ChalkBuild.swift` on iPhone and Mac).

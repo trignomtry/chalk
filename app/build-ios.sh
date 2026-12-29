@@ -39,6 +39,8 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+"$HERE/sync-ui.sh"
+
 for tool in xcrun python3 npm xcodegen; do
   command -v "$tool" >/dev/null 2>&1 || { echo "Missing $tool. Install Xcode and its command line tools." >&2; exit 1; }
 done

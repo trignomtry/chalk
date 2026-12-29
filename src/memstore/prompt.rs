@@ -174,23 +174,15 @@ pub fn chat_block(corpus: &Corpus, reader: &Reader, user_message: &str, now: i64
     build(corpus, reader, profile, skipped, r, now, true)
 }
 
-/// The memory block for a heartbeat, follow-up or briefing: main + shared only, retrieval
+/// The memory block for a heartbeat or follow-up: main + shared only, retrieval
 /// driven by what the run is about.
-pub fn background_block(corpus: &Corpus, focus: &str, now: i64, tools: bool) -> PromptMemory {
+pub fn background_block(corpus: &Corpus, focus: &str, now: i64) -> PromptMemory {
     let reader = Reader::background();
     let (profile, skipped) = core_profile(corpus, &reader, PROFILE_BUDGET, now);
     let focus: String = focus.chars().take(1500).collect();
     let req = Request::new(&focus, Mode::Prompt, PROMPT_LIMIT + 2);
     let r = retrieve(corpus, &reader, &req, &RuleInterpreter, now);
-    let mut p = build(corpus, &reader, profile, skipped, r, now, false);
-    if !tools {
-        // A briefing has no tools: drop the instructions about them.
-        if let Some(i) = p.text.find("\n\nUSING MEMORY:") {
-            p.text.truncate(i);
-        }
-        p.text = p.text.replacen(HEADER, NO_TOOLS_HEADER, 1);
-    }
-    p
+    build(corpus, &reader, profile, skipped, r, now, false)
 }
 
 fn build(
@@ -346,7 +338,7 @@ mod tests {
     #[test]
     fn background_prompts_read_only_main_and_shared() {
         let c = corpus();
-        let p = background_block(&c, "chemistry quiz stoichiometry spanish grammar sister Ana", NOW, true);
+        let p = background_block(&c, "chemistry quiz stoichiometry spanish grammar sister Ana", NOW);
         for word in ["62% on the unit 3", "preterite", "embarrassed", "Chemistry tutor"] {
             assert!(!p.text.contains(word), "{word} leaked into a background prompt:\n{}", p.text);
         }

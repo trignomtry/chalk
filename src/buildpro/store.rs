@@ -191,6 +191,8 @@ pub enum Reason {
     CommandLimit,
     /// The agent never picked the task up.
     NotStarted,
+    /// The agent could not carry out a continuation of the task.
+    AgentError,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -213,6 +215,9 @@ pub struct TaskRec {
     pub instruction: String,
     pub intent_paths: Vec<String>,
     pub parent_task_id: Option<String>,
+    /// How many chat turns (the first request plus follow-up messages) this task has had.
+    #[serde(default = "one_turn")]
+    pub turns: u32,
     pub state: TaskState,
     pub reason: Option<Reason>,
     /// Extra words for the reason (which limit was reached, the agent's own message).
@@ -265,6 +270,10 @@ pub struct TaskRec {
     /// A server-requested stop that did not finish by then is closed by the server.
     pub cancel_deadline: Option<i64>,
     pub memory_noted: bool,
+}
+
+fn one_turn() -> u32 {
+    1
 }
 
 impl TaskRec {

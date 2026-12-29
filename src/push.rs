@@ -263,7 +263,7 @@ impl Push {
                 "mutable-content": 1
             },
             "chalk": {
-                "type": if title.to_lowercase().contains("day is ready") { "today" } else { "note" }
+                "type": "note"
             }
         });
         for (token, environment) in targets {

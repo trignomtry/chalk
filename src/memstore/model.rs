@@ -75,6 +75,8 @@ pub enum SourceKind {
     Summary,
     Promotion,
     Seed,
+    /// Brought over from another assistant (`import.rs`).
+    Import,
 }
 
 impl SourceKind {
@@ -87,6 +89,7 @@ impl SourceKind {
             SourceKind::Summary => "summary",
             SourceKind::Promotion => "promotion",
             SourceKind::Seed => "seed",
+            SourceKind::Import => "import",
         }
     }
 

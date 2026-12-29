@@ -22,8 +22,8 @@ use std::{
 };
 
 use chalk_protocol::{
-    AgentEvent, Approval, ApprovalKind, Capabilities, CheckStatus, Command, Decision, EventEnvelope, Freshness, Hello,
-    HelloResponse, LlmEndpoint, Outcome, ProjectReport, StartTask, TaskKind, TaskLimits, TaskState,
+    AgentEvent, Approval, ApprovalKind, Capabilities, CheckStatus, Command, ContinueTask, Decision, EventEnvelope, Freshness,
+    Hello, HelloResponse, LlmEndpoint, Outcome, ProjectReport, StartTask, TaskKind, TaskLimits, TaskState,
 };
 
 use super::{
@@ -84,6 +84,7 @@ fn stopped_label(reason: Option<Reason>) -> &'static str {
         Some(Reason::MaxDuration) => "Stopped: it reached the time limit",
         Some(Reason::CommandLimit) => "Stopped: it reached the command limit",
         Some(Reason::NotStarted) => "Couldn't start: your computer didn't pick it up",
+        Some(Reason::AgentError) => "Couldn't continue on your computer",
         Some(Reason::User) | None => "Stopped before it finished",
     }
 }
@@ -108,6 +109,7 @@ pub fn state_label(rec: &TaskRec, device_online: bool) -> String {
         },
         TaskState::Interrupted => stopped_label(rec.reason).into(),
         TaskState::Rejected => match rec.reason {
+            Some(Reason::NotStarted) if rec.turns > 1 => "Couldn't continue: your computer didn't pick it up".into(),
             Some(Reason::NotStarted) => stopped_label(rec.reason).into(),
             _ => "Couldn't start".into(),
         },
@@ -145,6 +147,7 @@ fn reason_message(reason: Reason) -> &'static str {
         Reason::AgentRestarted => "The Chalk Desktop Agent restarted, so the task stopped. What it already changed is still on your computer.",
         Reason::DeviceRevoked => "This computer was disconnected from Chalk, so the task stopped. What it already changed is still on your computer.",
         Reason::NotStarted => "Your computer didn't pick the task up in time, so it was never started.",
+        Reason::AgentError => "Your computer could not continue this task. Nothing was lost; try sending the message again.",
     }
 }
 
@@ -158,6 +161,46 @@ pub struct NewTask {
     pub intent_paths: Vec<String>,
     pub parent_task_id: Option<String>,
     pub queue_if_offline: bool,
+}
+
+/// A chat message sent to an existing task: steers it while it is live, or reopens and continues
+/// it with the same session and worktree once it has ended.
+pub struct NewMessage {
+    pub task_id: String,
+    pub message: String,
+    pub queue_if_offline: bool,
+}
+
+#[derive(Debug)]
+pub enum SendError {
+    Pro(ProState),
+    NoTask,
+    Offline { device: String },
+    Unavailable,
+    Usage(LimitHit),
+    NoModel,
+    QueueFull,
+    /// The task is stopping and cannot take a new message.
+    Stopping,
+    Invalid(String),
+}
+
+enum SendStep {
+    Done(TaskRec),
+    Refused(SendError),
+    /// The task changed state between the check and the lock; retry the decision.
+    Race,
+}
+
+struct ContinueArgs {
+    user: String,
+    task_id: String,
+    message: String,
+    context: Option<String>,
+    llm_base: String,
+    context_window: Option<u32>,
+    limits: TaskLimits,
+    queue_if_offline: bool,
 }
 
 pub struct StartArgs {
@@ -243,6 +286,67 @@ pub fn create_task(st: &Arc<AppState>, user: &str, mut new: NewTask) -> Result<T
     let (result, fx) = st.buildpro.run(|core, now| core.start_task(&deps, args, now));
     super::dispatch(st, fx);
     result
+}
+
+/// Send a chat message to a task: steer it while it is live, or continue it after it ended.
+/// Everything is re-checked under the hub lock, and a state transition racing the check retries
+/// the decision once so the message is never dropped on a technicality.
+pub fn send_message(st: &Arc<AppState>, user: &str, new: NewMessage) -> Result<TaskRec, SendError> {
+    if pro_state(&st.entitlements, user) != ProState::Active {
+        return Err(SendError::Pro(pro_state(&st.entitlements, user)));
+    }
+    let message = clip(&sanitize::redact(&new.message), MAX_INSTRUCTION_CHARS);
+    if message.trim().is_empty() {
+        return Err(SendError::Invalid("Write a message first.".into()));
+    }
+    if !valid_id("tsk", &new.task_id) {
+        return Err(SendError::NoTask);
+    }
+    for _ in 0..4 {
+        let info = st.buildpro.read(|core, _| {
+            core.task_of(user, &new.task_id).map(|r| {
+                (
+                    r.state.is_final(),
+                    r.project_id.clone(),
+                    r.project_name.clone(),
+                )
+            })
+        });
+        let Some((final_state, project_id, project_name)) = info else {
+            return Err(SendError::NoTask);
+        };
+        if !final_state {
+            let res = st.buildpro.run_fx(st, |core, now| core.steer_task(user, &new.task_id, &message, now));
+            match res {
+                SendStep::Done(rec) => return Ok(rec),
+                SendStep::Refused(e) => return Err(e),
+                SendStep::Race => continue,
+            }
+        }
+        // Continuing needs a model route, like starting a task does.
+        match st.model_for_alias(user, ALIAS) {
+            Some((_, client)) if client.provider != crate::model::Provider::MistralRs => {}
+            _ => return Err(SendError::NoModel),
+        }
+        let context = memory::context_for(st, user, &project_id, &project_name, &message);
+        let args = ContinueArgs {
+            user: user.to_string(),
+            task_id: new.task_id.clone(),
+            message: message.clone(),
+            context,
+            llm_base: format!("{}/api/agent/llm/v1", st.buildpro.public_url()),
+            context_window: st.context_window_for_alias(user, ALIAS),
+            limits: TaskLimits::default(),
+            queue_if_offline: new.queue_if_offline,
+        };
+        let res = st.buildpro.run_fx(st, |core, now| core.continue_task(&Deps::of(st), args, now));
+        match res {
+            SendStep::Done(rec) => return Ok(rec),
+            SendStep::Refused(e) => return Err(e),
+            SendStep::Race => continue,
+        }
+    }
+    Err(SendError::NoTask)
 }
 
 impl Core {
@@ -363,6 +467,7 @@ impl Core {
             instruction: new.instruction,
             intent_paths: new.intent_paths,
             parent_task_id: new.parent_task_id,
+            turns: 1,
             state: TaskState::Queued,
             reason: None,
             reason_detail: None,
@@ -412,6 +517,158 @@ impl Core {
         };
         self.log_server(&id, AgentEvent::TaskState { task_id: id.clone(), state: TaskState::Queued, message: note }, now);
         Ok(out)
+    }
+
+    /// Steer a live task with a message from the person. Queued behind its `StartTask` when it has
+    /// not been picked up yet; the agent delivers it before the next model call.
+    fn steer_task(&mut self, user: &str, id: &str, message: &str, now: i64) -> SendStep {
+        let Some(rec) = self.task_of(user, id).cloned() else {
+            return SendStep::Refused(SendError::NoTask);
+        };
+        if rec.state.is_final() {
+            return SendStep::Race;
+        }
+        if rec.state == TaskState::Cancelling {
+            return SendStep::Refused(SendError::Stopping);
+        }
+        let device_id = rec.device_id.clone();
+        let Some(dev) = self.devices.get(&device_id).filter(|d| d.username == user && d.revoked_at.is_none()) else {
+            return SendStep::Refused(SendError::Offline { device: rec.device_name.clone() });
+        };
+        if !is_online(dev, now) {
+            return SendStep::Refused(SendError::Offline { device: dev.name.clone() });
+        }
+        if self
+            .queue_command(
+                &device_id,
+                Command::SteerTask { task_id: id.to_string(), message: message.to_string() },
+                now,
+                CONTROL_TTL_SECS,
+                Some(id),
+            )
+            .is_err()
+        {
+            return SendStep::Refused(SendError::QueueFull);
+        }
+        self.log_server(id, AgentEvent::UserMessage { task_id: id.to_string(), text: message.to_string() }, now);
+        SendStep::Done(self.task_of(user, id).cloned().unwrap_or(rec))
+    }
+
+    /// Reopen an ended task as a new chat turn. It keeps its event history and sequence watermark
+    /// (the agent's outbox continues numbering), gets a fresh task token and limits, and continues
+    /// with the same coding session and worktree on the computer.
+    fn continue_task(&mut self, deps: &Deps, a: ContinueArgs, now: i64) -> SendStep {
+        let Some(rec) = self.task_of(&a.user, &a.task_id).cloned() else {
+            return SendStep::Refused(SendError::NoTask);
+        };
+        if !rec.state.is_final() {
+            return SendStep::Race;
+        }
+        let id = a.task_id.clone();
+        let kind = rec.kind;
+        let (device_id, device_name, online, freshness, branch, prev_summary) = {
+            let Some((dev, project)) = self.find_project(&a.user, &rec.project_id) else {
+                return SendStep::Refused(SendError::Unavailable);
+            };
+            let branch = project.git.as_ref().filter(|g| !g.detached).and_then(|g| g.branch.clone());
+            (
+                dev.id.clone(),
+                dev.name.clone(),
+                is_online(dev, now),
+                project.freshness,
+                branch,
+                rec.outcome.as_ref().map(|o| o.summary.clone()).filter(|s| !s.is_empty()),
+            )
+        };
+        if freshness == Freshness::Unavailable {
+            return SendStep::Refused(SendError::Unavailable);
+        }
+        if !online && !a.queue_if_offline {
+            return SendStep::Refused(SendError::Offline { device: device_name });
+        }
+        for m in [Metric::BuildProMinutes, Metric::BuildProCommands, Metric::BuildProModelTokens] {
+            if let Err(hit) = deps.usage.check(&a.user, m, 1) {
+                return SendStep::Refused(SendError::Usage(hit));
+            }
+        }
+        let wait = if online { START_TTL_ONLINE_SECS } else { QUEUE_WAIT_SECS };
+        let token_expires_at = now + wait + wall_limit_secs(a.limits.max_minutes) + TOKEN_GRACE_SECS;
+        let (token, token_hash) = mint_token("ctt", &id);
+        let mut context = a.context.unwrap_or_default();
+        if let Some(sum) = prev_summary {
+            if !context.is_empty() {
+                context.push_str("\n\n");
+            }
+            context.push_str(&format!("This continues an earlier task. What that task did: {sum}"));
+        }
+        let cont = ContinueTask {
+            task_id: id.clone(),
+            project_id: rec.project_id.clone(),
+            kind,
+            message: a.message.clone(),
+            context: Some(context).filter(|c| !c.is_empty()),
+            intent_paths: Vec::new(),
+            expected_branch: branch.filter(|_| freshness == Freshness::Current),
+            engine: rec.engine.clone(),
+            llm: Some(LlmEndpoint {
+                base_url: a.llm_base,
+                api_key: token,
+                model: ALIAS.to_string(),
+                context_window: a.context_window,
+                supports_images: false,
+                expires_at: token_expires_at,
+            }),
+            limits: a.limits.clone(),
+        };
+        let env = match self.queue_command(&device_id, Command::ContinueTask(cont), now, wait, Some(&id)) {
+            Ok(env) => env,
+            Err(QueueError::Full) => return SendStep::Refused(SendError::QueueFull),
+            Err(QueueError::NoDevice) => return SendStep::Refused(SendError::Unavailable),
+        };
+        let Some(r) = self.rec_mut(&id) else {
+            return SendStep::Refused(SendError::NoTask);
+        };
+        r.turns = r.turns.saturating_add(1);
+        r.state = TaskState::Queued;
+        r.reason = None;
+        r.reason_detail = None;
+        r.finished_at = None;
+        r.started_at = None;
+        r.updated_at = now;
+        r.start_expires_at = now + wait;
+        r.delivered_at = None;
+        r.command_id = env.id;
+        r.activity = None;
+        r.plan.clear();
+        r.approvals.clear();
+        r.decisions.clear();
+        r.changed_files.clear();
+        r.outcome = None;
+        r.has_patch = false;
+        r.commands_run = 0;
+        r.commands_metered = 0;
+        r.elapsed_secs = 0;
+        r.limit_secs = Some(0);
+        r.last_account_at = now;
+        r.token_hash = token_hash;
+        r.token_expires_at = token_expires_at;
+        r.max_minutes = a.limits.max_minutes;
+        r.max_commands = a.limits.max_commands;
+        r.lost_contact = false;
+        r.cancel_deadline = None;
+        r.memory_noted = false;
+        let offline_note = if online {
+            None
+        } else {
+            Some(format!("Waiting for {device_name} to come online. This message starts by itself within 30 minutes, or it is cancelled."))
+        };
+        self.log_server(&id, AgentEvent::UserMessage { task_id: id.clone(), text: a.message.clone() }, now);
+        self.log_server(
+            &id,
+            AgentEvent::TaskState { task_id: id.clone(), state: TaskState::Queued, message: offline_note },
+            now,
+        );
+        SendStep::Done(self.task_of(&a.user, &id).cloned().unwrap_or(rec))
     }
 
     // ---- server-made log entries ----
@@ -502,9 +759,13 @@ impl Core {
         if rec.state != TaskState::Queued {
             return;
         }
-        let (device_id, queued) = (rec.device_id.clone(), rec.queue_if_offline);
+        let (device_id, queued, continuation) = (rec.device_id.clone(), rec.queue_if_offline, rec.turns > 1);
         self.drop_task_commands(&device_id, id);
-        let message = if queued {
+        let message = if continuation && queued {
+            "Your computer didn't come online within 30 minutes, so your message was not run. Earlier work is kept."
+        } else if continuation {
+            "Your computer didn't pick your message up in time, so it was not run. Earlier work is kept."
+        } else if queued {
             "Your computer didn't come online within 30 minutes, so the task was cancelled and nothing was changed."
         } else {
             "Your computer didn't pick the task up in time, so it was never started and nothing was changed."
@@ -915,6 +1176,18 @@ impl Core {
                     self.finalize(deps, &tid, TaskState::Rejected, now);
                 }
             }
+            ("continue_task", Some(tid)) => {
+                let live = self.rec(&tid).is_some_and(|r| r.state == TaskState::Queued || r.state == TaskState::Preflight);
+                if live {
+                    if let Some(r) = self.rec_mut(&tid) {
+                        r.reason = Some(Reason::AgentError);
+                        r.reason_detail = Some(reason.clone());
+                    }
+                    self.log_notice(&tid, &format!("Your message could not be continued on the computer: {reason}"), now);
+                    self.log_state(&tid, TaskState::Failed, &reason, now);
+                    self.finalize(deps, &tid, TaskState::Failed, now);
+                }
+            }
             ("resolve_approval", Some(tid)) => {
                 if let Some(aid) = recent.approval_id {
                     if let Some(r) = self.rec_mut(&tid) {
@@ -923,6 +1196,9 @@ impl Core {
                     }
                     self.log_notice(&tid, &format!("That answer could not be applied: {reason}"), now);
                 }
+            }
+            ("steer_task", Some(tid)) => {
+                self.log_notice(&tid, &format!("That message could not be delivered to the assistant: {reason}"), now);
             }
             (_, Some(tid)) => self.log_notice(&tid, &format!("The computer could not carry out a request: {reason}"), now),
             (_, None) => self.add_notice(device_id, &format!("The computer could not carry out a request: {reason}"), now),

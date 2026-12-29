@@ -358,6 +358,27 @@
     installDevTools: () => invoke('local_agent_install_dev_tools'),
   };
 
+  // ───────────────────────── the model on this Mac (offline.rs) ─────────────────────────
+  const plain = (promise) => promise.catch((e) => { throw new Error(humanError(e)); });
+  let chatId = 0;
+  N.offline = {
+    status: (scan) => plain(invoke('offline_status', { scan: !!scan })),
+    select: (path) => plain(invoke('offline_select', { path })),
+    pick: () => plain(invoke('offline_pick')),
+    start: () => plain(invoke('offline_start')),
+    stop: () => plain(invoke('offline_stop')),
+    /** Resolves when the answer is complete; rejects with AbortError when stopped. */
+    async chat(messages, { onText, signal } = {}) {
+      const id = `chat_${chatId += 1}`;
+      const onEvent = new Channel();
+      onEvent.onmessage = (ev) => { if (ev && ev.text && !signal?.aborted) onText?.(ev.text); };
+      const cancel = () => { invoke('offline_cancel', { id }).catch(() => {}); };
+      signal?.addEventListener('abort', cancel, { once: true });
+      try { await plain(invoke('offline_chat', { id, messages, onEvent })); } finally { signal?.removeEventListener('abort', cancel); }
+      if (signal?.aborted) throw new DOMException('Stopped', 'AbortError');
+    },
+  };
+
   // ───────────────────────── Call Chalk ─────────────────────────
   const ICON_MIC = '<svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8.5 21h7"/></svg>';
   const ICON_MIC_OFF = '<svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 9v2a3 3 0 0 0 5.1 2.1M15 10V6a3 3 0 0 0-5.7-1.3"/><path d="M5 11a7 7 0 0 0 11.5 5.3M19 11a7 7 0 0 1-.4 2.3M12 18v3M8.5 21h7M4 4l16 16"/></svg>';
@@ -1138,6 +1159,7 @@
   function installCallButton() {
     const button = document.getElementById('call-btn');
     if (!button) return;
+    button.hidden = false;
     button.addEventListener('click', async () => {
       if (C.active) {
         if (usesCallWindow()) {

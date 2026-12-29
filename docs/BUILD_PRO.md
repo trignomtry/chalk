@@ -80,7 +80,7 @@ is added to the repository's local exclude file, never to a tracked `.gitignore`
 
 ## Task lifecycle
 
-`queued → preflight → running ⇄ waiting_approval / paused → applying → (final)`. Final states: `succeeded` (engine
+`queued → preflight → running ⇄ waiting_approval / paused → applying → (final)`; a final task can be reopened into a new turn by a chat message (`queued` again, same history). Final states: `succeeded` (engine
 finished and every check that could run passed), `completed_unverified` (finished, but nothing could
 confirm it — no tests/build), `failed`, `cancelled`, `interrupted` (agent or connection lost; work so far is
 preserved), `rejected` (refused before starting). Before the checks run, the agent stops any command the
@@ -152,6 +152,12 @@ activeTaskId? }` (`usable` = device online and freshness not `unavailable`).
   the chalk-protocol `AgentEvent` shapes; server-made notices use `notice`/`task_state`). Replays from `offset`,
   emits `{"type":"resume"}` once, then follows live until the task is final (the same contract as
   `/api/chat/turn/{id}`). Safe to reconnect with the number of lines already received.
+* `POST /api/buildpro/tasks/{id}/messages` `{ message, queueIfOffline?: bool }` → `202 { task }`. While
+  the task is live this steers the coding assistant before its next model call (`steer_task` command,
+  also shown as a `user_message` event); after the task ended it reopens the same task as a new chat
+  turn (`continue_task`), keeping its event history, sequence watermark, coding session and kept
+  worktree, with a fresh task token. `409 agent_offline` without `queueIfOffline` (waiting up to 30
+  minutes with it for a finished task), `409 task_stopping`, `400 bad_request` for an empty message.
 * `POST /api/buildpro/tasks/{id}/cancel` → `{ task }`
 * `POST /api/buildpro/tasks/{id}/approvals/{approvalId}` `{ decision: "approve"|"approve_always"|"deny", answer?: object }` → `{ task }`
   (`answer` is required for a `question` approval and is an object keyed by the question's field keys)
@@ -159,7 +165,8 @@ activeTaskId? }` (`usable` = device online and freshness not `unavailable`).
 
 `TaskSummary` = `{ id, projectId, projectName, deviceId, deviceName, kind, instruction (≤200 chars),
 state, stateLabel, needsAttention: bool, createdAt, updatedAt, finishedAt?, changedFileCount,
-planDone, planTotal, summary? }`.
+planDone, planTotal, turnCount, summary? }`. `turnCount` counts the first request plus follow-up
+messages sent in the same task chat.
 `Task` = `TaskSummary` + `{ parentTaskId?, instruction (full), activity?: {label,tool?,at}, plan: [PlanStep],
 pendingApprovals: [Approval], changedFiles:[FileChange], outcome?: Outcome, branch?, headBefore?,
 headAfter?, commandsRun, elapsedSecs, offlineNote? }`. `PlanStep` is `{title, status}` with status
@@ -175,7 +182,22 @@ passthrough. The server checks the task is live and the owner is still an active
 the concrete model through the central routing config, meters `buildProModelTokens`, and never returns a provider
 key. Provider keys are never present on the computer.
 
-### Chat integration
+#### Chat, steering and resilient retrying
+
+A task is a chat: the client shows it as a conversation and keeps the composer available at all
+times. Messages sent while the task is live are queued as `steer_task` commands and handed to the
+engine before its next model call. Messages sent after it ended reopen the same task with
+`continue_task`: the agent resumes the saved engine session, reuses a kept worktree when the last
+turn did not reach the project, and verifies/report a new outcome while the server continues the
+event sequence and keeps the earlier turns in the log. A follow-up that fails before starting ends
+the turn as failed with the reason. Retries are visible to the person as `retry` events and are
+never hidden: the native engine retries transient model errors (429, 408, 5xx, connection drops,
+empty answers) up to 20 times with jittered backoff and `Retry-After`; the runner restarts a failed
+engine start or nudges a transiently failed turn up to 6 times; failed checks get up to 6 repair
+turns. Fatal problems (bad credentials, exhausted allowance, refused requests) still fail at once
+with a plain explanation.
+
+## Chat integration
 Pro users get a **Build** thread (`id: "build"`, `kind: "build"`) beside the main conversation. Its
 assistant is a relay, not a coder: it has only the Build tools below, passes what the person says to the
 desktop agent as tasks, reports what the agent did, and never writes code itself. The person picks the
@@ -273,6 +295,10 @@ Chalk for Mac carries everything Build Pro needs, so a person never installs the
   up to the highest sequence the server has actually delivered, so a wrong `after` cannot swallow commands
   queued later. `wait` defaults to 25 and is capped at 30 seconds; the call wakes as soon as a command is
   queued and ends with `401` if the computer is revoked while it waits.
+* Commands also include `steer_task` `{taskId, message}` (deliver a message to a running task's
+  engine) and `continue_task` `{taskId, projectId, kind, message, context?, intentPaths, expectedBranch?,
+  engine?, llm?, limits}` (run another turn of an ended task, reusing its saved session and kept
+  worktree). Rejected continuations finalize the task as failed with the agent's reason.
 * `POST /api/agent/events` `{events:[{seq,at,event}]}` → `{accepted, duplicates, rejected, errors}` (at most
   200 events, `413 batch_too_large`). `seq` is per task and must increase; anything at or below the
   watermark is counted as a duplicate and changes nothing (no state, no usage). `rejected` counts events for
@@ -402,6 +428,11 @@ returns them as `memory[]`. If the memory store is not active for a person the s
   kept (it failed, hit its limit or could not be applied), the agent applies its changes to the new worktree
   before the engine starts and tells the engine so; once the follow-up's changes reach the project, the
   earlier worktree is removed. A task whose changes were applied leaves nothing to carry over.
+* **Continuous chats.** `steer_task` messages are buffered by the runner while the engine starts,
+  waits for an approval or is paused, then delivered before the next model call. `continue_task`
+  resumes the engine's saved session id and keeps the task's worktree/baseline when the previous
+  turn left unapplied work, so "keep going" after a failure continues from the same files and
+  conversation instead of starting over.
 * **Native coding engine.** `chalk-agent::engine::native` runs the whole coding loop inside the
   agent process: one streaming HTTP/2 chat-completions call at a time to Chalk's metered proxy, and
   in-process tools (`read`, `write`, `edit`, `patch`, `glob`, `grep`, `shell`, `webfetch`,

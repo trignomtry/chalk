@@ -27,7 +27,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::learner::{new_id, now};
 
 /// How long a finished turn stays available for a late re-attach.
-const KEEP_FINISHED: Duration = Duration::from_secs(120);
+pub const KEEP_FINISHED: Duration = Duration::from_secs(120);
 
 /// The part of a turn that is worth showing in the header while it runs. It lives on the
 /// server, so reloading or opening a second tab shows the same "Thinking"/"Searching" state
@@ -216,6 +216,11 @@ pub struct Turns {
 }
 
 impl Turns {
+    /// Drop finished turns whose replay window has passed.
+    pub fn sweep(&self) {
+        purge_finished(&mut self.map.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
     /// Start a turn, or return the id of the running turn already using this thread.
     pub fn start(
         &self,

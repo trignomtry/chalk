@@ -25,7 +25,22 @@
     T: null,
     poll: null,
     timers: new Set(),
+    local: null,
+    shell: null,
+    drawer: false,
   };
+
+  const nativeBridge = () => window.__CHALK_NATIVE__ || null;
+  const localAgent = () => {
+    const n = nativeBridge();
+    return n && n.platform === 'mac' && n.localAgent ? n.localAgent : null;
+  };
+  const nativeError = (e) => (typeof e === 'string' ? e : (e?.message || 'Something went wrong.'));
+  async function refreshLocalAgent() {
+    const la = localAgent();
+    if (!la) return;
+    try { B.local = await la.status(); } catch { /* keep the last status */ }
+  }
 
   const INVITE = 'Build is part of Chalk Pro, which is invite-only.';
 
@@ -76,6 +91,7 @@
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
     pause: '<path d="M9 6v12M15 6v12"/>',
     search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/>',
+    globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.4 4 5.7 4 9s-1.5 6.6-4 9c-2.5-2.4-4-5.7-4-9s1.5-6.6 4-9z"/>',
     play: '<path d="M7 5v14l11-7z"/>',
     arrowUp: '<path d="M12 19V5M6 11l6-6 6 6"/>',
     spark: '<path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5 18 18M6 18l2.5-2.5M15.5 8.5 18 6"/>',
@@ -241,6 +257,7 @@
     B.loading = true;
     const t0 = Date.now() / 1000;
     try {
+      await refreshLocalAgent();
       const d = await api(BASE);
       if (d && d.serverNow) B.skew = Number(d.serverNow) - t0;
       B.ov = d || {};
@@ -252,15 +269,19 @@
         const sig = JSON.stringify({ ...B.ov, serverNow: 0 });
         if (sig !== B.sig || !quiet) {
           B.sig = sig;
-          if (B.route.page === 'home') renderHome();
-          else if (B.route.page === 'task') refreshTaskLinks();
-          else if (B.route.page === 'new') refreshNewTask();
+          renderSidebar();
+          if (B.route.page === 'task') refreshTaskLinks();
+          else if (B.shell) refreshNewTask();
         }
       }
       renderBar();
     } catch (e) {
-      if (B.ov) { B.stale = true; if (B.visible && B.route.page === 'home') renderHome(); }
-      else { B.loadError = e; if (B.visible && B.route.page === 'home') renderHome(); }
+      if (B.ov) { B.stale = true; if (B.visible) renderSidebar(); }
+      else if (B.visible) {
+        B.loadError = e;
+        renderSidebar();
+        if (B.route.page !== 'task' && B.shell?.main) renderNewTask(B.shell.main);
+      }
     } finally {
       B.loading = false;
     }
@@ -313,7 +334,7 @@
   function init() {
     if (B.started) return;
     B.started = true;
-    loadOverview({ quiet: true });
+    refreshLocalAgent().then(() => loadOverview({ quiet: true }));
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden && !B.visible && Date.now() - B.lastLoad > 60000) loadOverview({ quiet: true });
     });
@@ -321,24 +342,163 @@
 
   function go(route) {
     B.route = route;
-    if (B.visible) { renderCurrent(); window.requestAnimationFrame(() => { const s = $('bp-scroll'); if (s) s.scrollTop = 0; }); }
-    else shell().switchView('build');
+    if (B.visible) {
+      renderCurrent();
+      window.requestAnimationFrame(() => {
+        const s = $('bp-chat-scroll');
+        if (s) s.scrollTop = route.page === 'task' ? s.scrollHeight : 0;
+      });
+    } else shell().switchView('build');
   }
   const goHome = () => { stopTaskActivity(); go({ page: 'home' }); if (B.visible) loadOverview(); };
   function openTask(id) {
     if (!id) return;
+    closeDialogs();
     if (!B.T || B.T.id !== id) { teardownTask(); B.T = newTask(id); }
     go({ page: 'task', id });
-    if (B.visible) startTask(B.T);
+    if (B.visible && !B.T.abort && !B.T.safety) startTask(B.T);
   }
   const goBack = () => goHome();
 
-  function renderCurrent() {
+  // ───────────────────────── OpenCode-style Build shell ─────────────────────────
+  const iconSvg = (name, size = 16) => ic(name, size);
+
+  function ensureShell() {
     const host = $('bp-content');
-    if (!host) return;
-    if (B.route.page === 'task') renderTaskPage(host);
-    else if (B.route.page === 'new') renderNewTask(host);
-    else renderHome();
+    if (!host) return null;
+    if (B.shell && B.shell.root.parentElement === host) return B.shell;
+    const side = h('aside', { class: 'bp-side', id: 'bp-side', 'aria-label': 'Build chats' });
+    const backdrop = h('div', { class: 'bp-side-backdrop', onclick: () => setDrawer(false) });
+    const main = h('section', { class: 'bp-main' });
+    const root = h('div', { class: 'bp-app' }, side, backdrop, main);
+    host.replaceChildren(root);
+    B.shell = { root, side, backdrop, main };
+    return B.shell;
+  }
+
+  function setDrawer(open) {
+    B.drawer = !!open;
+    B.shell?.root?.classList.toggle('drawer-open', B.drawer);
+  }
+  const closeSideDrawer = () => setDrawer(false);
+
+  function renderSidebar() {
+    const sh = ensureShell();
+    if (!sh) return;
+    const ov = B.ov;
+    const side = sh.side;
+    if (!ov) {
+      fill(side,
+        h('div', { class: 'bp-side-head' }, h('div', { class: 'bp-brandline' }, h('span', { class: 'bp-brandmark' }, iconSvg('cpu', 17)), h('div', null, h('strong', null, 'Build'), h('span', { class: 'bp-side-sub' }, 'Chalk coding agent')))),
+        h('div', { class: 'bp-side-scroll' }, h('div', { class: 'bp-side-loading' }, h('div', { class: 'skeleton skeleton-line wide' }), h('div', { class: 'skeleton skeleton-line medium' }))));
+      return;
+    }
+    const entitled = !!ov.entitled;
+    const list = projects();
+    const tasks = (ov.tasks || []).slice().sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
+    const byProject = new Map();
+    tasks.forEach((t) => { if (!byProject.has(t.projectId)) byProject.set(t.projectId, []); byProject.get(t.projectId).push(t); });
+    const activeId = B.route.page === 'task' ? B.route.id : '';
+    const activeProject = B.route.page === 'task' ? (B.T?.task?.projectId || tasks.find((t) => t.id === activeId)?.projectId || '') : P.project;
+
+    const sessionRow = (t, showProject = false) => {
+      const m = STATE[t.state] || {};
+      const meta = showProject
+        ? `${t.projectName || 'Project'} · ${ago(t.updatedAt || t.createdAt)}`
+        : `${stateLabel(t)}${t.turnCount > 1 ? ` · ${t.turnCount} turns` : ''} · ${ago(t.updatedAt || t.createdAt)}`;
+      return h('button', {
+        type: 'button',
+        class: `bp-session${t.id === activeId ? ' active' : ''}${t.needsAttention ? ' attn' : ''}`,
+        onclick: () => openTask(t.id),
+      },
+        h('span', { class: `bp-session-dot tone-${m.tone || 'muted'}${m.live ? ' live' : ''}`, 'aria-hidden': 'true' }),
+        h('span', { class: 'bp-session-main' },
+          h('span', { class: 'bp-session-title' }, oneLine(t.instruction) || 'New chat'),
+          h('span', { class: 'bp-session-meta' }, meta)),
+        t.needsAttention ? h('i', { class: 'bp-session-badge', title: 'Needs your OK' }) : null);
+    };
+    const groups = [];
+    if (entitled) {
+      for (const p of list) {
+        const rows = byProject.get(p.id) || [];
+        const head = h('div', { class: 'bp-proj-head' },
+          h('span', { class: 'bp-proj-ic', 'aria-hidden': 'true' }, iconSvg('folder', 13)),
+          h('span', { class: 'bp-proj-name', title: p.displayPath || p.name }, p.name),
+          p.online === false ? h('span', { class: 'bp-tiny-dot warn', title: 'Computer offline' }) : null,
+          h('button', {
+            type: 'button', class: 'bp-proj-new', title: `New chat in ${p.name}`, 'aria-label': `New chat in ${p.name}`,
+            disabled: p.freshness === 'unavailable',
+            onclick: (e) => { e.stopPropagation(); openNewTask({ project: p.id }); },
+          }, iconSvg('plus', 14)));
+        const body = rows.length ? rows.map((t) => sessionRow(t)) : [h('div', { class: 'bp-proj-empty' }, 'No chats yet')];
+        groups.push(h('section', { class: `bp-proj-group${p.id === activeProject ? ' active' : ''}`, 'aria-label': p.name }, head, ...body));
+      }
+      const stray = tasks.filter((t) => !list.some((p) => p.id === t.projectId));
+      if (stray.length) {
+        groups.push(h('section', { class: 'bp-proj-group', 'aria-label': 'Other chats' },
+          h('div', { class: 'bp-proj-head' }, h('span', { class: 'bp-proj-name' }, 'Other chats')),
+          ...stray.map((t) => sessionRow(t, true))));
+      }
+    }
+    const a = ov.agent || { state: 'none' };
+    const stateText = a.state === 'online' ? (a.deviceName || 'Computer online') : a.state === 'offline' ? `${a.deviceName || 'Computer'} offline` : 'No computer connected';
+    const dotClass = a.state === 'online' ? 'ok' : a.state === 'offline' ? 'warn' : 'none';
+    fill(side,
+      h('div', { class: 'bp-side-head' },
+        h('div', { class: 'bp-brandline' },
+          h('span', { class: 'bp-brandmark' }, iconSvg('cpu', 17)),
+          h('div', null, h('strong', null, 'Build'), h('span', { class: 'bp-side-sub' }, 'Chalk coding agent'))),
+        h('button', { type: 'button', class: 'bp-side-close', 'aria-label': 'Close chats', onclick: () => setDrawer(false) }, iconSvg('x', 16))),
+      h('div', { class: 'bp-side-actions' },
+        entitled
+          ? h('button', { type: 'button', class: 'bp-newbtn', onclick: () => openNewTask() }, iconSvg('plus', 15), h('span', null, 'New chat'))
+          : null),
+      h('div', { class: 'bp-side-scroll' },
+        !entitled
+          ? h('div', { class: 'bp-side-note' }, h('strong', null, 'Chalk Pro'), h('p', null, ov.message || INVITE))
+          : (list.length || tasks.length)
+            ? groups
+            : h('div', { class: 'bp-side-note' }, h('strong', null, 'No projects yet'), h('p', null, 'Connect a folder on your computer to start building.'), h('div', { class: 'bp-actions left' }, btn('Set up', { cls: 'primary small', icon: 'laptop', onclick: () => openComputerSetup() })))),
+      h('div', { class: 'bp-side-foot' },
+        h('button', { type: 'button', class: 'bp-computer-btn', title: 'Computers and projects', onclick: () => openManage() },
+          h('span', { class: `bp-status-dot ${dotClass}` }),
+          h('span', { class: 'bp-computer-btn-main' }, h('strong', null, stateText), h('span', null, 'Computers & projects')),
+          iconSvg('sliders', 15))));
+  }
+
+  function openComputerSetup() {
+    const ov = B.ov;
+    const la = localAgent();
+    const local = B.local;
+    const a = ov?.agent || { state: 'none' };
+    if (la && local?.available) { openNativeSetup(); return; }
+    if (a.state === 'none') { openPairing(); return; }
+    openDiscover({});
+  }
+
+  function openManage() {
+    const ov = B.ov;
+    if (!ov) return;
+    const d = dialog({ title: 'Computers & projects', sub: 'The computer Build runs on, and the folders it can work in.', wide: true });
+    const host = h('div', { class: 'bp-stack' });
+    const paint = () => {
+      if (!B.ov) return;
+      fill(host, computerBar(B.ov), projectsSection(B.ov));
+    };
+    d.body.append(host);
+    paint();
+    const stopPaint = later(() => { if (d.dlg.isConnected) paint(); }, 4000, { every: true });
+    d.dlg.addEventListener('close', () => { try { stopPaint(); } catch { /* ignore */ } loadOverview({ quiet: true }); });
+  }
+
+  function renderCurrent() {
+    ensureShell();
+    renderSidebar();
+    if (B.visible) {
+      if (B.route.page === 'task') renderTaskPage(B.shell.main);
+      else renderNewTask(B.shell.main);
+    }
+    closeSideDrawer();
   }
 
   // ───────────────────────── Build page: one page, no tabs ─────────────────────────
@@ -401,14 +561,30 @@
       : a.state === 'offline' ? `${name} is offline`
         : 'No computer connected';
     const actions = h('div', { class: 'bp-row' });
-    if (a.state === 'none') actions.append(btn('Connect a computer', { cls: 'primary small', icon: 'laptop', onclick: () => openPairing() }));
+    const la = localAgent();
+    const local = B.local;
+    if (la && local?.available) {
+      if (a.state === 'none' || !local.serviceInstalled) {
+        actions.append(btn('Set up this Mac', { cls: 'primary small', icon: 'laptop', onclick: () => openNativeSetup() }));
+      } else {
+        actions.append(btn('Add folder…', { cls: 'small', icon: 'plus', disabled: a.state !== 'online', title: a.state === 'online' ? undefined : 'Your computer must be online', onclick: () => addFolderFlow() }));
+      }
+    } else if (a.state === 'none') actions.append(btn('Connect a computer', { cls: 'primary small', icon: 'laptop', onclick: () => openPairing() }));
     else actions.append(btn('Add project', { cls: 'small', icon: 'plus', disabled: a.state !== 'online', title: a.state === 'online' ? undefined : 'Your computer must be online', onclick: () => openDiscover({}) }));
-    if (devices.length) {
-      actions.append(menu('Computer options', [
-        ...devices.map((d) => ({ text: devices.length > 1 ? `Rename ${d.name}` : 'Rename', onclick: () => renameDevice(d) })),
-        { text: 'Connect another computer', onclick: () => openPairing() },
-        ...devices.map((d) => ({ text: devices.length > 1 ? `Disconnect ${d.name}` : 'Disconnect', danger: true, onclick: () => revokeDevice(d) })),
-      ]));
+    if (devices.length || (la && local?.available)) {
+      const items = [];
+      if (la && local?.available) {
+        if (a.state !== 'none') items.push({ text: 'Add folder…', onclick: () => addFolderFlow() });
+        if (local.serviceInstalled) items.push({ text: 'Restart helper', onclick: async () => {
+          try { await la.restartService(); toast('Restarting the helper…', 'info', 1800); setTimeout(() => loadOverview(), 2500); }
+          catch (e) { toast(nativeError(e), 'error'); }
+        } });
+        if (a.state === 'none' || !local.serviceInstalled) items.push({ text: 'Set up this Mac', onclick: () => openNativeSetup() });
+      }
+      items.push(...devices.map((d) => ({ text: devices.length > 1 ? `Rename ${d.name}` : 'Rename', onclick: () => renameDevice(d) })));
+      items.push({ text: 'Connect another computer', onclick: () => openPairing() });
+      items.push(...devices.map((d) => ({ text: devices.length > 1 ? `Disconnect ${d.name}` : 'Disconnect', danger: true, onclick: () => revokeDevice(d) })));
+      actions.append(menu('Computer options', items));
     }
     row.append(h('span', { class: 'bp-computer-label' }, h('i', { class: 'bp-banner-dot', 'aria-hidden': 'true' }), label), actions);
     return row;
@@ -460,9 +636,13 @@
     (ov.tasks || []).forEach((t) => { if (!byProject.has(t.projectId)) byProject.set(t.projectId, []); byProject.get(t.projectId).push(t); });
     if (!list.length) {
       const none = (ov.agent?.state || 'none') === 'none';
+      const useLocal = !!(localAgent() && B.local?.available);
+      const addBtn = useLocal
+        ? btn('Add folder…', { cls: 'primary', icon: 'plus', disabled: ov.agent?.state !== 'online', onclick: () => addFolderFlow() })
+        : btn('Add project', { cls: 'primary', icon: 'plus', disabled: ov.agent?.state !== 'online', onclick: () => openDiscover({}) });
       return h('div', { class: 'bp-empty' },
         h('h3', null, 'No projects yet'),
-        none ? null : h('div', { class: 'bp-row', style: 'justify-content:center' }, btn('Add project', { cls: 'primary', icon: 'plus', disabled: ov.agent?.state !== 'online', onclick: () => openDiscover({}) })));
+        none ? null : h('div', { class: 'bp-row', style: 'justify-content:center' }, addBtn));
     }
     return h('section', { class: 'bp-stack', 'aria-label': 'Projects' },
       h('h3', { class: 'bp-h3' }, 'Projects'),
@@ -512,9 +692,12 @@
     if (picked && list.some((p) => p.id === picked)) sel.value = picked;
     const dot = a.state === 'online' ? 'ok' : a.state === 'offline' ? 'warn' : 'none';
     const text = a.state === 'online' ? (a.deviceName || 'Online') : a.state === 'offline' ? `${a.deviceName || 'Computer'} offline` : 'No computer';
+    const la = localAgent();
+    const local = B.local;
+    const useLocal = !!(la && local?.available);
     const add = a.state === 'none'
-      ? btn('Connect', { cls: 'small', icon: 'laptop', onclick: () => openPairing() })
-      : btn('Add project', { cls: 'small', icon: 'plus', disabled: a.state !== 'online', onclick: () => openDiscover({}) });
+      ? (useLocal ? btn('Set up this Mac', { cls: 'small', icon: 'laptop', onclick: () => openNativeSetup() }) : btn('Connect', { cls: 'small', icon: 'laptop', onclick: () => openPairing() }))
+      : (useLocal ? btn('Add folder…', { cls: 'small', icon: 'plus', disabled: a.state !== 'online', onclick: () => addFolderFlow() }) : btn('Add project', { cls: 'small', icon: 'plus', disabled: a.state !== 'online', onclick: () => openDiscover({}) }));
     const attention = (ov.tasks || []).filter((t) => t.needsAttention).length;
     host.replaceChildren(
       h('span', { class: `bp-computer-label ${dot}` }, h('i', { class: 'bp-banner-dot', 'aria-hidden': 'true' }), text),
@@ -533,7 +716,25 @@
     d.body.append(host);
 
     const isMac = /Mac/i.test(navigator.platform || '') || /Macintosh/i.test(navigator.userAgent || '');
+    const native = nativeBridge();
+    const isIos = native?.platform === 'ios';
     const intro = () => {
+      if (localAgent()) {
+        const others = h('details', { class: 'bp-more' },
+          h('summary', null, 'Use a different computer'),
+          h('div', { class: 'bp-actions left' }, btn('Get a code', { onclick: create })));
+        host.replaceChildren(
+          h('p', { class: 'bp-lede' }, 'Build runs on this Mac. Let Chalk set up the helper, connect this Mac to your account, and choose a folder to work in.'),
+          h('div', { class: 'bp-actions left' }, btn('Set up this Mac', { cls: 'primary', icon: 'laptop', onclick: () => { d.close(); openNativeSetup(); } })),
+          others);
+        return;
+      }
+      if (isIos) {
+        host.replaceChildren(
+          h('p', { class: 'bp-lede' }, 'Build runs on your computer, not your phone. On your Mac, open Chalk and choose Set up this Mac in Build, or create a one-time code here and run it on another computer.'),
+          h('div', { class: 'bp-actions left' }, btn('Get a code', { cls: 'primary', onclick: create })));
+        return;
+      }
       const others = h('details', { class: 'bp-more', open: isMac ? null : '' },
         h('summary', null, isMac ? 'Another computer' : 'Without Chalk for Mac'),
         h('div', { class: 'bp-actions left' }, btn('Get a code', { cls: isMac ? '' : 'primary', onclick: create })));
@@ -596,6 +797,110 @@
       }, 3000, { every: true });
     }
     intro();
+  }
+
+  // ───────────────────────── set up this Mac (native helper) ─────────────────────────
+  function openNativeSetup() {
+    const la = localAgent();
+    if (!la) { openPairing(); return; }
+    const d = dialog({ title: 'Set up this Mac', wide: true });
+    const host = h('div', { class: 'bp-stack' });
+    d.body.append(host);
+
+    async function idle(message) {
+      await refreshLocalAgent();
+      const local = B.local || {};
+      fill(host,
+        h('p', { class: 'bp-lede' }, 'Chalk will get its helper ready, connect this Mac to your account, let it look in one folder you pick, and start it at login.'),
+        local.hasGit ? null : h('p', { class: 'bp-small' }, 'git isn’t installed yet. You can set up now and install Apple’s developer tools after.'),
+        message ? h('p', { class: 'bp-form-error', role: 'alert' }, message) : null,
+        h('div', { class: 'bp-actions left' },
+          btn('Choose folder…', { cls: 'primary', icon: 'folder', onclick: async () => {
+            let folder = null;
+            try { folder = await la.pickFolder(); } catch (e) { idle(nativeError(e)); return; }
+            if (!folder) return;
+            run(folder);
+          } }),
+          local.hasGit ? null : btn('Install developer tools', { cls: 'ghost', onclick: () => la.installDevTools().then(() => toast('Opening the developer tools installer…', 'info')).catch((e) => toast(nativeError(e), 'error')) }),
+          btn('Cancel', { cls: 'ghost', onclick: () => d.close() })));
+    }
+
+    async function run(folder) {
+      const text = h('span', null, 'Getting Chalk’s helper ready…');
+      host.replaceChildren(h('div', { class: 'bp-wait', role: 'status', 'aria-live': 'polite' }, h('span', { class: 'bp-spin' }), text));
+      const stage = (value) => { text.textContent = `${value}…`; };
+      try {
+        stage('Getting Chalk’s helper ready');
+        await la.install();
+        let status = await la.status();
+        let deviceId = status.deviceId;
+        let known = [];
+        try { known = (await api(`${BASE}/devices`)).devices || []; } catch { /* ignore */ }
+        if (deviceId && !known.some((x) => x.id === deviceId)) deviceId = null;
+        if (!deviceId) {
+          stage('Connecting this Mac to your Chalk account');
+          const pairing = await api(`${BASE}/devices/pair`, { method: 'POST', body: {} });
+          const server = (nativeBridge()?.info?.server || '').replace(/\/$/, '');
+          status = await la.pair(pairing.code, server);
+          deviceId = status.deviceId;
+        }
+        if (folder) {
+          stage(`Letting Chalk look in ${folder.split('/').pop() || folder}`);
+          await la.addFolder(folder);
+        }
+        stage('Starting Chalk’s helper');
+        await la.installService();
+        stage('Waiting for it to come online');
+        if (deviceId) {
+          for (let i = 0; i < 20; i++) {
+            try {
+              const devices = (await api(`${BASE}/devices`)).devices || [];
+              if (devices.some((x) => x.id === deviceId && x.online)) break;
+            } catch { /* keep waiting */ }
+            await new Promise((r) => setTimeout(r, 1500));
+          }
+        }
+        await refreshLocalAgent();
+        d.close();
+        await loadOverview();
+        if (deviceId) {
+          toast('This Mac is connected.', 'success');
+          openDiscover({ deviceId });
+        } else {
+          toast('This Mac is set up.', 'success');
+        }
+      } catch (e) {
+        host.replaceChildren(
+          h('p', { class: 'bp-form-error', role: 'alert' }, nativeError(e)),
+          h('div', { class: 'bp-actions left' },
+            btn('Try again', { cls: 'primary', onclick: () => idle() }),
+            btn('Close', { cls: 'ghost', onclick: () => d.close() })));
+      }
+    }
+
+    idle();
+  }
+
+  async function addFolderFlow() {
+    const la = localAgent();
+    if (!la) return;
+    let folder = null;
+    try { folder = await la.pickFolder(); } catch (e) { toast(nativeError(e), 'error'); return; }
+    if (!folder) return;
+    try {
+      toast('Allowing that folder…', 'info', 1800);
+      await la.addFolder(folder);
+      const status = await la.status();
+      let devices = [];
+      try { devices = (await api(`${BASE}/devices`)).devices || []; } catch { /* ignore */ }
+      const dev = devices.find((x) => x.id === status.deviceId) || devices.find((x) => x.online);
+      await refreshLocalAgent();
+      await loadOverview();
+      if (dev) openDiscover({ deviceId: dev.id });
+      else toast('Folder added.', 'success');
+    } catch (e) {
+      toast(nativeError(e), 'error');
+    }
   }
 
   // ───────────────────────── add a project / find one again ─────────────────────────
@@ -792,6 +1097,7 @@
       version: 0, busy: new Set(), abort: null, reconnect: null, backoff: 1000,
       safety: null, tick: null, refetchTimer: null,
       dom: null, composer: null, diffKey: '', pinned: true,
+      initialAdded: false, sending: false,
     };
   }
 
@@ -831,11 +1137,21 @@
     try {
       const r = await api(`${BASE}/tasks/${enc(T.id)}`);
       const fresh = r.task || r;
-      const justFinished = isFinal(fresh.state) && T.task && !isFinal(T.task.state);
+      const prev = T.task;
+      const justFinished = isFinal(fresh.state) && prev && !isFinal(prev.state);
+      const justReopened = prev && isFinal(prev.state) && !isFinal(fresh.state);
       T.task = fresh; T.loadErr = null; T.fetchedAt = Date.now();
       if (justFinished) loadOverview({ quiet: true }); // the rail dot and project cards should not lag behind
+      if (justReopened) {
+        T.outcome = null; T.files = new Map(); T.plan = []; T.pending = []; T.activity = null;
+        T.diffKey = ''; T.rebuild = true;
+      }
       T.elapsedBase = { secs: Number(fresh.elapsedSecs) || 0, at: Date.now() };
-      if (fresh.outcome) T.outcome = fresh.outcome;
+      if (fresh.outcome) {
+        T.outcome = fresh.outcome;
+        const lastFin = [...T.items].reverse().find((it) => it.kind === 'finished');
+        if (lastFin) { lastFin.outcome = fresh.outcome; T.dirty.add(lastFin); }
+      }
       if (Array.isArray(fresh.plan)) T.plan = fresh.plan;
       if (T.version === v) T.pending = Array.isArray(fresh.pendingApprovals) ? fresh.pendingApprovals : [];
       else T.refetchAgain = true;
@@ -974,7 +1290,16 @@
       case 'log': {
         const text = String(ev.text ?? '');
         if (!text) break;
-        if (ENGINE_NOTE.has(ev.stream)) { addItem(T, { kind: 'say', at, stream: ev.stream, text }); break; }
+        if (ENGINE_NOTE.has(ev.stream)) {
+          const lastSay = T.items[T.items.length - 1];
+          if (lastSay && lastSay.kind === 'say' && lastSay.stream === ev.stream) {
+            lastSay.text = `${lastSay.text}${text}`;
+            T.dirty.add(lastSay);
+          } else {
+            addItem(T, { kind: 'say', at, stream: ev.stream, text });
+          }
+          break;
+        }
         const last = T.items[T.items.length - 1];
         if (last && last.kind === 'out' && last.stream === ev.stream) {
           last.text = (last.text + '\n' + text).slice(-24000); last.lines += text.split('\n').length; T.dirty.add(last);
@@ -1018,6 +1343,14 @@
         T.dirty.add('all');
         scheduleRefetch(T, 150);
         break;
+      case 'user_message':
+        addItem(T, { kind: 'user', at, text: String(ev.text || '') });
+        T.dirty.add('all');
+        break;
+      case 'retry':
+        addItem(T, { kind: 'retry', at, attempt: Number(ev.attempt) || 1, maxAttempts: ev.maxAttempts ?? null, reason: String(ev.reason || ''), delaySecs: ev.delaySecs ?? null });
+        T.dirty.add('now');
+        break;
       case 'notice':
         addItem(T, { kind: 'notice', at, text: ev.text });
         break;
@@ -1026,66 +1359,201 @@
     }
   }
 
-  // ───────────────────────── task page ─────────────────────────
+  // ───────────────────────── task page: an OpenCode-style chat ─────────────────────────
+  function toolIcon(tool) {
+    const t = String(tool || '').toLowerCase();
+    if (['read', 'view', 'cat', 'open'].includes(t)) return 'folder';
+    if (['grep', 'glob', 'search', 'codesearch', 'list', 'ls', 'find'].includes(t)) return 'search';
+    if (['edit', 'write', 'patch', 'multiedit', 'apply_patch', 'create', 'delete', 'remove', 'move', 'rename'].includes(t)) return 'plus';
+    if (['shell', 'bash', 'execute'].includes(t)) return 'play';
+    if (['webfetch', 'websearch'].includes(t)) return 'globe';
+    if (['question'].includes(t)) return 'chat';
+    if (['todowrite', 'todoread', 'plan', 'todo'].includes(t)) return 'check';
+    return 'spark';
+  }
+
+  function ensureInitialItem(T) {
+    const t = T.task;
+    if (!t || T.initialAdded) return;
+    T.initialAdded = true;
+    T.items.unshift({
+      kind: 'user',
+      at: Number(t.createdAt) || Math.floor(Date.now() / 1000),
+      text: String(t.instruction || ''),
+      initial: true,
+    });
+    T.rebuild = true;
+  }
+
+  function taskComposer(T) {
+    const input = h('textarea', { class: 'bp-nt-input', rows: '1', placeholder: 'Message Build…', 'aria-label': 'Message Build', enterkeyhint: 'send' });
+    const send = h('button', { type: 'submit', class: 'bp-nt-send', 'aria-label': 'Send message', title: 'Send' }, iconSvg('arrowUp', 18));
+    const stop = h('button', { type: 'button', class: 'bp-stop-btn', 'aria-label': 'Stop task', title: 'Stop task', hidden: true, onclick: () => cancelTask(T) }, iconSvg('stop', 13));
+    const hint = h('p', { class: 'bp-composer-hint' });
+    const form = h('form', { class: 'bp-nt-composer bp-new-composer', autocomplete: 'off', onsubmit: (e) => { e.preventDefault(); sendTaskMessage(T); } },
+      input,
+      h('div', { class: 'bp-composer-bar' },
+        h('span', { class: 'bp-agent-tag' }, iconSvg('cpu', 13), h('span', null, 'Build')),
+        h('span', { class: 'bp-spacer' }), stop, send));
+    input.addEventListener('input', () => { autoGrow(input); updateTaskComposer(T); });
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendTaskMessage(T); }
+    });
+    T.composer = { input, send, stop, form, hint };
+    updateTaskComposer(T);
+    return h('div', { class: 'bp-composer-wrap' }, h('div', { class: 'bp-composer-inner' }, form, hint));
+  }
+
+  function updateTaskComposer(T) {
+    const c = T.composer;
+    if (!c) return;
+    const t = T.task;
+    const live = t && !isFinal(t.state);
+    const state = t?.state || '';
+    let placeholder = 'Message Build…';
+    if (live) placeholder = 'Message Build to steer it while it works…';
+    else if (state === 'failed' || state === 'interrupted' || state === 'rejected') placeholder = 'Ask for a fix, or send a message to try again…';
+    else if (state === 'cancelled') placeholder = 'Send a message to continue where it left off…';
+    else if (state === 'succeeded' || state === 'completed_unverified') placeholder = 'Ask for a follow-up or change…';
+    c.input.placeholder = placeholder;
+    c.input.setAttribute('aria-label', placeholder);
+    c.send.disabled = !!T.sending || !c.input.value.trim();
+    c.stop.hidden = !live;
+    c.stop.disabled = state === 'cancelling';
+    c.hint.textContent = live
+      ? 'Enter to send · your message steers the assistant before its next step · Shift+Enter for a new line'
+      : 'Enter to send · Shift+Enter for a new line · Chalk keeps this conversation, its session and its work tree';
+  }
+
+  async function sendTaskMessage(T, overrideText) {
+    const c = T.composer;
+    if (!c || T.sending) return;
+    const text = String(overrideText !== undefined ? overrideText : (c.input?.value || '')).trim();
+    if (!text) return;
+    const hadInput = overrideText === undefined;
+    if (hadInput) { c.input.value = ''; autoGrow(c.input); }
+    T.sending = true;
+    updateTaskComposer(T);
+    try {
+      let r;
+      try {
+        r = await api(`${BASE}/tasks/${enc(T.id)}/messages`, { method: 'POST', body: { message: text } });
+      } catch (e) {
+        if (e?.body?.code === 'agent_offline' && isFinal(T.task?.state)) {
+          const ok = await confirmDialog({
+            title: 'Your computer is offline',
+            body: `${e.body?.error || 'Build can’t reach your computer.'} Send this message when your computer is back (within 30 minutes)?`,
+            confirmLabel: 'Send when it’s back',
+          });
+          if (!ok) { if (hadInput) { c.input.value = text; autoGrow(c.input); } return; }
+          try {
+            r = await api(`${BASE}/tasks/${enc(T.id)}/messages`, { method: 'POST', body: { message: text, queueIfOffline: true } });
+          } catch (e2) {
+            if (hadInput) { c.input.value = text; autoGrow(c.input); }
+            throw e2;
+          }
+        } else {
+          if (hadInput) { c.input.value = text; autoGrow(c.input); }
+          throw e;
+        }
+      }
+      const prev = T.task;
+      if (r?.task) {
+        T.version += 1;
+        T.task = r.task;
+        if (prev && isFinal(prev.state) && !isFinal(r.task.state)) {
+          T.outcome = null; T.files = new Map(); T.plan = []; T.pending = []; T.activity = null;
+          T.diffKey = ''; T.rebuild = true; T.pinned = true;
+        }
+      }
+      if (!isFinal(T.task?.state)) {
+        if (!T.abort) startTask(T);
+        else { setConn(T, T.replayed ? 'live' : 'replaying'); scheduleRefetch(T, 250); }
+      }
+      if (B.T === T && B.visible) renderTaskParts(T);
+    } catch (e) {
+      toast(errText(e), 'error');
+    } finally {
+      T.sending = false;
+      updateTaskComposer(T);
+      if (B.T === T && B.visible) T.composer?.input?.focus();
+    }
+  }
+
+  function retryTask(T) {
+    sendTaskMessage(T, 'Retry the last request from where you left off. Check what went wrong last time, keep any work that is already done, and finish the task.');
+  }
+
   function renderTaskPage(host) {
     const T = B.T;
-    if (!T) { goHome(); return; }
-    const back = btn('Build', { cls: 'ghost small bp-back', icon: 'back', onclick: goBack });
+    if (!T) { openNewTask(); return; }
     T.dom = {
-      head: h('section', { class: 'bp-card bp-task-head', 'aria-label': 'Task' }),
-      now: h('div', { role: 'status', 'aria-live': 'polite' }),
-      plan: h('section', { 'aria-label': 'Plan' }),
-      notes: h('div', { class: 'bp-stack' }),
+      main: host,
+      head: h('div', { class: 'bp-thread-head' }),
+      now: h('div', { class: 'bp-now-line', role: 'status', 'aria-live': 'polite' }),
+      plan: h('section', { class: 'bp-plan-host', 'aria-label': 'Plan' }),
+      notes: h('div', { class: 'bp-notes' }),
       approvals: h('div', { class: 'bp-approvals', 'aria-live': 'polite' }),
       outcome: h('div'),
-      files: h('section', { 'aria-label': 'Changed files' }),
-      diff: h('section', { 'aria-label': 'Changes' }),
+      files: h('section', { class: 'bp-files-host', 'aria-label': 'Changed files' }),
+      diff: h('section', { class: 'bp-diff-host', 'aria-label': 'Changes' }),
       conn: h('span', { class: 'bp-conn' }),
-      timeline: h('ol', { class: 'bp-tl' }),
+      timeline: h('div', { class: 'bp-chat-list' }),
       scroll: null,
     };
-    T.dom.scroll = h('div', { class: 'bp-tl-scroll', tabindex: '0', role: 'region', 'aria-label': 'Activity log' }, T.dom.timeline);
-    T.dom.scroll.addEventListener('scroll', () => { const s = T.dom.scroll; T.pinned = s.scrollHeight - s.scrollTop - s.clientHeight < 48; });
+    T.dom.scroll = h('div', { class: 'bp-chat-scroll', id: 'bp-chat-scroll', tabindex: '0', role: 'region', 'aria-label': 'Conversation' },
+      h('div', { class: 'bp-chat' },
+        T.dom.notes,
+        T.dom.plan,
+        T.dom.timeline,
+        T.dom.approvals,
+        h('details', { class: 'bp-changes' },
+          h('summary', null, iconSvg('sliders', 15), h('span', { class: 'bp-advanced-title' }, 'Changes & details'), T.dom.conn),
+          h('div', { class: 'bp-changes-body' }, T.dom.files, T.dom.diff))));
+    T.dom.scroll.addEventListener('scroll', () => { const s = T.dom.scroll; T.pinned = s.scrollHeight - s.scrollTop - s.clientHeight < 90; });
     T.diffKey = '';
     T.rebuild = true;
-    T.dom.activity = h('section', { 'aria-label': 'Activity' }, h('div', { class: 'bp-sec-title' }, h('h3', { class: 'bp-h3' }, 'What happened'), T.dom.conn), T.dom.scroll);
-    const advanced = h('details', { class: 'bp-advanced' },
-      h('summary', null,
-        h('span', { class: 'bp-advanced-title' }, ic('sliders', 15), 'Advanced details'),
-        h('span', { class: 'bp-small', style: 'margin:0' }, 'Steps, commands, logs and line changes')),
-      h('div', { class: 'bp-advanced-body' }, T.dom.diff, T.dom.activity));
-    host.replaceChildren(back, T.dom.head, T.dom.now, T.dom.plan, T.dom.notes, T.dom.approvals, T.dom.outcome, T.dom.files, advanced);
+    const header = h('header', { class: 'bp-main-head', 'data-tauri-drag-region': 'deep' },
+      h('button', { type: 'button', class: 'bp-iconbtn bp-side-toggle', 'aria-label': 'Open chats', title: 'Chats', onclick: () => setDrawer(true) }, iconSvg('chat', 18)),
+      T.dom.head,
+      h('button', { type: 'button', class: 'bp-iconbtn', 'aria-label': 'New chat', title: 'New chat', onclick: () => openNewTask() }, iconSvg('plus', 18)));
+    host.replaceChildren(header, T.dom.now, T.dom.scroll, taskComposer(T));
     renderTaskParts(T);
     flushTimeline(T);
   }
 
-  function refreshTaskLinks() { const T = B.T; if (T?.dom) renderHeader(T); }
+  function refreshTaskLinks() { const T = B.T; if (T?.dom) { renderHeader(T); updateTaskComposer(T); } }
 
   function renderTaskParts(T) {
     if (!T.dom) return;
     if (T.loadErr && !T.task) { renderTaskError(T); return; }
-    if (T.dom.activity) T.dom.activity.hidden = false;
+    ensureInitialItem(T);
     renderHeader(T);
     renderNow(T);
     renderPlan(T);
     renderNotes(T);
     renderApprovals(T);
-    renderOutcome(T);
     renderFiles(T);
     renderDiff(T);
     renderConn(T);
+    updateTaskComposer(T);
+    updateChangesVisibility(T);
     flushTimeline(T);
   }
 
   function renderTaskError(T) {
     const e = T.loadErr;
     const pro = e.status === 403;
-    T.dom.head.replaceChildren(
-      h('h3', null, pro ? 'Build Pro isn’t available on your account' : e.status === 404 ? 'That task isn’t available' : 'Couldn’t load this task'),
-      h('p', { class: 'bp-lede' }, pro ? (e.body?.error || INVITE) : e.status === 404 ? 'It may belong to a different account, or it may have been removed.' : errText(e)),
-      h('div', { class: 'bp-actions left' }, btn('Back', { onclick: goBack }), pro ? null : btn('Try again', { icon: 'refresh', onclick: () => { T.loadErr = null; renderTaskPage($('bp-content')); refreshTask(T); } })));
-    for (const k of ['now', 'plan', 'notes', 'approvals', 'outcome', 'files', 'diff']) T.dom[k]?.replaceChildren();
-    T.dom.activity.hidden = true;
+    const main = T.dom?.main;
+    if (!main) return;
+    const card = h('div', { class: 'bp-error-wrap' },
+      h('div', { class: 'bp-card bp-stack', role: 'alert' },
+        h('h3', null, pro ? 'Build Pro isn’t available on your account' : e.status === 404 ? 'That chat isn’t available' : 'Couldn’t load this chat'),
+        h('p', { class: 'bp-lede' }, pro ? (e.body?.error || INVITE) : e.status === 404 ? 'It may belong to a different account, or it may have been removed.' : errText(e)),
+        h('div', { class: 'bp-actions left' }, btn('New chat', { onclick: () => openNewTask() }), pro ? null : btn('Try again', { icon: 'refresh', onclick: () => { T.loadErr = null; renderTaskPage(main); refreshTask(T); } }))));
+    main.replaceChildren(
+      h('header', { class: 'bp-main-head', 'data-tauri-drag-region': 'deep' }, h('button', { type: 'button', class: 'bp-iconbtn bp-side-toggle', 'aria-label': 'Open chats', onclick: () => setDrawer(true) }, iconSvg('chat', 18))),
+      card);
   }
 
   function elapsedNow(T) {
@@ -1101,29 +1569,30 @@
   function renderHeader(T) {
     const t = T.task;
     const host = T.dom.head;
-    if (!t) { host.replaceChildren(h('div', { class: 'skeleton skeleton-line wide', 'aria-busy': 'true' }), h('div', { class: 'skeleton skeleton-line medium' })); return; }
+    if (!t) { host.replaceChildren(h('div', { class: 'skeleton skeleton-line medium', 'aria-busy': 'true', style: 'width:220px' })); return; }
     const live = !isFinal(t.state);
     const p = projectById(t.projectId);
-    const long = String(t.instruction || '').length > 280 || String(t.instruction || '').split('\n').length > 6;
-    const instr = h('p', { class: `bp-instruction${long ? ' clamp' : ''}` }, t.instruction || '');
-    const meta = h('div', { class: 'bp-meta' },
-      h('span', null, ic('laptop', 13), t.deviceName || 'Computer'),
-      h('span', null, ic('folder', 13), t.projectName || 'Project'),
-      (t.branch || T.outcome?.branch) ? h('span', null, ic('branch', 13), t.branch || T.outcome.branch, t.headBefore ? ` · ${short(t.headBefore)}${t.headAfter && t.headAfter !== t.headBefore ? ` → ${short(t.headAfter)}` : ''}` : '') : null,
-      h('span', null, t.kind === 'inspect' ? 'Inspect only' : 'Can change files'),
-      h('span', null, ic('clock', 13), h('span', { 'data-elapsed': '' }, fmtDur(elapsedNow(T)))),
-      Number(t.commandsRun) ? h('span', null, plural(Number(t.commandsRun), 'command', 'commands')) : null,
-      t.parentTaskId ? h('button', { type: 'button', class: 'bp-link', style: 'font-size:12.5px;font-weight:500;color:var(--mint)', onclick: () => openTask(t.parentTaskId) }, 'Follow-up to an earlier task') : null);
-    const actions = h('div', { class: 'bp-row' });
-    if (live) {
-      actions.append(btn(t.state === 'cancelling' ? 'Stopping…' : 'Stop task', { cls: 'danger small', icon: 'stop', disabled: t.state === 'cancelling', onclick: () => cancelTask(T) }));
+    const title = clip(oneLine(t.instruction) || 'Chat', 90);
+    const actions = h('div', { class: 'bp-head-actions' });
+    if (!live && ['failed', 'interrupted', 'rejected', 'cancelled'].includes(t.state)) {
+      actions.append(btn('Retry', { cls: 'small', icon: 'refresh', onclick: () => retryTask(T) }));
     }
-    if (!live) actions.append(btn('Keep going', { cls: 'small', icon: 'plus', onclick: () => talkAboutTask(t) }));
+    const metaBits = [
+      t.projectName ? h('span', null, iconSvg('folder', 12), t.projectName) : null,
+      (t.branch || T.outcome?.branch) ? h('span', null, iconSvg('branch', 12), t.branch || T.outcome.branch, t.headBefore ? ` · ${short(t.headBefore)}${t.headAfter && t.headAfter !== t.headBefore ? ` → ${short(t.headAfter)}` : ''}` : '') : null,
+      t.deviceName ? h('span', null, iconSvg('laptop', 12), t.deviceName) : null,
+      h('span', null, iconSvg('clock', 12), h('span', { 'data-elapsed': '' }, fmtDur(elapsedNow(T)))),
+      Number(t.turnCount) > 1 ? h('span', null, `${t.turnCount} turns`) : null,
+      Number(t.commandsRun) ? h('span', null, plural(Number(t.commandsRun), 'command', 'commands')) : null,
+    ].filter(Boolean);
     fill(host,
-      h('div', { class: 'bp-spread' }, h('div', { class: 'bp-row' }, stateChip(t), p && p.online === false && live ? h('span', { class: 'bp-chip bp-tone-sun' }, 'Computer offline') : null), actions),
-      instr,
-      long ? h('button', { type: 'button', class: 'bp-link', style: 'font-size:12.5px;color:var(--mint)', onclick: (e) => { const c = instr.classList.toggle('clamp'); e.currentTarget.textContent = c ? 'Show the full request' : 'Show less'; } }, 'Show the full request') : null,
-      meta);
+      h('div', { class: 'bp-thread-title-row' },
+        h('h2', { class: 'bp-thread-title', title: t.instruction || '' }, title),
+        stateChip(t),
+        p && p.online === false && live ? h('span', { class: 'bp-chip bp-tone-sun' }, 'Computer offline') : null,
+        h('span', { class: 'bp-spacer' }),
+        actions),
+      h('div', { class: 'bp-thread-meta' }, metaBits));
   }
 
   function nowText(T) {
@@ -1144,9 +1613,10 @@
 
   function renderNow(T) {
     const n = nowText(T);
-    if (!n) { T.dom.now.replaceChildren(); T.dom.now.className = ''; return; }
-    T.dom.now.className = 'bp-now';
-    T.dom.now.replaceChildren(h('i', { class: `bp-pulse${n.tone === 'sun' ? ' sun' : ''}`, 'aria-hidden': 'true' }), h('span', { class: 'txt' }, h('b', null, 'Right now: '), n.text));
+    if (!n) { T.dom.now.hidden = true; T.dom.now.replaceChildren(); T.dom.now.className = 'bp-now-line'; return; }
+    T.dom.now.hidden = false;
+    T.dom.now.className = 'bp-now-line';
+    T.dom.now.replaceChildren(h('i', { class: `bp-pulse${n.tone === 'sun' ? ' sun' : ''}`, 'aria-hidden': 'true' }), h('span', { class: 'txt' }, n.text));
   }
 
   // ── the coding agent's checklist ──
@@ -1160,7 +1630,8 @@
   function renderPlan(T) {
     const steps = Array.isArray(T.plan) ? T.plan : [];
     const host = T.dom.plan;
-    if (!steps.length) { host.replaceChildren(); return; }
+    if (!steps.length) { host.replaceChildren(); host.hidden = true; return; }
+    host.hidden = false;
     const done = steps.filter((s) => s.status === 'done' || s.status === 'skipped').length;
     const pct = Math.round((done / steps.length) * 100);
     const rows = steps.map((s) => {
@@ -1169,17 +1640,14 @@
         h('span', { class: `bp-plan-mark tone-${m[1]}`, 'aria-hidden': 'true' }, m[0]),
         h('span', { class: 'bp-plan-text' }, s.title || 'Step'));
     });
+    const live = T.task && !isFinal(T.task.state);
     host.replaceChildren(
-      h('div', { class: 'bp-card bp-plan' },
-        h('div', { class: 'bp-plan-head' },
-          h('h3', null, 'What Build is doing'),
-          h('span', { class: 'bp-plan-count' }, `${done} of ${steps.length} done`)),
-        h('div', { class: 'bp-plan-progress', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': String(steps.length), 'aria-valuenow': String(done) },
-          h('i', { style: `width:${pct}%` })),
-        h('ul', { class: 'bp-plan-list' }, rows),
-        T.task && !isFinal(T.task.state) && done > 0
-          ? h('p', { class: 'bp-plan-note' }, 'You can keep chatting. Your project is only changed when the work is finished.')
-          : null));
+      h('details', { class: 'bp-planbox', open: live ? '' : null },
+        h('summary', null,
+          h('span', { class: 'bp-planbox-title' }, iconSvg('check', 14), 'Plan'),
+          h('span', { class: 'bp-plan-count' }, `${done} of ${steps.length} done`),
+          h('span', { class: 'bp-plan-progress' }, h('i', { style: `width:${pct}%` }))),
+        h('ul', { class: 'bp-plan-list' }, rows)));
   }
 
   function renderNotes(T) {
@@ -1190,6 +1658,7 @@
       kids.push(h('div', { class: 'bp-note warn' }, h('b', null, 'The repository changed underneath this task. '), 'Nothing was overwritten.'));
     }
     T.dom.notes.replaceChildren(...kids);
+    T.dom.notes.hidden = !kids.length;
   }
 
   // ── approvals ──
@@ -1201,6 +1670,9 @@
   function renderApprovals(T) {
     // A finished task cannot be waiting on anyone, whatever a stale response says.
     const list = isFinal(T.task?.state) ? [] : T.pending;
+    const sig = list.map((a) => `${a.id}:${T.busy.has(a.id) ? 1 : 0}`).join('|');
+    if (T.approvalSig === sig && T.dom.approvals.childElementCount === list.length) return;
+    T.approvalSig = sig;
     T.dom.approvals.replaceChildren(...list.map((a) => approvalCard(T, a)));
   }
 
@@ -1209,7 +1681,7 @@
     const busy = T.busy.has(a.id);
     const card = h('article', { class: `bp-approval kind-${a.kind || 'other'} bp-tone-${meta.tone}`, 'aria-label': `Approval needed: ${a.title}` });
     card.append(
-      h('div', { class: 'bp-row' }, h('span', { class: `bp-chip bp-tone-${meta.tone}` }, ic(meta.icon, 12), meta.label), a.capability ? h('span', { class: 'bp-small', style: 'margin:0' }, (B.ov?.capabilities || []).find((c) => c.id === a.capability)?.label || '') : null),
+      h('div', { class: 'bp-row' }, h('span', { class: `bp-chip bp-tone-${meta.tone}` }, ic(meta.icon, 12), meta.label)),
       h('h3', null, a.title || 'Chalk needs your OK'));
     if (a.detail) card.append(h('p', null, a.detail));
     if (meta.warn) card.append(h('p', { class: 'bp-small', style: 'margin:0;color:var(--coral)' }, meta.warn));
@@ -1532,14 +2004,13 @@
     return row;
   }
 
-  function renderOutcome(T) {
-    const t = T.task;
-    const host = T.dom.outcome;
-    if (!t || !isFinal(t.state)) { host.replaceChildren(); return; }
-    const o = T.outcome || t.outcome || null;
-    const state = o?.state || t.state;
-    const v = o?.verification || null;
-    const meta = STATE[state] || { tone: 'muted', label: stateLabel(t) };
+  /** One finished turn rendered inside the chat feed (past and present turns). */
+  function outcomeCard(T, o, kind) {
+    if (!o) return null;
+    const t = T.task || {};
+    const state = o.state || t.state || 'failed';
+    const v = o.verification || null;
+    const meta = STATE[state] || { tone: 'muted', label: o.state || 'Finished' };
     const FRAMES = {
       succeeded: ['check', 'Succeeded — verified', 'The checks that ran passed.'],
       completed_unverified: ['alert', 'Completed — not verified', 'Nothing could confirm the result. Review the changes.'],
@@ -1548,22 +2019,21 @@
       cancelled: ['stop', 'Cancelled', 'You stopped it. Work so far is kept in a separate copy of your project.'],
       rejected: ['shield', 'Rejected', 'Nothing was changed.'],
     };
-    let [icon, title, blurb] = FRAMES[state] || ['info', stateLabel(t), ''];
+    let [icon, title, blurb] = FRAMES[state] || ['info', meta.label || state, ''];
     const passed = [v?.build, v?.tests].some((c) => c?.status === 'passed');
-    if (state === 'succeeded' && t.kind === 'inspect') {
+    if (state === 'succeeded' && kind === 'inspect') {
       title = 'Inspection finished';
       blurb = 'Nothing was changed.';
     } else if (state === 'succeeded' && v && !passed) {
-      // Never say "checks passed" unless one did.
       blurb = 'No build or test result confirms it. Review the changes.';
     }
-    const kids = [h('div', { class: 'bp-outcome-top' }, h('span', { class: 'bp-outcome-ic' }, ic(icon, 18)), h('div', null, h('h3', null, title), blurb ? h('p', null, blurb) : null))];
-    if (o?.summary) kids.push(h('div', null, h('p', { class: 'bp-small', style: 'margin:0 0 4px' }, 'What Chalk says it did'), h('p', { class: 'bp-prose' }, o.summary)));
-    if (o?.error) kids.push(h('div', { class: 'bp-note bad', role: 'alert' }, h('b', null, state === 'rejected' ? 'Why: ' : 'Error: '), o.error));
+    const kids = [h('div', { class: 'bp-outcome-top' }, h('span', { class: 'bp-outcome-ic' }, ic(icon, 17)), h('div', null, h('h3', null, title), blurb ? h('p', null, blurb) : null))];
+    if (o.summary) kids.push(h('p', { class: 'bp-prose' }, o.summary));
+    if (o.error) kids.push(h('div', { class: 'bp-note bad', role: 'alert' }, h('b', null, state === 'rejected' ? 'Why: ' : 'Error: '), o.error));
     if (v) {
       const rows = [checkRow('Build', v.build), checkRow('Tests', v.tests)].filter(Boolean);
-      if ((state === 'succeeded' || state === 'completed_unverified' || state === 'failed') && t.kind !== 'inspect') {
-        if (rows.length) kids.push(h('div', null, h('p', { class: 'bp-small', style: 'margin:0 0 6px' }, 'What Chalk checked on your computer'), h('div', { class: 'bp-checks' }, rows)));
+      if ((state === 'succeeded' || state === 'completed_unverified' || state === 'failed') && kind !== 'inspect' && rows.length) {
+        kids.push(h('div', { class: 'bp-checks' }, rows));
       }
       if (v.engineExitOk === false && state !== 'succeeded') kids.push(h('p', { class: 'bp-small', style: 'margin:0' }, 'The coding engine ended with an error.'));
       if ((v.notes || []).length) kids.push(h('ul', { class: 'bp-list' }, v.notes.map((n) => h('li', null, n))));
@@ -1572,49 +2042,20 @@
       if (und.length) kids.push(h('div', { class: 'bp-note warn' }, h('b', null, 'Also changed beyond the files you listed: '), und.join(', '), '.'));
     }
     const stats = [];
-    const dur = o?.durationSecs ?? t.elapsedSecs;
+    const dur = o.durationSecs;
     if (dur !== undefined && dur !== null) stats.push(['Took', fmtDur(dur)]);
-    const cmds = o?.commandsRun ?? t.commandsRun;
-    if (cmds !== undefined && cmds !== null) stats.push(['Commands run', String(cmds)]);
-    const branch = o?.branch || t.branch;
+    const cmds = o.commandsRun;
+    if (cmds !== undefined && cmds !== null) stats.push(['Commands', String(cmds)]);
+    const branch = o.branch;
     if (branch) stats.push(['Branch', branch]);
-    const hb = o?.headBefore || t.headBefore; const ha = o?.headAfter || t.headAfter;
+    const hb = o.headBefore; const ha = o.headAfter;
     if (hb) stats.push(['Commit', ha && ha !== hb ? `${short(hb)} → ${short(ha)}` : `${short(hb)} (unchanged)`]);
     if (stats.length) kids.push(h('div', { class: 'bp-stats' }, stats.map(([k, val]) => h('span', null, `${k}: `, h('b', null, val)))));
-    host.replaceChildren(h('section', { class: `bp-card bp-outcome bp-tone-${meta.tone}`, 'aria-label': 'Outcome' }, kids));
+    return h('section', { class: `bp-outcome bp-tone-${meta.tone}`, 'aria-label': 'Outcome' }, kids);
   }
 
-  // ── timeline ──
+  // ── chat timeline ──
   const STREAM_LABEL = { stdout: 'Command output', stderr: 'Warnings and errors' };
-
-  function tlBody(T, it) {
-    switch (it.kind) {
-      case 'accepted': {
-        const e = it.ev;
-        return [h('b', null, 'Checked the repository. '), `${e.branch ? `Branch ${e.branch}` : 'No branch'}${e.head ? ` at ${short(e.head)}` : ''}, ${plural(e.dirtyFiles || 0, 'uncommitted file', 'uncommitted files')}.`];
-      }
-      case 'state': return [h('b', null, (STATE[it.state]?.label || it.state)), it.message ? ` — ${it.message}` : ''];
-      case 'activity': return [h('span', null, it.label, it.tool ? h('span', { class: 'bp-chip bp-tone-muted', style: 'margin-left:8px' }, it.tool) : null), it.detail ? h('span', { class: 'bp-small', style: 'margin:0' }, clip(it.detail, 300)) : null];
-      case 'file': {
-        const f = it.change; const k = CHANGE[f.kind] || ['?', 'muted', 'Changed'];
-        return [`${k[2]} `, h('code', null, f.path), f.redacted ? ' (content hidden)' : h('span', { class: 'bp-meta', style: 'display:inline-flex;margin-left:8px' }, h('span', { class: 'bp-add' }, `+${f.additions || 0}`), h('span', { class: 'bp-del' }, `−${f.deletions || 0}`))];
-      }
-      case 'approval': return approvalLine(it);
-      case 'finished': return [h('b', null, STATE[it.outcome?.state]?.label || 'Finished')];
-      case 'notice': return [it.text];
-      case 'say': {
-        const p = h('p', { class: 'bp-tl-say', title: 'Click to expand', onclick: () => p.classList.toggle('open') }, it.text);
-        return [p];
-      }
-      case 'out': {
-        const pre = h('pre', { class: it.stream === 'stderr' ? 'err' : '' }, it.text);
-        it.pre = pre;
-        it.sum = h('summary', null, `${STREAM_LABEL[it.stream] || 'Output'} · ${plural(it.lines, 'line', 'lines')}`);
-        return [h('details', null, it.sum, pre)];
-      }
-      default: return [''];
-    }
-  }
 
   function approvalLine(it) {
     const r = it.resolution;
@@ -1623,10 +2064,68 @@
   }
 
   function tlEl(T, it) {
-    const tone = it.kind === 'state' && ['failed', 'interrupted', 'rejected'].includes(it.state) ? ' bp-tone-coral' : '';
-    const li = h('li', { class: `bp-tl-item k-${it.kind}${tone}` }, h('span', { class: 'bp-tl-dot', 'aria-hidden': 'true' }), h('div', { class: 'bp-tl-main' }, tlBody(T, it)), h('time', { class: 'bp-tl-time' }, clock(it.at)));
-    it.el = li;
-    return li;
+    switch (it.kind) {
+      case 'user':
+        return h('div', { class: 'bp-msg user' }, h('div', { class: 'bp-bubble' }, it.text || ''));
+      case 'say': {
+        const md = shell().renderMarkdown;
+        const body = h('div', { class: 'bp-md' });
+        if (md) body.innerHTML = md(it.text || ''); // shell renderer escapes everything else
+        else body.textContent = it.text || '';
+        it.el = h('div', { class: 'bp-msg assistant' }, h('div', { class: 'bp-bubble' }, body));
+        return it.el;
+      }
+      case 'activity':
+        return h('div', { class: 'bp-toolrow' },
+          h('span', { class: 'bp-tool-ic' }, iconSvg(toolIcon(it.tool), 13)),
+          h('span', { class: 'bp-tool-label' }, it.label || 'Working'),
+          it.tool ? h('code', { class: 'bp-tool-name' }, it.tool) : null,
+          it.detail ? h('span', { class: 'bp-tool-detail', title: it.detail }, clip(oneLine(it.detail), 140)) : null);
+      case 'file': {
+        const f = it.change || {};
+        const k = CHANGE[f.kind] || ['?', 'muted', 'Changed'];
+        const hasDiff = !!T.outcome?.diff?.patch;
+        const row = h('div', { class: `bp-editrow bp-tone-${k[1]}` },
+          h('span', { class: 'bp-file-kind', title: k[2] }, k[0]),
+          hasDiff && !f.redacted
+            ? h('button', { type: 'button', class: 'bp-file-path', onclick: () => jumpToDiff(T, f.path) }, f.path || '')
+            : h('span', { class: 'bp-file-path' }, f.path || ''),
+          f.redacted ? h('span', { class: 'bp-small', style: 'margin:0' }, 'content hidden')
+            : h('span', { class: 'bp-meta', style: 'display:inline-flex' }, h('span', { class: 'bp-add' }, `+${f.additions || 0}`), h('span', { class: 'bp-del' }, `−${f.deletions || 0}`)));
+        it.el = row;
+        return row;
+      }
+      case 'approval': {
+        const box = h('div', { class: 'bp-tl-main' }, approvalLine(it));
+        it.el = h('div', { class: 'bp-approvalrow' }, box);
+        return it.el;
+      }
+      case 'finished':
+        it.el = outcomeCard(T, it.outcome, T.task?.kind || 'edit');
+        return it.el;
+      case 'retry':
+        return h('div', { class: 'bp-retryrow' },
+          iconSvg('refresh', 13),
+          h('span', null, `Retrying${it.maxAttempts ? ` (${it.attempt}/${it.maxAttempts})` : it.attempt ? ` (${it.attempt})` : ''}${it.reason ? ` · ${clip(oneLine(it.reason), 150)}` : ''}`));
+      case 'notice':
+        return h('div', { class: 'bp-noticerow' }, it.text || '');
+      case 'state':
+        if (['failed', 'interrupted', 'rejected', 'cancelled'].includes(it.state)) {
+          return h('div', { class: `bp-noticerow${['failed', 'rejected'].includes(it.state) ? ' bad' : ''}` }, `${STATE[it.state]?.label || it.state}${it.message ? ` — ${it.message}` : ''}`);
+        }
+        return null;
+      case 'accepted':
+        return null;
+      case 'out': {
+        const pre = h('pre', { class: it.stream === 'stderr' ? 'err' : '' }, it.text);
+        it.pre = pre;
+        it.sum = h('summary', null, `${STREAM_LABEL[it.stream] || 'Output'} · ${plural(it.lines, 'line', 'lines')}`);
+        it.el = h('details', { class: 'bp-outrow' }, it.sum, pre);
+        return it.el;
+      }
+      default:
+        return null;
+    }
   }
 
   function flushTimeline(T) {
@@ -1635,34 +2134,57 @@
     if (T.rebuild) {
       T.rebuild = false;
       const frag = document.createDocumentFragment();
-      if (T.trimmed) frag.append(h('li', { class: 'bp-tl-item' }, h('span', { class: 'bp-tl-dot' }), h('div', { class: 'bp-tl-main bp-small' }, 'Older steps are hidden to keep this page fast.')));
-      T.items.forEach((it) => frag.append(tlEl(T, it)));
+      if (T.trimmed) frag.append(h('div', { class: 'bp-noticerow' }, 'Older steps are hidden to keep this page fast.'));
+      T.items.forEach((it) => { const el = tlEl(T, it); if (el) frag.append(el); });
       d.timeline.replaceChildren(frag);
       T.newItems = [];
     } else if (T.newItems.length) {
+      if (d.timeline.firstElementChild?.classList.contains('bp-chat-placeholder')) d.timeline.replaceChildren();
       const frag = document.createDocumentFragment();
-      T.newItems.forEach((it) => frag.append(tlEl(T, it)));
+      T.newItems.forEach((it) => { const el = tlEl(T, it); if (el) frag.append(el); });
       d.timeline.append(frag);
       T.newItems = [];
     }
-    if (!T.items.length && !d.timeline.children.length) {
-      d.timeline.replaceChildren(h('li', { class: 'bp-tl-item' }, h('span', { class: 'bp-tl-dot' }), h('div', { class: 'bp-tl-main bp-small' }, T.replayed || isFinal(T.task?.state) ? 'No steps were recorded for this task.' : 'Waiting for the first update from your computer…')));
-    } else if (T.items.length && d.timeline.firstElementChild?.querySelector('.bp-small') && !T.trimmed && d.timeline.children.length === T.items.length + 1) {
-      d.timeline.firstElementChild.remove();
+    if (!d.timeline.children.length) {
+      d.timeline.replaceChildren(h('div', { class: 'bp-chat-placeholder' }, T.replayed || isFinal(T.task?.state) ? 'No steps were recorded for this chat.' : 'Waiting for the first update from your computer…'));
     }
     for (const x of [...T.dirty]) {
-      if (typeof x === 'string') continue;
-      if (x.kind === 'out' && x.pre) { x.pre.textContent = x.text; if (x.sum) x.sum.textContent = `${STREAM_LABEL[x.stream] || 'Output'} · ${plural(x.lines, 'line', 'lines')}`; }
-      if (x.kind === 'approval' && x.el) x.el.querySelector('.bp-tl-main').replaceChildren(...[].concat(approvalLine(x)));
+      if (!x || typeof x === 'string') continue;
+      if (x.kind === 'out' && x.pre) {
+        x.pre.textContent = x.text;
+        if (x.sum) x.sum.textContent = `${STREAM_LABEL[x.stream] || 'Output'} · ${plural(x.lines, 'line', 'lines')}`;
+      }
+      if (x.kind === 'say' && x.el) {
+        const body = x.el.querySelector('.bp-md');
+        if (body) {
+          const md = shell().renderMarkdown;
+          if (md) body.innerHTML = md(x.text || ''); // shell renderer escapes everything else
+          else body.textContent = x.text || '';
+        }
+      }
+      if (x.kind === 'approval' && x.el) x.el.querySelector('.bp-tl-main')?.replaceChildren(...[].concat(approvalLine(x)));
+      if (x.kind === 'finished' && x.el) {
+        const next = outcomeCard(T, x.outcome, T.task?.kind || 'edit');
+        if (next) { x.el.replaceWith(next); x.el = next; }
+      }
     }
     const flags = [...T.dirty].filter((x) => typeof x === 'string');
     T.dirty.clear();
     if (flags.includes('now') || flags.includes('all')) renderNow(T);
     if (flags.includes('plan') || flags.includes('all')) renderPlan(T);
     if (flags.includes('approvals') || flags.includes('all')) { renderApprovals(T); renderNow(T); }
-    if (flags.includes('files') || flags.includes('all')) renderFiles(T);
-    if (flags.includes('header') || flags.includes('all')) renderHeader(T);
+    if (flags.includes('files') || flags.includes('all')) { renderFiles(T); renderDiff(T); }
+    if (flags.includes('header') || flags.includes('all')) { renderHeader(T); updateTaskComposer(T); }
+    if (flags.includes('files') || flags.includes('all')) updateChangesVisibility(T);
     if (T.pinned) d.scroll.scrollTop = d.scroll.scrollHeight;
+  }
+
+  function updateChangesVisibility(T) {
+    const det = T.dom?.scroll?.querySelector('.bp-changes');
+    if (!det) return;
+    const hasFiles = !!T.dom.files?.children?.length;
+    const hasDiff = !!T.dom.diff?.children?.length;
+    det.hidden = !hasFiles && !hasDiff;
   }
 
   function renderConn(T) {
@@ -1678,7 +2200,10 @@
   // A task starts as an empty conversation inside the Build tab. The person describes the change,
   // then picks "Build it" (start now) or "Talk it through" (plan it with Chalk first, in a fresh
   // context). The agreed plan comes back as a card with a "Build it" button that starts the task.
-  const P = { project: '', msgs: [], mode: 'idle', first: '', busy: false, abort: null, prefill: '', dom: null, parent: '', parentTitle: '' };
+  const P = {
+    project: '', msgs: [], mode: 'idle', first: '', busy: false, abort: null, prefill: '', dom: null,
+    parent: '', parentTitle: '', planStarted: false, starting: false,
+  };
 
   const usableProjects = () => (B.ov?.projects || []).filter((p) => p.freshness !== 'unavailable');
   const projectName = (id) => (B.ov?.projects || []).find((p) => p.id === id)?.name || '';
@@ -1691,6 +2216,7 @@
 
   /** Open an empty new-task conversation, optionally in a project and with text typed in. */
   function openNewTask({ project = '', prefill = '', parent = '', parentTitle = '' } = {}) {
+    closeDialogs();
     stopPlanStream();
     const list = usableProjects();
     const keep = P.project && list.some((p) => p.id === P.project) ? P.project : '';
@@ -1701,49 +2227,87 @@
     P.prefill = prefill;
     P.parent = parent;
     P.parentTitle = parentTitle;
+    P.planStarted = false;
+    P.starting = false;
     go({ page: 'new' });
   }
 
+  function fillProjectOptions(sel) {
+    if (!sel) return;
+    const list = usableProjects();
+    if (!P.project) { if (list.length === 1) P.project = list[0].id; }
+    else if (B.ov && !list.some((p) => p.id === P.project)) P.project = list.length === 1 ? list[0].id : '';
+    sel.replaceChildren(
+      h('option', { value: '' }, list.length ? 'Pick a project' : 'No projects yet'),
+      ...list.map((p) => h('option', { value: p.id, selected: p.id === P.project }, p.name)));
+    sel.value = P.project || '';
+  }
+
   // Project data can arrive after the screen opened (the chat jumps straight here):
-  // fill in the picker and empty state then, without losing what was typed.
+  // update the screen then, without losing what was typed or an in-flight plan.
   function refreshNewTask() {
-    if (P.busy || !P.dom || !P.dom.host || !P.dom.host.isConnected) return;
-    const typed = P.dom.input ? P.dom.input.value : '';
-    if (!P.project) { const list = usableProjects(); if (list.length === 1) P.project = list[0].id; }
-    if (!P.prefill) P.prefill = typed;
-    renderNewTask(P.dom.host);
+    if (P.busy || P.starting) return;
+    const sh = B.shell;
+    if (!sh || B.route.page === 'task' || !sh.main) return;
+    if (P.dom?.input?.isConnected && P.dom.host === sh.main) {
+      fillProjectOptions(P.dom.sel);
+      if (!P.msgs.length) paintSub();
+      paintComposer();
+      return;
+    }
+    const typed = P.dom?.input?.isConnected ? P.dom.input.value : '';
+    const hadFocus = P.dom?.input?.isConnected && document.activeElement === P.dom.input;
+    if (!P.prefill && typed) P.prefill = typed;
+    renderNewTask(sh.main);
+    if (hadFocus) P.dom?.input?.focus();
   }
 
   function renderNewTask(host) {
+    stopTaskActivity();
     const list = usableProjects();
     if (P.project && B.ov && !list.some((p) => p.id === P.project)) P.project = list.length === 1 ? list[0].id : '';
-    const sel = h('select', { class: 'bp-nt-project', 'aria-label': 'Project', onchange: (e) => { P.project = e.target.value; paintComposer(); } },
-      h('option', { value: '' }, list.length ? 'Pick a project' : 'No projects yet'),
-      list.map((p) => h('option', { value: p.id, selected: p.id === P.project }, p.name)));
-    if (P.project) sel.value = P.project;
-    const input = h('textarea', { class: 'bp-nt-input', rows: '1', placeholder: P.mode === 'talk' ? 'Reply…' : 'Describe what you want built or changed…', 'aria-label': 'Message' });
+    const header = h('header', { class: 'bp-main-head', 'data-tauri-drag-region': 'deep' },
+      h('button', { type: 'button', class: 'bp-iconbtn bp-side-toggle', 'aria-label': 'Open chats', title: 'Chats', onclick: () => setDrawer(true) }, iconSvg('chat', 18)),
+      h('div', { class: 'bp-thread-head' },
+        h('div', { class: 'bp-thread-title-row' },
+          h('h2', { class: 'bp-thread-title' }, P.mode === 'talk' ? 'Plan with Chalk' : 'New chat'),
+          h('span', { class: 'bp-thread-meta' }, P.parent ? `Continues “${clip(P.parentTitle || 'an earlier task', 60)}”` : 'Describe a change in plain words'))));
+    const feed = h('div', { class: 'bp-new-feed', role: 'log', 'aria-live': 'polite' });
+    const scroll = h('div', { class: 'bp-chat-scroll', id: 'bp-chat-scroll' }, h('div', { class: 'bp-chat bp-new-chat' }, feed));
+    const sel = h('select', { class: 'bp-nt-project', 'aria-label': 'Project', onchange: (e) => { P.project = e.target.value; paintComposer(); } });
+    fillProjectOptions(sel);
+    const input = h('textarea', { class: 'bp-nt-input', rows: '1', placeholder: P.mode === 'talk' ? 'Reply…' : 'Describe what you want built or changed…', 'aria-label': 'Message Build', enterkeyhint: 'send' });
     input.value = P.prefill || '';
     P.prefill = '';
-    const send = h('button', { type: 'submit', class: 'bp-nt-send', 'aria-label': 'Send', title: 'Send' }, ic('arrowUp', 18));
-    const form = h('form', { class: 'bp-nt-composer', onsubmit: (e) => { e.preventDefault(); submitSub(); } }, input, send);
+    const send = h('button', { type: 'submit', class: 'bp-nt-send', 'aria-label': 'Send', title: 'Send' }, iconSvg('arrowUp', 18));
+    const planToggle = h('button', { type: 'button', class: 'bp-mode-btn', title: 'Talk it through with Chalk first, then build', 'aria-pressed': P.mode === 'talk' ? 'true' : 'false', onclick: togglePlanMode }, iconSvg('spark', 14), h('span', null, 'Plan first'));
+    const form = h('form', { class: 'bp-nt-composer bp-new-composer', autocomplete: 'off', onsubmit: (e) => { e.preventDefault(); submitSub(); } },
+      input,
+      h('div', { class: 'bp-composer-bar' }, sel, planToggle, h('span', { class: 'bp-spacer' }), send));
     input.addEventListener('input', () => { autoGrow(input); paintComposer(); });
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submitSub(); }
     });
-    const feed = h('div', { class: 'bp-nt-feed', role: 'log', 'aria-live': 'polite' });
-    P.dom = { host, sel, input, send, feed };
-    host.replaceChildren(h('div', { class: 'bp-nt' },
-      h('header', { class: 'bp-nt-head' },
-        btn('Build', { cls: 'ghost small bp-back', icon: 'back', onclick: () => { stopPlanStream(); goHome(); } }),
-        h('span', { class: 'bp-nt-title' }, P.mode === 'talk' ? 'Planning' : 'New task'),
-        h('span', { class: 'bp-spacer' }),
-        sel),
-      feed,
-      h('div', { class: 'bp-nt-foot' }, form)));
+    P.dom = { host, sel, input, send, feed, scroll, planToggle, header };
+    host.replaceChildren(header, scroll, h('div', { class: 'bp-composer-wrap' }, h('div', { class: 'bp-composer-inner' }, form,
+      h('p', { class: 'bp-composer-hint' }, P.mode === 'talk' ? 'Talking it through only plans — tap Build it on a plan card to start.' : 'Enter to send · Shift+Enter for a new line'))));
     paintSub();
     autoGrow(input);
     paintComposer();
     window.requestAnimationFrame(() => input.focus());
+  }
+
+  function togglePlanMode() {
+    if (P.busy || P.starting) return;
+    P.mode = P.mode === 'talk' ? 'idle' : 'talk';
+    P.planStarted = false;
+    if (P.dom?.header) {
+      const title = P.dom.header.querySelector('.bp-thread-title');
+      if (title) title.textContent = P.mode === 'talk' ? 'Plan with Chalk' : 'New chat';
+    }
+    paintSub();
+    paintComposer();
+    P.dom?.input?.focus();
   }
 
   function autoGrow(t) { t.style.height = 'auto'; t.style.height = `${Math.min(t.scrollHeight, 200)}px`; }
@@ -1752,8 +2316,18 @@
     const d = P.dom;
     if (!d?.input?.isConnected) return;
     const offline = (B.ov?.agent?.state || 'none') === 'none';
-    d.input.disabled = P.busy || offline;
-    d.send.disabled = P.busy || offline || !d.input.value.trim();
+    const talk = P.mode === 'talk';
+    d.input.disabled = P.busy || P.starting || offline;
+    d.send.disabled = P.busy || P.starting || offline || !d.input.value.trim();
+    if (d.planToggle) {
+      d.planToggle.disabled = P.busy || P.starting;
+      d.planToggle.classList.toggle('active', talk);
+      d.planToggle.setAttribute('aria-pressed', talk ? 'true' : 'false');
+    }
+    d.input.placeholder = talk ? 'Talk it through with Chalk…' : 'Describe what you want built or changed…';
+    d.input.setAttribute('aria-label', d.input.placeholder);
+    const hint = d.host?.querySelector('.bp-composer-hint');
+    if (hint) hint.textContent = talk ? 'Talking it through only plans — tap Build it on a plan card to start.' : 'Enter to send · Shift+Enter for a new line';
   }
 
   function paintSub() {
@@ -1765,7 +2339,7 @@
   }
 
   function scrollSub() {
-    const f = $('bp-scroll');
+    const f = $('bp-chat-scroll');
     if (f) window.requestAnimationFrame(() => { f.scrollTop = f.scrollHeight; });
   }
 
@@ -1776,14 +2350,21 @@
     const hints = ['Fix a bug where…', 'Add a way to…', 'Explain how … works'];
     let note = null;
     if (ov && !ov.entitled) note = h('p', { class: 'bp-lede' }, ov.message || INVITE);
-    else if (state === 'none') note = h('div', { class: 'bp-row', style: 'justify-content:center' }, btn('Connect a computer', { cls: 'primary small', icon: 'laptop', onclick: () => openPairing() }));
-    else if (!list.length) note = h('div', { class: 'bp-row', style: 'justify-content:center' }, btn('Add project', { cls: 'primary small', icon: 'plus', disabled: state !== 'online', onclick: () => openDiscover({}) }));
-    else if (state === 'offline') note = h('p', { class: 'bp-small' }, `${ov.agent.deviceName || 'Your computer'} is offline. You can still plan; building starts when it is back.`);
-    return h('div', { class: 'bp-nt-empty' },
-      h('div', { class: 'bp-nt-mark', 'aria-hidden': 'true' }, ic('spark', 26)),
-      h('h2', null, P.parent ? 'What next?' : 'What should we build?'),
+    else if (state === 'none') note = h('div', { class: 'bp-row', style: 'justify-content:center' }, btn('Set up your computer', { cls: 'primary small', icon: 'laptop', onclick: () => openComputerSetup() }));
+    else if (!list.length) note = h('div', { class: 'bp-row', style: 'justify-content:center' }, btn('Add project', { cls: 'primary small', icon: 'plus', disabled: state !== 'online', onclick: () => openComputerSetup() }));
+    else if (state === 'offline') note = h('p', { class: 'bp-small' }, `${ov.agent.deviceName || 'Your computer'} is offline. You can still plan with Chalk; building starts when it is back.`);
+    if (P.mode === 'talk') {
+      return h('div', { class: 'bp-welcome bp-welcome-plan' },
+        h('div', { class: 'bp-nt-mark', 'aria-hidden': 'true' }, iconSvg('spark', 24)),
+        h('h2', null, 'Let’s plan it together'),
+        h('p', null, 'Explain what you want in plain words. Chalk will ask a question or two, then write a plan card you can hand to Build.'),
+        note || null);
+    }
+    return h('div', { class: 'bp-welcome' },
+      h('div', { class: 'bp-nt-mark', 'aria-hidden': 'true' }, iconSvg('spark', 26)),
+      h('h2', null, P.parent ? 'What next?' : 'What are we building?'),
       P.parent ? h('p', { class: 'bp-nt-follow' }, `Continues “${P.parentTitle || 'an earlier task'}”`) : null,
-      h('p', null, 'Describe a change in plain words. Build it right away, or talk it through first and Chalk will write the plan.'),
+      h('p', null, 'Ask Build to fix, add or explain something in one of your projects. It works on your own computer, in a separate copy, and you can steer it while it runs or keep chatting after it finishes.'),
       note || h('div', { class: 'bp-nt-hints' }, hints.map((t) => h('button', {
         type: 'button', class: 'bp-nt-hint',
         onclick: () => { const i = P.dom?.input; if (!i) return; i.value = t.replace('…', ' '); autoGrow(i); paintComposer(); i.focus(); },
@@ -1890,54 +2471,75 @@
   function submitSub() {
     const i = P.dom?.input;
     const text = (i?.value || '').trim();
-    if (!text || P.busy) return;
+    if (!text || P.busy || P.starting) return;
+    if (P.mode === 'talk') {
+      i.value = '';
+      autoGrow(i);
+      sendSub(text);
+      return;
+    }
+    if (!P.project) { toast('Pick a project first.', 'info'); P.dom?.sel?.focus(); return; }
     i.value = '';
     autoGrow(i);
-    sendSub(text);
+    startBuild(text);
+  }
+
+  async function startBuild(text) {
+    if (P.starting || P.busy) return;
+    P.starting = true;
+    paintComposer();
+    const id = await startTask2(P.project, text);
+    P.starting = false;
+    paintComposer();
+    if (id) {
+      P.msgs = [];
+      P.mode = 'idle';
+      P.planStarted = false;
+      openTask(id);
+    } else if (P.dom?.input && !P.dom.input.value) {
+      P.dom.input.value = text;
+      autoGrow(P.dom.input);
+      paintComposer();
+    }
   }
 
   function sendSub(text) {
-    if (P.mode === 'talk') { P.msgs.push({ role: 'user', text }); paintSub(); planTurn(text); return; }
-    if (P.mode === 'choosing') {
-      // More detail before choosing: keep it with the request.
-      P.first = `${P.first}\n\n${text}`;
-      const choice = P.msgs.pop();
-      P.msgs.push({ role: 'user', text }, choice);
+    if (P.mode === 'talk') {
+      P.msgs.push({ role: 'user', text });
       paintSub();
+      const prefix = P.planStarted ? '' : "(Let's talk this through and plan it before building.)\n\n";
+      P.planStarted = true;
+      const run = async () => {
+        if (prefix) {
+          try { await api('/api/threads/build', { method: 'PATCH', body: { project: P.project, reset: true } }); }
+          catch (e) { P.msgs.push({ role: 'assistant', error: errText(e) }); paintSub(); return; }
+        }
+        planTurn(`${prefix}${text}`);
+      };
+      run();
       return;
     }
-    P.first = text;
-    P.mode = 'choosing';
-    P.msgs.push({ role: 'user', text }, { role: 'choice' });
-    paintSub();
-    paintComposer();
+    if (!P.project) { toast('Pick a project first.', 'info'); P.dom?.sel?.focus(); return; }
+    startBuild(text);
   }
 
+  // Kept for the old choice bubbles in case an older message is rendered.
   async function choose(m, how) {
     if (m.picked) return;
-    if (!P.project) { toast('Pick a project first.', 'info'); P.dom?.sel?.focus(); return; }
-    m.picked = how;
+    if (how === 'talk') {
+      m.picked = 'talk';
+      paintSub();
+      P.mode = 'talk';
+      P.planStarted = true;
+      paintComposer();
+      try { await api('/api/threads/build', { method: 'PATCH', body: { project: P.project, reset: true } }); }
+      catch (e) { P.msgs.push({ role: 'assistant', error: errText(e) }); paintSub(); return; }
+      planTurn(`${P.first}\n\n(Let's talk this through and plan it before building.)`);
+      return;
+    }
+    m.picked = 'build';
     paintSub();
-    if (how === 'build') {
-      const id = await startTask2(P.project, P.first);
-      if (id) { P.msgs = []; P.mode = 'idle'; openTask(id); return; }
-      m.picked = '';
-      paintSub();
-      return;
-    }
-    P.mode = 'talk';
-    const t = P.dom?.host?.querySelector('.bp-nt-title');
-    if (t) t.textContent = 'Planning';
-    if (P.dom?.input) P.dom.input.placeholder = 'Reply…';
-    try {
-      // A fresh context for every plan.
-      await api('/api/threads/build', { method: 'PATCH', body: { project: P.project, reset: true } });
-    } catch (e) {
-      P.msgs.push({ role: 'assistant', error: errText(e) });
-      paintSub();
-      return;
-    }
-    planTurn(`${P.first}\n\n(Let's talk this through and plan it before building.)`);
+    startBuild(P.first);
   }
 
   async function planTurn(text) {

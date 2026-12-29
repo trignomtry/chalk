@@ -283,13 +283,15 @@ impl Core {
                 dev.delivered_seq = q.env.seq;
                 changed = true;
             }
-            if let (Command::StartTask(_), Some(t)) = (&q.env.command, &q.task_id) {
+            if let (Command::StartTask(_) | Command::ContinueTask(_), Some(t)) = (&q.env.command, &q.task_id) {
                 delivered.push(t.clone());
             }
             if !dev.recent.iter().any(|r| r.id == q.env.id) {
                 let (kind, approval_id) = match &q.env.command {
                     Command::ResolveApproval { approval_id, .. } => ("resolve_approval", Some(approval_id.clone())),
                     Command::StartTask(_) => ("start_task", None),
+                    Command::ContinueTask(_) => ("continue_task", None),
+                    Command::SteerTask { .. } => ("steer_task", None),
                     Command::CancelTask { .. } => ("cancel_task", None),
                     _ => ("control", None),
                 };
@@ -333,7 +335,7 @@ impl Core {
         dev.queue.retain(|q| q.expires_at > now);
         self.mark_hub();
         for q in expired {
-            if let (Command::StartTask(_), Some(t)) = (&q.env.command, &q.task_id) {
+            if let (Command::StartTask(_) | Command::ContinueTask(_), Some(t)) = (&q.env.command, &q.task_id) {
                 self.reject_unstarted(deps, t, now);
             }
         }

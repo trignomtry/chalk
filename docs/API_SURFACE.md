@@ -7,12 +7,12 @@ All endpoints are JSON and require the Chalk session (browser cookie or
 ## Shell and identity
 
 - `GET /api/me` → `{ logged_in, user, sign_in }`
-- `GET /api/bootstrap` → `{ user, profile, settings, life, memory, model, publicUrl, chatThreads, today, feed, ... }`
+- `GET /api/bootstrap` → `{ user, profile, settings, life, memory, model, publicUrl, chatThreads, feed, suggestion, ... }`. `suggestion` is `{id,title,body}` or null (see Suggestions).
 - `GET /api/status`, `GET /api/models`, `POST /api/models/select`,
   `POST /api/models/provider`, `POST /api/models/install`
 - `PATCH /api/settings` fields:
   `{ proactiveEnabled, quietStart, quietEnd, aiCalendarWrite, tutorStyle,
-     interests: string[], todayEnabled, feedEnabled, adaptiveUi (Chalk Canvas cards), todayNotify,
+     interests: string[], feedEnabled, adaptiveUi (Chalk Canvas cards),
      heartbeatEnabled, heartbeatMinutes, calendarFeedUrl }`
 
 ## Threads
@@ -60,10 +60,8 @@ A stored message has:
    actions?: [...], segments?: [...], thinking? }`.
 `segments` is ordered `{type:"text", text}`,
 `{type:"panel", panel:{type:"card", title, accent, kind, rows:[...]}}` and
-`{type:"today", text, date, title, cards}`. A `today` segment is the card Chalk posts in the
-main chat when it has made the day's custom Today view (`text` is the summary, `cards` how many
-widgets): render it as a prominent card, and open the full view from `GET /api/today` as a popup
-when it is tapped. Today is no longer a screen of its own; chat is the home screen.
+`{type:"today", text}`, which only exists in old history (daily summaries, since removed): render its
+text like any other text.
 If `segments` is absent, render `content` as Markdown. `role:"divider"` is a
 topic divider, not a chat message.
 
@@ -178,6 +176,8 @@ them except `GET /api/buildpro` and `GET /api/buildpro/plan` answer **403** `pro
   block each other) · `GET …/tasks?projectId=&limit=&before=` · `GET …/tasks/{id}` (includes the
   coding agent's plain-language `plan` and per-step status) ·
   `GET …/tasks/{id}/events?offset=` (NDJSON, replay then `{"type":"resume"}` then live until final) ·
+  `POST …/tasks/{id}/messages` `{ message, queueIfOffline? }` (202 `{ task }`; steers a live task or
+  reopens an ended one as a new chat turn in the same session/worktree) ·
   `POST …/tasks/{id}/cancel` · `POST …/tasks/{id}/approvals/{approvalId}`
   `{ decision, answer? }` (400 `cannot_always_allow` for destructive, push, deploy and question
   approvals; a question approval needs an `answer` object or 400 `missing_answer`).
@@ -274,38 +274,28 @@ bound. Types: `column{gap,align,children}`, `row{gap,wrap,align,justify,children
 nothing. A button sends every named input on the screen; a form sends its own; `live` inputs send
 on change. Values the person typed should survive a redraw unless the app changed them.
 
-## Today
+## Suggestions
 
-- `GET /api/today` →
-  `{ greeting, name, dateLabel, date, ready, view: TodayView,
-     agenda: [{id,title,date,startTime,endTime,kind,location,notes,completed,recurrence,reminderMinutes,subtasks}],
-     pendingProposals, memoryFacts, live: TodayLive, feedEnabled, serverNow }`
-- `POST /api/today/refresh` → `{ ok, status:"generating" }`
-- `POST /api/today/one {kind:"task|event|goal", id}` pins the one thing; `DELETE /api/today/one` unpins.
-- Focus blocks: `GET /api/focus`, `POST /api/focus {title?,source?,sourceId?,minutes?,steps?}` (409 `focus_active`
-  if one runs), `PATCH /api/focus/{id} {addMinutes?,plannedMinutes?,note?,addStep?,toggleStep?}`,
-  `POST /api/focus/{id}/(pause|resume|complete|cancel)` (`complete` takes `{completeTask?}`).
+`POST /api/suggestions/{id}` `{ accept: bool }` → `{ ok, message }`. Yes sets the thing up (today: a
+daily 08:00 follow-up); no is final, and the suggestion is never returned again.
 
-`live` is derived from real data on every request, with no model call:
-`{ serverNow, next:{id,title,startsAt,endsAt,inProgress,prep[]}, suggestion:{kind,text,actionLabel,action},
-   one:{source,id,title,why,pinned,progress,progressLabel,focusedMinutes}, tasks[], cues[{memoryId,text,why,learned}],
-   briefingAt, calendarSyncedAt, refreshedAt, focus:{active,todayMinutes,blocksToday} }`.
-The agenda, focus, tasks and memory widgets in `view.widgets` are rewritten from it; widget rows carry
-`id`, `ref` (event|task|memory|focus) and `learned`. Accents: mint = time, coral = the one thing,
-lilac = memory, sun = open loops.
+## Side chat
 
-`TodayView`:
-`{ date, generatedAt, readyAt, notifiedAt, status:"generating|preparing|ready|failed",
-   summary, widgets:[TodayWidget] }`
+`POST /api/side` `{ messages:[{role,content}], turnId? }` → `{ turnId }`. The client holds the whole
+conversation and sends it each time; the server stores none of it. Follow the turn at
+`/api/chat/turn/{id}`. Only web search and page reading are available: no memory, calendar or history.
 
-`TodayWidget`:
-`{ id, kind:"agenda|focus|tasks|note|stat|links|idea|routine",
-   title, subtitle, accent, size:"wide|tall|small|",
-   rows:[same row shape as panels] }`
+## Import
 
-Chalk generates the view during quiet hours for the upcoming day, keeping it in an
-internal `todayNext` slot until local midnight so the current day is never replaced
-early. After quiet hours end it sends one phone notification when the view is ready.
+- `POST /api/import/read` `{ text, source }` (up to 400 KB) → `{ turnId }`. Its events are
+  `progress{done,total}`, then `items{items:[{text,category,subcategory,keywords,temporary,dated}]}`
+  or `error`. Nothing is saved.
+- `POST /api/import/save` `{ items }` → `{ added, alreadyKnown }`.
+
+## Offline sync
+
+`POST /api/offline/sync` `{ messages:[{ id:"off_…", thread, role, content, at }] }` adds messages written
+while the Mac app had no connection. Repeating a request is safe: known ids are skipped.
 
 ## Feed
 
@@ -352,13 +342,13 @@ The web app keeps using the normal HttpOnly session cookie.
 ## Push
 
 `POST /api/push/register` `{ token, environment, bundleId, deviceName }`.
-Today-ready and proactive notes use APNs. `GET /api/push/status` →
+Follow-ups and proactive notes use APNs. `GET /api/push/status` →
 `{ configured, count }`.
 
 ## UI rules
 
 - Remove the old individual calendar view and browser view from every client.
-  Calendar data appears through Today and chat artifacts; browser work stays a
+  Calendar data appears in Upcoming and in chat; browser work stays a
   background tool whose result arrives in chat.
 - Memory and the model selector live inside Settings, not in their own tabs or
   dialogs.

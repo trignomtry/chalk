@@ -12,7 +12,7 @@
 //!
 //! Nothing private goes to the news search: queries are only the topics the person typed in or
 //! that Chalk learned from the headlines they liked, and every model call here is metered under
-//! the `today` operation like the rest of the daily preparation.
+//! the `feed` operation.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -434,7 +434,7 @@ pub async fn build(st: &Arc<AppState>, data: &LearnerData, date: &str) -> Result
     let (system, user) = curation_messages(data, &topics, &cands);
     let mut model = st.model_for_operation(
         &data.username,
-        crate::routing::Operation::Today,
+        crate::routing::Operation::Feed,
         &data.settings.model,
     );
     model.max_tokens = model.max_tokens.clamp(1_300, 2_000);
@@ -834,7 +834,7 @@ one or two sentences\n\
         user.push_str(&format!("HOW OTHER PUBLISHERS REPORTED IT:\n{other}"));
     }
 
-    let mut model = st.model_for_operation(username, crate::routing::Operation::Today, model_pref);
+    let mut model = st.model_for_operation(username, crate::routing::Operation::Feed, model_pref);
     model.max_tokens = model.max_tokens.clamp(1_000, 1_600);
     model.think = crate::model::Think::Off;
     let reply = model

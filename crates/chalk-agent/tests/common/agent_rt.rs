@@ -536,6 +536,8 @@ pub fn fast_config() -> RunnerConfig {
         minute: Duration::from_secs(60),
         max_summary_chars: 1500,
         allow_missing_llm: false,
+        max_turn_retries: 3,
+        retry_base: Duration::from_millis(20),
     }
 }
 

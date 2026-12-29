@@ -128,7 +128,7 @@ Per day unless noted. "Free" is the base value, "Pro" is the built-in `tiers.pro
 | Metric id | Counts | Free | Pro |
 |---|---|---:|---:|
 | `chatMessages` | Messages sent in chat | 400 | 2,000 |
-| `modelTokens` | Estimated model tokens: chat, memory, heartbeats, Today, browser, Build | 2.5M | 12.5M |
+| `modelTokens` | Estimated model tokens: chat, memory, heartbeats, feed, browser, Build | 2.5M | 12.5M |
 | `modelTokens` (month) | the same, per calendar month | 50M | 250M |
 | `webRequests` | Web searches and page reads | 600 | 3,000 |
 | `browserTasks` | Browser sub-agent tasks | 40 | 200 |
@@ -163,7 +163,7 @@ carries the same fields).
 ### Meters per metric
 
 Model traffic is counted by a `Meter` attached to the `ModelClient`, under a single metric, so
-different operations are accounted separately: chat, memory, heartbeat, Today, browser and Build
+different operations are accounted separately: chat, memory, heartbeat, feed, browser and Build
 use `modelTokens`; Build Pro uses `buildProModelTokens`. A route's `tokenWeight` multiplies what the
 meter counts. Memory searches and consolidation passes are counted as operations under `memoryOps`
 by the code that performs them (`st.usage.consume(user, Metric::MemoryOps, 1)`).
@@ -178,7 +178,7 @@ the environment and are never written to this file or sent to a client.
 ```jsonc
 {
   "aliases": { "chalk-chat": "chat", "chalk-memory": "memory", "chalk-heartbeat": "heartbeat",
-               "chalk-today": "today", "chalk-browser": "browser", "chalk-build": "build",
+               "chalk-feed": "feed", "chalk-browser": "browser", "chalk-build": "build",
                "chalk-build-pro": "buildPro" },       // alias -> operation id; null removes one
   "routes": {
     "chat": {
@@ -186,7 +186,7 @@ the environment and are never written to this file or sent to a client.
       "pro":  { "model": null, "maxTokens": 16384, "think": null, "tokenWeight": null, "provider": null }
     },
     "memory": { "free": { ... }, "pro": { ... } },
-    "heartbeat": { ... }, "today": { ... }, "browser": { ... }, "build": { ... }, "buildPro": { ... }
+    "heartbeat": { ... }, "feed": { ... }, "browser": { ... }, "build": { ... }, "buildPro": { ... }
   }
 }
 ```
@@ -196,7 +196,7 @@ the environment and are never written to this file or sent to a client.
 | `chat` | Chat with Chalk (and everything that calls `model_for_user`) | `modelTokens` |
 | `memory` | Memory searches, summaries, consolidation | `modelTokens` |
 | `heartbeat` | Proactive wake-ups and follow-ups | `modelTokens` |
-| `today` | Today briefing and interest feed | `modelTokens` |
+| `feed` | Interest feed | `modelTokens` |
 | `browser` | The browser sub-agent | `modelTokens` |
 | `build` | Chalk Build generation and app AI calls | `modelTokens` |
 | `buildPro` | Build Pro, the desktop agent (Chalk Pro only) | `buildProModelTokens` |
@@ -259,9 +259,8 @@ Save the file; it applies within seconds with no restart. To use another engine 
 
 * `life_tools.rs` still reads the follow-up cap with `st.usage.limits().caps.active_followups`, which
   is the base (Free) cap even for Pro people. It should read `st.usage.limits_for(&ctx.username)`.
-* `heartbeat.rs` and `daily.rs` still call `model_for_user` (the chat route); they should call
-  `model_for_operation(user, Operation::Heartbeat | Operation::Today, ...)` to be routed and
-  metered as their own operations.
+* `heartbeat.rs` still calls `model_for_user` (the chat route); it should call
+  `model_for_operation(user, Operation::Heartbeat, ...)` to be routed and metered on its own.
 * Build Pro itself (its endpoints and the OpenAI-compatible proxy on `model_for_alias`) is not part
   of this change; guard its handlers with `require_feature(st, &headers, Feature::BuildPro)` and meter
   them with the `buildPro*` metrics.

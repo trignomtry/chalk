@@ -1,6 +1,10 @@
-/* Chalk — a calm place for your days. No framework, no build step. */
+/* Chalk. No framework, no build step. The same file runs on the web and inside the Mac and
+ * iPhone apps, where tauri.js has set window.__CHALK_NATIVE__ before this loads. */
 (() => {
   'use strict';
+
+  // The apps replace this with a native-looking dialog; WKWebView has no window.confirm.
+  if (!window.uiConfirm) window.uiConfirm = async (message) => window.confirm(message);
 
   // ───────────────────────── helpers ─────────────────────────
   const $ = (id) => document.getElementById(id);
@@ -48,10 +52,22 @@
     const d = new Date(`${String(str).slice(0, 10)}T12:00:00`);
     return Number.isNaN(d.getTime()) ? null : d;
   }
-  const todayISO = () => isoDate(new Date());
-  function fmtDateLong(str) {
-    const d = parseISO(str);
-    return d ? d.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' }) : '';
+  const todayISO = (plusDays = 0) => { const d = new Date(); d.setDate(d.getDate() + plusDays); return isoDate(d); };
+  /** "Today 9:41 AM", "Yesterday 9:41 AM", "Tue 9:41 AM", "Mar 3, 9:41 AM" */
+  function fmtStamp(at) {
+    const d = new Date(Number(at) * 1000);
+    if (!at || Number.isNaN(d.getTime())) return '';
+    const time = d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+    const days = Math.round((parseISO(todayISO()) - parseISO(isoDate(d))) / 86400000);
+    if (days === 0) return `Today ${time}`;
+    if (days === 1) return `Yesterday ${time}`;
+    if (days > 1 && days < 7) return `${d.toLocaleDateString(undefined, { weekday: 'long' })} ${time}`;
+    return `${d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}, ${time}`;
+  }
+  function fmtDay(iso) {
+    if (iso === todayISO()) return 'Today';
+    if (iso === todayISO(1)) return 'Tomorrow';
+    return parseISO(iso)?.toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' }) || iso;
   }
   function fmtClock(time) {
     if (!time) return 'All day';
@@ -60,21 +76,6 @@
     const d = new Date();
     d.setHours(h, m || 0, 0, 0);
     return d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
-  }
-  function fmtTimeShort(time) {
-    if (!time) return '';
-    const d = new Date(Number(time) * 1000);
-    if (Number.isNaN(d.getTime())) return '';
-    return d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
-  }
-  function fmtMessageTime(at) {
-    if (!at) return '';
-    const d = new Date(Number(at) * 1000);
-    if (Number.isNaN(d.getTime())) return '';
-    const sameDay = isoDate(d) === todayISO();
-    return sameDay
-      ? d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
-      : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
   }
   function ago(ts) {
     if (!ts) return 'never';
@@ -93,12 +94,6 @@
   function hostOf(raw) {
     try { return new URL(raw).hostname.replace(/^www\./, ''); } catch { return ''; }
   }
-  function greeting() {
-    const hour = new Date().getHours();
-    const part = hour < 12 ? 'morning' : hour < 18 ? 'afternoon' : 'evening';
-    const name = S.user?.name || '';
-    return `Good ${part}${name && name !== 'there' ? `, ${name.split(/\s+/)[0]}` : ''}.`;
-  }
   function scrollBehavior() {
     return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
   }
@@ -112,8 +107,19 @@
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
     }
-    const res = await fetch(path, opts);
-    const text = await res.text();
+    let res;
+    let text;
+    try {
+      res = await fetch(path, opts);
+      text = await res.text();
+    } catch (e) {
+      if (e?.name === 'AbortError') throw e;
+      window.ChalkOffline?.setNet(false);
+      const err = new Error('Can’t reach Chalk. Check your connection.');
+      err.network = true;
+      throw err;
+    }
+    window.ChalkOffline?.setNet(true);
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
     if (!res.ok) {
@@ -172,9 +178,8 @@
   // ───────────────────────── state ─────────────────────────
   const S = {
     user: null, settings: {}, life: {}, model: {}, canvas: { connected: false },
-    view: 'chat', todayOpen: false, todayOpener: null,
+    view: 'chat', suggestion: null, lastRow: null,
 
-    today: null, todayLoadedAt: 0, todayRefreshing: false, todayPoll: null,
     feed: null, feedLoadedAt: 0, feedRefreshing: false, feedTopic: 'all', feedPoll: null, reader: null, feedScroll: 0,
     feedInterests: [],
 
@@ -206,61 +211,165 @@
     setBuildProject: (...a) => setBuildProject(...a),
     renderRows: (...a) => renderRows(...a),
     widgetIcon: (...a) => widgetIcon(...a),
-    reloadToday: () => loadToday({ quiet: true }),
-    refreshToday: () => refreshToday(),
-    rerenderToday: () => { if (S.todayOpen) renderToday(); },
+    todayISO, el, esc, icon, paintChunks: (...a) => paintChunks(...a), readNdjson: (...a) => readNdjson(...a),
+    paintModel: () => paintModelChip(),
+    reloadThread: () => { if (!S.streamTurnId) loadThread(S.activeThread, { preserve: true }).catch(() => {}); },
+    memoryChanged: () => { if ($('settings-dialog')?.open) loadMemoryEditor(S.memoryThread); window.ChalkOffline?.snapshot(); },
+    callSend: (text) => sendMessage(text, { viaComposer: false, voice: true }),
+    callStop: () => stopStreaming(),
+    callEnd: async (thread, seconds) => {
+      try { await api('/api/call/end', { method: 'POST', body: { thread, seconds } }); } catch { /* ignore */ }
+      if (S.activeThread === thread) await loadThread(thread).catch(() => {});
+    },
     renderMarkdown: (text) => renderMarkdown(text),
   };
 
   // ───────────────────────── markdown ─────────────────────────
-  function renderMarkdown(text) {
-    let t = String(text || '').replace(/\r/g, '');
-    if (!t.trim()) return '';
+  /** Bold, italics, code and links inside one line. Everything else is escaped. */
+  function inlineMd(line) {
     const holds = [];
     const hold = (html) => { holds.push(html); return `\u0000${holds.length - 1}\u0000`; };
-    t = t.replace(/`([^`\n]+)`/g, (_, code) => hold(`<code>${esc(code)}</code>`));
-    t = t.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
-      const safe = url.replace(/&amp;/g, '&');
-      if (!/^https?:\/\//i.test(safe)) return esc(label);
-      return hold(`<a href="${esc(safe)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`);
-    });
-    t = t.replace(/(^|[\s(])((?:https?:\/\/)[^\s<)"]+)/g, (_, lead, url) => {
-      return `${lead}${hold(`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>`)}`;
-    });
+    const link = (url, label) => `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    let t = line.replace(/`([^`\n]+)`/g, (_, code) => hold(`<code>${esc(code)}</code>`));
+    t = t.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => hold(link(url, esc(label))));
+    t = t.replace(/(^|[\s(])(https?:\/\/[^\s<)"]*[^\s<)".,;:!?'])/g, (_, lead, url) => `${lead}${hold(link(url, esc(url.replace(/^https?:\/\/(www\.)?/, ''))))}`);
     t = esc(t);
     t = t.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-    t = t.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
-    const lines = t.split('\n');
+    t = t.replace(/(^|[^*\w])\*([^*\s][^*\n]*)\*/g, '$1<em>$2</em>');
+    t = t.replace(/~~([^~\n]+)~~/g, '<s>$1</s>');
+    return t.replace(/\u0000(\d+)\u0000/g, (_, i) => holds[Number(i)] || '');
+  }
+
+  const RE_UL = /^\s*[-*•]\s+(.*)$/;
+  const RE_OL = /^\s*(\d+)[.)]\s+(.*)$/;
+  const RE_FENCE = /^\s*(```|~~~)/;
+  const cells = (line) => line.trim().replace(/^\||\|$/g, '').split('|').map((c) => inlineMd(c.trim()));
+
+  function renderMarkdown(text) {
+    const lines = String(text || '').replace(/[\r\u0000]/g, '').split('\n');
     const out = [];
+    let para = [];
     let list = null;
-    const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
-    for (const raw of lines) {
-      const line = raw.trim();
-      if (!line) { closeList(); out.push('</p><p>'); continue; }
-      const ul = line.match(/^[-•]\s+(.*)$/);
-      const ol = line.match(/^\d+[.)]\s+(.*)$/);
-      if (ul || ol) {
-        const kind = ul ? 'ul' : 'ol';
-        if (list !== kind) { closeList(); out.push(`<${kind}>`); list = kind; }
-        out.push(`<li>${ul ? ul[1] : ol[1]}</li>`);
+    const flush = () => {
+      if (para.length) out.push(`<p>${para.map(inlineMd).join('<br>')}</p>`);
+      if (list) out.push(`<${list.tag}${list.start > 1 ? ` start="${list.start}"` : ''}>${list.items.map((i) => `<li>${inlineMd(i)}</li>`).join('')}</${list.tag}>`);
+      para = [];
+      list = null;
+    };
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (RE_FENCE.test(line)) {
+        flush();
+        const close = line.trim().slice(0, 3);
+        const code = [];
+        for (i += 1; i < lines.length && !lines[i].trim().startsWith(close); i += 1) code.push(lines[i]);
+        out.push(`<pre><code>${esc(code.join('\n'))}</code></pre>`);
         continue;
       }
-      closeList();
-      out.push(`${line}<br>`);
+      if (!line.trim()) {
+        // A blank line between list items does not end the list.
+        const next = lines.slice(i + 1).find((l) => l.trim()) || '';
+        if (!(list && (list.tag === 'ul' ? RE_UL : RE_OL).test(next))) flush();
+        continue;
+      }
+      const heading = line.match(/^\s*#{1,6}\s+(.*)$/);
+      if (heading) { flush(); out.push(`<h4>${inlineMd(heading[1])}</h4>`); continue; }
+      if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { flush(); out.push('<hr>'); continue; }
+      if (line.includes('|') && /^\s*\|?[\s:|-]*-[\s:|-]*$/.test(lines[i + 1] || '') && lines[i + 1].includes('|')) {
+        flush();
+        const head = cells(line);
+        const rows = [];
+        for (i += 2; i < lines.length && lines[i].includes('|'); i += 1) rows.push(cells(lines[i]));
+        i -= 1;
+        out.push(`<div class="table-wrap"><table><thead><tr>${head.map((c) => `<th>${c}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`);
+        continue;
+      }
+      if (/^\s*>\s?/.test(line)) {
+        flush();
+        const quote = [];
+        for (; i < lines.length && /^\s*>/.test(lines[i]); i += 1) quote.push(inlineMd(lines[i].replace(/^\s*>\s?/, '')));
+        i -= 1;
+        out.push(`<blockquote>${quote.join('<br>')}</blockquote>`);
+        continue;
+      }
+      const ul = line.match(RE_UL);
+      const ol = ul ? null : line.match(RE_OL);
+      if (ul || ol) {
+        const tag = ul ? 'ul' : 'ol';
+        if (!list || list.tag !== tag) { flush(); list = { tag, start: ol ? Number(ol[1]) : 1, items: [] }; }
+        list.items.push(ul ? ul[1] : ol[2]);
+        continue;
+      }
+      if (list && /^\s{2,}/.test(line)) { list.items[list.items.length - 1] += ` ${line.trim()}`; continue; }
+      if (list) flush();
+      para.push(line.trim());
     }
-    closeList();
-    let html = out.join('').replace(/<br><\/p>/g, '</p>').replace(/<p><\/p>/g, '');
-    html = `<p>${html}</p>`;
-    html = html.replace(/\u0000(\d+)\u0000/g, (_, i) => holds[Number(i)] || '');
-    return html;
+    flush();
+    return out.join('');
+  }
+
+  /** Split a message the way a person would send it: a blank line starts a new bubble. A list
+   * stays with the line that introduces it, and anything long or structured stays in one bubble.
+   * Only the last bubble can grow, so text already on screen never moves while it streams. */
+  function bubbleChunks(text) {
+    const blocks = [];
+    let cur = [];
+    let fence = false;
+    for (const line of String(text || '').replace(/\r/g, '').split('\n').concat('')) {
+      if (RE_FENCE.test(line)) fence = !fence;
+      if (!fence && !line.trim()) {
+        if (cur.length) blocks.push(cur.join('\n'));
+        cur = [];
+      } else cur.push(line);
+    }
+    if (cur.join('').trim()) blocks.push(cur.join('\n'));
+    const out = [];
+    let rest = false;
+    for (const b of blocks) {
+      const attach = RE_UL.test(b.split('\n')[0]) || RE_OL.test(b.split('\n')[0]);
+      if (out.length && (rest || attach)) out[out.length - 1] += `\n\n${b}`;
+      else out.push(b);
+      if (out.length >= 4 || /^\s*(#{1,6}\s|```|~~~|\|)/.test(b)) rest = true;
+    }
+    return out;
+  }
+
+  const ONLY_EMOJI = /^(?:\p{Extended_Pictographic}[\uFE0F\u200D\u{1F3FB}-\u{1F3FF}]*\s*){1,3}$/u;
+
+  function paintChunks(box, text) {
+    const chunks = bubbleChunks(text);
+    chunks.forEach((chunk, i) => {
+      let b = box.children[i];
+      if (!b) { b = el('<div class="bubble"></div>'); box.appendChild(b); }
+      if (b.dataset.src === chunk) return;
+      b.dataset.src = chunk;
+      b.classList.toggle('emoji', ONLY_EMOJI.test(chunk.trim()));
+      b.innerHTML = renderMarkdown(chunk);
+    });
+    while (box.children.length > chunks.length) box.lastChild.remove();
   }
 
   // ───────────────────────── status / composer ─────────────────────────
   function setStatus(text, mode = 'idle') {
     const node = $('status-text');
-    if (node) node.textContent = text || 'Ready';
-    const brand = document.querySelector('.topbar .brand');
-    if (brand) brand.classList.toggle('busy', mode === 'busy');
+    if (!node) return;
+    const local = window.ChalkOffline?.active();
+    node.textContent = mode === 'busy' ? (text === 'Writing' ? 'typing…' : text) : local ? 'On this Mac' : window.ChalkOffline?.up() === false ? 'Offline' : 'Ready';
+    $('identity')?.classList.toggle('busy', mode === 'busy');
+  }
+
+  function paintModelChip() {
+    const chip = $('model-chip');
+    if (!chip) return;
+    const local = window.ChalkOffline?.active();
+    const name = local ? window.ChalkOffline.localName() : readText(S.model?.model || S.model?.name).split('/').pop();
+    // On the web only the owner can act on the model, so nobody else sees the chip.
+    chip.hidden = !name || !(window.ChalkOffline?.supported() || S.isOwner);
+    chip.innerHTML = `${icon('cpu', 13)}<span></span>${local ? '<b>This Mac</b>' : ''}`;
+    chip.querySelector('span').textContent = name;
+    const attach = $('composer-attach');
+    if (attach) attach.hidden = !S.model?.vision || !!local;
+    if (!S.busy) setStatus('', 'idle');
   }
 
   function setActivity(label, phase = 'thinking') {
@@ -272,13 +381,13 @@
     const row = $('activity');
     if (!row) return;
     const busy = !!S.busy || !!S.serverTurnId;
-    row.hidden = !busy;
-    if (!busy) {
-      setStatus('Ready', 'idle');
-      return;
-    }
-    $('activity-text').textContent = S.activity?.label || 'Thinking';
-    setStatus(S.activity?.label || 'Thinking', 'busy');
+    const label = S.activity?.label || 'Thinking';
+    // Once words are arriving they are the activity; the dots are only for waiting.
+    row.hidden = !busy || S.activity?.phase === 'writing';
+    if (!busy) { setStatus('', 'idle'); return; }
+    $('activity-text').textContent = label === 'Thinking' ? '' : label;
+    setStatus(label, 'busy');
+    if (!row.hidden) scrollFeed();
   }
 
   function setBusy(busy) {
@@ -306,7 +415,8 @@
 
   function syncVision() {
     const attach = $('composer-attach');
-    if (attach) attach.hidden = !S.model?.vision;
+    if (attach) attach.hidden = !S.model?.vision || !!window.ChalkOffline?.active();
+    paintModelChip();
     if (!S.model?.vision && S.attachments.length) {
       S.attachments = [];
       renderAttachments();
@@ -410,13 +520,11 @@
     if (!box) return;
     if (S.busy || S.activeThread === 'build' || S.messages.some((m) => m.role !== 'divider')) { box.innerHTML = ''; return; }
     const items = [
-      ['Plan my day', 'Plan my day'],
       ['What’s on this week?', 'What’s on this week?'],
       ['Remind me to…', 'Remind me to '],
-      ['Remember that…', 'Remember that '],
-      ['Look something up', 'Search the web for '],
+      ['Help me decide something', 'Help me decide something'],
     ];
-    box.innerHTML = items.map(([label, value]) => `<button type="button" class="suggestion" data-suggest="${esc(value)}">${esc(label)}</button>`).join('');
+    box.innerHTML = `<button type="button" class="suggestion" data-open-import>Bring my memory from another AI</button>` + items.map(([label, value]) => `<button type="button" class="suggestion" data-suggest="${esc(value)}">${esc(label)}</button>`).join('');
   }
 
   function renderImageStrip(images) {
@@ -447,6 +555,7 @@
     try {
       const data = await api('/api/threads');
       S.threads = Array.isArray(data?.threads) ? data.threads : [];
+      window.ChalkOffline?.saveThreads(S.threads);
       if (!S.threads.some((t) => t.id === S.activeThread)) {
         S.activeThread = 'general';
         S.threadLoaded = false;
@@ -457,16 +566,23 @@
 
   function threadChip(thread) {
     const active = thread.id === S.activeThread;
-    const color = ['mint', 'coral', 'lilac', 'sun'].includes(thread.color) ? thread.color : 'mint';
+    const color = normalizeAccent(thread.color);
     const title = thread.title || (thread.main ? 'Chalk' : 'Untitled');
-    const build = thread.kind === 'build';
-    return `<div class="thread-chip-wrap${active ? ' active' : ''}${build ? ' build' : ''}">
-      <button type="button" class="thread-select" aria-pressed="${active}" data-select-thread="${esc(thread.id)}" title="${esc(thread.purpose || title)}">
-        <span class="thread-dot ${color}" aria-hidden="true"></span>
-        <span class="thread-name">${esc(title)}</span>
+    return `<div class="side-thread${active ? ' active' : ''}${thread.main ? ' main' : ''}">
+      <button type="button" class="side-thread-open" aria-pressed="${active}" data-select-thread="${esc(thread.id)}" title="${esc(thread.purpose || title)}">
+        ${thread.main ? '<span class="mark small"><img src="/logo-mark.svg" alt="" width="14" height="14"></span>' : `<span class="thread-dot ${color}" aria-hidden="true"></span>`}
+        <span class="side-thread-name">${esc(title)}</span>
       </button>
       <button type="button" class="thread-more" data-thread-menu="${esc(thread.id)}" aria-label="Options for ${esc(title)}" aria-haspopup="menu">${icon('more', 15)}</button>
     </div>`;
+  }
+
+  /** The name at the top: who you are talking to, or which page this is. */
+  function paintIdentity() {
+    const titles = { feed: 'Feed', apps: 'Bits', build: 'Build' };
+    const thread = currentThreadMeta();
+    $('identity-name').textContent = titles[S.view] || (thread.main ? 'Chalk' : thread.title || 'Untitled');
+    $('app').dataset.view = S.view;
   }
 
   function renderThreadBar() {
@@ -474,8 +590,6 @@
     if (!box) return;
     const threads = S.threads.length ? S.threads : [{ id: 'general', title: 'Chalk', main: true, color: 'mint' }];
     box.innerHTML = threads.map(threadChip).join('');
-    const active = box.querySelector('.thread-chip-wrap.active');
-    if (active) active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     const build = S.activeThread === 'build';
     $('view-chat')?.classList.toggle('is-build', build);
     const input = $('composer-input');
@@ -483,6 +597,7 @@
       input.placeholder = build ? 'Message Build' : 'Message Chalk';
       input.setAttribute('aria-label', input.placeholder);
     }
+    paintIdentity();
     window.ChalkBuildPro?.renderBar();
   }
 
@@ -506,7 +621,9 @@
   }
 
   async function selectThread(id) {
-    if (!id || id === S.activeThread) return;
+    if (!id) return;
+    if (S.view !== 'chat') switchView('chat');
+    if (id === S.activeThread) return;
     abortStream();
     S.activeThread = id;
     S.threadLoaded = false;
@@ -528,20 +645,25 @@
     $('composer-input')?.focus();
   }
 
+  function helloLine() {
+    const first = readText(S.user?.name).split(/\s+/)[0];
+    return first && first !== 'there' ? `Hey ${first}. What’s up?` : 'Hey. What’s up?';
+  }
+
   function emptyWelcome() {
     const thread = currentThreadMeta();
     if (thread.kind === 'build') {
       return el(`<div class="empty-welcome"><h2>Build</h2><p>Say what to change. I’ll hand it to the build agent on your computer.</p></div>`);
     }
     if (thread.main) {
-      return el(`<div class="empty-welcome"><h2>What’s on your mind?</h2></div>`);
+      return el(`<div class="empty-welcome"><span class="mark big"><img src="/logo-mark.svg" alt="" width="36" height="36"></span><h2>${esc(helloLine())}</h2></div>`);
     }
     return el(`<div class="empty-welcome"><h2>${esc(thread.title || 'New thread')}</h2>${thread.purpose ? `<p>${esc(thread.purpose)}</p>` : ''}</div>`);
   }
 
-  function deleteThread(thread) {
+  async function deleteThread(thread) {
     if (!thread || thread.main) return;
-    if (!confirm(`Archive “${thread.title || 'this thread'}”? Its history is kept, but it leaves the switcher.`)) return;
+    if (!(await window.uiConfirm(`Archive “${thread.title || 'this thread'}”? Its history is kept, but it leaves the list.`, { confirmLabel: 'Archive', danger: true }))) return;
     api(`/api/threads/${encodeURIComponent(thread.id)}`, { method: 'DELETE' }).then(async () => {
       toast('Thread archived');
       if (S.activeThread === thread.id) {
@@ -622,45 +744,19 @@
   }
 
   // ───────────────────────── views ─────────────────────────
-  // Chat is where Chalk starts. Today is the custom day Chalk made, shown as a popup over
-  // whatever you are looking at; the card Chalk posts in chat (and the sun in the top bar) open it.
-  function openToday() {
-    const modal = $('today-modal');
-    if (!modal) return;
-    if (!S.todayOpen) S.todayOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    S.todayOpen = true;
-    modal.hidden = false;
-    document.body.classList.add('today-is-open');
-    if (S.today) renderToday();
-    else loadToday().catch(() => {});
-    if (S.todayLoadedAt && Date.now() - S.todayLoadedAt > 120000) loadToday({ quiet: true }).catch(() => {});
-    requestAnimationFrame(() => $('today-modal')?.querySelector('.today-close')?.focus({ preventScroll: true }));
-  }
-
-  function closeToday() {
-    if (!S.todayOpen) return;
-    S.todayOpen = false;
-    const modal = $('today-modal');
-    if (modal) modal.hidden = true;
-    document.body.classList.remove('today-is-open');
-    const back = S.todayOpener;
-    S.todayOpener = null;
-    if (back && document.contains(back)) back.focus({ preventScroll: true });
-  }
-
   function switchView(view, { focus = false } = {}) {
-    if (view === 'today') { openToday(); return; }
     if (!['chat', 'feed', 'apps', 'build'].includes(view)) return;
-    closeToday();
+    document.body.classList.remove('side-open');
     if (view !== 'build') window.ChalkBuildPro?.hide();
     S.view = view;
     $$('.view').forEach((node) => { node.hidden = node.dataset.view !== view; });
-    $$('.rail-btn[data-go-view]').forEach((btn) => {
+    $$('.seg-btn[data-go-view], .side-item[data-go-view]').forEach((btn) => {
       const active = btn.dataset.goView === view;
       btn.classList.toggle('active', active);
       if (active) btn.setAttribute('aria-current', 'page');
       else btn.removeAttribute('aria-current');
     });
+    paintIdentity();
     if (view === 'apps') {
       window.ChalkApps?.show();
       if (!S.busy) setStatus('Ready', 'idle');
@@ -683,17 +779,30 @@
     }
   }
 
-  function openTodayAtAgenda() {
-    switchView('today');
-    const scroll = () => {
-      const target = $('today-agenda') || document.querySelector('.today-grid');
-      if (!target) return;
-      target.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
-      target.classList.add('is-highlighted');
-      setTimeout(() => target.classList.remove('is-highlighted'), 1400);
+  /** The next two weeks, straight from the calendar. */
+  async function openUpcoming() {
+    document.body.classList.remove('side-open');
+    const body = $('upcoming-body');
+    const head = `<div class="dlg-head"><div><h2>Upcoming</h2></div><button class="dlg-close" type="button" data-close aria-label="Close">${icon('close', 15)}</button></div>`;
+    const paint = (html) => {
+      body.innerHTML = head + html;
+      body.querySelector('[data-close]').onclick = () => $('upcoming-dialog').close();
     };
-    if (!S.today) loadToday().then(() => requestAnimationFrame(scroll)).catch(() => {});
-    else requestAnimationFrame(scroll);
+    paint('<div class="loading-block"></div><div class="loading-block"></div>');
+    if (!$('upcoming-dialog').open) $('upcoming-dialog').showModal();
+    let events;
+    let stale = false;
+    try {
+      events = (await api(`/api/calendar?from=${todayISO()}&to=${todayISO(14)}`)).events || [];
+    } catch (e) {
+      events = e.network && window.ChalkOffline?.cached()?.events?.filter((x) => x.date >= todayISO());
+      if (!events) { paint(`<p class="agenda-empty">${esc(e.message)}</p>`); return; }
+      stale = true;
+    }
+    const days = new Map();
+    for (const ev of events) { if (!days.has(ev.date)) days.set(ev.date, []); days.get(ev.date).push(ev); }
+    paint(`${stale ? '<p class="settings-note">From the last time you were online.</p>' : ''}${[...days].map(([date, list]) => `<section class="agenda-day"><h3>${esc(fmtDay(date))}</h3>${list.map((ev) => `<div class="agenda-row"><span class="agenda-time">${esc(fmtClock(ev.startTime))}</span><span>${esc(ev.title)}</span></div>`).join('')}</section>`).join('')
+      || '<p class="agenda-empty">Nothing in the next two weeks. Tell Chalk about something and it’ll show up here.</p>'}`);
   }
 
   async function askChalkMain(prompt) {
@@ -796,15 +905,26 @@
   }
 
   function assistantRow() {
-    const row = el(`<div class="msg-row assistant"><span class="msg-avatar" aria-hidden="true"><img src="/logo-mark.svg" alt=""></span><div class="msg-main"><div class="msg-head"><span class="msg-author">Chalk</span><span class="msg-time"></span></div><div class="bubble"><div class="activity"></div><div class="segments"></div><div class="artifacts"></div><div class="sources"></div><div class="ask-slot"></div><div class="msg-error" hidden></div></div></div></div>`);
-    return row;
+    return el(`<div class="msg-row assistant"><div class="msg-main"><div class="activity"></div><div class="segments"></div><div class="artifacts"></div><div class="sources"></div><div class="ask-slot"></div><div class="msg-error" hidden></div></div></div>`);
   }
+
+  /** Before a message: a time if the conversation paused, and tighter spacing inside a run. */
+  function placeRow(row, role, at) {
+    const feed = $('feed');
+    const last = S.lastRow;
+    if (at && (!last || at - last.at > 2700)) {
+      feed.appendChild(el(`<div class="time-sep">${esc(fmtStamp(at))}</div>`));
+    } else if (last?.role === role) row.classList.add('follow');
+    feed.appendChild(row);
+    S.lastRow = { role, at: at || last?.at || 0 };
+  }
+
+  const nowSecs = () => Math.floor(Date.now() / 1000);
 
   function makeStreamCtx(threadId) {
     return {
       thread: threadId || S.activeThread,
       row: null,
-      bubble: null,
       segments: null,
       textEl: null,
       segmentRaw: '',
@@ -815,7 +935,6 @@
       askEl: null,
       errorEl: null,
       steps: new Map(),
-      lastWasPanel: false,
       active: true,
     };
   }
@@ -824,12 +943,9 @@
     if (!ctx) return null;
     if (ctx.row) return ctx;
     hideEmpty();
-    const feed = $('feed');
     const row = assistantRow();
-    row.querySelector('.msg-time').textContent = fmtTimeShort(Math.floor(Date.now() / 1000));
-    feed.appendChild(row);
+    placeRow(row, 'assistant', nowSecs());
     ctx.row = row;
-    ctx.bubble = row.querySelector('.bubble');
     ctx.segments = row.querySelector('.segments');
     ctx.activity = row.querySelector('.activity');
     ctx.artifacts = row.querySelector('.artifacts');
@@ -842,17 +958,15 @@
 
   function appendTextSegment(ctx) {
     if (!ctx?.segments) return null;
-    const div = el(`<div class="bubble-text${ctx.lastWasPanel ? ' after-panel' : ''}"></div>`);
-    ctx.segments.appendChild(div);
-    ctx.textEl = div;
+    ctx.textEl = el('<div class="text-run"></div>');
+    ctx.segments.appendChild(ctx.textEl);
     ctx.segmentRaw = '';
-    ctx.lastWasPanel = false;
-    return div;
+    return ctx.textEl;
   }
 
   function paintStreamText(ctx) {
     if (!ctx?.textEl) return;
-    ctx.textEl.innerHTML = renderMarkdown(ctx.segmentRaw);
+    paintChunks(ctx.textEl, ctx.segmentRaw);
     scrollFeed();
   }
 
@@ -922,6 +1036,7 @@
           ctx.raw += ev.text;
           setActivity('Writing', 'writing');
           paintStreamText(ctx);
+          window.dispatchEvent(new CustomEvent('chalk-stream-content', { detail: { thread: ctx.thread, text: ev.text } }));
         }
         break;
       case 'panel':
@@ -929,7 +1044,6 @@
           ensureStreamCtx(ctx);
           ctx.segments.appendChild(renderPanel(ev.panel, { compact: true }));
           ctx.textEl = null;
-          ctx.lastWasPanel = true;
           setActivity('Thinking', 'thinking');
           scrollFeed();
         }
@@ -995,7 +1109,7 @@
     btn.querySelector('.artifact-sub').textContent = a.subtitle || '';
     btn.onclick = () => {
       if (kind === 'event') {
-        openTodayAtAgenda();
+        openUpcoming();
       } else if (kind === 'memory') {
         openSettings('memory', { memoryThread: S.activeThread });
       } else if (kind === 'browser') {
@@ -1084,6 +1198,8 @@
       setBusy(false);
     }
     scrollFeed();
+    window.dispatchEvent(new CustomEvent('chalk-turn-finished', { detail: { thread: ctx.thread } }));
+    if (ctx.local) return;
     loadNotifications().catch(() => {});
     loadThreads().catch(() => {});
     // Record the stored id without repainting the live reply.
@@ -1113,9 +1229,13 @@
     if (buf.trim()) onLine(buf);
   }
 
+  /** Stands in for a server turn id while the model on this Mac is answering. */
+  const LOCAL_TURN = 'local';
+
   function stopStreaming() {
     if (!S.streamTurnId && !S.serverTurnId) return;
     const id = S.streamTurnId || S.serverTurnId;
+    if (id === LOCAL_TURN) { S.streamAbort?.abort(); return; }
     S.activity = { label: 'Stopping', phase: 'stopping' };
     renderActivity();
     if (id) {
@@ -1228,12 +1348,14 @@
     const beforeTop = sc.scrollTop;
     const wasBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 180;
     feed.innerHTML = '';
+    S.lastRow = null;
     S.messages = Array.isArray(messages) ? messages : [];
     if (S.threadHasMore) feed.appendChild(loadEarlierButton());
     const lastIndex = S.messages.length - 1;
     S.messages.forEach((m, index) => {
       const row = renderMessage(m, { answerable: index === lastIndex });
-      if (row) feed.appendChild(row);
+      if (!row) return;
+      if (m.role === 'divider') { feed.appendChild(row); S.lastRow = null; } else placeRow(row, m.role, m.at);
     });
     const hasConversation = S.messages.some((m) => m.role !== 'divider');
     if (!hasConversation) feed.appendChild(emptyWelcome());
@@ -1249,6 +1371,7 @@
     const last = [...S.messages].reverse().find((m) => m.role !== 'divider');
     S.lastMessageId = last?.id || S.lastMessageId;
     if (activeTurn) applyServerActivity(activeTurn);
+    renderOffer();
   }
 
   function loadEarlierButton() {
@@ -1275,25 +1398,24 @@
     return b;
   }
 
+  function userRow(text, images = []) {
+    const row = el(`<div class="msg-row user"><div class="msg-main">${renderImageStrip(images)}<div class="text-run"></div></div></div>`);
+    paintChunks(row.querySelector('.text-run'), text);
+    return row;
+  }
+
   function renderMessage(m, { answerable = false } = {}) {
     if (!m || !m.role) return null;
     if (m.role === 'divider') {
       return el(`<div class="topic-divider" role="separator"><span class="td-line"></span><span class="td-label">${esc(m.content || 'New topic')}</span><span class="td-line"></span></div>`);
     }
-    if (m.role === 'user') {
-      const row = el(`<div class="msg-row user"><div class="msg-main"><div class="msg-head"><span class="msg-time"></span><span class="msg-author">You</span></div><div class="bubble"><div class="msg-images"></div><div class="bubble-text"></div></div></div></div>`);
-      row.querySelector('.msg-time').textContent = fmtMessageTime(m.at);
-      row.querySelector('.msg-images').outerHTML = renderImageStrip(m.images || []);
-      row.querySelector('.bubble-text').innerHTML = renderMarkdown(m.content || '');
-      return row;
-    }
+    if (m.role === 'user') return userRow(m.content, m.images);
     const row = assistantRow();
-    const bubble = row.querySelector('.bubble');
-    row.querySelector('.msg-time').textContent = fmtMessageTime(m.at);
     const segments = row.querySelector('.segments');
     const artifacts = row.querySelector('.artifacts');
     const sources = row.querySelector('.sources');
     const askSlot = row.querySelector('.ask-slot');
+    const addText = (text) => { const run = el('<div class="text-run"></div>'); paintChunks(run, text); segments.appendChild(run); };
     let lastAsk = null;
     for (const a of m.actions || []) {
       if (a.type === 'artifact') addArtifact(artifacts, a);
@@ -1305,26 +1427,15 @@
     if (hasSegments) {
       for (const seg of m.segments) {
         if (!seg) continue;
-        if (seg.type === 'today') {
-          const summary = readText(seg.text);
-          if (summary && summary !== askQuestion) {
-            const textNode = el(`<div class="bubble-text"></div>`);
-            textNode.innerHTML = renderMarkdown(seg.text);
-            segments.appendChild(textNode);
-          }
-          segments.appendChild(renderTodayCard(seg));
-        } else if (seg.type === 'panel' && seg.panel) {
+        // 'today' is what old daily summaries were stored as; their words are still part of the chat.
+        if (seg.type === 'panel' && seg.panel) {
           segments.appendChild(renderPanel(seg.panel, { compact: true }));
-        } else if (seg.type === 'text' && readText(seg.text) && readText(seg.text) !== askQuestion) {
-          const textNode = el(`<div class="bubble-text"></div>`);
-          textNode.innerHTML = renderMarkdown(seg.text);
-          segments.appendChild(textNode);
+        } else if (['text', 'today'].includes(seg.type) && readText(seg.text) && readText(seg.text) !== askQuestion) {
+          addText(seg.text);
         }
       }
     } else if (readText(m.content) && readText(m.content) !== askQuestion) {
-      const textNode = el(`<div class="bubble-text"></div>`);
-      textNode.innerHTML = renderMarkdown(m.content);
-      segments.appendChild(textNode);
+      addText(m.content);
     }
     if (lastAsk) renderAsk({ askEl: askSlot }, lastAsk, answerable);
     if (m.stopped) {
@@ -1336,19 +1447,28 @@
     return row;
   }
 
-  // The little block under the daily summary in chat: the way into the Today report without
-  // turning the whole message into a giant card.
-  function renderTodayCard(seg) {
-    const cards = Number(seg.cards) || 0;
-    const node = el(`<div class="today-card"><span class="today-card-sun" aria-hidden="true"></span><span class="today-card-main"><span class="today-card-title"></span><span class="today-card-count" hidden></span></span><button type="button" class="today-card-open" data-open-today aria-label="Open today">Open today <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg></button></div>`);
-    node.querySelector('.today-card-sun').innerHTML = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4.3"/><path d="M19.5 12H21.7M17.3 17.3l1.56 1.56M12 19.5v2.2M6.7 17.3l-1.56 1.56M4.5 12H2.3M6.7 6.7 5.14 5.14M12 4.5V2.3M17.3 6.7l1.56-1.56"/></svg>`;
-    node.querySelector('.today-card-title').textContent = readText(seg.title) || 'Your day';
-    if (cards > 0) {
-      const count = node.querySelector('.today-card-count');
-      count.textContent = `${cards} ${cards === 1 ? 'thing' : 'things'}, made for you`;
-      count.hidden = false;
-    }
-    return node;
+  /** The one-time offer (see src/suggest.rs). Yes sets it up; no means it is never shown again. */
+  function renderOffer() {
+    const box = $('offer');
+    const s = S.suggestion;
+    const show = !!s && S.activeThread === 'general' && !S.busy && !window.ChalkOffline?.active();
+    box.hidden = !show;
+    if (!show) return;
+    box.innerHTML = '<strong></strong><p></p><div><button type="button" class="btn small primary">Sure</button><button type="button" class="btn small ghost">No thanks</button></div>';
+    box.querySelector('strong').textContent = s.title;
+    box.querySelector('p').textContent = s.body;
+    const [yes, no] = box.querySelectorAll('button');
+    const answer = async (accept) => {
+      yes.disabled = no.disabled = true;
+      try {
+        const r = await api(`/api/suggestions/${encodeURIComponent(s.id)}`, { method: 'POST', body: { accept } });
+        S.suggestion = null;
+        box.hidden = true;
+        toast(r?.message || 'Okay, I won’t ask again.', accept ? 'success' : 'info', 5000);
+      } catch (e) { yes.disabled = no.disabled = false; toast(e.message, 'error'); }
+    };
+    yes.onclick = () => answer(true);
+    no.onclick = () => answer(false);
   }
 
   function ensureThreadLoaded(threadId = S.activeThread) {
@@ -1368,8 +1488,19 @@
 
   async function loadThread(threadId = S.activeThread, { preserve = false, quiet = false } = {}) {
     if (S.activeThread !== threadId) return null;
-    const data = await api(`/api/thread?thread=${encodeURIComponent(threadId)}&limit=300`);
+    let data;
+    try {
+      data = await api(`/api/thread?thread=${encodeURIComponent(threadId)}&limit=300`);
+      window.ChalkOffline?.saveThread(threadId, data?.messages || []);
+    } catch (e) {
+      const saved = e.network && window.ChalkOffline?.cached();
+      if (!saved) throw e;
+      data = { messages: saved.messages?.[threadId] || [] };
+    }
     if (S.activeThread !== threadId) return data;
+    const ids = new Set((data?.messages || []).map((m) => m.id));
+    const waiting = (window.ChalkOffline?.waiting(threadId) || []).filter((m) => !ids.has(m.id));
+    if (waiting.length) data.messages = (data.messages || []).concat(waiting);
     S.threadLoaded = true;
     S.threadStart = data?.start || 0;
     S.threadHasMore = !!data?.hasMore;
@@ -1392,7 +1523,7 @@
     return data;
   }
 
-  async function sendMessage(text, { viaComposer = true } = {}) {
+  async function sendMessage(text, { viaComposer = true, voice = false } = {}) {
     text = readText(text);
     const thread = S.activeThread;
     const images = S.attachments.map(({ mime, data, name }) => ({ mime, data, name }));
@@ -1407,10 +1538,11 @@
       }
       if (S.activeThread !== thread) return;
     }
+    $('offer').hidden = true;
     S.busy = true;
     S.serverTurnId = null;
     S.activity = { label: 'Thinking', phase: 'thinking' };
-    renderActivity();
+    setBusy(true);
     const input = $('composer-input');
     if (viaComposer) {
       input.value = '';
@@ -1422,12 +1554,13 @@
     updateComposer();
     renderSuggestions();
 
-    const userRow = appendUserMessage(text, images);
+    const sentRow = appendUserMessage(text, images);
     const localUser = { id: `local_user_${Date.now()}`, role: 'user', content: text, images, at: Math.floor(Date.now() / 1000) };
     S.messages.push(localUser);
     const turnId = `turn_${(crypto.randomUUID?.() || `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`).replace(/[^a-zA-Z0-9]/g, '')}`.slice(0, 60);
+    if (window.ChalkOffline?.active()) { await answerLocally(text, thread, sentRow); return; }
     try {
-      const started = await api('/api/chat', { method: 'POST', body: { message: text, thread, images, turnId } });
+      const started = await api('/api/chat', { method: 'POST', body: { message: text, thread, images, turnId, ...(voice ? { voice: true } : {}) } });
       const id = started?.turnId || turnId;
       if (S.activeThread === thread) {
         S.serverTurnId = id;
@@ -1435,11 +1568,13 @@
       }
     } catch (e) {
       if (S.activeThread !== thread) return;
+      // The connection dropped just now: let the model on this Mac take this one.
+      if (e.network && window.ChalkOffline?.active()) { await answerLocally(text, thread, sentRow); return; }
       S.busy = false;
       S.serverTurnId = null;
       S.activity = null;
       setBusy(false);
-      userRow.remove();
+      sentRow.remove();
       S.messages = S.messages.filter((m) => m.id !== localUser.id);
       if (viaComposer) {
         input.value = text;
@@ -1461,199 +1596,46 @@
 
   function appendUserMessage(text, images = []) {
     hideEmpty();
-    const feed = $('feed');
-    const row = el(`<div class="msg-row user"><div class="msg-main"><div class="msg-head"><span class="msg-time"></span><span class="msg-author">You</span></div><div class="bubble"><div class="msg-images"></div><div class="bubble-text"></div></div></div></div>`);
-    row.querySelector('.msg-time').textContent = fmtTimeShort(Math.floor(Date.now() / 1000));
-    row.querySelector('.msg-images').outerHTML = renderImageStrip(images);
-    row.querySelector('.bubble-text').innerHTML = renderMarkdown(text);
-    feed.appendChild(row);
+    const row = userRow(text, images);
+    placeRow(row, 'user', nowSecs());
     scrollFeed(true);
     return row;
   }
 
-  // ───────────────────────── Today ─────────────────────────
-  async function loadToday({ quiet = false } = {}) {
-    try {
-      const data = await api('/api/today');
-      S.today = data || null;
-      S.todayLoadedAt = Date.now();
-      window.ChalkToday?.attach(S.today);
-      if (S.todayOpen) renderToday();
-      const status = data?.view?.status || '';
-      if (status === 'generating' || status === 'preparing' || data?.ready === false) {
-        if (!quiet) scheduleTodayPoll();
-      }
-    } catch (e) {
-      if (!quiet) {
-        S.today = S.today || { error: e.message };
-        if (S.todayOpen) renderToday();
-      }
-    }
-  }
-
-  function todayStatusLine() {
-    const view = S.today?.view || {};
-    if (S.today?.error) return { text: 'Could not reach today', tone: 'warn' };
-    if (S.todayRefreshing || view.status === 'generating') return { text: 'Preparing your briefing', tone: 'busy' };
-    if (view.status === 'preparing') return { text: 'Chalk is shaping the rest of your day', tone: 'busy' };
-    if (view.status === 'failed') return { text: 'Preparing a simpler view', tone: 'warn' };
-    const live = window.ChalkToday?.status(S.today);
-    if (live) return live;
-    if (view.readyAt) return { text: `Ready at ${fmtTimeShort(view.readyAt)}`, tone: 'ready' };
-    if (S.today?.ready) return { text: 'Your briefing is ready', tone: 'ready' };
-    return { text: 'Chalk is preparing your day', tone: 'busy' };
-  }
-
-  function scheduleTodayPoll() {
-    if (S.todayPoll) clearInterval(S.todayPoll);
-    let tries = 0;
-    S.todayPoll = setInterval(async () => {
-      tries += 1;
-      if (document.hidden && tries < 30) return;
-      try {
-        const data = await api('/api/today');
-        S.today = data || null;
-        S.todayLoadedAt = Date.now();
-        window.ChalkToday?.attach(S.today);
-        if (S.todayOpen) renderToday();
-        const status = data?.view?.status;
-        if (data?.ready || status === 'ready' || status === 'failed' || tries > 30) {
-          clearInterval(S.todayPoll);
-          S.todayPoll = null;
-          if (data?.ready) toast('Your day is ready', 'success');
-        }
-      } catch {
-        if (tries > 30) {
-          clearInterval(S.todayPoll);
-          S.todayPoll = null;
-        }
-      }
-    }, 4000);
-  }
-
-  async function refreshToday() {
-    if (S.todayRefreshing) return;
-    S.todayRefreshing = true;
-    if (S.today?.view) S.today.view.status = 'generating';
-    renderToday();
-    try {
-      await api('/api/today/refresh', { method: 'POST', body: {} });
-      toast('Chalk is preparing a fresh briefing', 'info');
-      scheduleTodayPoll();
-    } catch (e) {
-      toast(e.message, 'error');
-      if (S.today?.view) S.today.view.status = 'preparing';
-    } finally {
-      S.todayRefreshing = false;
-      if (S.todayOpen) renderToday();
-    }
-  }
-
-  function widgetLayoutClass(widget, index, hasHero) {
-    if (!hasHero && (widget.kind === 'agenda' || index === 0)) return 'hero';
-    if (!hasHero && widget.size === 'wide') return 'hero';
-    if (index === 1) return 'side';
-    return 'small';
-  }
-
-  function widgetHTML(widget, index, hasHero, extraClass = '') {
-    const accent = normalizeAccent(widget.accent);
-    const layout = widgetLayoutClass(widget, index, hasHero);
-    const rows = Array.isArray(widget.rows) ? widget.rows : [];
-    const widgetId = layout === 'hero' ? ' id="today-agenda"' : '';
-    const custom = window.ChalkToday?.widget({ ...widget, rows }, layout, extraClass, widgetId);
-    if (custom) return custom;
-    return `<section class="widget ${layout}${extraClass} accent-${accent} kind-${esc(widget.kind || 'note')}"${widgetId}>
-      <header class="widget-head">
-        <span class="widget-icon" aria-hidden="true">${widgetIcon(widget.kind)}</span>
-        <div class="widget-title-wrap"><h2>${esc(widget.title || titleCase(widget.kind || 'Today'))}</h2>${widget.subtitle ? `<p>${esc(widget.subtitle)}</p>` : ''}</div>
-      </header>
-      ${rows.length ? renderRows(rows) : '<p class="widget-empty">Nothing here yet.</p>'}
-    </section>`;
-  }
-
-  function fallbackAgendaRows(agenda) {
-    return (agenda || []).map((item) => ({
-      kind: 'agenda',
-      value: item.startTime ? fmtClock(item.startTime) : 'Anytime',
-      text: item.title || 'Untitled',
-      detail: [titleCase(item.kind || 'event'), item.location].filter(Boolean).join(' · '),
-    }));
-  }
-
-  function renderToday() {
-    const box = $('today-content');
-    if (!box) return;
-    if (!S.today) {
-      box.innerHTML = `<div class="view-error"><h1>Couldn’t load Today.</h1><button type="button" class="btn" id="today-retry">Try again</button></div>`;
-      $('today-retry')?.addEventListener('click', () => loadToday());
+  /** One reply from the model on this Mac. Both sides are queued for the server afterwards. */
+  async function answerLocally(text, thread, sentRow) {
+    if (thread === 'build') {
+      sentRow.remove();
+      S.busy = false;
+      setBusy(false);
+      toast('Build needs a connection.', 'info');
       return;
     }
-    const data = S.today;
-    const view = data.view || {};
-    const ready = !!data.ready && Array.isArray(view.widgets) && view.widgets.length > 0;
-    const status = todayStatusLine();
-    const dateLabel = data.dateLabel || fmtDateLong(data.date || todayISO());
-    const name = data.name || S.user?.name || '';
-    const greet = data.greeting ? `${data.greeting}${name && name !== 'there' ? `, ${String(name).split(/\s+/)[0]}` : ''}.` : greeting();
-    const summary = ready ? (view.summary || '') : '';
-    const refreshLabel = S.todayRefreshing || view.status === 'generating' ? 'Preparing…' : 'Refresh';
-    const refreshIcon = S.todayRefreshing || view.status === 'generating' ? '<span class="mini-spinner"></span>' : icon('refresh', 14);
-
-    let body;
-    if (ready) {
-      let hasHero = false;
-      const total = view.widgets.length;
-      body = `<div class="today-grid">${view.widgets.map((widget, index) => {
-        const layout = widgetLayoutClass(widget, index, hasHero);
-        let extra = '';
-        if (layout === 'small') {
-          const tailPosition = index - 2;
-          const afterLead = total - 3;
-          if (tailPosition === 0) extra = ' tail-lead';
-          else if (afterLead === 1) extra = ' tail-full';
-          else if (afterLead === 2) extra = ' tail-half';
-        }
-        const html = widgetHTML(widget, index, hasHero, extra);
-        if (layout === 'hero') hasHero = true;
-        return html;
-      }).join('')}</div>`;
-    } else {
-      const rows = fallbackAgendaRows(data.agenda || []);
-      const failed = data.error || view.status === 'failed';
-      const heading = failed ? 'Couldn’t prepare Today' : 'Preparing Today';
-      body = `<div class="today-grid is-fallback">
-        <section class="widget hero kind-agenda accent-mint" id="today-agenda">
-          <header class="widget-head"><span class="widget-icon" aria-hidden="true">${widgetIcon('agenda')}</span><div class="widget-title-wrap"><h2>Today</h2><p>${esc(fmtDateLong(data.date || todayISO()) || '')}</p></div></header>
-          ${rows.length ? (window.ChalkToday?.fallbackAgenda ? window.ChalkToday.fallbackAgenda(data.agenda) : renderRows(rows)) : `<div class="widget-empty-state"><span class="empty-sun">${icon('sun', 20)}</span><p>Nothing on the calendar.</p></div>`}
-        </section>
-        <aside class="preparing-card${failed ? ' failed' : ''}">
-          <span class="preparing-orbit" aria-hidden="true"><span></span></span>
-          <h2>${esc(heading)}</h2>
-          <div class="preparing-lines" aria-hidden="true"><span></span><span></span><span></span></div>
-          <button type="button" class="btn small" id="today-prepare-refresh">${refreshIcon} ${refreshLabel}</button>
-        </aside>
-      </div>`;
+    const at = nowSecs();
+    const abort = new AbortController();
+    S.streamAbort = abort;
+    S.streamTurnId = LOCAL_TURN;
+    S.streamThread = thread;
+    const ctx = Object.assign(makeStreamCtx(thread), { local: true });
+    const history = S.messages.filter((m) => m.role !== 'divider');
+    let failed = '';
+    try {
+      await window.ChalkOffline.reply(history, {
+        signal: abort.signal,
+        onStatus: (label) => { if (S.streamTurnId === LOCAL_TURN) setActivity(label, 'thinking'); },
+        onText: (t) => { if (S.activeThread === thread) handleEvent({ type: 'content', text: t }, ctx); else ctx.raw += t; },
+      });
+    } catch (e) {
+      if (e.name !== 'AbortError') failed = e.message || String(e);
     }
-
-    const facts = Number(data.memoryFacts || 0);
-    const agendaCount = (data.agenda || []).length;
-    box.innerHTML = `<div class="today-head">
-      <div class="today-heading">
-        <p class="today-date">${esc(dateLabel)}</p>
-        <h1>${esc(greet)}</h1>
-        ${summary ? `<p class="today-summary">${esc(summary)}</p>` : ''}
-        <div class="today-meta">
-          <span class="today-status ${status.tone}"${status.title ? ` title="${esc(status.title)}"` : ''}><span class="status-dot" aria-hidden="true"></span>${status.since ? `<span data-tick="since" data-at="${status.since}">${esc(status.text)}</span>` : esc(status.text)}</span>
-          ${(window.ChalkToday?.metaHTML(data) || '') ? `<span class="meta-sep" aria-hidden="true"></span>${window.ChalkToday.metaHTML(data)}` : ''}
-        </div>
-      </div>
-      <button type="button" class="refresh-btn" id="today-refresh" ${S.todayRefreshing || view.status === 'generating' ? 'disabled' : ''}>${refreshIcon}<span>${refreshLabel}</span></button>
-    </div>
-    ${body}`;
-    $('today-refresh')?.addEventListener('click', refreshToday);
-    window.ChalkToday?.afterRender();
-    $('today-prepare-refresh')?.addEventListener('click', refreshToday);
+    const said = [{ role: 'user', content: text, at }];
+    if (ctx.raw.trim()) said.push({ role: 'assistant', content: ctx.raw, at: nowSecs() });
+    const added = window.ChalkOffline.enqueue(thread, said);
+    if (S.activeThread !== thread) return;
+    if (failed) { ensureStreamCtx(ctx); addBubbleError(ctx, failed); }
+    if (added[1]) S.messages.push(added[1]);
+    S.lastMessageId = added[added.length - 1].id;
+    finalizeStream(ctx);
   }
 
   // ───────────────────────── Feed ─────────────────────────
@@ -1766,7 +1748,7 @@
 
     let content;
     if (!enabled) {
-      content = `<div class="feed-state-card"><span class="state-icon">${icon('inbox', 22)}</span><h2>Feed is off.</h2><button type="button" class="btn primary" data-open-settings-section="today">Open settings</button></div>`;
+      content = `<div class="feed-state-card"><span class="state-icon">${icon('inbox', 22)}</span><h2>Feed is off.</h2><button type="button" class="btn primary" data-open-settings-section="feed">Open settings</button></div>`;
     } else if (refreshing && !items.length) {
       content = feedSkeleton();
     } else if (!items.length) {
@@ -1777,7 +1759,7 @@
       content = `<div class="story-list">${filtered.map(storyCard).join('')}</div>`;
     }
 
-    const note = enabled && feed.note ? `<div class="feed-note"><span>${esc(feed.note)}</span><button type="button" class="link-btn" data-open-settings-section="today">Choose topics</button></div>` : '';
+    const note = enabled && feed.note ? `<div class="feed-note"><span>${esc(feed.note)}</span><button type="button" class="link-btn" data-open-settings-section="feed">Choose topics</button></div>` : '';
 
     box.innerHTML = `<div class="feed-head">
       <div>
@@ -1791,7 +1773,7 @@
     ${enabled && topics.length ? `<div class="feed-topics" role="group" aria-label="Feed topics">
       <button type="button" class="feed-topic${S.feedTopic === 'all' ? ' active' : ''}" aria-pressed="${S.feedTopic === 'all'}" data-feed-topic="all">All</button>
       ${topics.map((topic) => `<button type="button" class="feed-topic${S.feedTopic.toLowerCase() === topic.toLowerCase() ? ' active' : ''}" aria-pressed="${S.feedTopic.toLowerCase() === topic.toLowerCase()}" data-feed-topic="${esc(topic)}">${esc(topic)}</button>`).join('')}
-      <button type="button" class="feed-topic edit" data-open-settings-section="today" title="Choose what you follow">${icon('plus', 12)}<span>Topics</span></button>
+      <button type="button" class="feed-topic edit" data-open-settings-section="feed" title="Choose what you follow">${icon('plus', 12)}<span>Topics</span></button>
     </div>` : ''}
     ${note}
     ${content}`;
@@ -1976,11 +1958,6 @@
             loadNotifications();
           } catch { /* ignore */ }
         }
-        if (n.actionKind === 'today') {
-          $('notifications-dialog')?.close();
-          openToday();
-          loadToday({ quiet: true }).catch(() => {});
-        }
       };
     });
     body.querySelectorAll('[data-close]').forEach((b) => { b.onclick = () => $('notifications-dialog').close(); });
@@ -1998,9 +1975,10 @@
   // ───────────────────────── Settings ─────────────────────────
   const SETTINGS_SECTIONS = [
     ['chat', 'Chat'],
-    ['today', 'Daily'],
+    ['feed', 'Feed & check-ins'],
     ['calendar', 'Calendar'],
     ['memory', 'Memory'],
+    ['import', 'Import'],
     ['tools', 'Tools & connections'],
     ['model', 'Model'],
     ['usage', 'Usage & plan'],
@@ -2043,10 +2021,8 @@
             ${switchMarkup('adaptiveUi', settings.adaptiveUi !== false, 'Cards in answers', 'Small charts and checklists when they help.')}
           </section>
 
-          <section class="settings-section" id="settings-today">
-            <div class="section-head"><h2>Daily</h2><p>The morning briefing, the interest feed, and when Chalk may speak first.</p></div>
-            ${switchMarkup('todayEnabled', settings.todayEnabled !== false, 'Daily briefing', 'A short prepared view of the day.')}
-            ${switchMarkup('todayNotify', settings.todayNotify !== false, 'Notify me when it’s ready', '')}
+          <section class="settings-section" id="settings-feed">
+            <div class="section-head"><h2>Feed &amp; check-ins</h2></div>
             ${switchMarkup('feedEnabled', settings.feedEnabled !== false, 'Interest feed', '')}
             <div class="interest-editor">
               <div class="field-label">Interests</div>
@@ -2056,12 +2032,8 @@
                 <button type="button" class="btn small" id="interest-add">Add</button>
               </div>
             </div>
-            <div class="setting-inline">
-              <span class="setting-copy"><span class="setting-title">Refresh briefing and feed</span></span>
-              <button type="button" class="btn small" id="settings-refresh-daily">Refresh now</button>
-            </div>
             <h3 class="settings-subhead">Staying in touch</h3>
-            ${switchMarkup('proactiveEnabled', settings.proactiveEnabled !== false, 'Let Chalk message me first', '')}
+            ${switchMarkup('proactiveEnabled', settings.proactiveEnabled !== false, 'Let Chalk text me first', 'Follow-ups and reminders you set up. To add or stop one, just say so in chat.')}
             <div class="row-2 quiet-row">
               <label class="field compact-field"><span>Do not disturb from</span><input type="time" name="quietStart" value="${esc(settings.quietStart || '22:00')}"></label>
               <label class="field compact-field"><span>Do not disturb until</span><input type="time" name="quietEnd" value="${esc(settings.quietEnd || '07:00')}"></label>
@@ -2090,6 +2062,11 @@
             <div id="memory-panel"></div>
           </section>
 
+          <section class="settings-section" id="settings-import">
+            <div class="section-head"><h2>Import</h2><p>Coming from Muse, Claude, Duet or another assistant? Paste what it remembers about you. Chalk sorts it, and you check it before anything is saved.</p></div>
+            <div class="setting-actions"><button type="button" class="btn" data-import-from="muse">From Muse</button><button type="button" class="btn" data-import-from="claude">From Claude or Duet</button><button type="button" class="btn ghost" data-import-from="other">Something else</button></div>
+          </section>
+
           <section class="settings-section" id="settings-tools">
             <div class="section-head"><h2>Tools &amp; connections</h2><p>Services Chalk can sign in to for you, and the small tested tools it has made for itself. Secrets stay on this server and are never shown in chat.</p></div>
             <div class="settings-connect">
@@ -2115,6 +2092,7 @@
 
           <section class="settings-section" id="settings-model">
             <div class="section-head"><h2>Model</h2></div>
+            <div id="offline-card" hidden></div>
             <div class="model-panel" id="model-panel"><div class="loading-block" style="height:80px"></div></div>
           </section>
 
@@ -2208,6 +2186,7 @@
     loadDevices();
     window.ChalkApps?.mountUsage($('usage-meters'));
     window.ChalkPro?.mountPlan($('plan-panel'));
+    window.ChalkOffline?.mountSettings($('offline-card'));
     if (section === 'tools') window.ChalkTools?.show();
     requestAnimationFrame(() => scrollSettingsTo(section));
   }
@@ -2225,22 +2204,7 @@
         await saveSettings();
       };
     }
-    $('settings-refresh-daily')?.addEventListener('click', async () => {
-      const button = $('settings-refresh-daily');
-      button.disabled = true;
-      try {
-        await Promise.all([
-          api('/api/today/refresh', { method: 'POST', body: {} }),
-          api('/api/feed/refresh', { method: 'POST', body: {} }),
-        ]);
-        if (S.today?.view) S.today.view.status = 'generating';
-        if (S.feed?.feed) S.feed.feed.status = 'refreshing';
-        scheduleTodayPoll();
-        scheduleFeedPoll();
-        toast('A fresh briefing and feed are on the way', 'success');
-      } catch (e) { toast(e.message, 'error'); }
-      finally { button.disabled = false; }
-    });
+    body.querySelectorAll('[data-import-from]').forEach((b) => { b.onclick = () => window.ChalkImport.open(b.dataset.importFrom); });
     $('interest-add')?.addEventListener('click', addInterestFromInput);
     $('interest-input')?.addEventListener('keydown', (event) => {
       if (event.key === 'Enter') { event.preventDefault(); addInterestFromInput(); }
@@ -2253,7 +2217,7 @@
       loadMemoryEditor(S.memoryThread);
     });
     $('memory-save')?.addEventListener('click', saveMemoryEditor);
-    $('settings-sign-out')?.addEventListener('click', () => { if (confirm('Sign out of Chalk?')) logout(); });
+    $('settings-sign-out')?.addEventListener('click', confirmLogout);
   }
 
   function addInterestFromInput() {
@@ -2281,10 +2245,6 @@
     if (nextStyle !== (current.tutorStyle || 'concise')) payload.tutorStyle = nextStyle;
     const nextAdaptive = !!get('adaptiveUi')?.checked;
     if (nextAdaptive !== (current.adaptiveUi !== false)) payload.adaptiveUi = nextAdaptive;
-    const nextToday = !!get('todayEnabled')?.checked;
-    if (nextToday !== (current.todayEnabled !== false)) payload.todayEnabled = nextToday;
-    const nextNotify = !!get('todayNotify')?.checked;
-    if (nextNotify !== (current.todayNotify !== false)) payload.todayNotify = nextNotify;
     const nextFeed = !!get('feedEnabled')?.checked;
     if (nextFeed !== (current.feedEnabled !== false)) payload.feedEnabled = nextFeed;
     const nextProactive = !!get('proactiveEnabled')?.checked;
@@ -2315,14 +2275,11 @@
       renderInterestChips();
       toast('Settings saved', 'success');
       if (button) { button.textContent = 'Saved'; setTimeout(() => { if (button) button.textContent = 'Save changes'; }, 1600); }
-      const dailyChanged = 'interests' in payload || payload.feedEnabled === true || payload.todayEnabled === true;
-      if (dailyChanged) {
+      const feedChanged = 'interests' in payload || payload.feedEnabled === true;
+      if (feedChanged) {
         if (S.feed?.feed) S.feed.feed.status = 'refreshing';
-        if (S.today?.view) S.today.view.status = 'generating';
         scheduleFeedPoll();
-        scheduleTodayPoll();
       }
-      loadToday({ quiet: true }).catch(() => {});
       loadFeed({ quiet: true }).catch(() => {});
       loadNotifications().catch(() => {});
     } catch (e) {
@@ -2380,7 +2337,7 @@
   }
 
   async function disconnectCanvas() {
-    if (!confirm('Disconnect Canvas? Chalk will stop reading assignments until you connect it again.')) return;
+    if (!(await window.uiConfirm('Disconnect Canvas? Chalk will stop reading assignments until you connect it again.', { confirmLabel: 'Disconnect', danger: true }))) return;
     const button = $('canvas-disconnect');
     if (button) button.disabled = true;
     try {
@@ -2405,7 +2362,6 @@
       const data = await api('/api/calendar/feed', { method: 'POST', body: { url: readText(input.value), sync: true } });
       if (data?.feed) S.life = data.feed;
       else S.life = { ...S.life, calendarFeed: readText(input.value), calendarFeedLastSync: Math.floor(Date.now() / 1000), calendarFeedStatus: readText(input.value) ? 'Synced' : 'Off' };
-      await loadToday({ quiet: true });
       toast(readText(input.value) ? `Calendar synced (${data?.synced || 0} events)` : 'Calendar feed removed', 'success');
     } catch (e) {
       toast(e.message, 'error');
@@ -2732,25 +2688,31 @@
     if (!panel) return;
     const status = S.pushStatus || {};
     const devices = status.devices || [];
+    const native = window.__CHALK_NATIVE__;
+    const ios = native?.platform === 'ios';
+    const card = `<div class="device-card">
+        <div class="device-card-icon" aria-hidden="true">${icon('inbox', 20)}</div>
+        <div>
+          <h3>${ios ? 'Chalk for iPhone' : 'Chalk for Mac'}</h3>
+          ${native ? `<p class="settings-note">${ios ? 'Notifications reach this iPhone once you allow them.' : 'You are using the Mac app.'}</p>` : ''}
+          <div class="device-actions">${native ? '' : `<a class="btn small primary" href="/download/chalk-mac.zip" download>${icon('download', 14)} Download Chalk for Mac</a>`}${ios ? '<button type="button" class="btn small primary" id="devices-enable-push">Enable notifications</button>' : ''}<button type="button" class="btn small ghost" id="devices-refresh">Refresh status</button></div>
+        </div>
+      </div>`;
     panel.innerHTML = `<div class="device-summary">
         <span class="device-status ${status.configured ? 'ok' : 'quiet'}"><span class="status-dot" aria-hidden="true"></span>${status.configured ? 'Notifications are on' : 'Notifications are off on this server'}</span>
         <span class="device-count">${devices.length} ${devices.length === 1 ? 'device' : 'devices'} connected</span>
       </div>
-      <div class="device-card">
-        <div class="device-card-icon" aria-hidden="true">${icon('inbox', 20)}</div>
-        <div>
-          <h3>Chalk for Mac</h3>
-          <div class="device-actions"><a class="btn small primary" href="/download/chalk-mac.zip" download>${icon('download', 14)} Download Chalk for Mac</a><button type="button" class="btn small ghost" id="devices-refresh">Refresh status</button></div>
-        </div>
-      </div>
+      ${card}
       ${devices.length ? `<div class="device-list">${devices.map((d) => `<div class="device-row"><span class="device-name">${esc(d.deviceName || 'iPhone')}</span><span class="device-env">${esc(d.environment || '')}</span><span class="device-last">${d.lastOk ? `Last seen ${esc(ago(d.lastOk))}` : 'Not seen yet'}${d.lastError ? ` · ${esc(d.lastError)}` : ''}</span></div>`).join('')}</div>` : ''}
 `;
     $('devices-refresh')?.addEventListener('click', loadDevices);
+    $('devices-enable-push')?.addEventListener('click', () => native?.requestPush?.());
   }
 
   // ───────────────────────── account / auth ─────────────────────────
   let signInInfo = null;
-  let authNotice = takeLoginError();
+  let authNotice = window.__CHALK_AUTH_NOTICE__ || takeLoginError();
+  window.__CHALK_AUTH_NOTICE__ = '';
 
   function takeLoginError() {
     try {
@@ -2778,11 +2740,12 @@
     if (link) link.setAttribute('aria-disabled', unavailable ? 'true' : 'false');
     const message = $('auth-msg');
     if (message) {
-      message.textContent = authNotice || (unavailable
+      message.textContent = authNotice || window.__CHALK_AUTH_NOTICE__ || (unavailable
         ? 'Vortice sign-in is not configured. Add VORTICE_CLIENT_ID and VORTICE_CLIENT_SECRET to .env, then restart Chalk.'
         : '');
     }
     authNotice = '';
+    window.__CHALK_AUTH_NOTICE__ = '';
     if (!unavailable) setTimeout(() => link?.focus(), 80);
   }
 
@@ -2791,10 +2754,19 @@
     $('app').hidden = false;
   }
 
+  async function confirmLogout() {
+    if (await window.uiConfirm('Sign out of Chalk?', { confirmLabel: 'Sign out', danger: true })) logout();
+  }
+
   async function logout() {
     stopPolling();
     abortStream();
+    // Hand over anything written offline while this account can still accept it.
+    await window.ChalkOffline?.flush();
+    window.ChalkOffline?.forget();
+    window.ChalkSide?.close();
     try { await fetch('/api/logout', { method: 'POST', credentials: 'same-origin' }); } catch { /* ignore */ }
+    try { await window.__CHALK_NATIVE__?.clearSession?.(); } catch { /* ignore */ }
     S.user = null;
     S.isOwner = false;
     S.plan = null;
@@ -2805,7 +2777,6 @@
     S.activeThread = 'general';
     S.threadLoaded = false;
     $('feed').innerHTML = '';
-    $('today-content').innerHTML = '';
     $('feed-content').innerHTML = '';
     $$('dialog').forEach((d) => { if (d.open) d.close(); });
     showAuth();
@@ -2831,6 +2802,11 @@
       }
       const button = el(`<button type="button" class="menu-item${item.danger ? ' danger' : ''}" role="menuitem"></button>`);
       button.textContent = item.text;
+      if (item.sub) button.append(Object.assign(document.createElement('small'), { textContent: item.sub }));
+      if ('checked' in item) {
+        button.setAttribute('role', 'menuitemradio');
+        button.setAttribute('aria-checked', String(item.checked));
+      }
       button.onclick = () => { closeMenu(); item.action?.(); };
       menu.appendChild(button);
     }
@@ -2854,9 +2830,22 @@
     openMenu(event.currentTarget, [
       { label: `Signed in as ${name}` },
       { text: 'Settings', action: () => openSettings('chat') },
+      { text: 'Import from another AI', action: () => window.ChalkImport.open() },
       { text: 'Download my data', action: () => { window.location.href = '/api/export'; } },
-      { text: 'Sign out', danger: true, action: () => { if (confirm('Sign out of Chalk?')) logout(); } },
+      { text: 'Sign out', danger: true, action: confirmLogout },
     ]);
+  }
+
+  async function reloadConversation() {
+    if (S.busy) { toast('Let Chalk finish this reply first.', 'info'); return; }
+    try { await loadThread(S.activeThread, { preserve: true }); } catch (e) { toast(e.message, 'error'); }
+  }
+
+  async function openModelMenu(event) {
+    const chip = event.currentTarget;
+    const items = await window.ChalkOffline?.menuItems();
+    if (items) openMenu(chip, items, { align: 'left' });
+    else openSettings('model');
   }
 
   function openThreadMenu(anchor, threadId) {
@@ -2865,6 +2854,7 @@
     const items = thread.main || thread.kind === 'build'
       ? [
           { text: 'New topic', action: () => newTopic(thread.id) },
+          { text: 'Reload', action: () => reloadConversation() },
         ]
       : [
           { label: thread.title || 'Thread' },
@@ -2883,7 +2873,6 @@
     if (pollTimer) clearInterval(pollTimer);
     if (notifyTimer) clearInterval(notifyTimer);
     pollTimer = notifyTimer = null;
-    if (S.todayPoll) { clearInterval(S.todayPoll); S.todayPoll = null; }
     if (S.feedPoll) { clearInterval(S.feedPoll); S.feedPoll = null; }
     stopModelPolling();
   }
@@ -2910,11 +2899,23 @@
 
   async function boot() {
     try {
-      const me = await fetch('/api/me', { credentials: 'same-origin', cache: 'no-store' }).then((r) => r.json());
-      signInInfo = me.sign_in || null;
-      if (!me.logged_in) { showAuth(); return; }
-      const bs = await api('/api/bootstrap');
-      if (!bs.logged_in) { showAuth(); return; }
+      if (window.__CHALK_NATIVE__?.ready) { try { await window.__CHALK_NATIVE__.ready; } catch { /* ignore */ } }
+      await window.ChalkOffline?.init();
+      let bs;
+      try {
+        const me = await api('/api/me');
+        signInInfo = me.sign_in || null;
+        if (!me.logged_in) { showAuth(); return; }
+        bs = await api('/api/bootstrap');
+        if (!bs.logged_in) { showAuth(); return; }
+        window.ChalkOffline?.saveBoot(bs);
+      } catch (e) {
+        // No connection at launch: open with what this Mac remembers.
+        const saved = e.network && window.ChalkOffline?.cached();
+        if (!saved) throw e;
+        bs = saved.boot;
+        S.threads = saved.threads || [];
+      }
       S.user = { ...(bs.user || {}), name: readText(bs.profile?.preferredName) || bs.user?.display_name || bs.user?.username || 'there' };
       S.canvas = bs.canvas || { connected: false };
       // Who the owner is and which plan this is come from the server; the page never decides.
@@ -2922,34 +2923,41 @@
       S.plan = bs.plan || null;
       S.settings = bs.settings || {};
       S.life = bs.life || {};
+      S.suggestion = bs.suggestion || null;
       S.model = bs.model || {};
       S.feedInterests = S.settings.interests || [];
       S.interestDraft = [...S.feedInterests];
       syncVision();
       showApp();
       window.ChalkBuildPro?.init();
-      window.ChalkToday?.init();
       const initials = $('avatar-initials');
       if (initials) initials.textContent = (S.user.name || 'C').slice(0, 1).toUpperCase();
+      $('side-user-name').textContent = S.user.name;
       renderThreadBar();
       setStatus('Ready', 'idle');
       updateComposer();
       switchView('chat');
       await Promise.allSettled([
-        loadToday(),
         loadFeed({ quiet: true }),
         loadThreads(),
         loadNotifications(),
         ensureThreadLoaded('general'),
       ]);
       startPolling();
-      if (S.todayOpen) renderToday();
       try {
         if (sessionStorage.getItem('chalk-settings-model') === '1') {
           sessionStorage.removeItem('chalk-settings-model');
           openSettings('model');
         }
       } catch { /* ignore */ }
+      const dbg = window.__CHALK_NATIVE_DEBUG__;
+      if (dbg) {
+        if (['chat', 'feed', 'apps', 'build'].includes(dbg.startTab)) switchView(dbg.startTab);
+        if (dbg.startThread && dbg.startThread !== S.activeThread) await selectThread(dbg.startThread);
+        if (dbg.settingsSection) openSettings(dbg.settingsSection);
+        if (dbg.devSend) sendMessage(dbg.devSend, { viaComposer: false });
+      }
+      window.dispatchEvent(new CustomEvent('chalk-ready'));
     } catch (e) {
       showAuth();
       if (e.status !== 401) {
@@ -2963,7 +2971,6 @@
   function handleUiEvent(ev) {
     if (!ev || !ev.type) return;
     if (ev.type === 'refresh') {
-      if (['calendar', 'today'].includes(ev.target)) loadToday({ quiet: true }).catch(() => {});
       if (ev.target === 'feed') loadFeed({ quiet: true }).catch(() => {});
       if (ev.target === 'heartbeat') refreshActivity().catch(() => {});
       if (ev.target === 'memory') {
@@ -3032,17 +3039,31 @@
       const b = e.target.closest('[data-suggest]');
       if (!b) return;
       const value = b.dataset.suggest;
+      if (!value) return;
       if (value.endsWith(' ')) { input.value = value; input.focus(); autosize(input); updateComposer(); }
       else sendMessage(value);
     });
 
-    $('today-btn')?.addEventListener('click', openToday);
     document.addEventListener('click', (event) => {
       const t = event.target instanceof Element ? event.target : null;
-      if (!t) return;
-      if (t.closest('[data-close-today]')) { closeToday(); return; }
-      if (t.closest('[data-open-today]')) { event.preventDefault(); openToday(); }
+      if (t?.closest('[data-open-upcoming]')) openUpcoming();
+      if (t?.closest('[data-open-import]')) window.ChalkImport.open();
     });
+    // On a phone the sidebar slides over the page; on a computer it folds away and stays that way.
+    const narrow = window.matchMedia('(max-width: 760px)');
+    const fold = (on) => {
+      $('app').classList.toggle('side-folded', on);
+      try { localStorage.setItem('chalk.fold', on ? '1' : ''); } catch { /* ignore */ }
+    };
+    try { fold(localStorage.getItem('chalk.fold') === '1'); } catch { /* ignore */ }
+    $('side-toggle').addEventListener('click', () => {
+      if (narrow.matches) document.body.classList.toggle('side-open');
+      else fold(!$('app').classList.contains('side-folded'));
+    });
+    $('side-veil').addEventListener('click', () => document.body.classList.remove('side-open'));
+    $('model-chip').addEventListener('click', openModelMenu);
+    $('chat-more').addEventListener('click', (e) => { e.stopPropagation(); openThreadMenu(e.currentTarget, S.activeThread); });
+    if (!/Mac|iPhone|iPad/.test(navigator.platform)) $$('kbd[data-mod]').forEach((k) => { k.textContent = `Ctrl ${k.dataset.mod}`; });
 
     $$('[data-go-view]').forEach((button) => {
       button.addEventListener('click', (event) => {
@@ -3054,12 +3075,6 @@
     $('bell-btn').addEventListener('click', openNotifications);
     $('account-btn').addEventListener('click', openAccountMenu);
     $('thread-add').addEventListener('click', () => openThreadEditor(null));
-    $('new-topic-btn').addEventListener('click', () => newTopic());
-    $('chat-refresh').addEventListener('click', async () => {
-      if (S.busy) { toast('Let Chalk finish this reply before reloading.', 'info'); return; }
-      try { await loadThread(S.activeThread, { preserve: true }); toast('Conversation reloaded'); }
-      catch (e) { toast(e.message, 'error'); }
-    });
 
     const suggestions = $('thread-chips');
     suggestions.addEventListener('click', (event) => {
@@ -3121,7 +3136,7 @@
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         closeMenu();
-        if (S.todayOpen && !$$('dialog').some((d) => d.open)) { closeToday(); return; }
+        document.body.classList.remove('side-open');
         const anyDialog = $$('dialog').some((d) => d.open);
         $$('dialog').forEach((d) => { if (d.open) d.close(); });
         if (!anyDialog && S.reader && S.view === 'feed') closeStory();
@@ -3151,8 +3166,47 @@
   }
 
   // ───────────────────────── init ─────────────────────────
+  /** In the apps, signing in opens Vortice and comes back through a chalk:// link. */
+  function bindNativeSignIn() {
+    const authLink = $('auth-vortice');
+    authLink?.addEventListener('click', async (event) => {
+      const native = window.__CHALK_NATIVE__;
+      if (!native) return;
+      event.preventDefault();
+      if (authLink.getAttribute('aria-disabled') === 'true' || window.__CHALK_AUTH_BUSY__) return;
+      window.__CHALK_AUTH_BUSY__ = true;
+      window.__CHALK_AUTH_LABEL__ = authLink.innerHTML;
+      authLink.textContent = 'Waiting for Vortice…';
+      authLink.setAttribute('aria-disabled', 'true');
+      const message = $('auth-msg');
+      if (message) message.textContent = '';
+      try {
+        await native.signIn();
+      } catch (e) {
+        window.__CHALK_AUTH_BUSY__ = false;
+        authLink.innerHTML = window.__CHALK_AUTH_LABEL__;
+        const unavailable = signInInfo && signInInfo.enabled === false;
+        authLink.setAttribute('aria-disabled', unavailable ? 'true' : 'false');
+        if (message) message.textContent = e?.message || 'Could not open the Vortice sign-in.';
+      }
+    });
+    window.addEventListener('chalk-auth-error', (event) => {
+      window.__CHALK_AUTH_BUSY__ = false;
+      const link = $('auth-vortice');
+      if (link && window.__CHALK_AUTH_LABEL__) {
+        link.innerHTML = window.__CHALK_AUTH_LABEL__;
+        const unavailable = signInInfo && signInInfo.enabled === false;
+        link.setAttribute('aria-disabled', unavailable ? 'true' : 'false');
+      }
+      const message = $('auth-msg');
+      if (message) message.textContent = event.detail || '';
+    });
+    window.addEventListener('chalk-push-updated', () => { if ($('devices-panel')) loadDevices(); });
+  }
+
   async function init() {
     bindStatic();
+    bindNativeSignIn();
     autosize($('composer-input'));
     await boot();
   }

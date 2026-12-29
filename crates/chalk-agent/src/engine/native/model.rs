@@ -81,17 +81,40 @@ pub(crate) async fn complete_with_tools(
                 if attempt > inner.opts.max_model_retries {
                     return Err(message);
                 }
-                let shift = attempt.saturating_sub(1).min(4);
-                let mut wait = Duration::from_millis(200u64.saturating_mul(1u64 << shift).min(3_000));
-                if let Some(ra) = retry_after {
-                    wait = wait.max(ra.min(Duration::from_secs(5)));
-                }
+                let wait = retry_delay(attempt, retry_after);
                 inner.log(&format!("model call retry {attempt} after {}ms: {}", wait.as_millis(), truncate_chars(&message, 160)));
+                let _ = inner
+                    .emit(EngineEvent::Retry {
+                        attempt,
+                        max_attempts: inner.opts.max_model_retries,
+                        reason: message.clone(),
+                        wait_secs: wait.as_secs(),
+                    })
+                    .await;
                 tokio::time::sleep(wait).await;
                 inner.touch();
             }
         }
     }
+}
+
+/// Exponential backoff with a little jitter, capped at 15 seconds. A server's `Retry-After` is
+/// honoured up to a minute so a transient outage does not turn into a tight retry loop.
+fn retry_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
+    let shift = attempt.saturating_sub(1).min(6);
+    let base = 250u64.saturating_mul(1u64 << shift).min(15_000);
+    let jitter = {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64)
+            .unwrap_or(0);
+        base / 4 * (nanos % 1_000_000) / 1_000_000
+    };
+    let mut wait = Duration::from_millis(base.saturating_add(jitter));
+    if let Some(ra) = retry_after {
+        wait = wait.max(ra.min(Duration::from_secs(60)));
+    }
+    wait
 }
 
 fn build_request(inner: &Inner, messages: &[Message], tools: &Value, max_reasoning: bool) -> Value {
@@ -183,7 +206,7 @@ async fn call_once(inner: &std::sync::Arc<Inner>, request: &Value, emit_text: bo
     let mut finish_reason: Option<String> = None;
     let mut usage: Option<(u64, u64)> = None;
     let mut done = false;
-    let mut emitted_any = false;
+    let mut saw_any = false;
 
     while !done {
         let deadline = inner.activity_deadline();
@@ -192,8 +215,10 @@ async fn call_once(inner: &std::sync::Arc<Inner>, request: &Value, emit_text: bo
             Err(_) => return Err(CallError::Fatal(stall_message(inner))),
             Ok(None) => break,
             Ok(Some(Err(e))) => {
+                // Text is emitted only after a call completes, so a retried stream cannot show
+                // duplicate or half-written answers.
                 let msg = format!("The connection to the model service was interrupted ({}).", truncate_chars(&e.to_string(), 160));
-                return Err(if emitted_any { CallError::Fatal(msg) } else { CallError::Retryable(msg, None) });
+                return Err(CallError::Retryable(msg, None));
             }
             Ok(Some(Ok(bytes))) => bytes,
         };
@@ -225,11 +250,8 @@ async fn call_once(inner: &std::sync::Arc<Inner>, request: &Value, emit_text: bo
                     }
                     if let Some(text) = content_delta(&delta) {
                         content.push_str(&text);
-                        if emit_text && !text.is_empty() {
-                            emitted_any = true;
-                            if !inner.emit(EngineEvent::Text { text }).await {
-                                return Err(CallError::Fatal("The task is no longer running.".into()));
-                            }
+                        if !text.is_empty() {
+                            saw_any = true;
                         }
                     }
                     if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
@@ -256,7 +278,7 @@ async fn call_once(inner: &std::sync::Arc<Inner>, request: &Value, emit_text: bo
                                 Some(Value::Null) | None => {}
                                 Some(other) => entry.arguments.push_str(&other.to_string()),
                             }
-                            emitted_any = true;
+                            saw_any = true;
                         }
                     }
                     if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str)
@@ -295,8 +317,8 @@ async fn call_once(inner: &std::sync::Arc<Inner>, request: &Value, emit_text: bo
                         }
                         if let Some(text) = content_delta(&delta) {
                             content.push_str(&text);
-                            if emit_text && !text.is_empty() && inner.emit(EngineEvent::Text { text }).await {
-                                emitted_any = true;
+                            if !text.is_empty() {
+                                saw_any = true;
                             }
                         }
                         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
@@ -322,7 +344,7 @@ async fn call_once(inner: &std::sync::Arc<Inner>, request: &Value, emit_text: bo
                                     Some(Value::Null) | None => {}
                                     Some(other) => entry.arguments.push_str(&other.to_string()),
                                 }
-                                emitted_any = true;
+                                saw_any = true;
                             }
                         }
                         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str)
@@ -347,9 +369,14 @@ async fn call_once(inner: &std::sync::Arc<Inner>, request: &Value, emit_text: bo
         })
         .collect();
 
-    if content.is_empty() && tool_calls.is_empty() && finish_reason.is_none() && !emitted_any {
-        // An empty 200 stream is suspicious enough to retry once; the caller decides how often.
+    if content.is_empty() && tool_calls.is_empty() && finish_reason.is_none() && !saw_any {
+        // An empty 200 stream is suspicious enough to retry; the caller decides how often.
         return Err(CallError::Retryable("The model service returned an empty answer.".into(), None));
+    }
+    if emit_text && !content.is_empty() {
+        if !inner.emit(EngineEvent::Text { text: content.clone() }).await {
+            return Err(CallError::Fatal("The task is no longer running.".into()));
+        }
     }
 
     Ok((

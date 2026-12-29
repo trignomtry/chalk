@@ -104,6 +104,8 @@ fn scrub_event(event: &mut AgentEvent, s: &Scrubber) {
                 *p = s.strict(p);
             }
         }
+        AgentEvent::Retry { reason, .. } => *reason = s.text(reason),
+        AgentEvent::UserMessage { text, .. } => *text = s.text(text),
         AgentEvent::Finished { outcome, .. } => scrub_outcome(outcome, s),
         _ => {}
     }
@@ -194,7 +196,12 @@ async fn finish_rejected(
     outcome
 }
 
-pub(super) async fn execute(ctx: &RunnerContext, start: StartTask, mut control: mpsc::UnboundedReceiver<TaskControl>) -> Outcome {
+pub(super) async fn execute(
+    ctx: &RunnerContext,
+    start: StartTask,
+    mut control: mpsc::UnboundedReceiver<TaskControl>,
+    initial_messages: Vec<String>,
+) -> Outcome {
     let started = std::time::Instant::now();
     let mut em = Emitter::new(ctx, &start.task_id);
     if !is_valid_id(&start.task_id) || !is_valid_id(&start.project_id) {
@@ -211,7 +218,81 @@ pub(super) async fn execute(ctx: &RunnerContext, start: StartTask, mut control: 
         Err(reason) => return finish_rejected(ctx, &mut em, Some(&mut meta), &start, reason, started).await,
     };
     em.scrub = Scrubber::for_project(&prepared.project.path);
+    execute_prepared(ctx, &start, &mut control, em, meta, started, prepared, None, initial_messages).await
+}
 
+/// Continue an ended task with another message from the person. Same session, same worktree and
+/// conversation when the engine kept them, fresh verification and a fresh task token.
+pub(super) async fn continue_task(
+    ctx: &RunnerContext,
+    cont: chalk_protocol::ContinueTask,
+    mut control: mpsc::UnboundedReceiver<TaskControl>,
+) -> Outcome {
+    let started = std::time::Instant::now();
+    let mut em = Emitter::new(ctx, &cont.task_id);
+    let start = StartTask {
+        task_id: cont.task_id.clone(),
+        project_id: cont.project_id.clone(),
+        kind: cont.kind,
+        instruction: cont.message.clone(),
+        context: cont.context.clone(),
+        intent_paths: cont.intent_paths.clone(),
+        expected_branch: cont.expected_branch.clone(),
+        engine: cont.engine.clone(),
+        llm: cont.llm.clone(),
+        limits: cont.limits.clone(),
+        parent_task_id: None,
+    };
+    if !is_valid_id(&start.task_id) || !is_valid_id(&start.project_id) {
+        return finish_rejected(ctx, &mut em, None, &start, "The task or project id is not valid, so nothing was continued.".to_string(), started).await;
+    }
+    let prior = match TaskMeta::load(&ctx.dev, &start.task_id) {
+        Ok(Some(m)) if m.project_id == start.project_id => m,
+        _ => {
+            let mut meta = TaskMeta::new(&start.task_id, &start.project_id, start.kind, &start.instruction);
+            return finish_rejected(
+                ctx,
+                &mut em,
+                Some(&mut meta),
+                &start,
+                "This computer has no record of this task, so it could not be continued.".to_string(),
+                started,
+            )
+            .await;
+        }
+    };
+    let prior_state = prior.state;
+    let resume_session = prior.session_id.clone();
+    let mut meta = prior;
+    meta.kind = start.kind;
+    let follow = format!("{} — follow-up: {}", meta.instruction.trim(), start.instruction.trim());
+    meta.instruction = follow.chars().take(2000).collect();
+    meta.state = TaskState::Preflight;
+    meta.finished_at = None;
+    meta.summary = None;
+    meta.error = None;
+    let _ = meta.save(&ctx.dev);
+    em.emit(AgentEvent::TaskState { task_id: start.task_id.clone(), state: TaskState::Preflight, message: None });
+    let prepared = match super::preflight_continue(ctx, &start, prior_state).await {
+        Ok(p) => p,
+        Err(reason) => return finish_rejected(ctx, &mut em, Some(&mut meta), &start, reason, started).await,
+    };
+    em.scrub = Scrubber::for_project(&prepared.project.path);
+    execute_prepared(ctx, &start, &mut control, em, meta, started, prepared, resume_session, Vec::new()).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_prepared(
+    ctx: &RunnerContext,
+    start: &StartTask,
+    control: &mut mpsc::UnboundedReceiver<TaskControl>,
+    mut em: Emitter,
+    mut meta: TaskMeta,
+    started: std::time::Instant,
+    prepared: Prepared,
+    resume_session: Option<String>,
+    initial_messages: Vec<String>,
+) -> Outcome {
     let Prepared { project, engine, engine_id, lease, baseline, worktree, isolation_note } = prepared;
     let main_root = match std::fs::canonicalize(&project.path) {
         Ok(r) => r,
@@ -226,7 +307,7 @@ pub(super) async fn execute(ctx: &RunnerContext, start: StartTask, mut control: 
             if let Some(wt) = &worktree {
                 wt.remove().await;
             }
-            return finish_rejected(ctx, &mut em, Some(&mut meta), &start, format!("The project folder can't be used: {e}"), started).await;
+            return finish_rejected(ctx, &mut em, Some(&mut meta), start, format!("The project folder can't be used: {e}"), started).await;
         }
     };
     meta.engine = Some(engine_id.clone());
@@ -273,10 +354,10 @@ pub(super) async fn execute(ctx: &RunnerContext, start: StartTask, mut control: 
         project_root: root.clone(),
         kind: start.kind,
         instruction: start.instruction.clone(),
-        context: engine_context(&start, &carried),
+        context: engine_context(start, &carried),
         llm: start.llm.clone().unwrap_or_else(placeholder_llm),
         engine_home: ctx.dev.root().join("engines").join(&engine_id).join(&start.task_id),
-        resume_session: None,
+        resume_session,
         deny_paths: deny_paths(&root),
         allow_edit: start.kind == TaskKind::Edit,
     };
@@ -287,7 +368,7 @@ pub(super) async fn execute(ctx: &RunnerContext, start: StartTask, mut control: 
     let deadline = Instant::now() + ctx.config.minute * max_minutes;
     let mut run = Run {
         ctx,
-        start: &start,
+        start,
         em,
         meta,
         started,
@@ -311,6 +392,10 @@ pub(super) async fn execute(ctx: &RunnerContext, start: StartTask, mut control: 
         session: Box::new(DeadSession),
         events: closed_receiver(),
         events_closed: false,
+        session_started: false,
+        spec: spec.clone(),
+        pending_steering: initial_messages.into(),
+        retry_rounds: 0,
         state: TaskState::Preflight,
         pending: BTreeMap::new(),
         review_cache: HashMap::new(),
@@ -348,51 +433,8 @@ pub(super) async fn execute(ctx: &RunnerContext, start: StartTask, mut control: 
         run.files_dirty = true;
     }
     run.set_state(TaskState::Running, None);
-
-    // Starting a coding engine is heavy (a server, its tools, its database): several at once on one
-    // computer make each other miss their start-up time. They start one after another; the wait
-    // does not count against the task's time limit.
-    let waited = Instant::now();
-    let start_permit = {
-        let slots = engine_start_slots();
-        match slots.clone().try_acquire_owned() {
-            Ok(p) => Some(p),
-            Err(_) => {
-                run.activity("Waiting for another task's coding assistant to start".to_string(), None, None);
-                let wait = slots.acquire_owned();
-                tokio::pin!(wait);
-                loop {
-                    tokio::select! {
-                        p = &mut wait => break p.ok(),
-                        ctl = next_control(&mut control) => match ctl {
-                            TaskControl::Cancel => return run.finish(End::Cancelled, &mut control).await,
-                            TaskControl::Shutdown => return run.finish(End::ShutDown, &mut control).await,
-                            TaskControl::Resolve { .. } => {}
-                        },
-                    }
-                }
-            }
-        }
-    };
-    run.hold_time(waited.elapsed());
-    let start_result = timeout(ctx.config.engine_start_timeout, engine.start(spec)).await;
-    drop(start_permit);
-    let end = match start_result {
-        Ok(Ok(mut session)) => match session.take_events() {
-            Some(rx) => {
-                run.events = rx;
-                run.session = session;
-                run.drive(&mut control).await
-            }
-            None => {
-                run.session = session;
-                End::Failed { error: "The coding assistant did not provide a way to follow its work.".to_string() }
-            }
-        },
-        Ok(Err(e)) => End::Failed { error: format!("The coding assistant could not be started: {e}") },
-        Err(_) => End::Failed { error: "The coding assistant did not start in time.".to_string() },
-    };
-    run.finish(end, &mut control).await
+    let end = run.run_engine(control).await;
+    run.finish(end, control).await
 }
 
 fn placeholder_llm() -> LlmEndpoint {
@@ -402,6 +444,55 @@ fn placeholder_llm() -> LlmEndpoint {
 fn closed_receiver() -> mpsc::Receiver<EngineEvent> {
     let (_tx, rx) = mpsc::channel(1);
     rx
+}
+
+/// Does this engine error look like a temporary problem worth retrying automatically? Auth
+/// refusals, malformed requests, exhausted allowances and explicit failures stay permanent.
+fn is_transient_engine_error(error: &str) -> bool {
+    let e = error.to_lowercase();
+    if e.contains("credentials")
+        || e.contains("no allowance")
+        || e.contains("could not accept")
+        || e.contains("rejected this task")
+        || e.contains("not valid")
+        || e.contains("gave up")
+    {
+        return false;
+    }
+    [
+        "could not be reached",
+        "not responding",
+        "temporarily unavailable",
+        "rate limit",
+        "connection to the model service was interrupted",
+        "returned an empty answer",
+        "made no progress",
+        "could not be started",
+        "did not start in time",
+        "did not provide a way to follow",
+        "stopped without saying",
+        "stopped unexpectedly",
+        "stopped and could not continue",
+        "did not respond when asked",
+        "could not continue after",
+        "coding assistant stopped",
+        "model service could not",
+        "interrupted",
+        "timed out",
+        "timeout",
+    ]
+    .iter()
+    .any(|needle| e.contains(needle))
+}
+
+/// The message sent to the engine to nudge it after a transient failure.
+fn retry_prompt(attempt: u32, max: u32, error: &str) -> String {
+    format!(
+        "Your previous step stopped because: {}. This is an automatic retry (attempt {attempt} of {max}). \
+Continue the task from where you left off: re-read the files that matter, check your checklist so you do not repeat work that is already finished, and finish with a short summary of what you did and what you verified. \
+Do not reset, stash, discard or clean existing work.",
+        one_line(error, 400)
+    )
 }
 
 /// Apply the changes an earlier task left in its kept worktree to this task's worktree. `Ok(None)`
@@ -649,6 +740,15 @@ struct Run<'a> {
     session: Box<dyn EngineSession>,
     events: mpsc::Receiver<EngineEvent>,
     events_closed: bool,
+    /// Has the current engine process been started and taken its event stream?
+    session_started: bool,
+    /// The engine run spec, kept so a lost engine can be restarted with the same session id.
+    spec: EngineRunSpec,
+    /// Messages from the person waiting to be handed to the engine (steering). They are delivered
+    /// before the next model call, never while the task is paused.
+    pending_steering: VecDeque<String>,
+    /// Runner-level automatic retries used so far in this turn.
+    retry_rounds: u32,
     state: TaskState,
     pending: BTreeMap<String, Pending>,
     /// Safety reviewer decisions already made in this task, by [`review::cache_key`].
@@ -970,6 +1070,16 @@ impl Run<'_> {
                 None
             }
             EngineEvent::Usage { .. } => None,
+            EngineEvent::Retry { attempt, max_attempts, reason, wait_secs: _ } => {
+                // Kept to the original activity event so older deployed servers keep accepting
+                // the agent's event batches during a staggered release.
+                self.activity(
+                    format!("Retrying the model call (attempt {attempt} of {})", max_attempts.max(attempt)),
+                    None,
+                    Some(one_line(&reason, 200)),
+                );
+                None
+            }
             EngineEvent::Finished { summary } => {
                 let summary = if summary.trim().is_empty() { self.recent_text.clone() } else { summary };
                 Some(End::Finished { summary })
@@ -1121,7 +1231,7 @@ impl Run<'_> {
         if llm.base_url.trim().is_empty() || llm.api_key.trim().is_empty() || llm.model.trim().is_empty() {
             return None;
         }
-        let decision = review::review(&llm, self.ctx.config.review_timeout, &self.start.instruction, req, info).await?;
+        let decision = review::review(&llm, self.ctx.config.review_timeout, &self.meta.instruction, req, info).await?;
         // Network/install decisions are shared across that capability for speed; a reviewer "ask"
         // there is not shared, so a different URL or package gets its own look before bothering
         // the person again.
@@ -1559,7 +1669,253 @@ Do not overwrite changes you did not make.",
         tokio::task::yield_now().await;
     }
 
+    fn queue_steering(&mut self, text: String) {
+        if !text.trim().is_empty() {
+            self.pending_steering.push_back(text);
+        }
+    }
+
+    /// Deliver queued messages from the person to the engine before its next model call. A paused
+    /// task keeps them queued until it resumes; an engine that has not started yet gets them once
+    /// it is running.
+    async fn flush_steering(&mut self) {
+        if self.pause.is_some() || !self.session_started || self.events_closed || self.pending_steering.is_empty() {
+            return;
+        }
+        while let Some(message) = self.pending_steering.pop_front() {
+            let call = self.session.send_message(&message);
+            match timeout(self.ctx.config.engine_call_timeout, call).await {
+                Ok(Ok(())) => {
+                    self.log_system("Your message was handed to the assistant; it will steer the next step.");
+                }
+                Ok(Err(e)) => {
+                    self.pending_steering.push_front(message);
+                    self.log_system(format!("Could not deliver your message to the assistant yet: {e}"));
+                    break;
+                }
+                Err(_) => {
+                    self.pending_steering.push_front(message);
+                    self.log_system("The coding assistant did not take your message in time; it will be tried again.");
+                    break;
+                }
+            }
+        }
+    }
+
+    fn retry_delay(&self, attempt: u32) -> Duration {
+        let shift = attempt.saturating_sub(1).min(6);
+        let millis = (self.ctx.config.retry_base.as_millis() as u64)
+            .saturating_mul(1u64 << shift)
+            .min(15_000);
+        Duration::from_millis(millis.max(10))
+    }
+
+    async fn announce_retry(&mut self, attempt: u32, max: u32, reason: &str, wait: Duration) {
+        let wait_secs = wait.as_secs().max(1);
+        // Older deployed servers do not know the new `retry` event; the original activity and
+        // system log events carry the same plain-language retry line.
+        self.activity(format!("Retrying automatically (attempt {attempt} of {max})"), None, Some(one_line(reason, 200)));
+        self.log_system(format!(
+            "Automatic retry {attempt} of {max} in {wait_secs}s: {}",
+            one_line(reason, 240)
+        ));
+    }
+
+    /// Wait before a retry, still reacting to Stop/Shutdown (and queueing messages sent meanwhile).
+    async fn wait_before_retry(&mut self, control: &mut mpsc::UnboundedReceiver<TaskControl>, wait: Duration) -> Option<End> {
+        let sleep = tokio::time::sleep(wait);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                _ = &mut sleep => return None,
+                ctl = next_control(control) => match ctl {
+                    TaskControl::Cancel => return Some(End::Cancelled),
+                    TaskControl::Shutdown => return Some(End::ShutDown),
+                    TaskControl::Message(text) => self.queue_steering(text),
+                    TaskControl::Resolve { .. } => {}
+                },
+            }
+        }
+    }
+
+    /// Acquire a start permit (one engine starts at a time on this computer), then start the engine.
+    /// The wait for another task's engine does not count against this task's time limit.
+    async fn start_engine(&mut self, control: &mut mpsc::UnboundedReceiver<TaskControl>) -> Result<(), End> {
+        let waited = Instant::now();
+        let permit = {
+            let slots = engine_start_slots();
+            match slots.clone().try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    self.activity("Waiting for another task's coding assistant to start".to_string(), None, None);
+                    let wait = slots.acquire_owned();
+                    tokio::pin!(wait);
+                    loop {
+                        tokio::select! {
+                            p = &mut wait => match p {
+                                Ok(p) => break p,
+                                Err(_) => return Err(End::Failed { error: "The coding assistant could not be started.".to_string() }),
+                            },
+                            ctl = next_control(control) => match ctl {
+                                TaskControl::Cancel => return Err(End::Cancelled),
+                                TaskControl::Shutdown => return Err(End::ShutDown),
+                                TaskControl::Message(text) => self.queue_steering(text),
+                                TaskControl::Resolve { .. } => {}
+                            },
+                        }
+                    }
+                }
+            }
+        };
+        self.hold_time(waited.elapsed());
+        // A restart resumes the last session; the retry prompt becomes the next user message.
+        let mut spec = self.spec.clone();
+        if let Some(sid) = self.meta.session_id.clone() {
+            spec.resume_session = Some(sid);
+        }
+        if self.retry_rounds > 0 {
+            if spec.resume_session.is_some() {
+                // The saved conversation already holds the original request and context.
+                spec.instruction = retry_prompt(
+                    self.retry_rounds,
+                    self.ctx.config.max_turn_retries,
+                    "the previous engine process stopped unexpectedly",
+                );
+                spec.context = None;
+            } else {
+                let note = format!(
+                    "{}\n\n(Automatic retry {} after the previous run stopped. Continue from the current state of the files and the conversation; do not start over.)",
+                    self.spec.instruction.trim(),
+                    self.retry_rounds
+                );
+                spec.instruction = note;
+            }
+        }
+        let start_result = timeout(self.ctx.config.engine_start_timeout, self.engine.start(spec)).await;
+        drop(permit);
+        match start_result {
+            Ok(Ok(mut session)) => match session.take_events() {
+                Some(rx) => {
+                    self.events = rx;
+                    self.session = session;
+                    self.events_closed = false;
+                    self.session_started = true;
+                    Ok(())
+                }
+                None => {
+                    let _ = session.shutdown().await;
+                    Err(End::Failed { error: "The coding assistant did not provide a way to follow its work.".to_string() })
+                }
+            },
+            Ok(Err(e)) => Err(End::Failed { error: format!("The coding assistant could not be started: {e}") }),
+            Err(_) => Err(End::Failed { error: "The coding assistant did not start in time.".to_string() }),
+        }
+    }
+
+    /// Run the engine, restarting or nudging it after transient failures. Real refusals and
+    /// permanent errors still end the task immediately with a plain explanation.
+    async fn run_engine(&mut self, control: &mut mpsc::UnboundedReceiver<TaskControl>) -> End {
+        let max = self.ctx.config.max_turn_retries;
+        loop {
+            if !self.session_started {
+                if let Err(end) = self.start_engine(control).await {
+                    match end {
+                        End::Cancelled | End::ShutDown | End::LockLost => return end,
+                        End::Failed { error } if self.retry_rounds < max && is_transient_engine_error(&error) => {
+                            self.retry_rounds += 1;
+                            let attempt = self.retry_rounds;
+                            let wait = self.retry_delay(attempt);
+                            self.announce_retry(attempt, max, &error, wait).await;
+                            if let Some(stop) = self.wait_before_retry(control, wait).await {
+                                return stop;
+                            }
+                            let _ = self.session.shutdown().await;
+                            self.session_started = false;
+                            continue;
+                        }
+                        other => return other,
+                    }
+                }
+            }
+            self.flush_steering().await;
+            let end = self.drive(control).await;
+            match end {
+                End::Finished { .. } | End::Cancelled | End::ShutDown | End::PauseDenied | End::Limit(_) | End::LockLost => return end,
+                End::Failed { error } => {
+                    if self.retry_rounds < max && is_transient_engine_error(&error) {
+                        self.retry_rounds += 1;
+                        let attempt = self.retry_rounds;
+                        let wait = self.retry_delay(attempt);
+                        self.announce_retry(attempt, max, &error, wait).await;
+                        if let Some(stop) = self.wait_before_retry(control, wait).await {
+                            return stop;
+                        }
+                        if !self.events_closed && self.session_started {
+                            // The native engine keeps its worker alive after a failed model call;
+                            // nudge it to continue in the same conversation.
+                            let prompt = retry_prompt(attempt, max, &error);
+                            let call = self.session.send_message(&prompt);
+                            match timeout(self.ctx.config.engine_call_timeout, call).await {
+                                Ok(Ok(())) => {
+                                    self.events_closed = false;
+                                    continue;
+                                }
+                                _ => {
+                                    let _ = self.session.shutdown().await;
+                                    self.session_started = false;
+                                }
+                            }
+                        }
+                        let _ = self.session.shutdown().await;
+                        self.session_started = false;
+                        continue;
+                    }
+                    return End::Failed { error };
+                }
+                End::EngineGone(error) => {
+                    if self.retry_rounds < max {
+                        self.retry_rounds += 1;
+                        let attempt = self.retry_rounds;
+                        let wait = self.retry_delay(attempt);
+                        self.announce_retry(attempt, max, &error, wait).await;
+                        if let Some(stop) = self.wait_before_retry(control, wait).await {
+                            return stop;
+                        }
+                        let _ = self.session.shutdown().await;
+                        self.session_started = false;
+                        continue;
+                    }
+                    return End::EngineGone(error);
+                }
+                End::EngineInterrupted => {
+                    if self.retry_rounds < max {
+                        self.retry_rounds += 1;
+                        let attempt = self.retry_rounds;
+                        let wait = self.retry_delay(attempt);
+                        let reason = "The coding assistant stopped unexpectedly; continuing in the same session.";
+                        self.announce_retry(attempt, max, reason, wait).await;
+                        if let Some(stop) = self.wait_before_retry(control, wait).await {
+                            return stop;
+                        }
+                        if !self.events_closed && self.session_started {
+                            let prompt = retry_prompt(attempt, max, reason);
+                            let call = self.session.send_message(&prompt);
+                            if matches!(timeout(self.ctx.config.engine_call_timeout, call).await, Ok(Ok(()))) {
+                                continue;
+                            }
+                        }
+                        let _ = self.session.shutdown().await;
+                        self.session_started = false;
+                        continue;
+                    }
+                    return End::EngineInterrupted;
+                }
+            }
+        }
+    }
+
     async fn drive(&mut self, control: &mut mpsc::UnboundedReceiver<TaskControl>) -> End {
+        self.flush_steering().await;
         let max_minutes = self.start.limits.max_minutes.max(1);
         let limit = self.ctx.config.minute * max_minutes;
         let wrap_span = self.ctx.config.wrap_up_before.min(limit / 3);
@@ -1576,6 +1932,10 @@ Do not overwrite changes you did not make.",
                 ctl = next_control(control) => match ctl {
                     TaskControl::Cancel => return End::Cancelled,
                     TaskControl::Shutdown => return End::ShutDown,
+                    TaskControl::Message(text) => {
+                        self.queue_steering(text);
+                        self.flush_steering().await;
+                    }
                     TaskControl::Resolve { approval_id, decision, answer } => {
                         if let Some(end) = self.resolve(&approval_id, decision, answer).await {
                             return end;
@@ -1674,7 +2034,7 @@ fn check_slots() -> std::sync::Arc<tokio::sync::Semaphore> {
 }
 
 /// How many times a failed check is sent back to the coding engine before the task stops.
-const MAX_REPAIRS: usize = 3;
+const MAX_REPAIRS: usize = 6;
 
 fn not_run() -> CheckResult {
     CheckResult { command: None, status: CheckStatus::NotRun, output_tail: None }
@@ -1793,6 +2153,7 @@ impl Run<'_> {
                     TaskControl::Resolve { approval_id, decision, .. } if approval_id == id => break decision,
                     TaskControl::Cancel => return Err(Stop::Cancel),
                     TaskControl::Shutdown => return Err(Stop::Shutdown),
+                    TaskControl::Message(text) => self.queue_steering(text),
                     TaskControl::Resolve { .. } => {}
                 },
                 _ = tokio::time::sleep_until(deadline) => break Decision::Deny,
@@ -1895,6 +2256,7 @@ impl Run<'_> {
                             ctl = next_control(control) => match ctl {
                                 TaskControl::Cancel => return Err(Stop::Cancel),
                                 TaskControl::Shutdown => return Err(Stop::Shutdown),
+                                TaskControl::Message(text) => self.queue_steering(text),
                                 TaskControl::Resolve { .. } => {}
                             },
                         }
@@ -1906,9 +2268,11 @@ impl Run<'_> {
         let mut ok = true;
         let mut incomplete: Option<String> = None;
         let mut tails = String::new();
+        let check_root = self.root.clone();
+        let check_timeout = self.ctx.config.check_timeout;
         for one in &commands {
             let res = {
-                let run = run_shell(one, &self.root, self.ctx.config.check_timeout);
+                let run = run_shell(one, &check_root, check_timeout);
                 tokio::pin!(run);
                 loop {
                     tokio::select! {
@@ -1916,6 +2280,7 @@ impl Run<'_> {
                         ctl = next_control(control) => match ctl {
                             TaskControl::Cancel => return Err(Stop::Cancel),
                             TaskControl::Shutdown => return Err(Stop::Shutdown),
+                            TaskControl::Message(text) => self.queue_steering(text),
                             TaskControl::Resolve { .. } => {}
                         },
                     }

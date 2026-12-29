@@ -184,7 +184,7 @@
   async function clearScope() {
     const scope = M.view === 'shared' ? 'shared' : M.thread || 'general';
     const label = scope === 'shared' ? 'the shared memory' : scope === 'general' ? "Chalk's main memory" : 'this thread’s memory';
-    if (!window.confirm(`Delete everything in ${label}? Chalk will not bring these facts back on its own. Other threads are not touched.`)) return;
+    if (!(await window.uiConfirm(`Delete everything in ${label}? Chalk will not bring these facts back on its own. Other threads are not touched.`, { confirmLabel: 'Clear', danger: true }))) return;
     try {
       const out = await api('/api/memory/clear', { method: 'POST', body: { scope } });
       toast(`Cleared ${plural(out.cleared ?? 0, 'memory', 'memories')}`, 'success');

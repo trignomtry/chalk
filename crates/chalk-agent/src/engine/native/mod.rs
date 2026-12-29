@@ -48,7 +48,9 @@ pub struct NativeOptions {
     /// A turn with no activity for this long (never while waiting for a permission/question
     /// answer) fails as stalled.
     pub stall_timeout: Duration,
-    /// Retries after a transient model error (429, 408, 5xx, connection error).
+    /// Retries after a transient model error (429, 408, 5xx, connection error, an interrupted
+    /// stream or an empty answer). The default is deliberately generous; each retry backs off
+    /// with jitter and respects `Retry-After`.
     pub max_model_retries: u32,
     /// SIGTERM-to-SIGKILL grace when stopping shell process groups on shutdown.
     pub shutdown_grace: Duration,
@@ -60,7 +62,7 @@ impl Default for NativeOptions {
     fn default() -> Self {
         Self {
             stall_timeout: Duration::from_secs(20 * 60),
-            max_model_retries: 3,
+            max_model_retries: 20,
             shutdown_grace: Duration::from_secs(1),
             extra_env: Vec::new(),
         }
@@ -315,6 +317,9 @@ impl Inner {
                 EngineEvent::Permission(p)
             }
             EngineEvent::Question { id, title, fields } => EngineEvent::Question { id, title: r(title), fields },
+            EngineEvent::Retry { attempt, max_attempts, reason, wait_secs } => {
+                EngineEvent::Retry { attempt, max_attempts, reason: r(reason), wait_secs }
+            }
             EngineEvent::Finished { summary } => EngineEvent::Finished { summary: r(summary) },
             EngineEvent::Failed { error } => EngineEvent::Failed { error: r(error) },
             other => other,

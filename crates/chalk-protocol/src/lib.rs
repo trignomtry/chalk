@@ -29,6 +29,10 @@ use std::collections::BTreeMap;
 
 /// Bumped when a change is not backwards compatible. The server refuses agents that speak a
 /// protocol it cannot serve and says why, so the person knows to update the agent.
+///
+/// New commands/events here are additive: agents only emit the original event set, and new
+/// commands are only sent when a client uses the new endpoints, so version 1 agents and servers
+/// keep working across a staggered deploy.
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Seconds a long-poll is held open when nothing is queued.
 pub const DEFAULT_POLL_SECS: u64 = 25;
@@ -436,6 +440,26 @@ pub struct StartTask {
     pub parent_task_id: Option<String>,
 }
 
+/// Continue a finished task with another message from the person (the same session, worktree and
+/// conversation). Sent when the person chats with a task after it succeeded, failed or stopped.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContinueTask {
+    pub task_id: String,
+    pub project_id: String,
+    pub kind: TaskKind,
+    /// The new message from the person.
+    pub message: String,
+    /// Background Chalk retrieved from its memory for this turn (prose only).
+    pub context: Option<String>,
+    /// Paths (relative, `/`-separated) this turn expects to change.
+    pub intent_paths: Vec<String>,
+    pub expected_branch: Option<String>,
+    pub engine: Option<String>,
+    pub llm: Option<LlmEndpoint>,
+    pub limits: TaskLimits,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
@@ -452,6 +476,12 @@ pub enum Decision {
 #[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum Command {
     StartTask(StartTask),
+    /// Send a message from the person to a live task so the coding assistant can steer while it
+    /// works. The message is delivered before the next model call.
+    SteerTask { task_id: String, message: String },
+    /// Reopen an ended task with another message from the person. The agent continues the same
+    /// session and worktree instead of starting over.
+    ContinueTask(ContinueTask),
     CancelTask { task_id: String },
     /// Answer an [`AgentEvent::ApprovalRequested`], or resume/cancel a paused task.
     /// `answer` carries the person's answers for a question approval (an object keyed by field).
@@ -722,6 +752,17 @@ pub enum AgentEvent {
         limit_secs: Option<u64>,
     },
     Finished { task_id: String, outcome: Box<Outcome> },
+    /// A message the person sent in the task's chat. Logged by the server when accepted.
+    UserMessage { task_id: String, text: String },
+    /// An automatic retry is about to happen (model call, engine start/turn or another transient
+    /// failure). Shown to the person so resilient retrying is visible instead of silent.
+    Retry {
+        task_id: String,
+        attempt: u32,
+        max_attempts: Option<u32>,
+        reason: String,
+        delay_secs: Option<u64>,
+    },
     // ── projects and device ──
     ProjectUpdated { project: Box<ProjectReport> },
     ProjectRemoved { project_id: String },
@@ -744,7 +785,9 @@ impl AgentEvent {
             | AgentEvent::ApprovalRequested { task_id, .. }
             | AgentEvent::ApprovalResolved { task_id, .. }
             | AgentEvent::Progress { task_id, .. }
-            | AgentEvent::Finished { task_id, .. } => Some(task_id),
+            | AgentEvent::Finished { task_id, .. }
+            | AgentEvent::UserMessage { task_id, .. }
+            | AgentEvent::Retry { task_id, .. } => Some(task_id),
             _ => None,
         }
     }
@@ -900,6 +943,17 @@ mod tests {
         assert_eq!(json["event"]["state"], "waiting_approval");
         assert_eq!(serde_json::from_value::<EventEnvelope>(json).unwrap(), ev);
         assert_eq!(ev.event.task_id(), Some("t1"));
+
+        // The chat and continuation commands round-trip in camelCase too.
+        let steer = Command::SteerTask { task_id: "t1".into(), message: "Also update the tests".into() };
+        let json = serde_json::to_value(&steer).unwrap();
+        assert_eq!(json["type"], "steer_task");
+        assert_eq!(json["message"], "Also update the tests");
+        assert_eq!(serde_json::from_value::<Command>(json).unwrap(), steer);
+        let retry = AgentEvent::Retry { task_id: "t1".into(), attempt: 2, max_attempts: Some(20), reason: "busy".into(), delay_secs: Some(1) };
+        let json = serde_json::to_value(&retry).unwrap();
+        assert_eq!(json["type"], "retry");
+        assert_eq!(serde_json::from_value::<AgentEvent>(json).unwrap(), retry);
     }
 
     #[test]

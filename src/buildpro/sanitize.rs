@@ -396,6 +396,14 @@ pub fn clean_event(event: AgentEvent) -> Result<(AgentEvent, Option<String>), St
             let (outcome, patch) = clean_outcome(*outcome);
             Ok((E::Finished { task_id, outcome: Box::new(outcome) }, patch))
         }
+        E::UserMessage { task_id, text } => ok(E::UserMessage { task_id, text: clip(&redact(&text), MAX_LOG_CHARS) }),
+        E::Retry { task_id, attempt, max_attempts, reason, delay_secs } => ok(E::Retry {
+            task_id,
+            attempt,
+            max_attempts,
+            reason: clip(&redact(&reason), 500),
+            delay_secs,
+        }),
         E::ProjectUpdated { project } => match clean_project(*project) {
             Some(p) => ok(E::ProjectUpdated { project: Box::new(p) }),
             None => Err("a project had an invalid id".into()),

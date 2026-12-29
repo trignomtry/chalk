@@ -42,7 +42,8 @@ use crate::transport::{
 use crate::util::now_unix;
 use crate::watch::{ChangeSet, Watcher};
 use chalk_protocol::{
-    AgentEvent, Command, CommandEnvelope, Freshness, Hello, Outcome, ProjectReport, StartTask, TaskKind, TaskState,
+    AgentEvent, Command, CommandEnvelope, ContinueTask, Freshness, Hello, Outcome, ProjectReport, StartTask, TaskKind,
+    TaskState,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -418,6 +419,8 @@ fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 fn command_name(c: &Command) -> &'static str {
     match c {
         Command::StartTask(_) => "start_task",
+        Command::SteerTask { .. } => "steer_task",
+        Command::ContinueTask(_) => "continue_task",
         Command::CancelTask { .. } => "cancel_task",
         Command::ResolveApproval { .. } => "resolve_approval",
         Command::RefreshProject { .. } => "refresh_project",
@@ -431,6 +434,23 @@ fn command_name(c: &Command) -> &'static str {
 
 fn report_json(r: &ProjectReport) -> String {
     serde_json::to_string(r).unwrap_or_default()
+}
+
+/// A refusal before/knowing a continuation uses the same `reject_task` sink as a fresh task.
+fn continue_as_start(cont: &ContinueTask) -> StartTask {
+    StartTask {
+        task_id: cont.task_id.clone(),
+        project_id: cont.project_id.clone(),
+        kind: cont.kind,
+        instruction: cont.message.clone(),
+        context: cont.context.clone(),
+        intent_paths: cont.intent_paths.clone(),
+        expected_branch: cont.expected_branch.clone(),
+        engine: cont.engine.clone(),
+        llm: cont.llm.clone(),
+        limits: cont.limits.clone(),
+        parent_task_id: None,
+    }
 }
 
 // ───────────────────────────── entry point ─────────────────────────────
@@ -728,6 +748,14 @@ impl Core {
         self.log.info(&format!("Command {} ({})", env.id, command_name(&env.command)));
         match env.command.clone() {
             Command::StartTask(start) => self.start_task(&env.id, start).await,
+            Command::SteerTask { task_id, message } => {
+                let handle = guard(&self.running).get(&task_id).map(|r| r.handle.clone());
+                match handle {
+                    Some(h) => h.send_message(message),
+                    None => self.reject(&env.id, "That task is not running on this computer, so the message was not delivered."),
+                }
+            }
+            Command::ContinueTask(cont) => self.continue_task(&env.id, cont).await,
             Command::CancelTask { task_id } => {
                 let handle = guard(&self.running).get(&task_id).map(|r| r.handle.clone());
                 match handle {
@@ -833,8 +861,9 @@ impl Core {
         let project_id = start.project_id.clone();
         let kind = start.kind;
         tokio::spawn(async move {
+            let mut pending_messages: Vec<String> = Vec::new();
             // Wait for a free slot. The task is reported as queued meanwhile (Chalk keeps it and
-            // counts no time), and it can still be cancelled.
+            // counts no time), and it can still be cancelled or steered.
             let permit = match core.slots.clone().try_acquire_owned() {
                 Ok(p) => p,
                 Err(_) => {
@@ -857,6 +886,7 @@ impl Core {
                                 Some(runner::TaskControl::Shutdown) | None => {
                                     break Err("The Chalk Desktop Agent stopped before this task could start. Nothing was changed.")
                                 }
+                                Some(runner::TaskControl::Message(text)) => pending_messages.push(text),
                                 Some(runner::TaskControl::Resolve { .. }) => {}
                             },
                         }
@@ -874,7 +904,124 @@ impl Core {
             };
             let ctx = core.ctx.clone();
             let task = tokio::spawn(async move {
-                let outcome = runner::run_task_with_control(&ctx, start, rx).await;
+                let outcome = runner::run_task_with_control_and_messages(&ctx, start, rx, pending_messages).await;
+                drop(permit);
+                outcome
+            });
+            match task.await {
+                Ok(outcome) => core.log.info(&format!("Task {task_id} ended: {:?}", outcome.state)),
+                Err(e) => core.task_crashed(&task_id, &project_id, kind, &e.to_string()),
+            }
+            guard(&core.running).remove(&task_id);
+            guard(&core.mirror).dirty.insert(project_id);
+            core.write_status();
+        });
+    }
+
+    /// Continue an ended task on this computer with a new message from the person. It uses the
+    /// task's existing meta, session id and kept worktree, and reports as a new turn of the same
+    /// task (sequence numbers continue through the outbox).
+    async fn continue_task(self: &Arc<Self>, command_id: &str, cont: ContinueTask) {
+        let task_id = cont.task_id.clone();
+        if !is_valid_id(&task_id) || !is_valid_id(&cont.project_id) {
+            return self.reject(command_id, "The task or project id is not valid.");
+        }
+        if guard(&self.running).contains_key(&task_id) {
+            return self.reject(command_id, "That task is already running on this computer.");
+        }
+        let known = matches!(runner::TaskMeta::load(&self.ctx.dev, &task_id), Ok(Some(m)) if m.project_id == cont.project_id);
+        if !known {
+            return self.reject(command_id, "This computer has no record of that task, so it could not be continued.");
+        }
+        let (handle, mut rx) = task_channel();
+        let max_running = self.config.max_concurrent_tasks.max(1) as usize;
+        let busy = {
+            let mut running = guard(&self.running);
+            if running.len() >= max_running + self.config.max_waiting_tasks as usize {
+                Some(running.len().min(max_running))
+            } else {
+                running.insert(task_id.clone(), Running { handle, project_id: cont.project_id.clone() });
+                None
+            }
+        };
+        if let Some(n) = busy {
+            let reason = format!(
+                "This computer is already running {n} task{} and has as many more waiting as it takes. Try again when one has finished.",
+                if n == 1 { "" } else { "s" }
+            );
+            let start = continue_as_start(&cont);
+            runner::reject_task(&self.ctx, &start, &reason).await;
+            return;
+        }
+        self.write_status();
+        let core = self.clone();
+        let project_id = cont.project_id.clone();
+        let kind = cont.kind;
+        tokio::spawn(async move {
+            let mut pending_messages: Vec<String> = Vec::new();
+            let permit = match core.slots.clone().try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    core.log.info(&format!("Continued task {task_id} waits for another task on this computer to finish"));
+                    core.emit(AgentEvent::TaskState {
+                        task_id: task_id.clone(),
+                        state: TaskState::Queued,
+                        message: Some("Waiting for another task on this computer to finish.".to_string()),
+                    });
+                    let wait = core.slots.clone().acquire_owned();
+                    tokio::pin!(wait);
+                    let stopped = loop {
+                        tokio::select! {
+                            p = &mut wait => match p {
+                                Ok(p) => break Ok(p),
+                                Err(_) => break Err("The Chalk Desktop Agent stopped before this task could continue. Nothing was lost."),
+                            },
+                            ctl = rx.recv() => match ctl {
+                                Some(runner::TaskControl::Cancel) => break Err("Cancelled before it continued. Earlier work was kept."),
+                                Some(runner::TaskControl::Shutdown) | None => {
+                                    break Err("The Chalk Desktop Agent stopped before this task could continue. Nothing was lost.")
+                                }
+                                Some(runner::TaskControl::Message(text)) => pending_messages.push(text),
+                                Some(runner::TaskControl::Resolve { .. }) => {}
+                            },
+                        }
+                    };
+                    match stopped {
+                        Ok(p) => p,
+                        Err(reason) => {
+                            let start = continue_as_start(&cont);
+                            runner::reject_task(&core.ctx, &start, reason).await;
+                            guard(&core.running).remove(&task_id);
+                            core.write_status();
+                            return;
+                        }
+                    }
+                }
+            };
+            // Inject messages that arrived while waiting for a slot by wrapping the control
+            // receiver: they become initial steering messages for the runner.
+            let ctx = core.ctx.clone();
+            let task = tokio::spawn(async move {
+                let outcome = if pending_messages.is_empty() {
+                    runner::continue_task_with_control(&ctx, cont, rx).await
+                } else {
+                    // Re-open the channel so the messages are delivered ahead of later ones.
+                    let (tx2, rx2) = tokio::sync::mpsc::unbounded_channel();
+                    for msg in pending_messages {
+                        let _ = tx2.send(runner::TaskControl::Message(msg));
+                    }
+                    let forward = tokio::spawn(async move {
+                        let mut rx = rx;
+                        while let Some(ctl) = rx.recv().await {
+                            if tx2.send(ctl).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let outcome = runner::continue_task_with_control(&ctx, cont, rx2).await;
+                    forward.abort();
+                    outcome
+                };
                 drop(permit);
                 outcome
             });

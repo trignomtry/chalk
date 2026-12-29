@@ -376,7 +376,7 @@
     const row = node('div', 'apps-actions');
     const del = node('button', 'btn danger', 'Delete Bit'); del.type = 'button';
     del.onclick = async () => {
-      if (!window.confirm(`Delete “${app.name}” and everything it stored? This can't be undone.`)) return;
+      if (!(await window.uiConfirm(`Delete “${app.name}” and everything it stored? This can't be undone.`, { confirmLabel: 'Delete', danger: true }))) return;
       try { await api(`/api/apps/${app.id}`, { method: 'DELETE' }); dlg.close(); A.open = null; toast('Deleted.', 'success'); load(); } catch (e) { toast(e.message, 'error'); }
     };
     const close = node('button', 'btn primary', 'Done'); close.type = 'button'; close.onclick = () => dlg.close();

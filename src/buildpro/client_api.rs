@@ -25,8 +25,8 @@ use super::{
     Deps, ProState, devices::{CONTROL_TTL_SECS, clip, is_online}, dispatch, err, err_with, memory, pro_state,
     store::{Core, DeviceRec, TaskRec, valid_id},
     tasks::{
-        ApprovalError, CreateError, NewTask, QUEUE_WAIT_SECS, can_always_allow, create_task, needs_attention,
-        pending_approvals, state_label,
+        ApprovalError, CreateError, NewMessage, NewTask, QUEUE_WAIT_SECS, SendError, can_always_allow, create_task,
+        needs_attention, pending_approvals, send_message, state_label,
     },
 };
 use crate::{
@@ -147,6 +147,7 @@ fn task_summary(core: &Core, rec: &TaskRec, now: i64) -> Value {
         "changedFileCount": rec.changed_files.len(),
         "planDone": rec.plan.iter().filter(|s| matches!(s.status, chalk_protocol::PlanStatus::Done | chalk_protocol::PlanStatus::Skipped)).count(),
         "planTotal": rec.plan.len(),
+        "turnCount": rec.turns,
         "summary": rec.outcome.as_ref().map(|o| clip(&o.summary, 300)).filter(|s| !s.is_empty()),
     }))
 }
@@ -862,6 +863,61 @@ pub async fn task_events(
         .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from_stream(ReceiverStream::new(rx)))
         .unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "internal", "Couldn't open the stream."))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageBody {
+    message: String,
+    #[serde(default)]
+    queue_if_offline: bool,
+}
+
+fn send_error_response(e: SendError, st: &AppState) -> Response {
+    match e {
+        SendError::Pro(state) => super::pro_denied_for_agent(state),
+        SendError::NoTask => not_found(NOT_FOUND_TASK),
+        SendError::Offline { device } => err(StatusCode::CONFLICT, "agent_offline", &offline_explanation(&device)),
+        SendError::Unavailable => err(
+            StatusCode::CONFLICT,
+            "project_unavailable",
+            "The folder for this project is missing on your computer, so your message was not sent. Reconnect it from the Chalk Desktop Agent.",
+        ),
+        SendError::Usage(hit) => crate::limit_response(&hit),
+        SendError::NoModel => err(StatusCode::SERVICE_UNAVAILABLE, "model_unavailable", "Build Pro's model isn't available right now. Try again in a moment."),
+        SendError::QueueFull => err(StatusCode::TOO_MANY_REQUESTS, "queue_full", "Too many requests are waiting for this computer. Try again in a moment."),
+        SendError::Stopping => err(StatusCode::CONFLICT, "task_stopping", "This task is stopping, so it cannot take a new message."),
+        SendError::Invalid(msg) => {
+            let _ = st;
+            err(StatusCode::BAD_REQUEST, "bad_request", &msg)
+        }
+    }
+}
+
+/// `POST /api/buildpro/tasks/{id}/messages` `{ message, queueIfOffline? }`: a chat message while
+/// the task is live steers the assistant; after it ended, the task reopens and continues from the
+/// same session and worktree.
+pub async fn task_message(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<MessageBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let user = match pro(&st, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let Ok(Json(b)) = body else {
+        return err(StatusCode::BAD_REQUEST, "bad_request", "Send {\"message\": \"…\"}.");
+    };
+    let new = NewMessage { task_id: id, message: b.message, queue_if_offline: b.queue_if_offline };
+    match send_message(&st, &user, new) {
+        Ok(rec) => {
+            let view = st.buildpro.read(|core, now| task_view(core, &rec, now));
+            ok_json(StatusCode::ACCEPTED, json!({ "task": view }))
+        }
+        Err(e) => send_error_response(e, &st),
+    }
 }
 
 /// `POST /api/buildpro/tasks/{id}/cancel`

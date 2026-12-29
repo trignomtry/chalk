@@ -4,8 +4,8 @@
 mod common;
 
 use chalk_agent::engine::scripted::ScriptedEngine;
-use chalk_agent::runner::{RunnerContext, TaskMeta, recover_interrupted};
-use chalk_protocol::{AgentEvent, Decision, TaskKind, TaskState};
+use chalk_agent::runner::{RunnerContext, TaskMeta, continue_task_with_control, recover_interrupted, task_channel};
+use chalk_protocol::{AgentEvent, ContinueTask, Decision, TaskKind, TaskLimits, TaskState};
 use common::agent_rt::*;
 use std::sync::Arc;
 use std::time::Duration;
@@ -212,6 +212,116 @@ async fn a_restart_reports_running_tasks_as_interrupted() {
     let start = done.start(TaskKind::Inspect, "look");
     done.run(start).await;
     assert!(recover_interrupted(&done.ctx).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_message_from_the_person_steers_a_running_task() {
+    let engine = ScriptedEngine::builder().text("Starting.").await_message().finish("Finished after steering.").build();
+    let rt = Rt::new(engine).await;
+    let start = rt.start(TaskKind::Inspect, "x");
+    let task = start.task_id.clone();
+    let (handle, join) = rt.spawn(start);
+    rt.wait_state(&task, TaskState::Running).await;
+    handle.send_message("Also rename the variable to total.");
+    let out = within(30, "steered task", join).await.unwrap();
+    assert_eq!(out.state, TaskState::Succeeded, "{out:?}");
+    assert!(out.summary.contains("steering"), "{}", out.summary);
+    let messages = rt.engine.messages();
+    assert!(messages.iter().any(|m| m.contains("rename the variable")), "{messages:?}");
+    assert!(rt.ctx.locks.active(&rt.project_id).is_empty());
+}
+
+#[tokio::test]
+async fn a_transient_engine_failure_is_retried_automatically() {
+    let engine = ScriptedEngine::builder()
+        .fail("The model service could not be reached. Check the computer's connection and try again.")
+        .finish("Recovered after a retry.")
+        .build();
+    let mut rt = Rt::new(engine).await;
+    rt.config(|c| c.retry_base = Duration::from_millis(1));
+    let start = rt.start(TaskKind::Inspect, "x");
+    let task = start.task_id.clone();
+    let out = within(30, "retried task", rt.run(start)).await;
+    assert_eq!(out.state, TaskState::Succeeded, "{out:?}");
+    assert!(out.summary.contains("Recovered"), "{}", out.summary);
+    let messages = rt.engine.messages();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("automatic retry") && messages[0].to_lowercase().contains("could not be reached"), "{}", messages[0]);
+    let retries = rt
+        .sink
+        .events_of(&task)
+        .into_iter()
+        .filter(|e| matches!(e, AgentEvent::Activity { label, .. } if label.contains("Retrying automatically")))
+        .count();
+    assert_eq!(retries, 1, "the retry is visible to the person");
+}
+
+#[tokio::test]
+async fn an_ended_task_can_be_continued_in_the_same_session_and_worktree() {
+    // Inspect continuation: succeeds, keeps the session id, and sends the follow-up as a new turn.
+    let engine = ScriptedEngine::builder().finish("Looked around.").build();
+    let rt = Rt::new(engine).await;
+    let start = rt.start(TaskKind::Inspect, "Explain the project.");
+    let task = start.task_id.clone();
+    let first = within(30, "first turn", rt.run(start)).await;
+    assert_eq!(first.state, TaskState::Succeeded, "{first:?}");
+    let meta = TaskMeta::load(&rt.dev, &task).unwrap().unwrap();
+    let sid = meta.session_id.clone().expect("a session id");
+    let cont = ContinueTask {
+        task_id: task.clone(),
+        project_id: rt.project_id.clone(),
+        kind: TaskKind::Inspect,
+        message: "Now explain src/app.txt too.".into(),
+        context: Some("Project notes.".into()),
+        intent_paths: vec![],
+        expected_branch: None,
+        engine: Some("scripted".into()),
+        llm: Some(llm()),
+        limits: TaskLimits { max_minutes: 5, max_commands: 100 },
+    };
+    let (_handle, rx) = task_channel();
+    let second = within(30, "continued turn", continue_task_with_control(&rt.ctx, cont, rx)).await;
+    assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
+    let specs = rt.engine.specs();
+    assert_eq!(specs.len(), 2, "a second engine run handled the message");
+    assert_eq!(specs[1].resume_session.as_deref(), Some(sid.as_str()), "it resumed the earlier conversation");
+    assert!(specs[1].instruction.contains("Now explain src/app.txt too."), "{}", specs[1].instruction);
+    let finished = rt.sink.events_of(&task).into_iter().filter(|e| matches!(e, AgentEvent::Finished { .. })).count();
+    assert_eq!(finished, 2, "both turns reported an outcome on the same task");
+
+    // Edit continuation: a failed turn's worktree is reused, not recreated from the project.
+    let engine = ScriptedEngine::builder().append("src/app.txt", "extra line\n").finish("Appended a line.").build();
+    let rt = Rt::new(engine).await;
+    rt.verified(chalk_agent::registry::CommandKind::Test, "false", true).await;
+    let start = rt.start(TaskKind::Edit, "Append a line.");
+    let task = start.task_id.clone();
+    let first = within(30, "failed turn", rt.run(start)).await;
+    assert_eq!(first.state, TaskState::Failed, "{first:?}");
+    let wt = rt.repo.join(".chalk-worktrees").join(&task);
+    assert_eq!(std::fs::read_to_string(wt.join("src/app.txt")).unwrap(), "line one\nline two\nextra line\n");
+    let cont = ContinueTask {
+        task_id: task.clone(),
+        project_id: rt.project_id.clone(),
+        kind: TaskKind::Edit,
+        message: "Keep going and make the test pass.".into(),
+        context: None,
+        intent_paths: vec![],
+        expected_branch: None,
+        engine: Some("scripted".into()),
+        llm: Some(llm()),
+        limits: TaskLimits { max_minutes: 5, max_commands: 100 },
+    };
+    let (_handle, rx) = task_channel();
+    let second = within(30, "continued edit", continue_task_with_control(&rt.ctx, cont, rx)).await;
+    assert_eq!(second.state, TaskState::Failed, "{second:?}");
+    let specs = rt.engine.specs();
+    assert_eq!(specs[1].project_root, wt, "the kept worktree was reused");
+    assert_eq!(
+        std::fs::read_to_string(wt.join("src/app.txt")).unwrap(),
+        "line one\nline two\nextra line\nextra line\n",
+        "the earlier unfinished change was built on, not discarded"
+    );
+    assert_eq!(rt.file("src/app.txt"), "line one\nline two\n", "the real project is still untouched after a failed turn");
 }
 
 #[tokio::test]

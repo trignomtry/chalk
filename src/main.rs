@@ -11,12 +11,11 @@ mod computer;
 mod instructure;
 #[allow(dead_code)]
 mod instructure_tools;
-mod daily;
+mod feed_clock;
 #[allow(dead_code)]
 mod docs;
 mod entitlements;
 mod feed;
-mod focus;
 #[allow(dead_code)]
 mod guides;
 mod gentools;
@@ -24,12 +23,14 @@ mod heartbeat;
 mod hotfile;
 #[allow(dead_code)]
 mod intent;
+mod import;
 mod learner;
 mod life_tools;
 #[allow(dead_code)]
 mod materials;
 mod memory;
 mod memstore;
+mod offline_sync;
 mod model;
 mod models;
 #[allow(dead_code)]
@@ -42,11 +43,11 @@ mod routing;
 mod runtime;
 #[allow(dead_code)]
 mod scheduler;
+mod side_chat;
 mod store;
 #[allow(dead_code)]
 mod study;
-#[allow(dead_code)]
-mod today_live;
+mod suggest;
 mod tools;
 mod turn;
 mod usage;
@@ -72,7 +73,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{delete, get, patch, post},
 };
-use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
+use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -81,7 +82,7 @@ use crate::{
     instructure::Canvas,
     learner::{
         CalendarEvent, ChatThread, FeedState, Goal, LearnerData, MemoryItem, Provenance,
-        ReviewItem, StoredMessage, StudySession, Thread, TodayView, add_days, new_id, now,
+        ReviewItem, StoredMessage, StudySession, Thread, add_days, new_id, now,
         session_seconds, today_local,
     },
     model::ModelClient,
@@ -91,7 +92,6 @@ use crate::{
 const INDEX_HTML: &str = include_str!("index.html");
 const APP_JS: &str = include_str!("app.js");
 const MEMORY_UI_JS: &str = include_str!("memory_ui.js");
-const TODAY_LIVE_JS: &str = include_str!("today_live.js");
 const STYLE_CSS: &str = include_str!("style.css");
 const OVERLAYS_JS: &str = include_str!("overlays.js");
 const OVERLAYS_CSS: &str = include_str!("overlays.css");
@@ -103,6 +103,16 @@ const BUILDPRO_JS: &str = include_str!("buildpro.js");
 const BUILDPRO_CSS: &str = include_str!("buildpro.css");
 const TOOLS_JS: &str = include_str!("tools.js");
 const TOOLS_CSS: &str = include_str!("tools.css");
+const SIDE_JS: &str = include_str!("side.js");
+const OFFLINE_JS: &str = include_str!("offline.js");
+const IMPORT_UI_JS: &str = include_str!("import_ui.js");
+/// IBM Plex (SIL Open Font License, see src/fonts/LICENSE), Latin subset.
+const FONTS: [(&str, &[u8]); 4] = [
+    ("plex-sans-400.woff2", include_bytes!("fonts/plex-sans-400.woff2")),
+    ("plex-sans-500.woff2", include_bytes!("fonts/plex-sans-500.woff2")),
+    ("plex-sans-600.woff2", include_bytes!("fonts/plex-sans-600.woff2")),
+    ("plex-mono-400.woff2", include_bytes!("fonts/plex-mono-400.woff2")),
+];
 const FAVICON_SVG: &str = include_str!("favicon.svg");
 const LOGO_MARK_SVG: &str = include_str!("logo-mark.svg");
 const ICON_PNG: &[u8] = include_bytes!("icon.png");
@@ -186,7 +196,7 @@ impl AppState {
     /// Like `model_for`, but every call made through the returned client is counted against
     /// `username`'s usage quota. Use this for anything done on a person's behalf. It routes as
     /// [`routing::Operation::Chat`]; pass the right operation to `model_for_operation` instead
-    /// where the work is something else (memory, heartbeat, Today, browser, Build).
+    /// where the work is something else (memory, heartbeat, feed, browser, Build).
     pub fn model_for_user(&self, username: &str, selected: &str) -> ModelClient {
         self.model_for_operation(username, routing::Operation::Chat, selected)
     }
@@ -469,8 +479,8 @@ async fn run(models_dir: PathBuf) {
     // The life assistant's own 15-minute clock. The old study/canvas worker is intentionally
     // dormant: its code is still here, but it no longer runs or speaks in the conversation.
     heartbeat::spawn(state.clone());
-    // Today briefings and the personal feed are prepared during quiet hours.
-    daily::spawn(state.clone());
+    // The interest feed is prepared during quiet hours and refreshed when stale.
+    feed_clock::spawn(state.clone());
     // Scheduled runs of Chalk Build apps.
     build::schedule::spawn(state.clone());
     // Build Pro's watchdog: time limits, usage metering, Pro cut-off and lost-agent detection.
@@ -493,10 +503,6 @@ async fn run(models_dir: PathBuf) {
         .route(
             "/memory_ui.js",
             get(|| asset_response("memory_ui.js", MEMORY_UI_JS, "text/javascript; charset=utf-8")),
-        )
-        .route(
-            "/today_live.js",
-            get(|| asset_response("today_live.js", TODAY_LIVE_JS, "text/javascript; charset=utf-8")),
         )
         .route(
             "/canvas.js",
@@ -542,6 +548,19 @@ async fn run(models_dir: PathBuf) {
             "/overlays.css",
             get(|| asset_response("overlays.css", OVERLAYS_CSS, "text/css; charset=utf-8")),
         )
+        .route(
+            "/side.js",
+            get(|| asset_response("side.js", SIDE_JS, "text/javascript; charset=utf-8")),
+        )
+        .route(
+            "/offline.js",
+            get(|| asset_response("offline.js", OFFLINE_JS, "text/javascript; charset=utf-8")),
+        )
+        .route(
+            "/import_ui.js",
+            get(|| asset_response("import_ui.js", IMPORT_UI_JS, "text/javascript; charset=utf-8")),
+        )
+        .route("/fonts/{name}", get(font_asset))
         .route(
             "/favicon.svg",
             get(|| asset_response("favicon.svg", FAVICON_SVG, "image/svg+xml")),
@@ -627,6 +646,11 @@ async fn run(models_dir: PathBuf) {
         .route("/api/chat", post(chat))
         .route("/api/chat/turn/{id}", get(chat_turn))
         .route("/api/chat/stop", post(chat_stop))
+        .route("/api/offline/sync", post(offline_sync::sync))
+        .route("/api/side", post(side_chat::start))
+        .route("/api/suggestions/{id}", post(suggest::answer))
+        .route("/api/import/read", post(import::read))
+        .route("/api/import/save", post(import::save))
         .route("/api/call/end", post(call_end))
         .route("/api/activity", get(activity_get))
         .route("/api/calendar", get(calendar_get).post(calendar_create))
@@ -675,15 +699,6 @@ async fn run(models_dir: PathBuf) {
         .route("/api/reviews/{id}/grade", post(review_grade))
         .route("/api/study-science", get(study_science))
         .route("/api/progress", get(progress))
-        .route("/api/today", get(today_view))
-        .route("/api/today/refresh", post(today_refresh))
-        .route("/api/today/one", post(today_live::pin_route).delete(today_live::unpin_route))
-        .route("/api/focus", get(focus::get).post(focus::start_route))
-        .route("/api/focus/{id}", patch(focus::patch_route))
-        .route("/api/focus/{id}/pause", post(focus::pause_route))
-        .route("/api/focus/{id}/resume", post(focus::resume_route))
-        .route("/api/focus/{id}/complete", post(focus::complete_route))
-        .route("/api/focus/{id}/cancel", post(focus::cancel_route))
         .route("/api/feed", get(feed_get))
         .route("/api/feed/refresh", post(feed_refresh))
         .route("/api/feed/items/{id}/vote", post(feed_vote))
@@ -957,6 +972,20 @@ async fn asset_response(
         ],
         static_asset(name, embedded),
     )
+}
+
+async fn font_asset(AxumPath(name): AxumPath<String>) -> Response {
+    match FONTS.iter().find(|(n, _)| *n == name) {
+        Some((_, bytes)) => (
+            [
+                (header::CONTENT_TYPE, "font/woff2"),
+                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            ],
+            *bytes,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn binary_asset(
@@ -1373,10 +1402,7 @@ async fn bootstrap(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         "chatThreads".into(),
         serde_json::to_value(&data.chat_threads).unwrap_or(Value::Array(Vec::new())),
     );
-    obj.insert(
-        "today".into(),
-        serde_json::to_value(&data.today).unwrap_or(Value::Null),
-    );
+    obj.insert("suggestion".into(), suggest::pending(&data));
     obj.insert(
         "feed".into(),
         serde_json::to_value(&data.feed).unwrap_or(Value::Null),
@@ -6031,90 +6057,6 @@ fn reminder_items(data: &LearnerData) -> Vec<Value> {
     out
 }
 
-async fn today_view(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let Some((_, user)) = auth::current_user(&st, &headers) else {
-        return unauthorized();
-    };
-    let data = match load_data(&st, &user.username) {
-        Ok(d) => d,
-        Err(r) => return r,
-    };
-    let today = today_local();
-    let date_label = Local::now().format("%A, %B %-d").to_string();
-    let hour = Local::now().hour();
-    let greeting = if hour < 12 {
-        "Good morning"
-    } else if hour < 18 {
-        "Good afternoon"
-    } else {
-        "Good evening"
-    };
-    let name = data.display_name();
-    // The view for the local day is either today's slot or, right after midnight, the one
-    // prepared for this date during quiet hours. Never show tomorrow's briefing early.
-    let live = if data.today.date == today {
-        data.today.clone()
-    } else if data.today_next.date == today {
-        data.today_next.clone()
-    } else {
-        TodayView::default()
-    };
-    let ready = live.date == today && live.status == "ready" && !live.widgets.is_empty();
-    let view = if ready {
-        live.clone()
-    } else {
-        let mut fallback = daily::fallback_for(&data, &today);
-        fallback.status = if live.status == "generating" {
-            "generating".to_string()
-        } else {
-            "preparing".to_string()
-        };
-        if !live.summary.trim().is_empty() {
-            fallback.summary = live.summary.clone();
-        }
-        fallback
-    };
-    let mut view = view;
-    let at = now();
-    let live = today_live::compose(&data, &mut view, &today, at, |probes| {
-        memory::day_cues(&st.learners, &user.username, &data, probes, 3)
-    });
-    let agenda = today_live::agenda_json(&today_live::events_on(&data, &today));
-    let pending_proposals = data
-        .proposals
-        .iter()
-        .filter(|p| p.status == "pending")
-        .count();
-    let facts = memory::stats(&st.learners, &user.username, "").0;
-    Json(json!({
-        "greeting": greeting,
-        "name": name,
-        "dateLabel": date_label,
-        "date": today,
-        "view": view,
-        "ready": ready,
-        "agenda": agenda,
-        "pendingProposals": pending_proposals,
-        "memoryFacts": facts,
-        "live": live,
-        "feedEnabled": data.settings.feed_enabled,
-        "serverNow": at,
-    }))
-    .into_response()
-}
-
-async fn today_refresh(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let Some((_, user)) = auth::current_user(&st, &headers) else {
-        return unauthorized();
-    };
-    let _ = st.learners.update(&user.username, |d| {
-        d.today.attempted_at = 0;
-        Ok(())
-    });
-    daily::refresh_today(&st, &user.username);
-    Json(json!({ "ok": true, "status": "generating" })).into_response()
-}
-
 async fn feed_get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let Some((_, user)) = auth::current_user(&st, &headers) else {
         return unauthorized();
@@ -6155,7 +6097,7 @@ async fn feed_refresh(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Re
         Ok(true)
     });
     if outcome.ok() == Some(true) {
-        daily::refresh_feed(&st, &user.username);
+        feed_clock::refresh(&st, &user.username);
         Json(json!({ "ok": true, "status": "refreshing" })).into_response()
     } else {
         Json(json!({ "ok": true, "status": "ready", "message": "Your feed is already up to date." })).into_response()
@@ -6224,10 +6166,8 @@ struct SettingsPatch {
     heartbeat_minutes: Option<i64>,
     calendar_feed_url: Option<String>,
     interests: Option<Vec<String>>,
-    today_enabled: Option<bool>,
     feed_enabled: Option<bool>,
     adaptive_ui: Option<bool>,
-    today_notify: Option<bool>,
 }
 
 // ---- proactive workspace --------------------------------------------------------------
@@ -7119,12 +7059,6 @@ async fn settings_patch(
             data.feed.generated_at = 0;
             data.feed.date.clear();
         }
-        if let Some(v) = body.today_enabled {
-            data.settings.today_enabled = v;
-            if v {
-                data.today.attempted_at = 0;
-            }
-        }
         if let Some(v) = body.feed_enabled {
             data.settings.feed_enabled = v;
             if v {
@@ -7134,18 +7068,13 @@ async fn settings_patch(
         if let Some(v) = body.adaptive_ui {
             data.settings.adaptive_ui = v;
         }
-        if let Some(v) = body.today_notify {
-            data.settings.today_notify = v;
-        }
         Ok(data.settings.clone())
     });
-    let refresh_daily = body.interests.is_some()
-        || body.today_enabled == Some(true)
-        || body.feed_enabled == Some(true);
+    let refresh_feed = body.interests.is_some() || body.feed_enabled == Some(true);
     match result {
         Ok(s) => {
-            if refresh_daily {
-                daily::trigger(&st, &user.username);
+            if refresh_feed && s.feed_enabled {
+                feed_clock::refresh(&st, &user.username);
             }
             Json(json!({ "settings": s })).into_response()
         }
@@ -7179,7 +7108,6 @@ async fn export(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response
         "subjects": data.subjects,
         "threads": data.threads,
         "chatThreads": data.chat_threads,
-        "today": data.today,
         "feed": data.feed,
         "memories": data.memories,
         "documents": data.documents,

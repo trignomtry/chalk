@@ -365,6 +365,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/buildpro/tasks", get(client_api::tasks_list).post(client_api::task_create))
         .route("/api/buildpro/tasks/{id}", get(client_api::task_get))
         .route("/api/buildpro/tasks/{id}/events", get(client_api::task_events))
+        .route("/api/buildpro/tasks/{id}/messages", post(client_api::task_message))
         .route("/api/buildpro/tasks/{id}/cancel", post(client_api::task_cancel))
         .route("/api/buildpro/tasks/{id}/approvals/{approval}", post(client_api::task_approval))
 }

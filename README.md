@@ -75,9 +75,20 @@ If you open Chalk at `http://localhost:32786` instead, set `PUBLIC_URL=http://lo
 - The **visible** conversation is never broken up. Under the hood, the model's context is cleared after **two hours without a user message**. Long conversations are selectively compressed: recent turns stay verbatim, a few older turns relevant to the current question are pulled back in, and the rest is summarized and folded into memory without calendar items.
 - When a context window is about to be cleared, its summary is preserved as an `episodic/sessions` memory so a later rolling summary cannot overwrite it.
 
-**A day that starts itself.**
-- The home screen is **Today**, not a calendar grid: a short, human summary and a few cards Chalk chooses from real calendar, follow-up, goal and memory data. There is no separate calendar screen.
-- During your quiet hours the server prepares the next day's briefing in a separate slot, so tonight's view never replaces the day you are still living. It is promoted at midnight, and one APNs note reaches the phone when quiet hours end.
+**Feels like texting a friend.**
+- The home screen is the main thread. Replies arrive as short messages in separate bubbles, with a time when the conversation pauses. *Upcoming* in the sidebar lists the next two weeks from your calendar.
+- There is no daily summary. Once you've chatted a little, Chalk offers one time to text you a morning rundown. If you say yes it becomes an ordinary repeating follow-up; if you say no it never asks again (`src/suggest.rs`).
+
+**Side chat.**
+- For a quick question that has nothing to do with your main thread (⌘J). It can search the web, but it can't read or write your memory, calendar or history, and it is forgotten when you close it (`src/side_chat.rs`).
+
+**Bring your memory from another assistant.**
+- Settings → Import takes a paste or a file (`.md`, `.txt`, `.json`, `.zip`) from Muse, Claude, Duet or anything else. Chalk sorts it into its own categories, and you review every line before it is saved. Lines the model skips are put back in the list, and dated appointments start unticked (`src/import.rs`).
+
+**Works offline in the Mac app.**
+- With `llama-server` (`brew install llama.cpp`) and a `.gguf` model in Downloads, Chalk answers from your Mac when there is no connection, using a local copy of your recent messages, memory and calendar. Those messages join the thread when you're back online. See [`app/README.md`](app/README.md).
+
+**News picked for you.**
 - The **Feed** is current events picked for you: Chalk gathers fresh headlines for your interests (Bing News RSS, with the DuckDuckGo search as a fallback), asks the model once to choose and caption about a dozen, and opens each story in an in-app reader with a Chalk-written rundown (written on first open, then cached). Thumbs up and down teach it your taste. It costs one small model call per refresh and one per story you read; no infinite scroll.
 
 **Threads that stay out of each other's way.**
@@ -131,16 +142,16 @@ python3 -m playwright install chromium
 Chalk starts the bridge automatically (`browser/bridge.py`). If Python or Playwright is missing, the rest of the app keeps working; a browser task simply reports that it could not start.
 
 **A calm, dark interface.**
-- A compact icon rail, one quiet abstract Chalk mark in the header, and focused Today, Chat and Feed views. The mark is deliberately abstract (a chalk stroke, not a face): simple silhouettes and limited colors read at small sizes, while humanoid faces tend to feel uncanny or overpromise.
-- Messages are compact cards with a quiet author line and time; selecting across several messages keeps the copied block readable.
-- The chat starts at the bottom with no scroll animation. While a reply is running, the header and activity row show the server-owned phase (“Thinking”, “Searching the web”, “Writing”).
+- One sidebar (Side chat, Feed, Bits, Upcoming, your threads), one conversation, near-black surfaces with thin edges. Colour is kept for meaning: mint is fine, yellow is waiting, coral is a problem.
+- A blank line in a reply starts a new bubble, up to four; anything long or structured stays in one.
+- The chat starts at the bottom with no scroll animation. While a reply is running, the header and typing dots show the server-owned phase (“Thinking”, “Searching the web”, “Writing”).
 - While a reply is running, concise inline steps show what Chalk is doing (“Searching the web for…”, “Adding to your calendar…”). They disappear when the reply finishes; stored messages show only the final text and result cards.
 - **Adaptive replies** can include one small declarative card — a checklist, timeline, comparison, key numbers or links — placed inside the text. The server parses a tiny line language and hands every client the same structured card; generated JavaScript, HTML and CSS are never executed. Cards are optional and capped at eight lines to keep them token-cheap.
-- Memory and the model selector live inside **Settings**, not in their own tabs. The same settings surface covers Today, Feed, quiet hours, calendar sync, thread memory and devices.
+- Memory and the model selector live inside **Settings**, not in their own tabs. The same settings surface covers the feed, quiet hours, imports, calendar sync, thread memory and devices.
 
 ## Chalk for iPhone and Mac (Tauri 2)
 
-`app/` is one shared **Tauri 2** application for both the Mac and the iPhone, replacing the old native SwiftUI clients. Both apps render the same frontend as the web app — same palette, cards, Today, Chat, Feed, Bits, Build and Settings — in the system WKWebView, with tight, fully round chat bubbles. There is no JavaScript framework or build step.
+`app/` is one shared **Tauri 2** application for both the Mac and the iPhone, replacing the old native SwiftUI clients. Both apps render the same frontend as the web app — same Chat, Feed, Bits, Build and Settings — in the system WKWebView, with tight, fully round chat bubbles. There is no JavaScript framework or build step.
 
 ```bash
 cd app && npm install
@@ -154,7 +165,7 @@ cd app && npm install
 
 The Mac build is universal (Intel + Apple silicon, macOS 13+), ad-hoc signed, and bundles the Chalk Desktop Agent with the native Rust coding engine built in for *Set up this Mac* (`CHALK_SKIP_HELPERS=1` skips it). It keeps its session in an owner-only file in `~/Library/Application Support/Chalk/session`; the iPhone stores its session in the app's private Application Support folder. Sign-in uses Vortice (`/auth/vortice?app=mac|ios`) and the `chalkmac://` / `chalk://` callbacks, then exchanges the one-time code at `/api/auth/app/claim`. There is no pairing code.
 
-The phone has tabs for **Chat, Feed, Bits, Build (Chalk Pro only) and Settings**, with Today opening from the card Chalk posts in chat, shared threads and per-thread memory. It does not run a background timer, location, or periodic fetch: while the app is open it loads the thread and today's briefing; while it is closed, APNs delivers one alert when Chalk has something to say. Push and the Build Pro helper work as before, now through the shared app. See [`app/README.md`](app/README.md) for architecture, development overrides and memory notes.
+On the phone the sidebar becomes a drawer. It does not run a background timer, location, or periodic fetch: while the app is open it loads the thread; while it is closed, APNs delivers one alert when Chalk has something to say. Push and the Build Pro helper work as before, now through the shared app. See [`app/README.md`](app/README.md) for architecture, development overrides and memory notes.
 
 ### Push (optional)
 
@@ -168,15 +179,15 @@ APNS_TOPIC=app.chalk.ios      # the app's bundle id
 APNS_ENV=sandbox              # use production for a TestFlight/App Store build
 ```
 
-The app registers its device token automatically after notification permission is granted. Today-ready notes and heartbeat `notify_user` messages arrive through `api.push.apple.com` using a cached ES256 provider token. Without an APNs key, everything still works; notes simply arrive when the app is opened.
+The app registers its device token automatically after notification permission is granted. Follow-ups and heartbeat `notify_user` messages arrive through `api.push.apple.com` using a cached ES256 provider token. Without an APNs key, everything still works; notes simply arrive when the app is opened.
 
 ## Chalk for Mac
 
-The Mac app is built from the same Tauri 2 project in `app/`. It covers Today, Chat, Feed, Bits, Build and the complete Settings surface, and streams replies from the server so they keep running if the window closes or another thread is selected. The release build writes `mac/build/Chalk-mac-universal.zip`, which the web rail's download button serves at `/download/chalk-mac.zip`. A Linux server can't build the Mac app, so copy that zip to `mac/build/` in the server's checkout (it's git-ignored, so updates leave it alone) or point `CHALK_MAC_DOWNLOAD` at it.
+The Mac app is built from the same Tauri 2 project in `app/`. It covers Chat, Feed, Bits, Build and the complete Settings surface, and streams replies from the server so they keep running if the window closes or another thread is selected. The release build writes `mac/build/Chalk-mac-universal.zip`, which the web rail's download button serves at `/download/chalk-mac.zip`. A Linux server can't build the Mac app, so copy that zip to `mac/build/` in the server's checkout (it's git-ignored, so updates leave it alone) or point `CHALK_MAC_DOWNLOAD` at it.
 
 Chalk Build Pro sets itself up from the Build screen (*Set up this Mac*; afterwards *Add folder…* picks another folder to search): the release build bundles the Chalk Desktop Agent with the native Rust coding engine built in, so nothing is installed by hand (the build adds the Intel Rust target the first time, so that build needs the network). The engine runs in-process, uses in-process file tools and one streaming HTTP/2 connection per model call, and is event-driven so it stays fast and light on battery. The Mac app uses about 31 MB physical footprint for its main process plus WebKit's system processes, and suspends background polling when the window is hidden. See [`app/README.md`](app/README.md) for details and debug environment overrides.
 
-Build tasks no longer lock a project while they run. Each editing task gets a lightweight linked git worktree under `./.chalk-worktrees/<taskId>` with the person's uncommitted work mirrored into it; finished worktrees are applied back **one at a time**, with a normal apply, then a three-way merge, then a second coding-agent pass to reconcile conflicting files. The task screen shows the coding agent's own checklist in plain language, with every command, log line and diff tucked under *Advanced details* for people who want the full picture. See [`docs/BUILD_PRO.md`](docs/BUILD_PRO.md).
+Build is laid out like a chat (an OpenCode-desktop-style sidebar of project conversations, a transcript made of messages, compact tool rows, approvals, plans and outcome cards, and a composer that stays with you). Tasks do not lock a project while they run: each editing task gets a lightweight linked git worktree under `./.chalk-worktrees/<taskId>` with the person's uncommitted work mirrored into it; finished worktrees are applied back **one at a time**, with a normal apply, then a three-way merge, then a second coding-agent pass to reconcile conflicting files. A task is a continuous conversation: messages sent while it works steer the assistant before its next step, and after it finishes, fails, is cancelled or is interrupted you can message it again to continue in the same coding session and kept worktree. Transient model, engine and check failures retry automatically (with visible `retrying` lines, backing off with jitter; fatal errors still stop immediately with a plain explanation), and the state shows the coding agent's own checklist, commands, logs and diffs under *Changes & details*. See [`docs/BUILD_PRO.md`](docs/BUILD_PRO.md).
 
 ## Server-owned chat
 
@@ -186,8 +197,8 @@ The model turn runs in the server process, not the browser tab. `POST /api/chat`
 
 - **Chat:** reply style, Chalk Canvas cards.
 - **Usage:** today's and this month's usage against your limits, the same numbers in every client.
-- **Today & Feed:** turn the briefing and feed on or off, choose interests, send the phone notification, refresh now.
-- **Proactive messages:** master switch, quiet hours (these also define when the next briefing is prepared).
+- **Feed & check-ins:** turn the feed on or off, choose interests, let Chalk text first, quiet hours.
+- **Import:** bring memory from Muse, Claude, Duet or another assistant.
 - **Calendar:** direct-write permission, private iCal feed, `.ics` export.
 - **Memory:** pick a thread, edit its memory as Markdown, or browse it as a list (delete, share, clear, see the index Chalk gets and the migration status); full JSON export under Data, including every thread's entries.
 - **Model:** engine, model, and download progress. **OpenCode Go** is always the default engine and offers DeepSeek V4.1 Flash 1017 (plus any other chat models your key can use) once `OPENCODE_API_KEY` is set. **mistral.rs** and **Ollama** only appear here when `MISTRALRS_ENABLED=1` / `OLLAMA_ENABLED=1` is set on the server. The `trignomtry` account can also save the key from **Settings → Model → OpenCode Go**; Chalk writes it to `.env` and restarts itself.
@@ -264,7 +275,7 @@ Those modules (`study.rs`, `resources.rs`, `instructure*.rs` — the Canvas LMS 
 | Playwright bridge, demo dealership, smoke test | `browser/bridge.py`, `browser/demo_site.py`, `browser/smoke_test.py` |
 | iCal import/export | `src/calendar_ics.rs` |
 | Data model and per-person store | `src/learner.rs` |
-| Today view | `src/daily.rs`, `src/web.rs` |
+| Side chat, import, one-time offer, offline sync | `src/side_chat.rs`, `src/import.rs`, `src/suggest.rs`, `src/offline_sync.rs` |
 | Interest feed, in-app reader, thumbs | `src/feed.rs`, `src/web.rs` |
 | HTTP server and API | `src/main.rs` |
 | Web UI | `src/index.html`, `src/app.js`, `src/style.css` |

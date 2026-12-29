@@ -643,6 +643,29 @@ async fn model_auth_error_fails_plainly_and_fast() {
 }
 
 #[tokio::test]
+async fn transient_model_errors_are_retried_until_the_call_succeeds() {
+    let h = harness().await;
+    h.mock.script(vec![
+        Turn::error(503, "provider temporarily unavailable"),
+        Turn::error(429, "slow down"),
+        Turn::error(500, "upstream hiccup"),
+        Turn::text("Recovered after the transient failures."),
+    ]);
+    let (session, mut rx) = start(&engine(), h.edit_spec("anything")).await;
+    let events = drive(&session, &mut rx, allow_all).await;
+    let EngineEvent::Finished { summary } = events.last().unwrap() else { panic!("expected Finished: {}", dump(&events)) };
+    assert!(summary.contains("Recovered"), "{summary}");
+    assert_eq!(terminals(&events), 1);
+    let retries: Vec<u32> = events
+        .iter()
+        .filter_map(|e| if let EngineEvent::Retry { attempt, .. } = e { Some(*attempt) } else { None })
+        .collect();
+    assert_eq!(retries, vec![1, 2, 3], "each transient failure emits a visible retry");
+    assert_eq!(h.mock.turn_requests().len(), 4, "three failed calls and one success");
+    session.shutdown().await;
+}
+
+#[tokio::test]
 async fn model_server_error_stops_retrying_and_fails_plainly() {
     let h = harness().await;
     h.mock.fail_all(500, "upstream exploded");

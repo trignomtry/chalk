@@ -3,6 +3,7 @@ mod auth;
 mod call;
 mod computer;
 mod native;
+mod offline;
 mod voice;
 #[cfg(target_os = "macos")]
 mod local_agent;
@@ -251,6 +252,13 @@ pub fn run() {
             local_agent::local_agent_restart_service,
             local_agent::local_agent_refresh_if_needed,
             local_agent::local_agent_install_dev_tools,
+            offline::offline_status,
+            offline::offline_select,
+            offline::offline_pick,
+            offline::offline_start,
+            offline::offline_stop,
+            offline::offline_cancel,
+            offline::offline_chat,
         ])
         .on_window_event(|window, event| {
             if window.label() == "call" && matches!(event, tauri::WindowEvent::Destroyed) {
@@ -294,6 +302,8 @@ pub fn run() {
             let computer_inner = inner.clone();
             app.manage(AppState { inner });
             app.manage(voice::VoiceState::default());
+            app.manage(offline::OfflineState::default());
+            offline::watch_idle(app.handle().clone());
             native::install_push();
             computer::spawn(computer_inner);
             Ok(())
@@ -301,6 +311,9 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Chalk")
         .run(|app_handle, event| {
+            if matches!(event, RunEvent::Exit) {
+                offline::stop(app_handle, &app_handle.state::<offline::OfflineState>());
+            }
             #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
             if let RunEvent::Opened { urls } = event {
                 if let Ok(inner) = {

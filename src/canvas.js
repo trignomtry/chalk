@@ -295,7 +295,7 @@
         case 'button': {
           const b = node('button', `btn cv-button ${n.style === 'primary' ? 'primary' : n.style === 'danger' ? 'danger' : ''}`, n.label); b.type = 'button';
           b.onclick = async () => {
-            if (n.confirm && !window.confirm(n.confirm)) return;
+            if (n.confirm && !(await window.uiConfirm(n.confirm, { confirmLabel: n.label || 'Continue', danger: n.style === 'danger' }))) return;
             applyReply(await send(n.event, scope));
           };
           return b;

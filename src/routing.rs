@@ -1,6 +1,6 @@
 //! Tier-aware model routing.
 //!
-//! Operations: chat, memory, heartbeat, today, browser, build, buildPro and safety (the small
+//! Operations: chat, memory, heartbeat, feed, browser, build, buildPro and safety (the small
 //! reviewer that checks AppleScript before computer control runs it).
 //!
 //! Which model answers a request depends on *what is being done* (an [`Operation`]) and *who is
@@ -62,8 +62,8 @@ pub enum Operation {
     Memory,
     /// Proactive wake-ups and follow-ups.
     Heartbeat,
-    /// The Today briefing and the interest feed.
-    Today,
+    /// The interest feed. Older `routing.json` files call this `today`.
+    Feed,
     /// The browser sub-agent.
     Browser,
     /// Chalk Build: generating apps and their AI calls.
@@ -79,7 +79,7 @@ impl Operation {
         Operation::Chat,
         Operation::Memory,
         Operation::Heartbeat,
-        Operation::Today,
+        Operation::Feed,
         Operation::Browser,
         Operation::Build,
         Operation::BuildPro,
@@ -91,7 +91,7 @@ impl Operation {
             Operation::Chat => "chat",
             Operation::Memory => "memory",
             Operation::Heartbeat => "heartbeat",
-            Operation::Today => "today",
+            Operation::Feed => "feed",
             Operation::Browser => "browser",
             Operation::Build => "build",
             Operation::BuildPro => "buildPro",
@@ -100,7 +100,11 @@ impl Operation {
     }
 
     pub fn from_id(id: &str) -> Option<Operation> {
-        Operation::ALL.into_iter().find(|o| o.id().eq_ignore_ascii_case(id.trim()))
+        let id = id.trim();
+        if id.eq_ignore_ascii_case("today") {
+            return Some(Operation::Feed);
+        }
+        Operation::ALL.into_iter().find(|o| o.id().eq_ignore_ascii_case(id))
     }
 
     /// The route alias a new `routing.json` starts with: `chalk-chat`, `chalk-build-pro`, …
@@ -109,7 +113,7 @@ impl Operation {
             Operation::Chat => "chalk-chat",
             Operation::Memory => "chalk-memory",
             Operation::Heartbeat => "chalk-heartbeat",
-            Operation::Today => "chalk-today",
+            Operation::Feed => "chalk-feed",
             Operation::Browser => "chalk-browser",
             Operation::Build => "chalk-build",
             Operation::BuildPro => "chalk-build-pro",
@@ -279,7 +283,14 @@ impl HotConfig for RoutingTable {
     /// A file's settings replace the built-in defaults one by one: editing a single field never
     /// resets the others. A `null` alias removes that alias.
     fn parse(text: &str) -> Result<Self, String> {
-        let given: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let mut given: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        // The feed's route used to be called `today`; keep honouring files written then.
+        if let Some(routes) = given.get_mut("routes").and_then(Value::as_object_mut)
+            && let Some(old) = routes.remove("today")
+            && !routes.contains_key("feed")
+        {
+            routes.insert("feed".into(), old);
+        }
         let mut merged = serde_json::to_value(RoutingTable::default()).map_err(|e| e.to_string())?;
         merge_defaults(&mut merged, given);
         if let Some(aliases) = merged.get_mut("aliases").and_then(Value::as_object_mut) {
@@ -552,7 +563,7 @@ mod tests {
         let pro_memory = pick(Operation::Memory, Tier::Pro);
         assert_eq!((pro_memory.model.as_str(), pro_memory.max_tokens, pro_memory.think), ("pro-memory", 4_096, Think::Low));
         // No Pro model named => the server model (the safe production default).
-        for op in [Operation::Heartbeat, Operation::Today, Operation::Browser, Operation::Build] {
+        for op in [Operation::Heartbeat, Operation::Feed, Operation::Browser, Operation::Build] {
             assert_eq!(pick(op, Tier::Pro).model, "server-model", "{}", op.id());
             assert_eq!(pick(op, Tier::Free).model, "server-model", "{}", op.id());
         }
@@ -619,10 +630,10 @@ mod tests {
         assert_eq!(r.route(Operation::Chat, Tier::Free), Route::default());
         assert_eq!(r.route(Operation::BuildPro, Tier::Pro).max_tokens, Some(32_768));
         // null means "use the server's", and a null alias removes it.
-        fs::write(&path, r#"{ "routes": { "chat": { "pro": { "maxTokens": null } } }, "aliases": { "chalk-today": null, "mine": "memory" } }"#).unwrap();
+        fs::write(&path, r#"{ "routes": { "chat": { "pro": { "maxTokens": null } } }, "aliases": { "chalk-feed": null, "mine": "memory" } }"#).unwrap();
         r.invalidate();
         assert_eq!(r.route(Operation::Chat, Tier::Pro).max_tokens, None);
-        assert_eq!(r.table().operation_for_alias("chalk-today"), None);
+        assert_eq!(r.table().operation_for_alias("chalk-feed"), None);
         assert_eq!(r.table().operation_for_alias("mine"), Some(Operation::Memory));
         assert_eq!(r.table().operation_for_alias("chalk-chat"), Some(Operation::Chat));
         // Broken or invalid edits keep what was working.

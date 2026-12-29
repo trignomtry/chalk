@@ -1430,7 +1430,7 @@ pub fn chat_context(
     }
 }
 
-/// The memory block for a heartbeat, follow-up or briefing: the main scope and shared memory
+/// The memory block for a heartbeat or follow-up: the main scope and shared memory
 /// only, with retrieval driven by `focus` (what the run is about).
 pub fn background_context(
     store: &LearnerStore,
@@ -1438,31 +1438,12 @@ pub fn background_context(
     data: &LearnerData,
     focus: &str,
 ) -> String {
-    background_block_text(store, username, data, focus, true)
-}
 
-/// Like [`background_context`] for a model call that has no tools (the daily briefing).
-pub fn briefing_context(
-    store: &LearnerStore,
-    username: &str,
-    data: &LearnerData,
-    focus: &str,
-) -> String {
-    background_block_text(store, username, data, focus, false)
-}
-
-fn background_block_text(
-    store: &LearnerStore,
-    username: &str,
-    data: &LearnerData,
-    focus: &str,
-    tools: bool,
-) -> String {
     let threads = thread_infos(data);
     let result = with_store(store, username, |t| {
         seed(t, data, MS_GENERAL)?;
         let corpus = memstore::corpus_in(t, &threads)?;
-        let p = memstore::prompt::background_block(&corpus, focus, t.now(), tools);
+        let p = memstore::prompt::background_block(&corpus, focus, t.now());
         t.touch(&p.entry_ids)?;
         Ok(p.text)
     });
@@ -1822,24 +1803,5 @@ mod tests {
         assert!(!exported["scopes"][a.as_str()]["entries"].as_array().unwrap().is_empty());
         assert!(exported["scopes"]["general"]["entries"].is_array());
         let _ = std::fs::remove_dir_all(dir);
-    }
-}
-
-/// Facts that matter for today's plan, each with the reason it surfaced. See
-/// `memstore::cues`. Empty when the structured store is not active.
-pub fn day_cues(
-    store: &LearnerStore,
-    username: &str,
-    data: &LearnerData,
-    probes: &[memstore::cues::Probe],
-    limit: usize,
-) -> Vec<memstore::cues::Cue> {
-    let threads = thread_infos(data);
-    match with_store(store, username, |t| {
-        let corpus = memstore::corpus_in(t, &threads)?;
-        Ok(memstore::cues::cues_in(&corpus, t.now(), probes, limit))
-    }) {
-        Some(Ok(v)) => v,
-        _ => Vec::new(),
     }
 }

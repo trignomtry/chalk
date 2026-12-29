@@ -71,7 +71,7 @@ restating a thread fact only adds a ref.
 5. A short "how to use memory" note telling the model to call `search_memory` before asking the
    person to repeat something, and to file new facts with a category, subcategory and keywords.
 
-Heartbeat, follow-up and Today runs use `background_context` / `briefing_context`, which retrieve
+Heartbeat and follow-up runs use `background_context`, which retrieve
 against the run's focus (the day's agenda, the thread being reviewed) and read the main scope and
 `shared` only. Runs without memory tools get a variant of the header that says more is stored than
 is shown.
@@ -111,7 +111,7 @@ Deterministic and local: no embedding model, no vector store, no model call insi
 - The **main thread** reads `general` and `shared`, and finds other threads' `thread`-visibility
   entries on demand (`search_memory` with `scope: "all"` or `thread:<title>`), or automatically when
   the request is clearly about that thread's subject.
-- **Background** runs (heartbeat, follow-ups, Today) read `general` and `shared` only.
+- **Background** runs (heartbeat, follow-ups) read `general` and `shared` only.
 - **`sealed`** entries are returned to the thread that owns them and nowhere else; they are not even
   summarised in the index.
 - **Archived threads'** entries are readable only by an explicit person action (the UI), never by

@@ -91,6 +91,11 @@ pub struct RunnerConfig {
     pub max_summary_chars: usize,
     /// Start tasks that arrive without a model endpoint (only meaningful for engines that need none).
     pub allow_missing_llm: bool,
+    /// How many automatic retries the runner makes when the engine fails transiently, starts
+    /// slowly or stops unexpectedly mid-task. Model calls retry inside the engine first.
+    pub max_turn_retries: u32,
+    /// First pause before a runner-level retry; doubles up to 15 seconds.
+    pub retry_base: Duration,
 }
 
 impl Default for RunnerConfig {
@@ -120,6 +125,8 @@ impl Default for RunnerConfig {
             minute: Duration::from_secs(60),
             max_summary_chars: 1500,
             allow_missing_llm: false,
+            max_turn_retries: 6,
+            retry_base: Duration::from_secs(1),
         }
     }
 }
@@ -210,6 +217,9 @@ impl RunnerContext {
 pub enum TaskControl {
     /// The person cancelled it.
     Cancel,
+    /// The person sent a message in the task's chat: steer the assistant with it before its next
+    /// model call (or after it finishes its current step).
+    Message(String),
     /// The person answered an approval (or the external-change pause). `answer` is set when the
     /// approval was a question from the engine.
     Resolve { approval_id: String, decision: Decision, answer: Option<serde_json::Value> },
@@ -232,6 +242,9 @@ impl TaskHandle {
     }
     pub fn resolve_with_answer(&self, approval_id: impl Into<String>, decision: Decision, answer: Option<serde_json::Value>) {
         let _ = self.tx.send(TaskControl::Resolve { approval_id: approval_id.into(), decision, answer });
+    }
+    pub fn send_message(&self, text: impl Into<String>) {
+        let _ = self.tx.send(TaskControl::Message(text.into()));
     }
     pub fn shutdown(&self) {
         let _ = self.tx.send(TaskControl::Shutdown);
@@ -256,7 +269,29 @@ pub async fn run_task(ctx: &RunnerContext, start: StartTask) -> Outcome {
 
 /// Run one task to its end. Returns the same [`Outcome`] that was sent in the `Finished` event.
 pub async fn run_task_with_control(ctx: &RunnerContext, start: StartTask, control: mpsc::UnboundedReceiver<TaskControl>) -> Outcome {
-    run::execute(ctx, start, control).await
+    run::execute(ctx, start, control, Vec::new()).await
+}
+
+/// Like [`run_task_with_control`], with messages that arrived before the runner was started
+/// (a task that waited for a free slot on this computer). They are delivered to the engine as
+/// steering once it is running.
+pub async fn run_task_with_control_and_messages(
+    ctx: &RunnerContext,
+    start: StartTask,
+    control: mpsc::UnboundedReceiver<TaskControl>,
+    initial_messages: Vec<String>,
+) -> Outcome {
+    run::execute(ctx, start, control, initial_messages).await
+}
+
+/// Reopen an ended task with another message from the person. The agent continues the same
+/// coding session and worktree (carrying any unapplied changes), then verifies and reports again.
+pub async fn continue_task_with_control(
+    ctx: &RunnerContext,
+    cont: chalk_protocol::ContinueTask,
+    control: mpsc::UnboundedReceiver<TaskControl>,
+) -> Outcome {
+    run::continue_task(ctx, cont, control).await
 }
 
 /// Refuse a task without running anything (for example when the computer is busy): emits
@@ -473,6 +508,186 @@ pub(crate) async fn preflight(ctx: &RunnerContext, start: &StartTask) -> Result<
     }
     let engine_id = engine.id().to_string();
     Ok(Prepared { project, engine, engine_id, lease, baseline, worktree, isolation_note })
+}
+
+/// Preflight for another chat turn of a task that already ran. It re-checks the project, grants
+/// and branch, then either reuses the task's kept worktree (so unfinished work is built on, not
+/// thrown away) or makes a fresh one when the previous turn's changes were already applied.
+pub(crate) async fn preflight_continue(
+    ctx: &RunnerContext,
+    start: &StartTask,
+    prior_state: TaskState,
+) -> Result<Prepared, String> {
+    let project = {
+        let mut reg = ctx.registry.lock().await;
+        if reg.get(&start.project_id).is_none() {
+            return Err("That project is not connected on this computer (any more), so nothing was continued.".to_string());
+        }
+        match reg.verify_available(&start.project_id).await {
+            Ok(Availability::Available) => {}
+            Ok(other) => {
+                let project = reg.get(&start.project_id).cloned().ok_or("The project disappeared.")?;
+                return Err(unavailable_reason(&project, &other));
+            }
+            Err(e) => return Err(format!("Chalk could not check the project folder: {e}")),
+        }
+        reg.get(&start.project_id).cloned().ok_or_else(|| "The project disappeared.".to_string())?
+    };
+    let root = project.path.clone();
+    if git::is_repo(&root).await {
+        let status = git::status(&root).await.map_err(|e| format!("Chalk could not read the repository state: {e}"))?;
+        if let Some(expected) = start.expected_branch.as_deref() {
+            match status.branch.as_deref() {
+                Some(b) if b == expected => {}
+                Some(b) => {
+                    return Err(format!(
+                        "You are on the branch \"{b}\", but the task expected \"{expected}\". Chalk never switches branches by itself: switch back, or start a new chat instead."
+                    ));
+                }
+                None => {
+                    return Err("The repository is not on a branch right now (a detached commit), but the task expected one. Chalk never switches branches by itself.".to_string());
+                }
+            }
+        }
+    } else if let Some(expected) = start.expected_branch.as_deref() {
+        return Err(format!("The task expected the branch \"{expected}\", but this folder is not a git repository."));
+    }
+    let wanted = start.engine.clone().or_else(|| ctx.dev.load_config().ok().and_then(|c| c.default_engine));
+    let engine = match wanted.as_deref() {
+        Some(id) => ctx
+            .engines
+            .get(id)
+            .ok_or_else(|| format!("This computer has no coding engine called \"{id}\", so nothing was continued."))?,
+        None => ctx
+            .engines
+            .ids()
+            .first()
+            .and_then(|id| ctx.engines.get(id))
+            .ok_or_else(|| "No coding engine is set up on this computer, so nothing was continued.".to_string())?,
+    };
+    let info = engine.info().await;
+    if !info.available {
+        return Err(format!(
+            "The coding engine \"{}\" is not available on this computer{}",
+            info.name,
+            info.note.map(|n| format!(": {n}")).unwrap_or_else(|| ".".to_string())
+        ));
+    }
+    if start.llm.is_none() && !ctx.config.allow_missing_llm {
+        return Err("Chalk Cloud did not include a model for this turn, so nothing was continued.".to_string());
+    }
+    let policy: Policy = project.policy();
+    if policy.mode(Capability::ReadFiles) == GrantMode::Deny {
+        return Err("Reading files is turned off for this project, so the task can't continue.".to_string());
+    }
+    if start.kind == TaskKind::Edit {
+        if policy.mode(Capability::EditFiles) == GrantMode::Deny {
+            return Err("Editing files is turned off for this project, so the task can't continue.".to_string());
+        }
+        if policy.mode(Capability::ExecuteCommands) == GrantMode::Deny {
+            return Err("Running commands is turned off for this project, so an editing task can't continue.".to_string());
+        }
+    }
+    let is_git = git::is_repo(&root).await;
+    let engine_id = engine.id().to_string();
+    if start.kind == TaskKind::Edit && is_git {
+        let canonical = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        let existing = kept_worktree(&ctx.dev, &start.task_id).filter(|wt| wt.repo == canonical && wt.task_id == start.task_id);
+        let (wt, reuse, isolation_note) = match existing {
+            Some(wt) => (wt, true, "Continuing in this task's existing copy of the project; earlier unfinished changes are kept.".to_string()),
+            None => {
+                let wt = match Worktree::create(&root, &start.task_id).await {
+                    Ok(wt) => wt,
+                    Err(e) => {
+                        // Fall back to the real folder like a fresh task does.
+                        return preflight_continue_plain(ctx, &project, engine, engine_id, start).await.map_err(|_| {
+                            format!("A separate copy of the project could not be made for this task and the project could not be used directly: {e}")
+                        });
+                    }
+                };
+                (wt, false, "Working in a separate copy of the project. Your files are only changed when the task is done.".to_string())
+            }
+        };
+        let lease = ctx
+            .locks
+            .acquire_isolated(&project.id, &start.task_id, start.kind, &start.intent_paths)
+            .map_err(|conflict| conflict.reason)?;
+        let baseline = if reuse {
+            match Baseline::load(&ctx.dev, &start.task_id) {
+                Ok(Some(b)) => b,
+                _ => {
+                    let b = Baseline::capture(&wt.path).await.map_err(|e| format!("Chalk could not record the project's current state: {e}"))?;
+                    let _ = b.save(&ctx.dev, &start.task_id);
+                    b
+                }
+            }
+        } else {
+            let b = Baseline::capture(&wt.path).await.map_err(|e| format!("Chalk could not record the project's current state: {e}"))?;
+            if let Err(e) = b.save(&ctx.dev, &start.task_id) {
+                eprintln!("chalk-agent: could not save the baseline for {}: {e}", start.task_id);
+            }
+            b
+        };
+        if let Err(e) = save_worktree(&ctx.dev, &start.task_id, &wt) {
+            eprintln!("chalk-agent: could not save the worktree record for {}: {e}", start.task_id);
+        }
+        return Ok(Prepared {
+            project,
+            engine,
+            engine_id,
+            lease,
+            baseline,
+            worktree: Some(wt),
+            isolation_note: Some(isolation_note),
+        });
+    }
+    // Inspect tasks and folders without git work directly in the project; a successful previous
+    // turn gets a new baseline, otherwise the old one is kept so earlier changes stay counted.
+    let lease = ctx
+        .locks
+        .acquire(&project.id, &start.task_id, start.kind, &start.intent_paths)
+        .map_err(|conflict| conflict.reason)?;
+    let reuse_baseline = !matches!(prior_state, TaskState::Succeeded | TaskState::CompletedUnverified);
+    let baseline = match if reuse_baseline { Baseline::load(&ctx.dev, &start.task_id).ok().flatten() } else { None } {
+        Some(b) => b,
+        None => {
+            let b = Baseline::capture(&root).await.map_err(|e| format!("Chalk could not record the project's current state: {e}"))?;
+            if let Err(e) = b.save(&ctx.dev, &start.task_id) {
+                eprintln!("chalk-agent: could not save the baseline for {}: {e}", start.task_id);
+            }
+            b
+        }
+    };
+    let isolation_note = if start.kind == TaskKind::Edit && !is_git {
+        Some("This folder is not a git repository, so the task works directly in it and other edits wait until it finishes.".to_string())
+    } else {
+        None
+    };
+    Ok(Prepared { project, engine, engine_id, lease, baseline, worktree: None, isolation_note })
+}
+
+async fn preflight_continue_plain(
+    ctx: &RunnerContext,
+    project: &Project,
+    engine: Arc<dyn CodingEngine>,
+    engine_id: String,
+    start: &StartTask,
+) -> Result<Prepared, String> {
+    let lease = ctx
+        .locks
+        .acquire(&project.id, &start.task_id, start.kind, &start.intent_paths)
+        .map_err(|conflict| conflict.reason)?;
+    let baseline = Baseline::capture(&project.path).await.map_err(|e| format!("Chalk could not record the project's current state: {e}"))?;
+    let _ = baseline.save(&ctx.dev, &start.task_id);
+    Ok(Prepared {
+        project: project.clone(),
+        engine,
+        engine_id,
+        lease,
+        baseline,
+        worktree: None,
+        isolation_note: Some("Working directly in the project because a separate worktree could not be made.".to_string()),
+    })
 }
 
 // ───────────────────────────── small shared helpers ─────────────────────────────

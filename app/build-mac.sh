@@ -23,6 +23,8 @@ AGENT_DIR="$ROOT/crates/chalk-agent"
 # Proc macros built for macOS 12+ by the macOS 27 linker won't load; see macos-link.sh.
 export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$APP_DIR/macos-link.sh"
 
+"$APP_DIR/sync-ui.sh"
+
 for tool in xcodebuild lipo codesign ditto npm; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "Missing $tool. Install Xcode and Node.js." >&2

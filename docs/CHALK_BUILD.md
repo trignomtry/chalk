@@ -235,7 +235,7 @@ around the clock to hit the chat limit) and exist to stop runaway loops and abus
 * **Model use is metered at the model client**, not at call sites: a `ModelClient` made with
   `AppState::model_for_user(user, …)` counts the prompt before the call (refusing with a friendly
   error once the quota is gone) and the generated text as it streams. Chat, heartbeats, follow-ups,
-  Today and Feed, summaries, the browser sub-agent, Chalk Build generation and app AI calls all
+  the feed, summaries, the browser sub-agent, Chalk Build generation and app AI calls all
   use it, so a new feature cannot forget to be counted. Tokens are estimated (4 characters ≈ 1
   token; inline images count as a flat 1,000 characters).
 * **Other enforcement points:** chat messages and photos (`POST /api/chat`), web searches and page

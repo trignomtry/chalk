@@ -90,6 +90,8 @@ pub enum EngineEvent {
     /// Token usage so far: **cumulative totals for the session**, not a delta (so a lost event never
     /// undercounts and the last value wins).
     Usage { input_tokens: u64, output_tokens: u64 },
+    /// A transient model error is about to be retried (shown to the person; not terminal).
+    Retry { attempt: u32, max_attempts: u32, reason: String, wait_secs: u64 },
     Finished { summary: String },
     Failed { error: String },
     Interrupted,
