@@ -523,6 +523,7 @@ fn service_files_keep_the_agent_from_restarting_in_a_loop_after_unpairing() {
     // A login service starts with a bare PATH; the plist gives it the agent's own folder and
     // the usual places projects keep their tools.
     assert!(plist.contains("<key>PATH</key>") && plist.contains("/usr/local/bin") && plist.contains("/opt/homebrew/bin"), "{plist}");
+    assert!(plist.contains("<key>ProcessType</key>\n    <string>Interactive</string>"), "builds must not run throttled: {plist}");
     assert!(cli::launchd_plist(exe, &dev, true).contains(chalk_agent::devdir::HOME_ENV));
     let unit = cli::systemd_unit(exe, &dev, false);
     assert!(unit.contains("Restart=on-failure") && unit.contains("RestartPreventExitStatus=3"), "{unit}");

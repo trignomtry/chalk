@@ -854,6 +854,59 @@ async fn a_slow_command_moves_to_the_background_and_its_result_still_arrives() {
 }
 
 #[tokio::test]
+async fn waiting_for_a_command_in_a_loop_is_replaced_by_waiting_for_its_result() {
+    let h = harness().await;
+    let install = json!({ "command": "echo $$ > job.pid; sleep 4; echo installed-it", "background": true });
+    h.mock.script(vec![Turn::tool("shell", install)]);
+    let (session, mut rx) = start(&engine(), h.edit_spec("install it")).await;
+    // The loop names the process, so it can only be written once the command runs (the call that
+    // starts it takes 1.5 seconds).
+    let next = async {
+        let file = h.repo.path.join("job.pid");
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&file).ok().and_then(|t| t.trim().parse::<u32>().ok()) {
+                break pid;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        h.mock.push(Turn::shell(&format!("while kill -0 {pid} 2>/dev/null; do sleep 1; done; echo LOOP-RAN")));
+        h.mock.push(Turn::text("Waiting for the install."));
+        h.mock.push(Turn::text("It is installed."));
+    };
+    let (events, ()) = tokio::join!(drive(&session, &mut rx, allow_all), next);
+    session.shutdown().await;
+    assert_eq!(summary(&events), "It is installed.");
+    let turns = h.mock.turn_requests();
+    assert!(turns[2].tool_results()[1].contains("was not run"), "{:?}", turns[2].tool_results());
+    let last = turns[3].prompt_text();
+    assert!(last.contains("<background-result") && last.contains("installed-it") && !last.contains("LOOP-RAN\n"), "{last}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn editing_a_script_does_not_break_the_run_that_is_using_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = harness().await;
+    let filler = "# a comment that makes the script longer than what bash reads at once\n".repeat(400);
+    common::write(&h.repo.path, "build.sh", &format!("#!/bin/bash\n# first\nsleep 3\n{filler}echo old-build-complete\n"));
+    std::fs::set_permissions(h.repo.path.join("build.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let build = json!({ "command": "./build.sh", "timeout": 1000 });
+    let script = vec![
+        Turn::read("build.sh"),
+        Turn::tool("shell", build),
+        Turn::edit("build.sh", "# first\n", "if true; then echo 'a line that moves everything after it'; fi\n"),
+        Turn::text("Waiting for the build."),
+        Turn::text("Built."),
+    ];
+    let events = run(&h, script).await;
+    assert_eq!(summary(&events), "Built.");
+    let last = h.mock.turn_requests().pop().unwrap().prompt_text();
+    assert!(last.contains("old-build-complete") && !last.contains("failed with exit code"), "{last}");
+    assert!(common::read(&h.repo.path, "build.sh").contains("moves everything"));
+    assert_eq!(std::fs::metadata(h.repo.path.join("build.sh")).unwrap().permissions().mode() & 0o777, 0o755);
+}
+
+#[tokio::test]
 async fn long_output_keeps_its_end_and_a_child_holding_the_output_does_not_block() {
     let h = harness().await;
     let started = std::time::Instant::now();

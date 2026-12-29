@@ -25,6 +25,7 @@ use chalk_protocol::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -686,6 +687,13 @@ struct Pending {
     ask: AskInfo,
     effects: Effects,
     asked: Instant,
+}
+
+/// Is this only about files with secrets that lie outside the project?
+fn outside_secret(ask: &AskInfo, root: &Path) -> bool {
+    let shown_root = crate::util::display_path(root);
+    let outside = |p: &String| (p.starts_with("~/") || p.starts_with('/')) && !Path::new(p).starts_with(root) && !Path::new(p).starts_with(&shown_root);
+    ask.kind == ApprovalKind::SensitiveFile && !ask.paths.is_empty() && ask.paths.iter().all(outside)
 }
 
 /// A changed file the engine has not accounted for (yet).
@@ -1375,9 +1383,10 @@ impl Run<'_> {
     }
 
     async fn expire_approvals(&mut self) -> Option<End> {
-        let timeout_after = self.ctx.config.approval_timeout;
+        let config = &self.ctx.config;
+        let patience = |ask: &AskInfo| if outside_secret(ask, &self.root) { config.outside_secret_timeout.min(config.approval_timeout) } else { config.approval_timeout };
         let expired: Vec<String> =
-            self.pending.iter().filter(|(_, p)| p.asked.elapsed() >= timeout_after).map(|(id, _)| id.clone()).collect();
+            self.pending.iter().filter(|(_, p)| p.asked.elapsed() >= patience(&p.ask)).map(|(id, _)| id.clone()).collect();
         for id in expired {
             let Some(p) = self.pending.remove(&id) else { continue };
             let task_id = self.task_id();
@@ -1390,7 +1399,7 @@ impl Run<'_> {
             }
             self.log_system("Nobody answered in time, so the request was refused.");
             if let Some(req) = p.engine_req {
-                self.deny(&req, "Nobody answered in time, so this was refused. Choose another way.").await;
+                self.deny(&req, "Nobody answered in time, so this was refused. Go on without it; if the result depends on it, say so in your final message.").await;
             }
             self.refresh_state(None);
         }

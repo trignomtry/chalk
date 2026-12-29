@@ -35,6 +35,8 @@ const BASE: &str = "You are an AI agent running in Chalk Build, a coding agent h
 
 # Checking the result
 - After changing code, run the quickest check that would catch a mistake: the project's build or type check, and the tests that cover what you changed. Nothing else checks your work afterwards, so what you run is what the user can rely on.
+- Prefer quick checks: a type check, a debug build for this computer, the tests that matter. Release builds, packaging for several platforms and installing are slow: do them only if the user asked for it or the request can't be met without it, and then once, at the end.
+- Finish all your edits before you start a slow build. An edit made while it runs means building again.
 - If a check fails because of your change, fix it. If it failed before your change or is unrelated, leave it and say so.
 - Remove temporary files you created.
 

@@ -145,6 +145,38 @@ pub(super) fn display(inner: &Inner, path: &Path) -> String {
     }
 }
 
+fn is_script(path: &Path, text: &str) -> bool {
+    text.starts_with("#!") || path.extension().is_some_and(|e| ["sh", "bash", "zsh"].iter().any(|s| e == *s))
+}
+
+/// Put new content in place of an existing file by renaming. A shell reads its script while it
+/// runs, so changing a script in place breaks a build that is running it; this way that build keeps
+/// the old version. Fails, changing nothing, where a rename would do more than that.
+fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let real = std::fs::canonicalize(path)?;
+    let meta = std::fs::metadata(&real)?;
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
+        return Err(std::io::Error::other("the file has other names"));
+    }
+    if meta.permissions().readonly() {
+        return Err(std::io::Error::other("the file is read-only"));
+    }
+    let tmp = real.with_file_name(format!(".chalk-{}.tmp", crate::util::random_hex(6)));
+    let done = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(bytes))
+        .and_then(|()| std::fs::set_permissions(&tmp, meta.permissions()))
+        .and_then(|()| std::fs::rename(&tmp, &real));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
 /// Text of a file, and how to write it back unchanged where it isn't edited.
 pub(super) struct TextFile {
     /// With `\n` line endings and without a byte-order mark.
@@ -184,6 +216,9 @@ impl TextFile {
         }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("Could not create the folder for {shown}: {e}"))?;
+        }
+        if is_script(path, &out) && replace(path, out.as_bytes()).is_ok() {
+            return Ok(());
         }
         std::fs::write(path, out).map_err(|e| format!("Could not write {shown}: {e}"))
     }

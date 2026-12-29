@@ -72,6 +72,9 @@ pub struct RunnerConfig {
     pub log_flush_interval: Duration,
     /// An approval nobody answers is refused after this long.
     pub approval_timeout: Duration,
+    /// The same for a look at secrets outside the project (`~/.ssh`, for example). Tasks rarely
+    /// need that and can go on without it, so a person who is away must not hold them up for long.
+    pub outside_secret_timeout: Duration,
     /// How long the safety reviewer model gets to answer a flagged request before the person is
     /// asked instead.
     pub review_timeout: Duration,
@@ -106,6 +109,7 @@ impl Default for RunnerConfig {
             progress_interval: Duration::from_secs(15),
             log_flush_interval: Duration::from_millis(300),
             approval_timeout: Duration::from_secs(30 * 60),
+            outside_secret_timeout: Duration::from_secs(2 * 60),
             // A busy computer or a slow model answer must not turn ordinary work into a question
             // for the person.
             review_timeout: Duration::from_secs(30),

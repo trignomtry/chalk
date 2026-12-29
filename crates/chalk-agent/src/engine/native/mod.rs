@@ -75,7 +75,7 @@ impl Default for NativeOptions {
             max_model_retries: 20,
             max_request_bytes: 900_000,
             shell_foreground: Duration::from_secs(2 * 60),
-            background_wait: Duration::from_secs(15 * 60),
+            background_wait: Duration::from_secs(60 * 60),
             extra_env: Vec::new(),
         }
     }

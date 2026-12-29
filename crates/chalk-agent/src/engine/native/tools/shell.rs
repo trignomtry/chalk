@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-const MAX_FOREGROUND: Duration = Duration::from_secs(10 * 60);
+/// Longer than this and the command goes on in the background: calls made together return together,
+/// so one long command would hold up the results of all the others.
+const MAX_FOREGROUND: Duration = Duration::from_secs(2 * 60);
 /// A command that writes more than this is stuck in a loop.
 const MAX_OUTPUT: u64 = 512 * 1024 * 1024;
 const SHOWN_HEAD: usize = 8 * 1024;
@@ -27,7 +29,7 @@ pub(super) fn definition(inner: &Inner) -> Value {
     define(
         "shell",
         &format!(
-            "Run a command with {} in the user's own environment. Use it for builds, tests, git and other programs; use read, grep, glob and edit for files.\n\n- Each call starts a fresh shell in the working directory; use `workdir` instead of `cd`. Nothing can be typed into a running command.\n- After `timeout` milliseconds (default {}, at most {}) a command that is still running moves to the background: it is not stopped, and you receive its result in a `<background-result>` message when it ends. Go on with other work, or end your response to wait for it. Don't poll or sleep.\n- Set `background: true` only for something that should keep running, such as a dev server. It is stopped when the task ends.\n- Long output is shortened and saved to a file, so don't pipe builds or tests through head, tail or grep: that also hides whether they failed.\n- Quote paths that contain spaces. Chain dependent commands with `&&`; run independent ones as parallel calls.",
+            "Run a command with {} in the user's own environment. Use it for builds, tests, git and other programs; use read, grep, glob and edit for files.\n\n- Each call starts a fresh shell in the working directory; use `workdir` instead of `cd`. Nothing can be typed into a running command.\n- After `timeout` milliseconds (default {}, at most {}) a command that is still running moves to the background: it is not stopped, and you receive its result in a `<background-result>` message when it ends. Go on with other work, or end your response to wait for it: you are called again with the result. Never write a loop or `sleep` that waits for it.\n- Set `background: true` only for something that should keep running, such as a dev server. It is stopped when the task ends. Start builds, tests and installs normally, not with this.\n- Long output is shortened and saved to a file, so don't pipe builds or tests through head, tail or grep: that also hides whether they failed.\n- Quote paths that contain spaces. Chain dependent commands with `&&`; run independent ones as parallel calls.",
             inner.shell.name,
             secs * 1000,
             MAX_FOREGROUND.as_millis()
@@ -132,6 +134,20 @@ pub(super) async fn run(inner: &Arc<Inner>, args: &Value) -> Tool {
         }
         None => inner.project_root.clone(),
     };
+    if let Some(job) = inner.jobs.all().into_iter().find(|j| j.exit.borrow().is_none() && waits_for(&command, j.group)) {
+        // From now on the end of the model's answer waits for it, also if it was started as a server.
+        let mut place = job.place.lock().unwrap_or_else(|e| e.into_inner());
+        if job.exit.borrow().is_none() {
+            *place = Place::Promoted;
+            return Ok(Outcome::ok(format!(
+                "This waiting loop was not run, because it isn't needed: {} has been running for {} and its result is sent to you when it ends. If there is other work to do, do it now. If not, end your response with one short sentence, and you are called again with the result. Output so far:\n{}",
+                job.id,
+                human(job.started.elapsed()),
+                shown_output(&job)
+            ))
+            .detail("Waiting for the running command"));
+        }
+    }
     let judged = announced(args);
     let title = format!("Run {}", truncate_chars(util::first_line(&command), 120));
     inner.request_permission(PermissionKind::Shell, title, Some(judged.clone()), Vec::new()).await?;
@@ -190,6 +206,16 @@ pub(super) async fn run(inner: &Arc<Inner>, args: &Value) -> Tool {
         _ => "The command was stopped".into(),
     };
     Ok(if ok { Outcome::ok(text) } else { Outcome::fail(text) }.detail(detail))
+}
+
+/// Is this command nothing but a loop that waits for that job to end? (A loop that waits for a
+/// server to say it is ready is something else.)
+fn waits_for(command: &str, group: i32) -> bool {
+    let words: Vec<&str> = command.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
+    let group = group.to_string();
+    let has = |w: &str| words.contains(&w);
+    let loops = matches!(words.first(), Some(&"while" | &"until")) && has("sleep") && has("done");
+    loops && (has("kill") || has("ps")) && has(&group)
 }
 
 fn quote(path: &str) -> String {
@@ -384,6 +410,14 @@ mod tests {
     fn terminal_noise_is_removed() {
         assert_eq!(clean("\u{1b}[31mred\u{1b}[0m\r\n10%\r50%\r100%\ndone"), "red\n100%\ndone");
         assert_eq!(clean("\u{1b}]0;title\u{7}x"), "x");
+    }
+
+    #[test]
+    fn loops_that_wait_for_a_job_are_recognised() {
+        assert!(waits_for("while kill -0 12279 2>/dev/null; do sleep 5; done; echo done; tail -80 /x/tmp/sh_7b55d8c3.txt", 12279));
+        for other in ["until grep -q ready /x/tmp/sh_7b55d8c3.txt; do sleep 2; done", "tail -3 /x/tmp/sh_7b55d8c3.txt", "kill 12279", "while kill -0 122790; do sleep 5; done", "make && while kill -0 12279; do sleep 1; done", "until curl -s localhost:3000; do sleep 1; done"] {
+            assert!(!waits_for(other, 12279), "{other}");
+        }
     }
 
     #[test]

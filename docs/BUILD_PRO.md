@@ -436,9 +436,13 @@ returns them as `memory[]`. If the memory store is not active for a person the s
     request (old tool output first, then a summary that keeps the person's own words). A request refused as
     too large is shortened and sent again instead of ending the task. nginx refuses bodies over 1 MB unless
     `client_max_body_size` is raised, hence the 900 KB.
+  * *Speed.* The LaunchAgent's `ProcessType` is `Interactive`. Everything a task runs inherits it, and
+    `Background` confines builds to the efficiency cores (about 14 times slower in a measurement).
   * *Commands.* Output goes to a file; the model sees its beginning and end. A command that takes longer
-    than two minutes (or the `timeout` it asked for) moves to the background and its result is delivered
-    when it ends; the task doesn't finish while one is awaited.
+    than two minutes (or a shorter `timeout` it asked for) moves to the background and its result is delivered
+    when it ends; the task doesn't finish while one is awaited. A shell loop that waits for a running
+    command is not run; the result is delivered the same way. Scripts are replaced by renaming, so an
+    edit never breaks a build that is running them.
   * *Edits* match exactly, or with only typographic, trailing-space or whole-block indentation differences;
     a patch is applied completely or not at all; `write` refuses to replace a file somebody else changed
     since it was read.

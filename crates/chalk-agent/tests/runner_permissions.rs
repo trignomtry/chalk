@@ -290,6 +290,29 @@ async fn an_unanswered_approval_times_out_and_is_refused() {
     assert!(rt.sink.logs(&task).contains("Nobody answered"));
 }
 
+#[tokio::test]
+async fn a_look_at_secrets_outside_the_project_does_not_hold_the_task_up_for_long() {
+    let engine = ScriptedEngine::builder().ask_shell("grep Host ~/.ssh/config", "").ask_shell("cat .env", "").finish("done").build();
+    let mut rt = Rt::new(engine).await;
+    rt.config(|c| c.outside_secret_timeout = std::time::Duration::from_millis(300));
+    let start = rt.start(TaskKind::Edit, "x");
+    let task = start.task_id.clone();
+    let (handle, join) = rt.spawn(start);
+    // The first is refused by itself; the project's own file waits for the person.
+    let own = loop {
+        if let Some(a) = rt.sink.approvals(&task).into_iter().nth(1) {
+            break a;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    assert_eq!(rt.engine.replies().len(), 1, "only the outside one ran out");
+    assert!(!rt.engine.replies()[0].allow);
+    handle.resolve(own.id, Decision::Approve);
+    within(30, "task", join).await.unwrap();
+    assert!(rt.engine.replies()[1].allow);
+}
+
 // ───────────────────────────── safety reviewer agent ─────────────────────────────
 
 fn review_llm(base_url: &str) -> LlmEndpoint {

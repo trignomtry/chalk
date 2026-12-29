@@ -976,6 +976,10 @@ pub fn service_path(exe: &Path) -> String {
 
 /// The macOS LaunchAgent that runs `chalk-agent run`. It only keeps the agent alive while the
 /// credentials file exists, so an unpaired or revoked computer does not restart in a loop.
+///
+/// `ProcessType` must stay `Interactive`: everything a task runs inherits it, and `Background`
+/// confines builds and tests to the efficiency cores with throttled disk access, which makes them
+/// ten times slower and more. A process can't lift that limit from inside.
 pub fn launchd_plist(exe: &Path, dev: &DevDir, home_override: bool) -> String {
     let home_entry = if home_override {
         format!("        <key>{HOME_ENV}</key>\n        <string>{}</string>\n", xml_escape(&dev.root().to_string_lossy()))
@@ -1012,7 +1016,7 @@ pub fn launchd_plist(exe: &Path, dev: &DevDir, home_override: bool) -> String {
     <key>ThrottleInterval</key>
     <integer>30</integer>
     <key>ProcessType</key>
-    <string>Background</string>
+    <string>Interactive</string>
 </dict>
 </plist>
 ",
