@@ -1108,7 +1108,17 @@ fn install_service(env: &CliEnv, out: &mut (dyn Write + Send), enable: bool, pri
             // an error if there is none, which does not matter), so the new one starts fresh with
             // the current program and pairing.
             let _ = std::process::Command::new("launchctl").args(["bootout", &format!("gui/{uid}/{SERVICE_LABEL}")]).output();
-            std::process::Command::new("launchctl").args(["bootstrap", &format!("gui/{uid}"), &path.to_string_lossy()]).status()
+            // `bootout` returns before the old copy is gone, and until then `bootstrap` fails.
+            let start = || std::process::Command::new("launchctl").args(["bootstrap", &format!("gui/{uid}"), &path.to_string_lossy()]).output();
+            let mut result = start();
+            for _ in 0..40 {
+                if !matches!(&result, Ok(o) if !o.status.success()) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                result = start();
+            }
+            result.map(|o| o.status)
         } else {
             std::process::Command::new("sh").args(["-c", &enable_cmd]).status()
         };
