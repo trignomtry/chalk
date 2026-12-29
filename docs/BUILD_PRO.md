@@ -15,29 +15,33 @@ agent is the Rust crate `crates/chalk-protocol` (the source of truth for those t
                                         model proxy (keys stay here)         runs git, tests, edits locally
 ```
 
-## Worktrees: many tasks, one project
+## Where a task works
 
-Editing tasks do **not** work directly in the person's checked-out folder. The Desktop Agent creates
-a lightweight linked git worktree under `./.chalk-worktrees/<taskId>` (the same object database, no
-second clone), mirrors any uncommitted work into it, and the coding engine runs there. Every task
-gets its own copy, so two tasks can work on the same project — even the same files — without one
-waiting for the other.
+A task works **directly in the project folder**, like a colleague at the same desk. Its changes are
+there as soon as they are made, and they stay there however the task ends: finished, cancelled, out of
+time or interrupted. Nothing has to be "applied", and no test decides whether the person gets the work.
 
-When a task finishes and its checks pass, the agent applies its changes back to the real working
-tree. **Only one worktree is applied at a time.** The agent tries a normal `git apply`; if the
-project moved on, it does a three-way merge with the person's index backed up and restored around
-it; if hunks conflict, a second coding-agent pass is asked to reconcile the files (read and edit
-only, no commands). The worktree is removed only after its changes are safely in the project. A
-task that fails, is cancelled or cannot be applied keeps its worktree, and the task says where it
-is. Uncommitted changes in the project are never reset, stashed or overwritten; `.chalk-worktrees/`
-is added to the repository's local exclude file, never to a tracked `.gitignore`.
+The one exception is a second editing task that would get in the way of one that is still running in the
+same git repository. It gets a linked git worktree under `./.chalk-worktrees/<taskId>`, with the
+uncommitted work mirrored into it. When it finishes, its changes are merged into the project, one task
+at a time: `git apply`, then a three-way merge with the person's index backed up and restored around it,
+then a short coding-agent pass that reconciles conflicting files (read and edit only). The worktree is
+removed only after its changes are safely in the project; a task that ended early or could not be merged
+keeps it, and the task says where it is. `.chalk-worktrees/` is added to the repository's local exclude
+file, never to a tracked `.gitignore`.
+
+Uncommitted changes in the project are never reset, stashed or overwritten.
+
+The person can edit, commit or switch branch while a task runs. The task is **not** paused: the
+assistant is told what moved and goes on, and the result lists changes the task did not make as somebody
+else's.
 
 ## Responsibilities
 
 | Piece | Owns | Never does |
 |---|---|---|
 | **Chalk Cloud** `src/buildpro/` | sign-in, Pro entitlement checks, usage metering, device pairing and tokens, project *metadata* mirror, task queue/orchestration, task + event history, the model proxy, push notifications, memory coordination | execute code, touch the user's files, hold provider keys in the agent's reach |
-| **Desktop Agent** `crates/chalk-agent` | local workspace authorization, project registry, path/command policy, worktrees and apply, change monitoring, running the engine, git/test verification, diffs | listen on a port, accept commands except from Chalk Cloud over its own outbound connection, widen its own permissions remotely |
+| **Desktop Agent** `crates/chalk-agent` | local workspace authorization, project registry, path/command policy, worktrees and merging, change monitoring, running the engine, recording what checks showed, diffs | listen on a port, accept commands except from Chalk Cloud over its own outbound connection, widen its own permissions remotely |
 | **Engine adapter** `chalk-agent::engine` | start/stream/cancel one coding run behind a trait; the native Rust implementation (`engine::native`) | decide policy (the agent does) |
 | **Project registry** `chalk-agent::registry` | cached project identity and knowledge (path, git identity, language, commands, summaries, freshness) | act as the source of truth: the filesystem and Git always win |
 | **Memory** `src/memstore/` | durable summaries/decisions per project (`project` category) | store source code |
@@ -55,8 +59,7 @@ is added to the repository's local exclude file, never to a tracked `.gitignore`
 * Remote clients can connect only repositories *discovered inside folders the person authorised*.
 * Ordinary work inside the project (reads, searches that cannot see a sensitive file, edits,
   builds, tests and everyday shell commands) runs quietly in the native engine without a permission
-  round-trip or prompt. A `grep`-style search into a folder that contains sensitive files is flagged
-  instead of running silently.
+  round-trip or prompt. A search leaves sensitive files out and tells the model which ones.
 * Anything the fast local checks flag — sensitive files (`.env`, keys, credentials), writes outside
   the project, destructive commands (reset --hard, clean, rm -rf outside build dirs, force push,
   branch switches…), pushes, deploys, network access, installs, remote code, privilege escalation
@@ -68,31 +71,31 @@ is added to the repository's local exclude file, never to a tracked `.gitignore`
   remembered and their content stays redacted from logs, events and diffs (listed as "changed
   (content hidden)"). The only hard refusals are the project's own grants set to `deny` (and a
   reviewer's clear refusal).
-* Nothing is hard-denied by the engine. All of the native engine's tools are enabled (`read`, `glob`, `grep`,
-  `edit`/`write`/`patch`, `shell`, `webfetch`, `websearch`, `generate_image`, `skill`, `subagent`, Code
-  Mode `execute`, the todo checklist and the question tool).
+* Shell commands run in the person's own login environment (their real `HOME`, `PATH` and tool settings),
+  because builds, git and package managers don't work without it. Variables whose names look like
+  secrets (tokens, keys, passwords) are removed first, and every command still goes through the checks
+  above.
 * Push/deploy/destructive approvals and questions can never be pre-approved forever: the person is
   asked each time the safety reviewer escalates one. A question approval carries `form.fields`; its
   answer is sent back as `answer` (an object keyed by field) and relayed to the coding engine.
-* The engine runs with its own config/data directories inside the agent's dev directory, bound to
-  127.0.0.1 with a per-run password, with the model reached only through the cloud's metered proxy.
-* The working tree is never reset, stashed or cleaned by Chalk. External changes pause the task.
+* The engine runs inside the agent process and keeps its files inside the agent's dev directory. The model
+  is reached only through the cloud's metered proxy.
+* The working tree is never reset, stashed or cleaned by Chalk.
 
 ## Task lifecycle
 
-`queued → preflight → running ⇄ waiting_approval / paused → applying → (final)`; a final task can be reopened into a new turn by a chat message (`queued` again, same history). Final states: `succeeded` (engine
-finished and every check that could run passed), `completed_unverified` (finished, but nothing could
-confirm it — no tests/build), `failed`, `cancelled`, `interrupted` (agent or connection lost; work so far is
-preserved), `rejected` (refused before starting). Before the checks run, the agent stops any command the
-engine left running in the background (its shells run in process groups of their own and are tracked by
-the native engine). Each verification command may run 30 minutes; one that runs out of time, or is killed by the system,
-is neither a pass nor a failure: the check is `not_run`, the note says why, and the task is at best
-`completed_unverified`. A task that changed no files runs no checks. When the build or tests fail, the failure
-output is sent back to the coding engine, which gets another turn to fix it and the checks run again; the task
-only ends as failed if the checks still fail when no further progress is made or the time limit is reached. A
-successful editing task spends its last moments applying its worktree to the real project before it reports
-`succeeded`; other clients see "Applying the changes to your project" while that happens. The cloud never
-reports success because the agent process stopped; it reports what the agent verified.
+`queued → preflight → running ⇄ waiting_approval → (applying) → (final)`; a final task can be reopened into a new turn by a chat message (`queued` again, same history). Final states: `succeeded` (finished, and
+the assistant's last build or test run after its last edit passed), `completed_unverified` (finished,
+shown as "Done": no check ran, or the last one failed; the outcome says which), `failed` (the engine
+could not go on, or a limit was reached), `cancelled`, `interrupted` (agent or connection lost),
+`rejected` (refused before starting). `applying` only occurs for a task with its own worktree. `paused`
+is no longer used by current agents.
+
+**Checks are the assistant's job**, as in OpenCode: it runs what fits the change, reads the output and
+fixes what it broke. Chalk runs no build or test of its own and never sends a finished answer back for
+another round. It watches the commands the assistant runs, recognises builds and tests (and the project's
+own known commands), and records the last result of each; a result from before the last edit doesn't
+count. The cloud never reports success because the agent process stopped; it reports what was seen.
 
 If the agent is offline, a task is **not** started: the client gets `409 agent_offline` with a plain
 explanation ("I can still talk about the project from what I last knew, but I can't read, change or test
@@ -144,8 +147,7 @@ activeTaskId? }` (`usable` = device online and freshness not `unavailable`).
 ### Tasks
 * `POST /api/buildpro/tasks` `{ projectId, instruction, kind?: "edit"|"inspect", intentPaths?: [string],
   parentTaskId?, queueIfOffline?: bool }` → `202 { task: Task }`. Errors: `409 agent_offline`,
-  `409 project_unavailable`, `404`, `429 usage_limit`. Another task in the same project does not block it:
-  editing tasks run in their own worktrees.
+  `409 project_unavailable`, `404`, `429 usage_limit`. Another task in the same project does not block it.
 * `GET /api/buildpro/tasks?projectId=&limit=&before=` → `{ tasks:[TaskSummary] }`
 * `GET /api/buildpro/tasks/{id}` → `{ task: Task }` (includes `outcome` and, when present, `outcome.diff.patch`).
 * `GET /api/buildpro/tasks/{id}/events?offset=0` → NDJSON, one `EventEnvelope` per line (`{seq,at,event}` with
@@ -173,7 +175,7 @@ headAfter?, commandsRun, elapsedSecs, offlineNote? }`. `PlanStep` is `{title, st
 `pending|in_progress|done|skipped`: the coding agent's own plain-language checklist, updated as it works.
 A `question` approval carries `form: { fields: [{ key, label, description?, type, options?, multiple?,
 custom?, required?, default? }] }`; answer it with `answer: { <key>: value }`.
-`stateLabel` is human text ("Working…", "Waiting for your OK", "Done — verified", "Done — not verified",
+`stateLabel` is human text ("Working…", "Waiting for your OK", "Done — verified", "Done",
 "Stopped: your computer went offline", …).
 
 ### Model proxy (agent only)
@@ -191,10 +193,9 @@ engine before its next model call. Messages sent after it ended reopen the same 
 turn did not reach the project, and verifies/report a new outcome while the server continues the
 event sequence and keeps the earlier turns in the log. A follow-up that fails before starting ends
 the turn as failed with the reason. Retries are visible to the person as `retry` events and are
-never hidden: the native engine retries transient model errors (429, 408, 5xx, connection drops,
-empty answers) up to 20 times with jittered backoff and `Retry-After`; the runner restarts a failed
-engine start or nudges a transiently failed turn up to 6 times; failed checks get up to 6 repair
-turns. Fatal problems (bad credentials, exhausted allowance, refused requests) still fail at once
+never hidden: the native engine retries transient model errors (429, 408, 5xx, dropped or silent
+connections) up to 20 times with jittered backoff and `Retry-After`, and the runner restarts a failed
+engine start or nudges a transiently failed turn. Fatal problems (bad credentials, exhausted allowance, refused requests) still fail at once
 with a plain explanation.
 
 ## Chat integration
@@ -259,7 +260,7 @@ Chalk for Mac carries everything Build Pro needs, so a person never installs the
 * **Inspect tasks** end `succeeded` only when the engine finished and the agent verified the repository was
   not modified (`verification.repoChanged == false`, build/tests `not_available`). If an Inspect task changed
   anything it is `failed` with an explanation. Edit tasks end `succeeded` only when at least one check
-  passed and none failed, `completed_unverified` when no check could run, `failed` otherwise.
+  passed and none failed, and `completed_unverified` otherwise. A failed check never makes an edit `failed`.
 * `Verification.undeclaredChanges` are changes the task itself made beyond its declared `intentPaths`
   (shown as "also changed beyond the files you listed"); `externalChanges` are changes the agent could not
   attribute to the task (shown as "something changed outside this task"). Neither names who made them.
@@ -319,10 +320,9 @@ Chalk for Mac carries everything Build Pro needs, so a person never installs the
   Pro meter has room; only then is a task counted (`buildProTasks`) and the `start_task` command queued.
   A refusal costs nothing and queues nothing. An online start must be picked up within 2 minutes (then
   `rejected`); once delivered it has 3 further minutes to report.
-* **No project lock.** Editing tasks no longer block each other. The agent runs each one in its own
-  linked worktree and applies finished worktrees to the real project one at a time, reconciling
-  conflicts with a second coding-agent pass (see *Worktrees* above). `intentPaths` remain advisory:
-  they tell the person and the change monitor what the task expected to touch.
+* **No project lock.** Editing tasks no longer block each other (see *Where a task works* above).
+  `intentPaths` remain advisory: they tell the person and the change monitor what the task expected to
+  touch, and whether two running tasks would get in each other's way.
 * **Task token.** `ctt.<task>.<secret>`, scoped to one task, valid until three times the task's time limit
   (the clock backstop below) plus ten minutes from its start, dead the moment the task is final or its owner
   loses Chalk Pro. Only its hash is stored; the
@@ -341,13 +341,12 @@ Chalk for Mac carries everything Build Pro needs, so a person never installs the
 * **Watchdog** (every 10 s; `BuildProHub::tick` can be called directly with the hub clock moved). Per live
   task: stop at the maximum duration (90 min) or command count (800), or when a Build Pro minutes, commands or
   model-token quota is exhausted (`offlineNote` says which). The maximum duration is **working time**: the
-  agent leaves out waiting for the person (approvals, pauses), waiting for another task's engine to start,
-  the project's own checks after the engine finished, and time the computer slept, and reports it as
+  agent leaves out waiting for the person, waiting for another task's engine to start, and time the
+  computer slept, and reports it as
   `progress.limitSecs`; the agent stops the task itself when it runs out, and the server steps in two minutes
   after that (older agents: the server's own active time). Whatever is reported, a task is stopped once three
   times its limit has passed by the clock. 15 minutes before the time limit the agent
-  sends the engine a wrap-up reminder to stop exploring, clean scratch files, rebuild generated artifacts,
-  run checks and report; after 90 s of silence add a "lost contact" note
+  sends the engine a wrap-up reminder to finish the change it is making, remove temporary files and report; after 90 s of silence add a "lost contact" note
   (a running task is **not** declared dead while the agent may still be running it); after 10 minutes of
   silence mark it `interrupted` ("your computer went offline"). Anything the computer reports later revives
   it. Finished logs leave memory after 5 minutes (they stay on disk and stream from there); finished tasks are
@@ -404,55 +403,48 @@ returns them as `memory[]`. If the memory store is not active for a person the s
 ### Known limits
 
 * Worktrees need a git repository with at least one commit. A non-git folder (or a repository with no
-  commits yet) falls back to the old behaviour: the task works directly in the folder and an
-  overlapping edit waits for it.
+  commits yet) can't have a second copy, so an edit that overlaps a running one is refused with the reason.
 * A conflicting apply is reconciled by a second coding-agent pass. If no model is available for that
   pass, the apply fails, the task says so, and the worktree is kept so nothing is lost.
 * **Build caches.** Ignored caches that already exist in the project (`target/`,
   `node_modules/`, Gradle/Next/etc.) are symlinked into the task's worktree so it starts warm.
   Sensitive ignored files such as `.env` are never linked. Chalk does not manage Cargo build
-  directories itself: if several tasks build the same Rust project at once they share Cargo's lock,
-  so a machine that runs many agents in parallel may want its own per-worktree `build-dir` setup.
-* **Checks cover what changed.** A check is skipped when no file of its language changed (a CSS
-  edit does not run `cargo test`), and the detected `cargo build` / `cargo test` are narrowed to
-  the Cargo packages the task touched (`--manifest-path`; a changed path dependency of the root
-  also rebuilds the root); a narrowed `cargo build` runs as `cargo check`, since the tests compile the
-  code anyway. One task's checks run at a time on a computer, under `nice`, with `CARGO_BUILD_JOBS` at half
-  the processors unless set, and a failed check goes back to the engine at most three times.
+  directories itself: if several tasks build the same Rust project at once they share Cargo's lock.
 * **Load.** By default the agent runs one task per 8 GB of memory (one to three) and holds up to five more
   as `queued` (a `task_state` of `queued`: the server keeps it, counts no time and extends its start window);
   a queued task can be cancelled before it starts. Coding engines start one at a time. While any task runs or
   waits, macOS is kept from idle sleep (`caffeinate -i`), and the Mac app defers updating (and so restarting)
   the agent until it has no tasks.
-* **Follow-ups.** `start_task.parentTaskId` names the task a follow-up continues. If that task's worktree was
-  kept (it failed, hit its limit or could not be applied), the agent applies its changes to the new worktree
-  before the engine starts and tells the engine so; once the follow-up's changes reach the project, the
-  earlier worktree is removed. A task whose changes were applied leaves nothing to carry over.
+* **Follow-ups.** `start_task.parentTaskId` names the task a follow-up continues. If that task kept a
+  worktree with unmerged work, a follow-up edit first puts that work into the project (when it still
+  fits), or tells the engine where it is.
 * **Continuous chats.** `steer_task` messages are buffered by the runner while the engine starts,
-  waits for an approval or is paused, then delivered before the next model call. `continue_task`
-  resumes the engine's saved session id and keeps the task's worktree/baseline when the previous
-  turn left unapplied work, so "keep going" after a failure continues from the same files and
-  conversation instead of starting over.
-* **Native coding engine.** `chalk-agent::engine::native` runs the whole coding loop inside the
-  agent process: one streaming HTTP/2 chat-completions call at a time to Chalk's metered proxy, and
-  in-process tools (`read`, `write`, `edit`, `patch`, `glob`, `grep`, `shell`, `webfetch`,
-  `websearch`, `todowrite`/`todoread`, `question`, `subagent`, `skill`, `execute` Code Mode and
-  `generate_image`) with no child engine, no loopback server, no SSE reconnect protocol, no PTY
-  helper and no per-run database. Requests run at maximum reasoning (`reasoning_effort: max`,
-  matching the OpenCode desktop default), and the main agent plus its `general` / `explore`
-  subagents follow OpenCode desktop's default agent restrictions (tools enabled by default;
-  `.env`/`.env.*` reads outside `.env.example` ask first; `explore` is read-only and `general`
-  helpers cannot ask the person directly). Independent tool calls in one model turn run in
-  parallel, and a pooled HTTP/2 client is shared across tasks. File tools use direct Rust I/O
-  (grep uses an in-process regex; glob walks without spawning `find`), so ordinary tasks pay no
-  process-startup cost and stay off the CPU between model chunks. Sessions are event-driven and
-  idle with no timers or polling. The task token lives only in memory, is never in a shell
-  environment and is redacted from events and logs; conversation state is saved mode 0600 under
-  the task's engine folder. Shells run in their own process groups with `TMPDIR` inside the task's
-  engine folder, `CARGO_BUILD_JOBS` at half the processors, and are stopped on interrupt/shutdown/
-  `stop_background`. The stall watchdog (20 minutes without progress) restarts its clock after a
-  wait for an answer, so an approval that took long does not get the task stopped as stalled the
-  moment it is answered.
+  or waits for an approval, then delivered before the next model call. `continue_task`
+  resumes the engine's saved session id and works where the previous turn left off, so "keep going"
+  continues from the same files and conversation instead of starting over. The outcome covers all turns
+  since the task's baseline.
+* **Native coding engine.** `chalk-agent::engine::native` runs the whole coding loop inside the agent
+  process and follows OpenCode's Build agent: the same kind of prompt, tools and loop, at maximum
+  reasoning. Tools: `read`, `glob`, `grep`, `edit`, `write`, `patch`, `shell`, `webfetch`, `websearch`,
+  `todowrite`, `question`, `subagent`, and `skill` when the project has skills. Independent calls in one
+  answer run in parallel. What makes it dependable:
+  * *An answer counts as finished only when it is.* One cut off by the output limit is continued, a tool
+    call that was cut off is not run but asked for again, a connection that ends early is retried, an
+    empty answer is questioned, and so is a final message that only announces the next step or leaves the
+    assistant's own to-do list open (once each). The same call 12 times in a row stops the task.
+  * *Long conversations.* The history is compacted before it exceeds the context window or 900 KB per
+    request (old tool output first, then a summary that keeps the person's own words). A request refused as
+    too large is shortened and sent again instead of ending the task. nginx refuses bodies over 1 MB unless
+    `client_max_body_size` is raised, hence the 900 KB.
+  * *Commands.* Output goes to a file; the model sees its beginning and end. A command that takes longer
+    than two minutes (or the `timeout` it asked for) moves to the background and its result is delivered
+    when it ends; the task doesn't finish while one is awaited.
+  * *Edits* match exactly, or with only typographic, trailing-space or whole-block indentation differences;
+    a patch is applied completely or not at all; `write` refuses to replace a file somebody else changed
+    since it was read.
+  * Sessions are saved (mode 0600) after every step, so an interrupted task resumes with its history. The
+    task token lives only in memory and is redacted from events and logs. Commands run in process groups of
+    their own and are stopped with the task. A model call with no data for 5 minutes is retried twice.
 * **Context window.** The cloud tells the agent the model's context window (`contextWindow` on the
   route in `routing.json`, else the known size of the model), so the engine compacts its history
   only when it is really full. Too small a window made it forget what it had just read, re-read

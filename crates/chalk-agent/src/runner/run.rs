@@ -6,8 +6,8 @@ use super::meta::{self, TaskMeta};
 use super::permissions::{Effects, JudgeEnv, Judgement, judge};
 use super::review::{self, Review};
 use super::scrub::Scrubber;
-use super::verify::{self, Facts, pick_command, run_shell, tail_chars};
-use super::{Prepared, RunnerContext, TaskControl, one_line, plain_approval, state_label, summarize, task_ref};
+use super::verify::{self, Checks, Facts, tail_chars};
+use super::{Prepared, RunnerContext, TaskControl, one_line, state_label, summarize, task_ref};
 use crate::baseline::{AfterReport, Baseline, ChangeMonitor, ExternalSignal, ReportOptions};
 use crate::devdir::is_valid_id;
 use crate::engine::{
@@ -120,18 +120,11 @@ enum End {
     Cancelled,
     /// The agent is shutting down.
     ShutDown,
-    /// The person chose not to continue after the project changed underneath the task.
-    PauseDenied,
     Limit(String),
     LockLost,
     EngineGone(String),
     /// The engine stopped on its own account without finishing.
     EngineInterrupted,
-}
-
-enum Stop {
-    Cancel,
-    Shutdown,
 }
 
 async fn next_control(rx: &mut mpsc::UnboundedReceiver<TaskControl>) -> TaskControl {
@@ -213,7 +206,7 @@ pub(super) async fn execute(
     }
     em.emit(AgentEvent::TaskState { task_id: start.task_id.clone(), state: TaskState::Preflight, message: None });
 
-    let prepared = match super::preflight(ctx, &start).await {
+    let prepared = match super::preflight(ctx, &start, None).await {
         Ok(p) => p,
         Err(reason) => return finish_rejected(ctx, &mut em, Some(&mut meta), &start, reason, started).await,
     };
@@ -221,8 +214,8 @@ pub(super) async fn execute(
     execute_prepared(ctx, &start, &mut control, em, meta, started, prepared, None, initial_messages).await
 }
 
-/// Continue an ended task with another message from the person. Same session, same worktree and
-/// conversation when the engine kept them, fresh verification and a fresh task token.
+/// Continue an ended task with another message from the person: same conversation, same place, a
+/// fresh task token.
 pub(super) async fn continue_task(
     ctx: &RunnerContext,
     cont: chalk_protocol::ContinueTask,
@@ -273,7 +266,7 @@ pub(super) async fn continue_task(
     meta.error = None;
     let _ = meta.save(&ctx.dev);
     em.emit(AgentEvent::TaskState { task_id: start.task_id.clone(), state: TaskState::Preflight, message: None });
-    let prepared = match super::preflight_continue(ctx, &start, prior_state).await {
+    let prepared = match super::preflight(ctx, &start, Some(prior_state)).await {
         Ok(p) => p,
         Err(reason) => return finish_rejected(ctx, &mut em, Some(&mut meta), &start, reason, started).await,
     };
@@ -293,7 +286,7 @@ async fn execute_prepared(
     resume_session: Option<String>,
     initial_messages: Vec<String>,
 ) -> Outcome {
-    let Prepared { project, engine, engine_id, lease, baseline, worktree, isolation_note } = prepared;
+    let Prepared { project, engine, engine_id, lease, baseline, worktree, isolation_note, resumed_baseline } = prepared;
     let main_root = match std::fs::canonicalize(&project.path) {
         Ok(r) => r,
         Err(_) => project.path.clone(),
@@ -328,33 +321,42 @@ async fn execute_prepared(
         });
     }
 
-    // A follow-up ("keep going") continues from the changes the earlier task left in its kept
-    // worktree, instead of starting over from the project as it is.
-    let mut carried: Vec<String> = Vec::new();
-    let mut parent_worktree: Option<Worktree> = None;
-    if let (Some(parent_id), Some(wt)) = (start.parent_task_id.as_deref(), worktree.as_ref()) {
-        let note = match carry_over(ctx, parent_id, &start.task_id, wt).await {
-            Ok(Some((pw, paths))) => {
-                let note = format!("Continuing from the earlier task's unfinished changes ({} file(s)).", paths.len());
-                carried = paths;
-                parent_worktree = Some(pw);
-                Some(note)
-            }
-            Ok(None) => None,
-            Err(e) => Some(format!("The earlier task's unfinished changes could not be carried over ({e}), so this task starts from your project as it is.")),
+    // A follow-up ("keep going") builds on what the earlier task left in a copy of its own, instead
+    // of starting over from the project as it is.
+    let mut carried = Carried::Nothing;
+    if start.kind == TaskKind::Edit
+        && let Some(parent_id) = start.parent_task_id.as_deref()
+    {
+        carried = carry_over(ctx, parent_id, &start.task_id, &main_root, worktree.as_ref()).await;
+        let note = match &carried {
+            Carried::Nothing => None,
+            Carried::Applied { paths, .. } => Some(format!("Continuing from the earlier task's unfinished changes ({} file(s)).", paths.len())),
+            Carried::LeftAt(path) => Some(format!(
+                "The earlier task's unfinished changes no longer fit your project as they are. The assistant was told where they are ({}).",
+                display_path(path)
+            )),
         };
         if let Some(text) = note {
             em.emit(AgentEvent::Log { task_id: start.task_id.clone(), stream: LogStream::System, text });
         }
     }
+    let context = engine_context(start, &carried);
+    let (carried, parent_worktree) = match carried {
+        Carried::Applied { paths, from } => (paths, from),
+        _ => (Vec::new(), None),
+    };
 
-    let monitor = ChangeMonitor::new(&baseline, &start.intent_paths);
+    let mut monitor = ChangeMonitor::new(&baseline, &start.intent_paths);
+    if resumed_baseline {
+        // What differs already is from this task's earlier turn.
+        let _ = monitor.absorb_changes_as_engine().await;
+    }
     let spec = EngineRunSpec {
         task_id: start.task_id.clone(),
         project_root: root.clone(),
         kind: start.kind,
         instruction: start.instruction.clone(),
-        context: engine_context(start, &carried),
+        context,
         llm: start.llm.clone().unwrap_or_else(placeholder_llm),
         engine_home: ctx.dev.root().join("engines").join(&engine_id).join(&start.task_id),
         resume_session,
@@ -363,6 +365,9 @@ async fn execute_prepared(
     };
     let _ = crate::devdir::create_dir_private(&spec.engine_home);
 
+    let known_checks = (project.build_commands.iter().map(|c| (c.command.clone(), CommandKind::Build)))
+        .chain(project.test_commands.iter().map(|c| (c.command.clone(), CommandKind::Test)))
+        .collect();
     let heartbeat_every = (ctx.locks.config().stale_after / 3).max(Duration::from_secs(1));
     let max_minutes = start.limits.max_minutes.max(1);
     let deadline = Instant::now() + ctx.config.minute * max_minutes;
@@ -375,8 +380,7 @@ async fn execute_prepared(
         deadline,
         blocked_since: None,
         not_counted: Duration::ZERO,
-        in_checks: false,
-        check_incomplete: false,
+        checks: Checks::new(known_checks),
         wrap_up_sent: false,
         root,
         guard,
@@ -399,7 +403,6 @@ async fn execute_prepared(
         state: TaskState::Preflight,
         pending: BTreeMap::new(),
         review_cache: HashMap::new(),
-        pause: None,
         interrupts_outstanding: 0,
         commands_run: 0,
         unmatched_allows: 0,
@@ -417,7 +420,6 @@ async fn execute_prepared(
         files_dirty: false,
         last_reconcile: Instant::now(),
         suspects: Vec::new(),
-        reasons: Vec::new(),
         flagged_external: BTreeSet::new(),
         external_ref_moved: false,
         last_monitor: Instant::now(),
@@ -434,7 +436,7 @@ async fn execute_prepared(
     }
     run.set_state(TaskState::Running, None);
     let end = run.run_engine(control).await;
-    run.finish(end, control).await
+    run.finish(end).await
 }
 
 fn placeholder_llm() -> LlmEndpoint {
@@ -495,56 +497,80 @@ Do not reset, stash, discard or clean existing work.",
     )
 }
 
-/// Apply the changes an earlier task left in its kept worktree to this task's worktree. `Ok(None)`
-/// when there is nothing to carry over (the earlier task's work was applied, or it changed nothing).
-async fn carry_over(ctx: &RunnerContext, parent_id: &str, own_id: &str, wt: &Worktree) -> Result<Option<(Worktree, Vec<String>)>, String> {
-    if !is_valid_id(parent_id) || parent_id == own_id {
-        return Ok(None);
-    }
-    let Ok(Some(meta)) = TaskMeta::load(&ctx.dev, parent_id) else { return Ok(None) };
-    if !meta.state.is_final() {
-        return Err("the earlier task is still running".to_string());
-    }
-    let Some(parent) = super::kept_worktree(&ctx.dev, parent_id) else { return Ok(None) };
-    if parent.repo != wt.repo {
-        return Ok(None);
-    }
-    let patch = parent.patch().await.map_err(|e| e.to_string())?;
-    if patch.is_empty() {
-        return Ok(None);
-    }
-    let paths = wt.apply_into(&patch).await.map_err(|e| e.to_string())?;
-    Ok(Some((parent, paths)))
+/// What became of the changes an earlier task left in a copy of its own.
+enum Carried {
+    Nothing,
+    /// They are in this task's files now. `from` is the copy to remove once this task's own copy has
+    /// landed in the project; when they went straight into the project it is gone already.
+    Applied { paths: Vec<String>, from: Option<Worktree> },
+    /// They don't fit any more; the assistant has to look at them there.
+    LeftAt(std::path::PathBuf),
 }
 
-/// Background for the engine: what Chalk remembered plus the rules of this task.
-fn engine_context(start: &StartTask, carried: &[String]) -> Option<String> {
+async fn carry_over(ctx: &RunnerContext, parent_id: &str, own_id: &str, main_root: &std::path::Path, own: Option<&Worktree>) -> Carried {
+    if !is_valid_id(parent_id) || parent_id == own_id {
+        return Carried::Nothing;
+    }
+    let Ok(Some(meta)) = TaskMeta::load(&ctx.dev, parent_id) else { return Carried::Nothing };
+    if !meta.state.is_final() {
+        return Carried::Nothing;
+    }
+    let Some(parent) = super::kept_worktree(&ctx.dev, parent_id).filter(|p| p.repo == main_root) else { return Carried::Nothing };
+    let patch = match parent.patch().await {
+        Ok(p) if p.is_empty() => return Carried::Nothing,
+        Ok(p) => p,
+        Err(_) => return Carried::LeftAt(parent.path),
+    };
+    if let Some(wt) = own {
+        return match wt.apply_into(&patch).await {
+            Ok(paths) => Carried::Applied { paths, from: Some(parent) },
+            Err(_) => Carried::LeftAt(parent.path),
+        };
+    }
+    let apply_lock = ctx.apply_lock(main_root);
+    let _guard = apply_lock.lock().await;
+    let Ok(_file_lock) = worktree::apply_lock(main_root, Duration::from_secs(60)).await else { return Carried::LeftAt(parent.path) };
+    match worktree::apply_exact(main_root, &patch).await {
+        Ok(paths) => {
+            parent.remove().await;
+            Carried::Applied { paths, from: None }
+        }
+        Err(_) => Carried::LeftAt(parent.path),
+    }
+}
+
+/// Background for the engine: what Chalk remembered plus what is particular to this task.
+fn engine_context(start: &StartTask, carried: &Carried) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     if let Some(c) = &start.context
         && !c.trim().is_empty()
     {
         parts.push(c.trim().to_string());
     }
-    let mut rules: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
     if start.kind == TaskKind::Inspect {
-        rules.push("This is a read-only task: prefer reading and explaining. An edit needs the person's approval and makes the task no longer count as unchanged.".to_string());
+        notes.push("This is a read-only task: investigate and explain, and don't change any files.".to_string());
     }
     if !start.intent_paths.is_empty() {
-        rules.push(format!("The files this task is expected to change: {}. Keep changes inside them where you can.", start.intent_paths.join(", ")));
+        notes.push(format!("The work is expected to be in: {}.", start.intent_paths.join(", ")));
     }
-    if !carried.is_empty() {
-        rules.push(format!(
-            "This continues an earlier task that did not finish. Its changes are already in the files ({}): build on them instead of starting over, and check what still needs doing.",
-            list_some(carried)
-        ));
+    match carried {
+        Carried::Nothing => {}
+        Carried::Applied { paths, .. } => notes.push(format!(
+            "This continues an earlier task that did not finish. Its changes are already in the files ({}): build on them instead of starting over, and find out what still needs doing.",
+            list_some(paths)
+        )),
+        Carried::LeftAt(path) => notes.push(format!(
+            "This continues an earlier task that did not finish. Its unfinished work is in a separate copy of the project at {}; `git -C '{}' status` and `diff` show it. Bring over what is still useful, but don't change anything there.",
+            path.display(),
+            path.display()
+        )),
     }
-    rules.push("All tools are enabled like the OpenCode desktop Build agent; reading .env or .env.* files (except .env.example) asks the person first. Chalk's local safety checks may also ask before destructive or risky actions; wait for the answer when asked and never try to get around a refusal.".to_string());
-    rules.push("Prefer the built-in read, grep, glob, edit and write tools over shell commands for reading, searching and editing; use parallel tool calls, Code Mode or subagents for independent work at once.".to_string());
-    rules.push(format!(
-        "This task has a {} minute time limit of working time (waiting for the person's answers does not count). Near the end you will receive a wrap-up reminder: stop exploring, finish the current change, delete scratch files, rebuild generated artifacts, run the relevant checks and write your final summary. Do not leave commands running in the background when you finish: Chalk stops them before it runs the project's own checks.",
+    notes.push(format!(
+        "You have {} minutes of working time; time the user takes to answer doesn't count. You will get a message when it is nearly used up.",
         start.limits.max_minutes
     ));
-    parts.push(format!("Rules from Chalk for this task:\n- {}", rules.join("\n- ")));
+    parts.push(format!("About this task:\n- {}", notes.join("\n- ")));
     Some(parts.join("\n\n"))
 }
 
@@ -653,41 +679,19 @@ impl EngineSession for DeadSession {
 // ───────────────────────────── the run ─────────────────────────────
 
 struct Pending {
-    /// The engine's own permission request id (none for the external-change pause or a question).
+    /// The engine's own permission request id (none for a question).
     engine_req: Option<String>,
     /// The engine's form id when this approval is a question.
     form_id: Option<String>,
     ask: AskInfo,
     effects: Effects,
     asked: Instant,
-    external: bool,
 }
 
-struct Pause {
-    changed: BTreeSet<String>,
-    notes: Vec<String>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SuspectKind {
-    /// Changed outside the declared scope.
-    Outside,
-    /// A file the person already had modified when the task began.
-    Prior,
-    /// Inside the scope but never announced by the engine.
-    Unattributed,
-}
-
+/// A changed file the engine has not accounted for (yet).
 struct Suspect {
     path: String,
-    kind: SuspectKind,
     seen: Instant,
-}
-
-enum Reason {
-    Branch { from: Option<String>, to: Option<String> },
-    Head { from: Option<String>, to: Option<String> },
-    Files { paths: Vec<String>, kind: SuspectKind },
 }
 
 /// What to do with a request the local policy flagged as possibly risky.
@@ -708,17 +712,15 @@ struct Run<'a> {
     em: Emitter,
     meta: TaskMeta,
     started: std::time::Instant,
-    /// The task's overall time limit (engine turns and fix-up turns). It moves later by the time
-    /// that does not count: waiting for the person and running the project's own checks.
+    /// The task's time limit. It moves later by the time that does not count: waiting for the person
+    /// or for another task's engine to start.
     deadline: Instant,
-    /// Since when the task is waiting for the person (an approval or a pause), if it is.
+    /// Since when the task is waiting for the person, if it is.
     blocked_since: Option<Instant>,
     /// Time so far that does not count against the limit.
     not_counted: Duration,
-    /// The project's own checks are running: their time is counted as a whole, not per approval.
-    in_checks: bool,
-    /// A check ran out of time or was killed, so the result is not verified.
-    check_incomplete: bool,
+    /// The builds and test runs seen so far.
+    checks: Checks,
     wrap_up_sent: bool,
     root: std::path::PathBuf,
     guard: PathGuard,
@@ -745,7 +747,7 @@ struct Run<'a> {
     /// The engine run spec, kept so a lost engine can be restarted with the same session id.
     spec: EngineRunSpec,
     /// Messages from the person waiting to be handed to the engine (steering). They are delivered
-    /// before the next model call, never while the task is paused.
+    /// before the next model call.
     pending_steering: VecDeque<String>,
     /// Runner-level automatic retries used so far in this turn.
     retry_rounds: u32,
@@ -753,7 +755,6 @@ struct Run<'a> {
     pending: BTreeMap<String, Pending>,
     /// Safety reviewer decisions already made in this task, by [`review::cache_key`].
     review_cache: HashMap<String, Review>,
-    pause: Option<Pause>,
     interrupts_outstanding: u32,
     commands_run: u32,
     unmatched_allows: u32,
@@ -776,8 +777,6 @@ struct Run<'a> {
     files_dirty: bool,
     last_reconcile: Instant,
     suspects: Vec<Suspect>,
-    /// Reasons to pause that were noticed since the last evaluation.
-    reasons: Vec<Reason>,
     flagged_external: BTreeSet<String>,
     /// The branch or HEAD moved in a way the task did not cause.
     external_ref_moved: bool,
@@ -786,10 +785,6 @@ struct Run<'a> {
     last_heartbeat: Instant,
     heartbeat_every: Duration,
     reported_monitor_error: bool,
-}
-
-fn short(h: &str) -> &str {
-    &h[..h.len().min(8)]
 }
 
 fn list_some(paths: &[String]) -> String {
@@ -815,9 +810,9 @@ impl Run<'_> {
         if self.state == state && message.is_none() {
             return;
         }
-        let blocked = matches!(state, TaskState::WaitingApproval | TaskState::Paused);
+        let blocked = state == TaskState::WaitingApproval;
         match (self.blocked_since, blocked) {
-            (None, true) if !self.in_checks => self.blocked_since = Some(Instant::now()),
+            (None, true) => self.blocked_since = Some(Instant::now()),
             (Some(since), false) => {
                 self.blocked_since = None;
                 self.hold_time(since.elapsed());
@@ -833,8 +828,7 @@ impl Run<'_> {
         self.em.emit(AgentEvent::TaskState { task_id, state, message });
     }
 
-    /// Time that does not count against the task's limit (waiting for the person, running the
-    /// project's checks): the limit moves later by as much.
+    /// Time that does not count against the task's limit: the limit moves later by as much.
     fn hold_time(&mut self, d: Duration) {
         self.not_counted += d;
         self.deadline += d;
@@ -852,11 +846,9 @@ impl Run<'_> {
         self.started.elapsed().saturating_sub(held).as_secs()
     }
 
-    /// Running, waiting for an approval, or paused: whichever is true right now.
+    /// Running or waiting for an approval: whichever is true right now.
     fn refresh_state(&mut self, message: Option<String>) {
-        let want = if self.pause.is_some() {
-            TaskState::Paused
-        } else if !self.pending.is_empty() {
+        let want = if !self.pending.is_empty() {
             TaskState::WaitingApproval
         } else {
             TaskState::Running
@@ -1052,7 +1044,12 @@ impl Run<'_> {
             EngineEvent::ToolFinished { id, ok, detail } => self.on_tool_finished(id, ok, detail).await,
             EngineEvent::FileEdited { path } => {
                 self.announce_edit(&path);
+                self.checks.edited(&path);
                 self.files_dirty = true;
+                None
+            }
+            EngineEvent::CommandFinished { command, exit_code } => {
+                self.on_command_finished(&command, exit_code).await;
                 None
             }
             EngineEvent::Permission(req) => self.on_permission(req).await,
@@ -1123,6 +1120,7 @@ impl Run<'_> {
             if fx.git {
                 self.git_depth += 1;
             }
+            self.checks.started(&cmd);
             self.shell_running.insert(id, ShellInfo { git: fx.git, command: cmd });
         } else if is_edit_tool(&tool) && self.start.kind == TaskKind::Edit {
             for p in &paths {
@@ -1141,7 +1139,7 @@ impl Run<'_> {
         if let Some(i) = self.started_unmatched.iter().position(|(_, tool_id)| *tool_id == id) {
             let (cmd, _) = self.started_unmatched.remove(i);
             if !ok && self.shell_reqs.values().any(|c| *c == cmd) {
-                // The engine gave up on it (a pause interrupted it) while it still waited for an
+                // The engine gave up on it while it still waited for an
                 // answer: it never ran, so it is not counted.
                 self.commands_run = self.commands_run.saturating_sub(1);
             }
@@ -1149,7 +1147,7 @@ impl Run<'_> {
         if let Some(info) = self.shell_running.remove(&id) {
             // Whatever the command touched is the task's own doing.
             if let Err(e) = self.monitor.absorb_changes_as_engine().await {
-                self.log_system(format!("Could not compare the project after a command: {e}"));
+                self.note_monitor_error(&e.to_string());
             }
             if info.git {
                 self.git_depth = self.git_depth.saturating_sub(1);
@@ -1160,6 +1158,30 @@ impl Run<'_> {
             self.files_dirty = true;
         }
         None
+    }
+
+    /// A command really ended, maybe long after the tool call that started it.
+    async fn on_command_finished(&mut self, command: &str, exit_code: Option<i32>) {
+        if let Some((kind, passed)) = self.checks.finished(command, exit_code) {
+            let mut reg = self.ctx.registry.lock().await;
+            let known = reg.get(&self.start.project_id).is_some_and(|p| p.build_commands.iter().chain(&p.test_commands).any(|c| c.command == command.trim()));
+            if known {
+                let _ = reg.record_command_result(&self.start.project_id, kind, command, passed);
+            }
+        }
+        // Whatever it touched is the task's own doing.
+        if let Err(e) = self.monitor.absorb_changes_as_engine().await {
+            self.note_monitor_error(&e.to_string());
+        }
+        self.files_dirty = true;
+    }
+
+    /// Say once that the project can't be compared, not with every look at it.
+    fn note_monitor_error(&mut self, error: &str) {
+        if !self.reported_monitor_error {
+            self.reported_monitor_error = true;
+            self.log_system(format!("Could not compare the project with where the task started: {error}"));
+        }
     }
 
     /// A git command the task ran (for example a commit it was allowed to make) moved HEAD or the
@@ -1175,11 +1197,13 @@ impl Run<'_> {
                         ExternalSignal::BranchChanged { .. } | ExternalSignal::HeadMoved { .. } => {
                             self.log_system("The branch or the latest commit changed because of a command that was approved for this task.");
                         }
-                        other => self.note_signal(other),
+                        other => {
+                            self.note_signal(other);
+                        }
                     }
                 }
             }
-            Err(e) => self.log_system(format!("Could not compare the project after a git command: {e}")),
+            Err(e) => self.note_monitor_error(&e.to_string()),
         }
     }
 
@@ -1188,10 +1212,6 @@ impl Run<'_> {
     async fn on_permission(&mut self, req: PermissionRequest) -> Option<End> {
         if req.kind == PermissionKind::Shell {
             self.shell_reqs.insert(req.id.clone(), req.command.clone().unwrap_or_else(|| req.title.clone()));
-        }
-        if self.pause.is_some() {
-            self.deny(&req.id, "The task is paused because the project changed. Wait until the person decides.").await;
-            return None;
         }
         if req.kind == PermissionKind::Shell && self.commands_run >= self.start.limits.max_commands {
             self.deny(&req.id, "The limit on commands for this task has been reached.").await;
@@ -1260,10 +1280,6 @@ impl Run<'_> {
 
     /// The coding assistant asked the person a question: surface its form as an approval.
     async fn on_question(&mut self, form_id: String, title: String, fields: Vec<chalk_protocol::ApprovalField>) {
-        if self.pause.is_some() {
-            self.answer_question(&form_id, None).await;
-            return;
-        }
         let ask = AskInfo {
             kind: ApprovalKind::Question,
             capability: None,
@@ -1278,7 +1294,7 @@ impl Run<'_> {
         approval.form = Some(ApprovalForm { fields });
         self.pending.insert(
             id,
-            Pending { engine_req: None, form_id: Some(form_id), ask, effects: Effects::default(), asked: Instant::now(), external: false },
+            Pending { engine_req: None, form_id: Some(form_id), ask, effects: Effects::default(), asked: Instant::now() },
         );
         let task_id = self.task_id();
         self.em.emit(AgentEvent::ApprovalRequested { task_id, approval });
@@ -1300,7 +1316,7 @@ impl Run<'_> {
         if info.command.is_empty() {
             approval.command = None;
         }
-        self.pending.insert(id, Pending { engine_req, form_id: None, ask: info, effects, asked: Instant::now(), external: false });
+        self.pending.insert(id, Pending { engine_req, form_id: None, ask: info, effects, asked: Instant::now() });
         let task_id = self.task_id();
         self.em.emit(AgentEvent::ApprovalRequested { task_id, approval });
         self.refresh_state(None);
@@ -1318,15 +1334,6 @@ impl Run<'_> {
             return None;
         };
         let task_id = self.task_id();
-        if p.external {
-            let honoured = if decision == Decision::Deny { Decision::Deny } else { Decision::Approve };
-            self.em.emit(AgentEvent::ApprovalResolved { task_id, approval_id: approval_id.to_string(), decision: honoured });
-            if decision == Decision::Deny {
-                self.pause = None;
-                return Some(End::PauseDenied);
-            }
-            return self.resume_after_pause().await;
-        }
         if let Some(form_id) = p.form_id.clone() {
             if decision == Decision::Deny {
                 self.em.emit(AgentEvent::ApprovalResolved { task_id, approval_id: approval_id.to_string(), decision });
@@ -1375,11 +1382,6 @@ impl Run<'_> {
             let Some(p) = self.pending.remove(&id) else { continue };
             let task_id = self.task_id();
             self.em.emit(AgentEvent::ApprovalResolved { task_id, approval_id: id, decision: Decision::Deny });
-            if p.external {
-                self.log_system("Nobody answered in time, so the request was refused.");
-                self.pause = None;
-                return Some(End::PauseDenied);
-            }
             if let Some(form_id) = p.form_id {
                 self.log_system("Nobody answered in time, so the question was dismissed.");
                 self.answer_question(&form_id, None).await;
@@ -1395,74 +1397,28 @@ impl Run<'_> {
         None
     }
 
-    // ── external changes ──
+    // ── changes by others ──
 
-    fn note_signal(&mut self, signal: ExternalSignal) {
-        let now = Instant::now();
+    /// Remember a change the task did not account for. Returns what to tell the assistant when the
+    /// branch or the latest commit moved.
+    fn note_signal(&mut self, signal: ExternalSignal) -> Option<String> {
+        let mut suspect = |paths: Vec<String>| {
+            let seen = Instant::now();
+            self.suspects.extend(paths.into_iter().map(|path| Suspect { path, seen }));
+            None
+        };
         match signal {
+            ExternalSignal::PriorDirtyFileChanged(path) => suspect(vec![path]),
+            ExternalSignal::ChangedOutsideScope(paths) | ExternalSignal::UnattributedChange(paths) => suspect(paths),
+            ExternalSignal::BranchChanged { .. } | ExternalSignal::HeadMoved { .. } if self.git_depth > 0 => None,
             ExternalSignal::BranchChanged { from, to } => {
-                if self.git_depth == 0 {
-                    self.queue_reason(Reason::Branch { from, to });
-                }
+                let name = |b: Option<String>| b.map(|b| format!("\"{b}\"")).unwrap_or_else(|| "a detached commit".to_string());
+                Some(format!("the checked-out branch changed from {} to {}", name(from), name(to)))
             }
-            ExternalSignal::HeadMoved { from, to } => {
-                if self.git_depth == 0 {
-                    self.queue_reason(Reason::Head { from, to });
-                }
-            }
-            ExternalSignal::PriorDirtyFileChanged(path) => self.suspects.push(Suspect { path, kind: SuspectKind::Prior, seen: now }),
-            ExternalSignal::ChangedOutsideScope(paths) => {
-                self.suspects.extend(paths.into_iter().map(|path| Suspect { path, kind: SuspectKind::Outside, seen: now }));
-            }
-            ExternalSignal::UnattributedChange(paths) => {
-                self.suspects.extend(paths.into_iter().map(|path| Suspect { path, kind: SuspectKind::Unattributed, seen: now }));
-            }
+            ExternalSignal::HeadMoved { .. } => Some("there is a new latest commit that you did not make".to_string()),
         }
     }
 
-    fn queue_reason(&mut self, reason: Reason) {
-        self.reasons.push(reason);
-    }
-}
-
-// ── pausing when the project changes underneath the task ──
-
-fn describe_reasons(reasons: &[Reason]) -> (String, Vec<String>) {
-    let mut lines: Vec<String> = Vec::new();
-    let mut paths: Vec<String> = Vec::new();
-    for r in reasons {
-        match r {
-            Reason::Branch { from, to } => lines.push(format!(
-                "The checked-out branch changed from \"{}\" to \"{}\".",
-                from.as_deref().unwrap_or("a detached commit"),
-                to.as_deref().unwrap_or("a detached commit")
-            )),
-            Reason::Head { from, to } => lines.push(format!(
-                "The latest commit moved from {} to {}, and the task did not make a commit.",
-                from.as_deref().map(short).unwrap_or("nothing"),
-                to.as_deref().map(short).unwrap_or("nothing")
-            )),
-            Reason::Files { paths: p, kind } => {
-                let what = match kind {
-                    SuspectKind::Prior => "Files that already had your own unsaved changes were changed again",
-                    SuspectKind::Outside => "Files outside the ones this task was meant to change were changed",
-                    SuspectKind::Unattributed => "Files changed that the task did not account for",
-                };
-                lines.push(format!("{what}: {}.", list_some(p)));
-                paths.extend(p.iter().cloned());
-            }
-        }
-    }
-    paths.sort();
-    paths.dedup();
-    let detail = format!(
-        "Something changed in the repository that this task did not account for. {} The task is paused and nothing was reset, stashed or removed. Approve to let it re-read what changed and carry on, or deny to stop here (everything stays exactly as it is).",
-        lines.join(" ")
-    );
-    (detail, paths)
-}
-
-impl Run<'_> {
     async fn check_external(&mut self) {
         if self.last_monitor.elapsed() < self.ctx.config.monitor_interval {
             return;
@@ -1471,126 +1427,60 @@ impl Run<'_> {
         match self.monitor.poll().await {
             Ok(signals) => {
                 for s in signals {
-                    self.note_signal(s);
+                    if let Some(what) = self.note_signal(s) {
+                        self.external_ref_moved = true;
+                        self.log_system(format!("Noticed while working: {what}. The task goes on."));
+                        self.tell_engine(&format!(
+                            "The user is working in this repository too: {what}. Files may differ from what you read earlier, so read them again before you change them. Don't undo this; carry on with your task on top of it."
+                        ))
+                        .await;
+                    }
                 }
             }
-            Err(e) => {
-                if !self.reported_monitor_error {
-                    self.reported_monitor_error = true;
-                    self.log_system(format!("Could not compare the project with where the task started: {e}"));
-                }
-            }
+            Err(e) => self.note_monitor_error(&e.to_string()),
         }
-        self.evaluate_suspects().await;
+        self.evaluate_suspects();
     }
 
-    /// Decide what to do with changes the task has not accounted for.
-    async fn evaluate_suspects(&mut self) {
-        let attributed: BTreeSet<String> = self.monitor.engine_paths().into_iter().chain(self.announced.iter().cloned()).collect();
+    /// Changes nobody accounted for after a moment were made by someone else. That is their right:
+    /// it is noted for the result, and the task goes on.
+    fn evaluate_suspects(&mut self) {
+        // A command that is running may touch files, so those are looked at when it ends.
+        if self.shell_running.values().any(|i| !self.shell_reqs.values().any(|c| *c == i.command)) {
+            return;
+        }
+        let attributed = self.attributed();
         let grace = self.ctx.config.external_grace;
-        let now = Instant::now();
-        let mut reasons: Vec<Reason> = std::mem::take(&mut self.reasons);
-        // A command that is really running may touch files, so those are looked at when it ends. One
-        // that the engine announced but is still waiting for an answer has not started yet.
-        let executing = self.shell_running.values().any(|i| !self.shell_reqs.values().any(|c| *c == i.command));
-        if !executing {
-            let mut due: Vec<(String, SuspectKind)> = Vec::new();
-            self.suspects.retain(|s| {
-                if attributed.contains(&s.path) {
-                    return false; // the task announced it after all
-                }
-                if now.duration_since(s.seen) >= grace {
-                    due.push((s.path.clone(), s.kind));
-                    return false;
-                }
-                true
-            });
-            for kind in [SuspectKind::Prior, SuspectKind::Outside, SuspectKind::Unattributed] {
-                let paths: Vec<String> = due.iter().filter(|(_, k)| *k == kind).map(|(p, _)| p.clone()).collect();
-                if paths.is_empty() {
-                    continue;
-                }
-                self.flagged_external.extend(paths.iter().cloned());
-                if kind == SuspectKind::Unattributed {
-                    // Inside the declared scope and not announced: noted in the result, no pause.
-                    self.log_system(format!("Noticed changes the task did not announce: {}.", list_some(&paths)));
-                } else {
-                    reasons.push(Reason::Files { paths, kind });
-                }
+        let mut others: Vec<String> = Vec::new();
+        self.suspects.retain(|s| {
+            let due = s.seen.elapsed() >= grace;
+            if due && !attributed.contains(&s.path) {
+                others.push(s.path.clone());
             }
+            !due
+        });
+        others.retain(|p| self.flagged_external.insert(p.clone()));
+        if !others.is_empty() {
+            self.log_system(format!("Changed by someone else while the task runs: {}.", list_some(&others)));
         }
-        if reasons.is_empty() {
-            return;
-        }
-        for r in &reasons {
-            match r {
-                Reason::Branch { .. } | Reason::Head { .. } => self.external_ref_moved = true,
-                Reason::Files { paths, .. } => self.flagged_external.extend(paths.iter().cloned()),
-            }
-        }
-        self.enter_pause(reasons).await;
     }
 
-    async fn enter_pause(&mut self, reasons: Vec<Reason>) {
-        let (detail, paths) = describe_reasons(&reasons);
-        if let Some(p) = &mut self.pause {
-            // Already paused: remember what else changed; the person decides once.
-            p.changed.extend(paths);
-            p.notes.push(detail);
-            return;
-        }
-        let id = new_id("apr");
-        let approval = plain_approval(&id, ApprovalKind::ExternalChange, "The project changed outside this task", detail.clone(), paths.clone());
-        let ask = AskInfo {
-            kind: ApprovalKind::ExternalChange,
-            capability: None,
-            reason: detail.clone(),
-            rememberable: false,
-            command: String::new(),
-            paths: paths.clone(),
-        };
-        self.pending.insert(id.clone(), Pending { engine_req: None, form_id: None, ask, effects: Effects::default(), asked: Instant::now(), external: true });
-        self.pause = Some(Pause { changed: paths.into_iter().collect(), notes: vec![detail.clone()] });
-        let task_id = self.task_id();
-        self.em.emit(AgentEvent::ApprovalRequested { task_id, approval });
-        self.set_state(TaskState::Paused, Some("Paused: the project changed outside this task.".to_string()));
-        self.interrupts_outstanding += 1;
-        let call = self.session.interrupt();
-        if timeout(self.ctx.config.engine_call_timeout, call).await.is_err() {
-            self.log_system("The coding assistant did not stop in time; it will be refused anything it asks for while paused.");
-        }
-        self.log_system("Paused. Nothing was changed, reset or removed.");
+    /// Every path the task changed itself.
+    fn attributed(&self) -> BTreeSet<String> {
+        self.monitor.engine_paths().into_iter().chain(self.announced.iter().cloned()).collect()
     }
 
-    async fn resume_after_pause(&mut self) -> Option<End> {
-        let pause = self.pause.take();
-        self.git_depth = 0;
-        self.refresh_state(None);
-        if self.events_closed {
-            return Some(End::EngineGone("The coding assistant stopped and could not continue after the pause.".to_string()));
+    /// Something from Chalk for the assistant to know before its next step.
+    async fn tell_engine(&mut self, text: &str) {
+        if !self.session_started || self.events_closed {
+            return;
         }
-        let changed: Vec<String> = pause.as_ref().map(|p| p.changed.iter().cloned().collect()).unwrap_or_default();
-        let notes = pause.as_ref().map(|p| p.notes.join(" ")).unwrap_or_default();
-        let mut message = String::from(
-            "The repository changed while you were working, and not because of anything you did. \
-Before you continue, re-read the files that changed, check whether your plan and what you assumed earlier still hold, and revalidate your work against the repository as it is now. \
-Do not overwrite changes you did not make.",
-        );
-        if !changed.is_empty() {
-            message.push_str(&format!(" Files that changed: {}.", list_some(&changed)));
-        }
-        if !notes.is_empty() {
-            message.push_str(&format!(" What was noticed: {notes}"));
-        }
-        message.push_str(" Then carry on with the task.");
+        let message = format!("<system-update>\n{text}\n</system-update>");
         let call = self.session.send_message(&message);
         match timeout(self.ctx.config.engine_call_timeout, call).await {
-            Ok(Ok(())) => {
-                self.log_system("Resumed after approval: the coding assistant was told to re-read what changed and revalidate.");
-                None
-            }
-            Ok(Err(e)) => Some(End::EngineGone(format!("The coding assistant could not continue after the pause: {e}"))),
-            Err(_) => Some(End::EngineGone("The coding assistant did not respond when asked to continue after the pause.".to_string())),
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => self.log_system(format!("Could not pass a note to the assistant: {e}")),
+            Err(_) => self.log_system("The coding assistant did not take a note in time."),
         }
     }
 
@@ -1598,7 +1488,7 @@ Do not overwrite changes you did not make.",
 
     /// Emit `FileChanged` for the task's own edits that really differ from the baseline.
     fn emit_file_changes(&mut self, report: &AfterReport) {
-        let attributed: BTreeSet<String> = self.monitor.engine_paths().into_iter().chain(self.announced.iter().cloned()).collect();
+        let attributed = self.attributed();
         for fc in &report.changed_files {
             if !attributed.contains(&fc.path) {
                 continue;
@@ -1654,17 +1544,11 @@ Do not overwrite changes you did not make.",
     async fn request_wrap_up(&mut self, deadline: Instant) {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let mins = remaining.as_secs().div_ceil(60).max(1);
-        let message = format!(
-            "The task's time limit is close: you have about {mins} minute(s) left. Stop exploring and do not start new work. Finish the change you are making, delete any temporary or scratch files you created, rebuild generated artifacts your changes affect, run the relevant build and tests, and then write your final summary of what you did and what you did not do. If something cannot be finished in time, leave the repository in a clean, working state and say what remains."
-        );
-        self.log_system(format!("Time check: about {mins} minute(s) left. Asking the assistant to wrap up, clean up and verify."));
-        self.activity("Wrapping up and checking the result".to_string(), None, None);
-        let call = self.session.send_message(&message);
-        match timeout(self.ctx.config.engine_call_timeout, call).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => self.log_system(format!("Could not send the wrap-up reminder: {e}")),
-            Err(_) => self.log_system("The coding assistant did not take the wrap-up reminder in time."),
-        }
+        self.log_system(format!("Time check: about {mins} minute(s) left. The assistant was asked to finish up."));
+        self.tell_engine(&format!(
+            "About {mins} minute(s) of working time are left. Don't start anything new: finish the change you are making, make sure the project is in a working state, remove temporary files you created, and write your final message, including what remains to be done."
+        ))
+        .await;
         // Give the engine's event loop a turn to react before the hard deadline is selected.
         tokio::task::yield_now().await;
     }
@@ -1675,11 +1559,10 @@ Do not overwrite changes you did not make.",
         }
     }
 
-    /// Deliver queued messages from the person to the engine before its next model call. A paused
-    /// task keeps them queued until it resumes; an engine that has not started yet gets them once
-    /// it is running.
+    /// Deliver queued messages from the person to the engine before its next model call. An engine that
+    /// has not started yet gets them once it is running.
     async fn flush_steering(&mut self) {
-        if self.pause.is_some() || !self.session_started || self.events_closed || self.pending_steering.is_empty() {
+        if !self.session_started || self.events_closed || self.pending_steering.is_empty() {
             return;
         }
         while let Some(message) = self.pending_steering.pop_front() {
@@ -1840,7 +1723,7 @@ Do not overwrite changes you did not make.",
             self.flush_steering().await;
             let end = self.drive(control).await;
             match end {
-                End::Finished { .. } | End::Cancelled | End::ShutDown | End::PauseDenied | End::Limit(_) | End::LockLost => return end,
+                End::Finished { .. } | End::Cancelled | End::ShutDown | End::Limit(_) | End::LockLost => return end,
                 End::Failed { error } => {
                     if self.retry_rounds < max && is_transient_engine_error(&error) {
                         self.retry_rounds += 1;
@@ -1951,7 +1834,7 @@ Do not overwrite changes you did not make.",
                     None => {
                         events_open = false;
                         self.events_closed = true;
-                        if self.pause.is_none() && self.interrupts_outstanding == 0 {
+                        if self.interrupts_outstanding == 0 {
                             return End::EngineGone("The coding assistant stopped without saying it was done.".to_string());
                         }
                     }
@@ -1971,7 +1854,7 @@ Do not overwrite changes you did not make.",
                 _ = tokio::time::sleep_until(deadline) => {
                     if Instant::now() >= self.effective_deadline() {
                         return End::Limit(format!(
-                            "Stopped after reaching the time limit of {max_minutes} minutes of work (time spent waiting for your answers and on Chalk's own checks did not count)."
+                            "Stopped after reaching the time limit of {max_minutes} minutes of work (time spent waiting for your answers did not count)."
                         ));
                     }
                 }
@@ -2019,7 +1902,7 @@ Do not overwrite changes you did not make.",
     }
 }
 
-// ── finishing: verify, decide, report ──
+// ── finishing: decide, land, report ──
 
 /// How many coding engines may be starting up at the same time on this computer.
 fn engine_start_slots() -> std::sync::Arc<tokio::sync::Semaphore> {
@@ -2027,69 +1910,12 @@ fn engine_start_slots() -> std::sync::Arc<tokio::sync::Semaphore> {
     SLOTS.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1))).clone()
 }
 
-/// How many tasks may run their build/test checks at the same time on this computer.
-fn check_slots() -> std::sync::Arc<tokio::sync::Semaphore> {
-    static SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-    SLOTS.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1))).clone()
-}
-
-/// How many times a failed check is sent back to the coding engine before the task stops.
-const MAX_REPAIRS: usize = 6;
-
 fn not_run() -> CheckResult {
     CheckResult { command: None, status: CheckStatus::NotRun, output_tail: None }
 }
 
 fn not_available() -> CheckResult {
     CheckResult { command: None, status: CheckStatus::NotAvailable, output_tail: None }
-}
-
-/// A stable summary of what the work tree looks like, so the runner can tell whether a repair
-/// turn actually changed anything before running the checks again.
-fn report_signature(report: &AfterReport) -> String {
-    let mut s = String::new();
-    for f in &report.changed_files {
-        s.push_str(&format!("{}|{:?}|{}|{}|{}|{}\n", f.path, f.kind, f.additions, f.deletions, f.redacted, f.had_prior_changes));
-    }
-    s.push_str(&format!(
-        "{}|{}|{}|{}|{}|{}",
-        report.branch_changed,
-        report.head_moved,
-        report.branch_after.as_deref().unwrap_or(""),
-        report.head_after.as_deref().unwrap_or(""),
-        report.branch_before.as_deref().unwrap_or(""),
-        report.head_before.as_deref().unwrap_or("")
-    ));
-    if let Some(patch) = &report.patch {
-        s.push_str(&patch.patch);
-    }
-    s
-}
-
-/// The prompt that sends a failed build/test check back to the coding engine so it can fix it
-/// instead of the task stopping at the first failure.
-fn repair_prompt(build: &CheckResult, tests: &CheckResult) -> String {
-    let mut s = String::from(
-        "Chalk ran the project's checks after your last turn, and they failed. Fix what your change broke, then finish with a short summary of what you changed. Do not reset, stash, switch branches or discard existing work. If a failure is clearly unrelated to your change (for example a timing-sensitive or flaky test, or a test that also fails without your change), do not rewrite unrelated code to make it pass: confirm it once with a quick targeted run, then stop and say so in your summary.",
-    );
-    for (name, r) in [("Build", build), ("Tests", tests)] {
-        if r.status != CheckStatus::Failed {
-            continue;
-        }
-        s.push_str(&format!("\n\n{name} check failed"));
-        if let Some(cmd) = &r.command {
-            s.push_str(&format!(" (`{cmd}`)"));
-        }
-        s.push(':');
-        if let Some(tail) = &r.output_tail {
-            let tail = tail_chars(tail, 3000);
-            if !tail.trim().is_empty() {
-                s.push('\n');
-                s.push_str(&tail);
-            }
-        }
-    }
-    s
 }
 
 fn empty_report(baseline: &Baseline) -> AfterReport {
@@ -2114,219 +1940,16 @@ impl Run<'_> {
         match self.monitor.poll().await {
             Ok(signals) => {
                 for s in signals {
-                    match s {
-                        ExternalSignal::BranchChanged { .. } | ExternalSignal::HeadMoved { .. } => {
-                            if self.git_depth == 0 {
-                                self.external_ref_moved = true;
-                            }
-                        }
-                        other => self.note_signal(other),
+                    if self.note_signal(s).is_some() {
+                        self.external_ref_moved = true;
                     }
                 }
             }
-            Err(e) => self.log_system(format!("Could not take a last look at the project: {e}")),
-        }
-        for r in std::mem::take(&mut self.reasons) {
-            match r {
-                Reason::Branch { .. } | Reason::Head { .. } => self.external_ref_moved = true,
-                Reason::Files { paths, .. } => self.flagged_external.extend(paths),
-            }
+            Err(e) => self.note_monitor_error(&e.to_string()),
         }
         for s in std::mem::take(&mut self.suspects) {
             self.flagged_external.insert(s.path);
         }
-    }
-
-    async fn ask_blocking(&mut self, info: AskInfo, control: &mut mpsc::UnboundedReceiver<TaskControl>) -> Result<bool, Stop> {
-        let id = new_id("apr");
-        let mut approval = info.clone().into_approval(&id);
-        if info.command.is_empty() {
-            approval.command = None;
-        }
-        let task_id = self.task_id();
-        self.em.emit(AgentEvent::ApprovalRequested { task_id: task_id.clone(), approval });
-        self.set_state(TaskState::WaitingApproval, None);
-        let deadline = Instant::now() + self.ctx.config.approval_timeout;
-        let decision = loop {
-            tokio::select! {
-                ctl = next_control(control) => match ctl {
-                    TaskControl::Resolve { approval_id, decision, .. } if approval_id == id => break decision,
-                    TaskControl::Cancel => return Err(Stop::Cancel),
-                    TaskControl::Shutdown => return Err(Stop::Shutdown),
-                    TaskControl::Message(text) => self.queue_steering(text),
-                    TaskControl::Resolve { .. } => {}
-                },
-                _ = tokio::time::sleep_until(deadline) => break Decision::Deny,
-            }
-        };
-        let mut honoured = decision;
-        if decision == Decision::ApproveAlways {
-            honoured = if info.rememberable && self.remember(&info).await { Decision::ApproveAlways } else { Decision::Approve };
-        }
-        self.em.emit(AgentEvent::ApprovalResolved { task_id, approval_id: id, decision: honoured });
-        self.set_state(TaskState::Running, None);
-        Ok(decision != Decision::Deny)
-    }
-
-    async fn run_check(
-        &mut self,
-        kind: CommandKind,
-        changed: &[String],
-        control: &mut mpsc::UnboundedReceiver<TaskControl>,
-        notes: &mut Vec<String>,
-    ) -> Result<CheckResult, Stop> {
-        let (word, label) = match kind {
-            CommandKind::Build => ("build", "Building the project"),
-            CommandKind::Test => ("tests", "Running tests"),
-        };
-        let list = {
-            let reg = self.ctx.registry.lock().await;
-            reg.get(&self.start.project_id)
-                .map(|p| match kind {
-                    CommandKind::Build => p.build_commands.clone(),
-                    CommandKind::Test => p.test_commands.clone(),
-                })
-                .unwrap_or_default()
-        };
-        let Some(command) = pick_command(&list) else {
-            notes.push(format!("No {word} command is known for this project, so that could not be checked."));
-            return Ok(not_available());
-        };
-        let commands = match verify::plan_check(&command, word, &self.root, changed) {
-            verify::CheckPlan::Run(c) => c,
-            verify::CheckPlan::Skip(why) => {
-                notes.push(why.clone());
-                return Ok(CheckResult { command: Some(command), status: CheckStatus::NotRun, output_tail: Some(why) });
-            }
-        };
-        let shown = commands.join(" && ");
-        let policy = self.current_policy().await;
-        for one in &commands {
-            let (_, verdict) = policy.check_command(one, &self.root, &self.root);
-            match verdict {
-                crate::policy::Verdict::Deny(why) => {
-                    notes.push(format!("The {word} check was not run: {why}"));
-                    return Ok(CheckResult { command: Some(shown), status: CheckStatus::NotRun, output_tail: Some(why) });
-                }
-                crate::policy::Verdict::Ask(info) => {
-                    let mut info = info;
-                    let req = PermissionRequest {
-                        id: String::new(),
-                        kind: PermissionKind::Shell,
-                        title: format!("Run the project's {word} check"),
-                        command: Some(info.command.clone()),
-                        paths: info.paths.clone(),
-                    };
-                    let allowed = match self.review_flow(&req, &mut info).await {
-                        ReviewFlow::Allow => true,
-                        ReviewFlow::Deny(why) => {
-                            notes.push(format!("The {word} check was not run: {why}"));
-                            return Ok(CheckResult { command: Some(shown), status: CheckStatus::NotRun, output_tail: Some(why) });
-                        }
-                        ReviewFlow::AskUser => self.ask_blocking(info, control).await?,
-                    };
-                    if !allowed {
-                        notes.push(format!("The {word} check was not run because it was not approved."));
-                        return Ok(CheckResult {
-                            command: Some(shown),
-                            status: CheckStatus::NotRun,
-                            output_tail: Some("It was not approved.".to_string()),
-                        });
-                    }
-                }
-                crate::policy::Verdict::Allow => {}
-            }
-        }
-        // Heavy builds of several tasks at once only slow each other down (and make timing
-        // sensitive tests fail), so the agent runs one task's checks at a time.
-        let permit = {
-            let slots = check_slots();
-            match slots.clone().try_acquire_owned() {
-                Ok(p) => p,
-                Err(_) => {
-                    self.activity("Waiting for another task's checks to finish".to_string(), None, None);
-                    let wait = slots.acquire_owned();
-                    tokio::pin!(wait);
-                    loop {
-                        tokio::select! {
-                            p = &mut wait => match p {
-                                Ok(p) => break p,
-                                Err(_) => return Ok(not_run()),
-                            },
-                            ctl = next_control(control) => match ctl {
-                                TaskControl::Cancel => return Err(Stop::Cancel),
-                                TaskControl::Shutdown => return Err(Stop::Shutdown),
-                                TaskControl::Message(text) => self.queue_steering(text),
-                                TaskControl::Resolve { .. } => {}
-                            },
-                        }
-                    }
-                }
-            }
-        };
-        self.activity(label.to_string(), None, Some(shown.clone()));
-        let mut ok = true;
-        let mut incomplete: Option<String> = None;
-        let mut tails = String::new();
-        let check_root = self.root.clone();
-        let check_timeout = self.ctx.config.check_timeout;
-        for one in &commands {
-            let res = {
-                let run = run_shell(one, &check_root, check_timeout);
-                tokio::pin!(run);
-                loop {
-                    tokio::select! {
-                        r = &mut run => break r,
-                        ctl = next_control(control) => match ctl {
-                            TaskControl::Cancel => return Err(Stop::Cancel),
-                            TaskControl::Shutdown => return Err(Stop::Shutdown),
-                            TaskControl::Message(text) => self.queue_steering(text),
-                            TaskControl::Resolve { .. } => {}
-                        },
-                    }
-                }
-            };
-            if let Some(e) = res.spawn_error {
-                notes.push(format!("The {word} check could not be started: {e}"));
-                return Ok(CheckResult { command: Some(shown), status: CheckStatus::NotRun, output_tail: Some(e) });
-            }
-            tails.push_str(&res.tail);
-            if res.timed_out || res.killed {
-                // Out of time or killed from outside (for example when memory ran out): that says
-                // nothing about the change, so it is neither a pass nor a failure to "fix".
-                let why = if res.timed_out {
-                    format!("`{one}` did not finish within {} minutes and was stopped", self.ctx.config.check_timeout.as_secs().div_ceil(60))
-                } else {
-                    format!("`{one}` was stopped by the system before it finished")
-                };
-                tails.push_str(&format!("\n{why}.\n"));
-                incomplete = Some(why);
-                break;
-            }
-            if !res.ok {
-                ok = false;
-                break;
-            }
-        }
-        drop(permit);
-        let tail = self.em.scrub.text(&tail_chars(&tails, 4000));
-        if !tail.trim().is_empty() {
-            self.log(LogStream::Stdout, tail_chars(&tail, 2000));
-        }
-        if let Some(why) = incomplete {
-            self.check_incomplete = true;
-            notes.push(format!("The {word} check is not verified: {why}."));
-            return Ok(CheckResult { command: Some(shown), status: CheckStatus::NotRun, output_tail: Some(tail) });
-        }
-        {
-            let mut reg = self.ctx.registry.lock().await;
-            let _ = reg.record_command_result(&self.start.project_id, kind, &command, ok);
-        }
-        Ok(CheckResult {
-            command: Some(shown),
-            status: if ok { CheckStatus::Passed } else { CheckStatus::Failed },
-            output_tail: Some(tail),
-        })
     }
 
     /// Apply this task's worktree to the person's real project. One worktree lands at a time.
@@ -2401,7 +2024,7 @@ impl Run<'_> {
                 match self.reconcile(&conflicts, &wt).await {
                     Ok(()) => {
                         notes.push(
-                            "Some files already had your own changes. A second AI pass merged them, and the result is in your project now."
+                            "Some files already had your own changes. A second pass merged them, and the result is in your project now."
                                 .to_string(),
                         );
                         wt.remove().await;
@@ -2524,182 +2147,25 @@ impl Run<'_> {
         }
     }
 
-    async fn finish(mut self, mut end: End, control: &mut mpsc::UnboundedReceiver<TaskControl>) -> Outcome {
-        let mut engine_stopped = false;
-        if !matches!(end, End::Finished { .. }) {
-            match &end {
-                End::Failed { .. } | End::EngineInterrupted => self.shutdown_engine().await,
-                _ => self.stop_engine().await,
-            }
-            engine_stopped = true;
-        }
-        self.flush_text(true);
-
-        let kind = self.start.kind;
-        let (mut report, mut report_error) = match self.baseline.report_after(&ReportOptions::default()).await {
-            Ok(r) => (r, None),
-            Err(e) => (empty_report(&self.baseline), Some(e.to_string())),
-        };
-        self.emit_file_changes(&report);
-
-        // Run the project's own checks (Edit tasks whose engine finished). A failed check does not
-        // end the task on the spot: the failure output goes back to the engine, which gets another
-        // turn to fix it, and the checks run again until they pass or the task's time runs out.
-        let mut notes: Vec<String> = Vec::new();
-        let mut stop: Option<Stop> = None;
-        let (mut build, mut tests) = if kind == TaskKind::Inspect { (not_available(), not_available()) } else { (not_run(), not_run()) };
-        let mut ran_checks = false;
-        if kind == TaskKind::Edit && matches!(end, End::Finished { .. }) && report_error.is_none() {
-            self.activity("Checking the result".to_string(), None, None);
-            let mut repairs = 0usize;
-            loop {
-                let mut checked = true;
-                let changed_now: Vec<String> = report.changed_files.iter().map(|f| f.path.clone()).collect();
-                // Notes from an earlier round are replaced by this round's.
-                notes.retain(|n| !n.contains("check was not run") && !n.contains("could not be checked") && !n.contains("not verified"));
-                // Builds or test runs the assistant left going in the background would fight the
-                // checks for the processors and the build lock.
-                let stopped = {
-                    let call = self.session.stop_background();
-                    timeout(self.ctx.config.engine_call_timeout, call).await.unwrap_or(0)
-                };
-                if stopped > 0 {
-                    self.log_system(format!("Stopped {stopped} command(s) the assistant left running, so they do not slow down the checks."));
-                }
-                // The checks' time does not count against the task's limit.
-                let checks_started = Instant::now();
-                self.in_checks = true;
-                self.check_incomplete = false;
-                let checks = self.run_check(CommandKind::Build, &changed_now, control, &mut notes).await;
-                match checks {
-                    Ok(b) => {
-                        build = b;
-                        // A build that does not compile cannot be tested; send it back first.
-                        let tested = if build.status == CheckStatus::Failed {
-                            Ok(not_run())
-                        } else {
-                            self.run_check(CommandKind::Test, &changed_now, control, &mut notes).await
-                        };
-                        match tested {
-                            Ok(t) => {
-                                tests = t;
-                                ran_checks = true;
-                            }
-                            Err(s) => {
-                                stop = Some(s);
-                                checked = false;
-                            }
-                        }
-                    }
-                    Err(s) => {
-                        stop = Some(s);
-                        checked = false;
-                    }
-                }
-                self.in_checks = false;
-                self.hold_time(checks_started.elapsed());
-                if !checked || stop.is_some() {
-                    break;
-                }
-                let failed_build = build.status == CheckStatus::Failed;
-                let failed_tests = tests.status == CheckStatus::Failed;
-                if !failed_build && !failed_tests {
-                    break;
-                }
-                if !matches!(end, End::Finished { .. }) || Instant::now() >= self.deadline {
-                    break;
-                }
-                if repairs >= MAX_REPAIRS {
-                    self.log_system(format!("The checks still fail after {MAX_REPAIRS} attempts to fix them, so the task stops here."));
-                    break;
-                }
-                repairs += 1;
-                // Remember the current shape of the work tree before asking for a fix, so a turn
-                // that changes nothing does not loop forever.
-                if let Ok(after) = self.baseline.report_after(&ReportOptions::default()).await {
-                    self.emit_file_changes(&after);
-                    report = after;
-                }
-                let last_summary = match &end {
-                    End::Finished { summary } => Some(summary.clone()),
-                    _ => None,
-                };
-                let what = match (failed_build, failed_tests) {
-                    (true, true) => "build and tests",
-                    (true, false) => "build",
-                    _ => "tests",
-                };
-                self.log_system(format!("The {what} check failed. Asking the assistant to fix it and try again."));
-                self.activity(format!("Fixing the failed {what}"), None, None);
-                let prompt = self.em.scrub.text(&repair_prompt(&build, &tests));
-                let call = self.session.send_message(&prompt);
-                match timeout(self.ctx.config.engine_call_timeout, call).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        end = End::EngineGone(format!("The coding assistant could not continue after the failed check: {e}"));
-                        break;
-                    }
-                    Err(_) => {
-                        end = End::EngineGone("The coding assistant did not respond when asked to fix the failed check.".to_string());
-                        break;
-                    }
-                }
-                let next_end = self.drive(control).await;
-                if !matches!(next_end, End::Finished { .. }) {
-                    end = next_end;
-                    break;
-                }
-                match self.baseline.report_after(&ReportOptions::default()).await {
-                    Ok(after) => {
-                        self.emit_file_changes(&after);
-                        let changed = report_signature(&after) != report_signature(&report);
-                        report = after;
-                        if !changed {
-                            if let Some(summary) = last_summary {
-                                end = End::Finished { summary };
-                            } else {
-                                end = next_end;
-                            }
-                            self.log_system("The assistant made no further changes after the failed check, so there is nothing more to try.");
-                            break;
-                        }
-                        end = next_end;
-                    }
-                    Err(e) => {
-                        report_error = Some(e.to_string());
-                        end = next_end;
-                        break;
-                    }
-                }
-                self.activity("Checking the result".to_string(), None, None);
-            }
-        }
-
-        if !engine_stopped {
-            match &end {
-                End::Finished { .. } | End::Failed { .. } | End::EngineInterrupted | End::EngineGone(_) => {
-                    self.shutdown_engine().await;
-                }
-                _ => self.stop_engine().await,
-            }
+    async fn finish(mut self, end: End) -> Outcome {
+        match &end {
+            End::Finished { .. } | End::Failed { .. } | End::EngineInterrupted | End::EngineGone(_) => self.shutdown_engine().await,
+            _ => self.stop_engine().await,
         }
         self.flush_text(true);
         self.final_external_check().await;
 
-        // The tree as it is left (running a build can change it too).
-        let mut final_report = report;
-        if ran_checks && let Ok(after) = self.baseline.report_after(&ReportOptions::default()).await {
-            let before: BTreeSet<&str> = final_report.changed_files.iter().map(|f| f.path.as_str()).collect();
-            let new_paths: Vec<String> =
-                after.changed_files.iter().filter(|f| !before.contains(f.path.as_str())).map(|f| f.path.clone()).collect();
-            if !new_paths.is_empty() {
-                notes.push(format!("Running the checks also produced changes in: {}.", list_some(&new_paths)));
-            }
-            final_report = after;
-        }
+        let kind = self.start.kind;
+        let (final_report, report_error) = match self.baseline.report_after(&ReportOptions::default()).await {
+            Ok(r) => (r, None),
+            Err(e) => (empty_report(&self.baseline), Some(e.to_string())),
+        };
+        self.emit_file_changes(&final_report);
+        let mut notes: Vec<String> = Vec::new();
+        let (build, tests) = if kind == TaskKind::Inspect { (not_available(), not_available()) } else { self.checks.results(&mut notes) };
 
         let engine_ok = matches!(end, End::Finished { .. });
-        let attributed: BTreeSet<String> = self.monitor.engine_paths().into_iter().chain(self.announced.iter().cloned()).collect();
+        let attributed = self.attributed();
         let external: Vec<String> = self.flagged_external.iter().filter(|p| !attributed.contains(*p)).cloned().collect();
         let scope = self.scope();
         let undeclared: Vec<String> = if kind == TaskKind::Edit && !scope.is_empty() {
@@ -2714,30 +2180,28 @@ impl Run<'_> {
         };
 
         let changed_paths: Vec<String> = final_report.changed_files.iter().map(|f| f.path.clone()).collect();
-        let repo_changed = !final_report.changed_files.is_empty() || final_report.head_moved || final_report.branch_changed;
+        let ref_moved = (final_report.head_moved || final_report.branch_changed) && !self.external_ref_moved;
+        let repo_changed = ref_moved
+            || match kind {
+                // What others changed meanwhile is not this task's doing.
+                TaskKind::Inspect => changed_paths.iter().any(|p| attributed.contains(p)),
+                TaskKind::Edit => !changed_paths.is_empty(),
+            };
 
         // Decide.
-        let (mut state, mut error): (TaskState, Option<String>) = match (&end, &stop) {
-            (_, Some(Stop::Cancel)) => (TaskState::Cancelled, None),
-            (_, Some(Stop::Shutdown)) => (TaskState::Interrupted, None),
-            (End::Finished { .. }, None) => {
+        let (mut state, mut error): (TaskState, Option<String>) = match &end {
+            End::Finished { .. } => {
                 let d = verify::decide(&Facts { kind, engine_ok, repo_changed, changed: &changed_paths, build: build.status, tests: tests.status });
-                // A check that ran out of time proves nothing either way.
-                if d.state == TaskState::Succeeded && self.check_incomplete {
-                    (TaskState::CompletedUnverified, None)
-                } else {
-                    (d.state, d.error)
-                }
+                (d.state, d.error)
             }
-            (End::Failed { error }, _) => (TaskState::Failed, Some(error.clone())),
-            (End::Cancelled | End::PauseDenied, _) => (TaskState::Cancelled, None),
-            (End::ShutDown | End::EngineInterrupted, _) => (TaskState::Interrupted, None),
-            (End::Limit(m), _) => (TaskState::Failed, Some(m.clone())),
-            (End::LockLost, _) => (
+            End::Failed { error } => (TaskState::Failed, Some(error.clone())),
+            End::Cancelled => (TaskState::Cancelled, None),
+            End::ShutDown | End::EngineInterrupted => (TaskState::Interrupted, None),
+            End::Limit(m) | End::EngineGone(m) => (TaskState::Failed, Some(m.clone())),
+            End::LockLost => (
                 TaskState::Failed,
                 Some("Chalk lost its lock on this project (another process took it over), so the task was stopped.".to_string()),
             ),
-            (End::EngineGone(m), _) => (TaskState::Failed, Some(m.clone())),
         };
         if let Some(e) = &report_error
             && matches!(state, TaskState::Succeeded | TaskState::CompletedUnverified)
@@ -2761,7 +2225,7 @@ impl Run<'_> {
             notes.push("Changes to sensitive files are listed, but their content is hidden.".to_string());
         }
         if !external.is_empty() || self.external_ref_moved {
-            notes.push("Something changed in the repository while the task ran that the task did not account for.".to_string());
+            notes.push("Something else changed in the project while the task ran.".to_string());
         }
         if !undeclared.is_empty() {
             notes.push("The task also changed files beyond the ones declared up front.".to_string());
@@ -2770,15 +2234,8 @@ impl Run<'_> {
         if !scratch.is_empty() {
             notes.push(format!("These look like temporary files left behind: {}.", list_some(&scratch)));
         }
-        if kind == TaskKind::Edit
-            && engine_ok
-            && stop.is_none()
-            && build.status != CheckStatus::Passed
-            && tests.status != CheckStatus::Passed
-            && build.status != CheckStatus::Failed
-            && tests.status != CheckStatus::Failed
-        {
-            notes.push("No build or test could be run, so the result is not confirmed.".to_string());
+        if kind == TaskKind::Edit && engine_ok && repo_changed && build.status == CheckStatus::NotRun && tests.status == CheckStatus::NotRun && build.command.is_none() && tests.command.is_none() {
+            notes.push("The assistant ran no build or test that Chalk recognised, so nothing confirms the result.".to_string());
         }
         if kind == TaskKind::Edit && engine_ok && !repo_changed && report_error.is_none() {
             notes.push("The task finished without changing any files.".to_string());
@@ -2789,6 +2246,10 @@ impl Run<'_> {
 
         // Finished worktrees are merged into the real project one at a time. Failures here are
         // reported honestly and the worktree is kept, never silently discarded.
+        let kept = match &self.worktree {
+            Some(wt) => format!("Changes made so far are kept in a separate copy at {}.", display_path(&wt.path)),
+            None => "Changes made so far are in your project.".to_string(),
+        };
         let error_before_apply = error.clone();
         (state, error) = self.apply_worktree(state, error, &mut notes, &changed_paths).await;
         let apply_failed = error != error_before_apply;
@@ -2804,27 +2265,23 @@ impl Run<'_> {
         let summary = if apply_failed && matches!(state, TaskState::Failed) {
             error.clone().unwrap_or_default()
         } else {
-            match (&end, state) {
-            (End::Finished { summary }, _) => {
-                let s = summarize(summary, self.ctx.config.max_summary_chars);
-                if s.is_empty() {
-                    if changed_paths.is_empty() { "The task finished without changing any files.".to_string() } else { format!("The task finished and changed {} file(s).", changed_paths.len()) }
-                } else {
-                    s
+            match &end {
+                End::Finished { summary } => {
+                    let s = crate::engine::native::util::clip_middle(summary.trim(), self.ctx.config.max_summary_chars);
+                    if !s.is_empty() {
+                        s
+                    } else if changed_paths.is_empty() {
+                        "The task finished without changing any files.".to_string()
+                    } else {
+                        format!("The task finished and changed {} file(s).", changed_paths.len())
+                    }
                 }
-            }
-            (End::Failed { .. }, _) => "The coding assistant stopped with an error.".to_string(),
-            (End::Cancelled, _) | (_, TaskState::Cancelled) if !matches!(end, End::PauseDenied) => {
-                "Cancelled. Changes made so far are kept in a separate copy of the project.".to_string()
-            }
-            (End::PauseDenied, _) => "Stopped: the project changed outside the task and you chose not to continue. Nothing was overwritten.".to_string(),
-            (End::ShutDown, _) | (_, TaskState::Interrupted) => {
-                "The Chalk Desktop Agent stopped while this task was running. Changes made so far are kept in a separate copy of the project.".to_string()
-            }
-            (End::Limit(m), _) => format!("{m} Changes made so far are kept in a separate copy of the project."),
-            (End::LockLost, _) => "The task was stopped when its project lock was lost. Changes made so far are kept in a separate copy of the project.".to_string(),
-            (End::EngineGone(_), _) => "The coding assistant stopped unexpectedly. Changes made so far are kept in a separate copy of the project.".to_string(),
-            _ => "The task ended.".to_string(),
+                End::Failed { .. } => format!("The coding assistant stopped with an error. {kept}"),
+                End::Cancelled => format!("Cancelled. {kept}"),
+                End::ShutDown => format!("The Chalk Desktop Agent stopped while this task was running. {kept}"),
+                End::EngineInterrupted | End::EngineGone(_) => format!("The coding assistant stopped unexpectedly. {kept}"),
+                End::Limit(m) => format!("{m} {kept}"),
+                End::LockLost => format!("The task was stopped when its project lock was lost. {kept}"),
             }
         };
 
@@ -2871,8 +2328,9 @@ impl Run<'_> {
         {
             let mut reg = self.ctx.registry.lock().await;
             let pid = &self.start.project_id;
-            let _ = reg.record_activity(pid, &format!("{}: {}", state_label(state), one_line(&outcome.summary, 160)));
-            let _ = reg.record_task(pid, task_ref(&task_id, kind, state, &outcome.summary));
+            let prose = summarize(&outcome.summary, 1500);
+            let _ = reg.record_activity(pid, &format!("{}: {}", state_label(state), one_line(&prose, 160)));
+            let _ = reg.record_task(pid, task_ref(&task_id, kind, state, &prose));
             if kind == TaskKind::Inspect
                 && state == TaskState::Succeeded
                 && outcome.summary.chars().count() >= 120

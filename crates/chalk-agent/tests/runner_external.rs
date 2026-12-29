@@ -1,7 +1,6 @@
-//! Changes to the person's project while a task runs. Editing tasks work in their own worktree, so
-//! a branch switch, a commit or an edit in the real folder no longer interrupts them; the worktree
-//! is applied on top when it is done. The runner still notices changes the task itself did not
-//! account for inside its worktree.
+//! Changes to the person's project while a task runs. The task works in the same folder, like a
+//! colleague: a branch switch, a commit or an edit by the person never stops it. The assistant is told
+//! what moved, and the result doesn't blame the task for it.
 
 mod common;
 
@@ -17,7 +16,7 @@ use std::time::Duration;
 fn working_engine() -> ScriptedEngine {
     ScriptedEngine::builder()
         .text("Starting to work.")
-        .delay_ms(15_000)
+        .delay_ms(3_000)
         .edit("src/app.txt", "line one\nline two\nline three\n")
         .finish("Added a line.")
         .build()
@@ -29,17 +28,13 @@ fn git_at(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-fn worktree(rt: &Rt, task: &str) -> std::path::PathBuf {
-    rt.repo.join(".chalk-worktrees").join(task)
-}
-
 /// The state of the repository that must survive a task untouched.
 fn nothing_was_cleaned(rt: &Rt) {
     assert!(rt.git(&["stash", "list"]).is_empty(), "nothing was stashed");
 }
 
 #[tokio::test]
-async fn a_branch_switch_in_the_project_does_not_disturb_a_worktree_task() {
+async fn a_branch_switch_does_not_stop_the_task_and_the_assistant_is_told() {
     let rt = Rt::new(working_engine()).await;
     let start = rt.start(TaskKind::Edit, "x");
     let task = start.task_id.clone();
@@ -47,9 +42,11 @@ async fn a_branch_switch_in_the_project_does_not_disturb_a_worktree_task() {
     rt.wait_state(&task, TaskState::Running).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    // The person switches branch in their own terminal while the task works in its own copy.
+    // The person switches branch in their own terminal while the task works.
     rt.git(&["checkout", "-q", "-b", "feature"]);
     let head_on_feature = rt.git(&["rev-parse", "HEAD"]);
+    assert!(rt.engine.wait_for_messages(1, LONG).await, "the assistant hears about it");
+    assert!(rt.engine.messages()[0].contains("branch changed from \"main\" to \"feature\""), "{:?}", rt.engine.messages());
     let out = within(30, "task", join).await.unwrap();
     drop(handle);
 
@@ -114,7 +111,7 @@ async fn an_unrelated_edit_outside_the_declared_scope_is_preserved_and_not_blame
     rt.write("docs/guide.txt", "edited by something else\n");
     let out = within(30, "task", join).await.unwrap();
     let v = out.verification.unwrap();
-    assert!(v.external_changes.is_empty(), "the worktree never saw it: {v:?}");
+    assert_eq!(v.external_changes, vec!["docs/guide.txt".to_string()], "named as somebody else's");
     assert!(v.undeclared_changes.is_empty(), "{v:?}");
     assert_eq!(rt.file("docs/guide.txt"), "edited by something else\n", "preserved");
     assert_eq!(rt.file("src/app.txt"), "line one\nline two\nline three\n");
@@ -122,7 +119,7 @@ async fn an_unrelated_edit_outside_the_declared_scope_is_preserved_and_not_blame
 
 #[tokio::test]
 async fn the_tasks_own_edits_and_approved_commits_are_not_flagged() {
-    // The engine edits inside its scope and runs an approved git command that commits in its worktree.
+    // The engine edits inside its scope and runs an approved git command that commits.
     let commit = Step::Permission {
         kind: PermissionKind::Shell,
         title: "Run git commit".into(),
@@ -140,14 +137,13 @@ async fn the_tasks_own_edits_and_approved_commits_are_not_flagged() {
     let mut start = rt.start(TaskKind::Edit, "x");
     start.intent_paths = vec!["src/app.txt".into()];
     let task = start.task_id.clone();
-    let before = rt.git(&["rev-parse", "HEAD"]);
     let (_handle, join) = rt.spawn(start);
 
-    // While the approved command is "running", it makes the commit in the task's own worktree.
+    // While the approved command is "running", it makes the commit.
     let sink = rt.sink.clone();
     let tid = task.clone();
     expect_within(LONG, "the commit command to start", move || sink.activities(&tid).iter().any(|a| a.contains("Committing"))).await;
-    let wt = worktree(&rt, &task);
+    let wt = rt.repo.clone();
     git_at(&wt, &["add", "-A"]);
     git_at(&wt, &["-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-q", "-m", "wip"]);
     let out = within(30, "task", join).await.unwrap();
@@ -158,7 +154,7 @@ async fn the_tasks_own_edits_and_approved_commits_are_not_flagged() {
     let v = out.verification.unwrap();
     assert!(v.external_changes.is_empty() && v.undeclared_changes.is_empty(), "{v:?}");
     assert_eq!(rt.file("src/app.txt"), "line one\nline two\nline three\n", "the committed change was applied");
-    assert_eq!(rt.git(&["rev-parse", "HEAD"]), before, "the project's own history is unchanged");
+    assert!(!v.notes.iter().any(|n| n.contains("Something else changed")), "{:?}", v.notes);
 }
 
 #[tokio::test]

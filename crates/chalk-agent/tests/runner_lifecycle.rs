@@ -14,6 +14,7 @@ async fn an_edit_task_that_passes_its_check_is_succeeded() {
         .text("Looking at the file, then changing it.")
         .tool("read", "Read src/app.txt", &["src/app.txt"])
         .edit("src/app.txt", "line one\nline two\nline three\n")
+        .shell("true", true, "ok")
         .finish("Added a third line to src/app.txt.")
         .build();
     let rt = Rt::new(engine).await;
@@ -27,7 +28,7 @@ async fn an_edit_task_that_passes_its_check_is_succeeded() {
     let v = outcome.verification.as_ref().unwrap();
     assert!(v.engine_exit_ok && v.repo_changed);
     assert_eq!(v.tests.status, CheckStatus::Passed);
-    assert_eq!(v.build.status, CheckStatus::NotAvailable);
+    assert_eq!(v.build.status, CheckStatus::NotRun);
     assert!(v.undeclared_changes.is_empty() && v.external_changes.is_empty(), "{v:?}");
     assert_eq!(outcome.changed_files.len(), 1);
     assert_eq!(outcome.changed_files[0].path, "src/app.txt");
@@ -67,7 +68,7 @@ async fn an_edit_task_that_passes_its_check_is_succeeded() {
 
     // The engine was told the rules of the task, and was not given a way out of the project.
     let spec = rt.engine.specs().remove(0);
-    assert!(spec.allow_edit && spec.project_root == rt.repo.join(".chalk-worktrees").join(&task), "{:?}", spec.project_root);
+    assert!(spec.allow_edit && spec.project_root == rt.repo, "{:?}", spec.project_root);
     assert!(spec.deny_paths.iter().any(|p| p.contains(".env")), "{:?}", spec.deny_paths);
     assert!(spec.engine_home.starts_with(rt.dev.root()), "{:?}", spec.engine_home);
     assert!(spec.context.as_deref().unwrap_or("").contains("src/app.txt"));
@@ -88,81 +89,56 @@ async fn an_edit_task_that_passes_its_check_is_succeeded() {
 }
 
 #[tokio::test]
-async fn the_verification_matrix_decides_the_final_state() {
-    // Build and tests both pass.
-    let rt = Rt::new(ScriptedEngine::builder().edit("src/app.txt", "changed\n").finish("done").build()).await;
-    rt.verified(CommandKind::Build, "true", true).await;
-    rt.verified(CommandKind::Test, "true", true).await;
+async fn the_result_says_what_the_assistants_own_checks_showed() {
+    let script = |f: fn(chalk_agent::engine::scripted::ScriptBuilder) -> chalk_agent::engine::scripted::ScriptBuilder| f(ScriptedEngine::builder().edit("src/app.txt", "changed\n")).finish("done").build();
+
+    // A build and a test run passed after the last edit.
+    let rt = Rt::new(script(|b| b.shell("cargo build", true, "").shell("cargo test", true, "3 passed"))).await;
     let out = within(30, "build and tests pass", rt.run(rt.start(TaskKind::Edit, "x"))).await;
     assert_eq!(out.state, TaskState::Succeeded);
     let v = out.verification.unwrap();
     assert_eq!((v.build.status, v.tests.status), (CheckStatus::Passed, CheckStatus::Passed));
+    assert_eq!(v.tests.command.as_deref(), Some("cargo test"));
 
-    // No check can run: finished but not verified.
-    let rt = Rt::new(ScriptedEngine::builder().edit("src/app.txt", "changed\n").finish("done").build()).await;
+    // The assistant ran no check. Chalk doesn't start one of its own, even when it knows a command.
+    let rt = Rt::new(script(|b| b)).await;
+    rt.verified(CommandKind::Test, "touch chalk-ran-this", true).await;
     let out = within(30, "no checks", rt.run(rt.start(TaskKind::Edit, "x"))).await;
     assert_eq!(out.state, TaskState::CompletedUnverified, "{out:?}");
+    assert!(out.error.is_none(), "{out:?}");
+    assert!(!rt.repo.join("chalk-ran-this").exists());
+    assert!(rt.engine.messages().is_empty(), "the assistant is not sent back to work");
     let v = out.verification.unwrap();
-    assert_eq!((v.build.status, v.tests.status), (CheckStatus::NotAvailable, CheckStatus::NotAvailable));
-    assert!(v.notes.iter().any(|n| n.contains("not confirmed") || n.contains("No build or test")), "{:?}", v.notes);
+    assert!(v.notes.iter().any(|n| n.contains("ran no build or test")), "{:?}", v.notes);
 
-    // A failing check is sent back to the engine; when it cannot fix it the task fails, with the
-    // output tail to read.
-    let rt = Rt::new(ScriptedEngine::builder().edit("src/app.txt", "changed\n").finish("done").build()).await;
-    rt.verified(CommandKind::Test, "echo FAILING-TEST-OUTPUT; false", true).await;
+    // A failing test is reported, and the finished work still lands.
+    let rt = Rt::new(script(|b| b.shell("cargo test", false, "1 failed"))).await;
     let out = within(30, "failing check", rt.run(rt.start(TaskKind::Edit, "x"))).await;
-    assert_eq!(out.state, TaskState::Failed, "{out:?}");
+    assert_eq!(out.state, TaskState::CompletedUnverified, "{out:?}");
+    assert_eq!(rt.file("src/app.txt"), "changed\n");
     let v = out.verification.unwrap();
     assert_eq!(v.tests.status, CheckStatus::Failed);
-    assert!(v.tests.output_tail.as_deref().unwrap_or("").contains("FAILING-TEST-OUTPUT"), "{:?}", v.tests);
-    assert!(out.error.is_some());
-    let messages = rt.engine.messages();
-    assert_eq!(messages.len(), 1, "the failure went back to the engine once: {messages:?}");
-    assert!(messages[0].contains("Tests check failed") && messages[0].contains("FAILING-TEST-OUTPUT"), "{}", messages[0]);
-    let reg = rt.registry.lock().await;
-    assert_eq!(reg.get(&rt.project_id).unwrap().test_commands[0].last_ok, Some(false), "the real result is recorded");
+    assert!(v.notes.iter().any(|n| n.contains("`cargo test`") && n.contains("failed")), "{:?}", v.notes);
+
+    // Code changed after the tests passed: they prove nothing about the result.
+    let rt = Rt::new(script(|b| b.shell("cargo test", true, "").edit("src/other.rs", "fn x() {}\n"))).await;
+    let out = within(30, "stale check", rt.run(rt.start(TaskKind::Edit, "x"))).await;
+    assert_eq!(out.state, TaskState::CompletedUnverified, "{out:?}");
+    assert_eq!(out.verification.unwrap().tests.status, CheckStatus::NotRun);
 
     // The engine failing is a failure, whatever else is true.
-    let rt = Rt::new(ScriptedEngine::builder().edit("src/app.txt", "changed\n").fail("the model gave up").build()).await;
-    rt.verified(CommandKind::Test, "true", true).await;
+    let rt = Rt::new(ScriptedEngine::builder().edit("src/app.txt", "changed\n").shell("cargo test", true, "").fail("the model gave up").build()).await;
     let out = within(30, "engine failure", rt.run(rt.start(TaskKind::Edit, "x"))).await;
     assert_eq!(out.state, TaskState::Failed);
     assert!(out.error.unwrap().contains("the model gave up"));
     assert!(!out.verification.unwrap().engine_exit_ok);
 
-    // An edit task that changed nothing says so plainly (the matrix is about the checks; the
-    // verification still records that nothing changed).
+    // An edit task that changed nothing says so plainly.
     let rt = Rt::new(ScriptedEngine::builder().text("I looked and everything is fine.").finish("Nothing to change.").build()).await;
-    rt.verified(CommandKind::Test, "true", true).await;
     let out = within(30, "no change", rt.run(rt.start(TaskKind::Edit, "x"))).await;
     let v = out.verification.unwrap();
     assert!(!v.repo_changed && out.changed_files.is_empty() && out.diff.is_none());
     assert!(v.notes.iter().any(|n| n.contains("without changing any files")), "{:?}", v.notes);
-}
-
-
-#[tokio::test]
-async fn a_failed_check_keeps_the_engine_working_until_it_passes() {
-    let engine = ScriptedEngine::builder()
-        .edit("src/app.txt", "broken\n")
-        .finish("First try changed the file.")
-        .edit("src/app.txt", "fixed\n")
-        .finish("Fixed the failing test.")
-        .build();
-    let rt = Rt::new(engine).await;
-    // The check fails while the file says "broken" and passes once the repair turn writes "fixed".
-    rt.verified(CommandKind::Test, "grep -qx fixed src/app.txt", true).await;
-    let out = within(30, "repair loop", rt.run(rt.start(TaskKind::Edit, "x"))).await;
-    assert_eq!(out.state, TaskState::Succeeded, "{out:?}");
-    let v = out.verification.unwrap();
-    assert_eq!(v.tests.status, CheckStatus::Passed);
-    assert!(out.summary.contains("Fixed the failing test"), "{}", out.summary);
-    assert_eq!(rt.file("src/app.txt"), "fixed\n");
-    let messages = rt.engine.messages();
-    assert_eq!(messages.len(), 1, "{messages:?}");
-    assert!(messages[0].contains("Tests check failed") && messages[0].contains("grep -qx fixed src/app.txt"), "{}", messages[0]);
-    assert_eq!(rt.engine.interrupts(), 0);
-    assert_eq!(rt.engine.shutdowns(), 1);
 }
 
 #[tokio::test]
@@ -185,9 +161,23 @@ async fn an_inspect_task_succeeds_only_if_the_work_tree_is_untouched() {
 }
 
 #[tokio::test]
-async fn a_new_file_is_reported_as_added_and_a_summary_has_no_code() {
+async fn an_inspect_task_is_not_blamed_for_what_the_person_changes_meanwhile() {
+    let rt = Rt::new(ScriptedEngine::builder().delay_ms(600).finish("The file has two lines.").build()).await;
+    let start = rt.start(TaskKind::Inspect, "Explain");
+    let task = start.task_id.clone();
+    let (_handle, join) = rt.spawn(start);
+    rt.wait_state(&task, TaskState::Running).await;
+    rt.write("src/other.txt", "typed by the person\n");
+    let out = within(30, "inspect", join).await.unwrap();
+    assert_eq!(out.state, TaskState::Succeeded, "{out:?}");
+    assert!(!out.verification.unwrap().repo_changed);
+}
+
+#[tokio::test]
+async fn a_new_file_is_reported_as_added_and_the_project_record_has_no_code() {
     let engine = ScriptedEngine::builder()
         .edit("docs/new.txt", "brand new\n")
+        .shell("true", true, "")
         .finish("Created docs/new.txt.\n```\nsecret_code_block();\n```\nThen stopped.")
         .build();
     let rt = Rt::new(engine).await;
@@ -195,7 +185,7 @@ async fn a_new_file_is_reported_as_added_and_a_summary_has_no_code() {
     let out = within(30, "new file", rt.run(rt.start(TaskKind::Edit, "x"))).await;
     assert_eq!(out.state, TaskState::Succeeded, "{out:?}");
     assert_eq!(out.changed_files[0].kind, ChangeKind::Added);
-    assert!(!out.summary.contains("secret_code_block"), "{}", out.summary);
+    assert!(out.summary.contains("Then stopped."), "the person gets the whole final message: {}", out.summary);
     let reg = rt.registry.lock().await;
     let activity = reg.get(&rt.project_id).unwrap().recent_activity.iter().map(|a| a.text.clone()).collect::<String>();
     assert!(!activity.contains("secret_code_block"));

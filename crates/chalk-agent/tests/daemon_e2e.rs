@@ -91,6 +91,7 @@ async fn a_start_command_streams_events_and_ends_with_a_verified_outcome() {
         .text("Working on it.")
         .tool("read", "Read src/app.txt", &["src/app.txt"])
         .edit("src/app.txt", "line one\nline two\nline three\n")
+        .shell("true", true, "")
         .finish("Added a line.")
         .build();
     let mut rt = DaemonRt::prepare(engine).await;
@@ -581,9 +582,7 @@ async fn a_revoked_token_stops_the_agent_with_a_clear_message() {
     assert!(matches!(rt.wait_exit().await.unwrap(), DaemonExit::Revoked(_)));
     let meta = TaskMeta::load(&rt.dev, &task).unwrap().unwrap();
     assert_eq!(meta.state, TaskState::Interrupted, "the task was stopped cleanly, its work kept");
-    let kept = rt.repo.join(".chalk-worktrees").join(&task).join("src/app.txt");
-    assert_eq!(std::fs::read_to_string(kept).unwrap(), "line one\nline two\nline three\n", "the work stays in its worktree");
-    assert_eq!(std::fs::read_to_string(rt.repo.join("src/app.txt")).unwrap(), "line one\nline two\n", "the project was not touched by an unfinished task");
+    assert_eq!(std::fs::read_to_string(rt.repo.join("src/app.txt")).unwrap(), "line one\nline two\nline three\n", "the work so far stays in the project");
 }
 
 #[tokio::test]
@@ -653,9 +652,7 @@ async fn a_graceful_shutdown_interrupts_running_tasks_and_flushes_the_outbox() {
     let outcome = rt.cloud.finished(&task).expect("the interruption reached the cloud before the agent exited");
     assert_eq!(outcome.state, TaskState::Interrupted);
     assert_eq!(outcome.changed_files.len(), 1, "the work so far is reported");
-    let kept = rt.repo.join(".chalk-worktrees").join(&task).join("src/app.txt");
-    assert_eq!(std::fs::read_to_string(kept).unwrap(), "line one\nline two\nline three\n", "the work stays in its worktree");
-    assert_eq!(std::fs::read_to_string(rt.repo.join("src/app.txt")).unwrap(), "line one\nline two\n", "the project was not touched by an unfinished task");
+    assert_eq!(std::fs::read_to_string(rt.repo.join("src/app.txt")).unwrap(), "line one\nline two\nline three\n", "the work so far stays in the project");
     assert_eq!(rt.engine.shutdowns(), 1);
     assert!(chalk_agent::tasklock::LockManager::new(&rt.dev).active(&rt.project_id).is_empty());
 }

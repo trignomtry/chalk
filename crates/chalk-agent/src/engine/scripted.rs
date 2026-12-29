@@ -41,7 +41,7 @@
 use super::{BoxFuture, CodingEngine, EngineError, EngineEvent, EngineRunSpec, EngineSession, PermissionKind, PermissionRequest};
 use chalk_protocol::{ApprovalField, EngineInfo};
 use serde_json::Value;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -252,6 +252,13 @@ impl ScriptBuilder {
         });
         self
     }
+    /// A shell command that runs without asking and ends with `ok`.
+    pub fn shell(mut self, command: &str, ok: bool, output: &str) -> Self {
+        let id = self.next_tool();
+        self.steps.push(Step::ToolStart { id: id.clone(), tool: "shell".into(), title: format!("Run {command}"), paths: vec![], command: Some(command.into()) });
+        self.steps.push(Step::ToolFinish { id, ok, detail: Some(output.into()) });
+        self
+    }
     /// A read of `path` that first asks permission.
     pub fn ask_read(mut self, path: &str) -> Self {
         let id = self.next_tool();
@@ -358,6 +365,7 @@ impl CodingEngine for ScriptedEngine {
                 pending: pending.clone(),
                 pending_message: false,
                 perm_seq: 0,
+                commands: HashMap::new(),
             };
             let sid = session_id.clone();
             let task = tokio::spawn(runner.run(sid));
@@ -472,6 +480,8 @@ struct ScriptRun {
     pending: Arc<Mutex<HashSet<String>>>,
     pending_message: bool,
     perm_seq: u64,
+    /// Shell tools that started, by tool id.
+    commands: HashMap<String, String>,
 }
 
 impl ScriptRun {
@@ -529,9 +539,18 @@ impl ScriptRun {
         match step {
             Step::Text(text) => self.send(EngineEvent::Text { text }).await,
             Step::ToolStart { id, tool, title, paths, command } => {
+                if let Some(c) = &command {
+                    self.commands.insert(id.clone(), c.clone());
+                }
                 self.send(EngineEvent::ToolStarted { id, tool, title, paths, command }).await
             }
-            Step::ToolFinish { id, ok, detail } => self.send(EngineEvent::ToolFinished { id, ok, detail }).await,
+            Step::ToolFinish { id, ok, detail } => {
+                let refused = detail.as_deref().is_some_and(|d| d.starts_with("Permission denied"));
+                if let Some(command) = self.commands.remove(&id).filter(|_| !refused) {
+                    self.send(EngineEvent::CommandFinished { command, exit_code: Some(i32::from(!ok)) }).await;
+                }
+                self.send(EngineEvent::ToolFinished { id, ok, detail }).await
+            }
             Step::Usage { input_tokens, output_tokens } => self.send(EngineEvent::Usage { input_tokens, output_tokens }).await,
             Step::Fail(e) => return Some(TurnEnd::Failed(e)),
             Step::Finish(s) => return Some(TurnEnd::Finished(s)),

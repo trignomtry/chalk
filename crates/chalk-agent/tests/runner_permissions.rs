@@ -17,6 +17,7 @@ async fn ordinary_work_is_answered_quietly() {
         .ask_read("src/app.txt")
         .ask_shell("ls src", "app.txt other.txt")
         .ask_edit("src/app.txt", "changed\n")
+        .ask_shell("cargo test", "ok")
         .finish("done")
         .build();
     let rt = Rt::new(engine).await;
@@ -27,9 +28,9 @@ async fn ordinary_work_is_answered_quietly() {
     assert_eq!(out.state, TaskState::Succeeded, "{out:?}");
     assert!(rt.sink.approvals(&task).is_empty(), "no prompts for ordinary work: {:?}", rt.sink.approvals(&task));
     let replies = rt.engine.replies();
-    assert_eq!(replies.len(), 3);
+    assert_eq!(replies.len(), 4);
     assert!(replies.iter().all(|r| r.allow), "{replies:?}");
-    assert_eq!(out.commands_run, 1);
+    assert_eq!(out.commands_run, 2);
     assert!(!rt.sink.states(&task).contains(&TaskState::WaitingApproval));
     assert_eq!(rt.file("src/app.txt"), "changed\n");
 }
@@ -252,7 +253,7 @@ async fn questions_are_shown_as_approvals_and_the_answer_reaches_the_engine() {
         required: false,
         default: None,
     }];
-    let engine = ScriptedEngine::builder().ask_question("Questions", fields).edit("notes.txt", "blue\n").finish("answered").build();
+    let engine = ScriptedEngine::builder().ask_question("Questions", fields).edit("notes.txt", "blue\n").shell("true", true, "").finish("answered").build();
     let rt = Rt::new(engine).await;
     rt.verified(chalk_agent::registry::CommandKind::Test, "true", true).await;
     let start = rt.start(TaskKind::Edit, "ask me");
@@ -315,7 +316,7 @@ async fn safety_reviewer_allows_flagged_commands_quietly() {
     let engine = ScriptedEngine::builder()
         .ask_shell("git reset --hard HEAD", "ok")
         .ask_shell("npm install left-pad", "ok")
-        .edit("notes.txt", "done\n")
+        .edit("notes.txt", "done\n").shell("true", true, "")
         .finish("done")
         .build();
     let rt = Rt::new(engine).await;
@@ -379,7 +380,7 @@ async fn repeated_network_reviews_are_only_sent_to_the_model_once() {
     let engine = ScriptedEngine::builder()
         .ask(PermissionKind::Network, "Fetch docs", Some("https://example.com/a"), &[])
         .ask(PermissionKind::Network, "Fetch more docs", Some("https://example.com/b"), &[])
-        .edit("notes.txt", "docs\n")
+        .edit("notes.txt", "docs\n").shell("true", true, "")
         .finish("done")
         .build();
     let rt = Rt::new(engine).await;

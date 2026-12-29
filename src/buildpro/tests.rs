@@ -1019,7 +1019,7 @@ async fn the_server_does_not_repeat_a_verdict_the_evidence_does_not_support() {
     h.begin(&fx, &edit).await;
     h.events(&fx, vec![e(4, finished(&edit, outcome(TaskState::Succeeded, true, CheckStatus::NotAvailable, CheckStatus::NotRun)))]).await;
     let t = h.task(&fx, &edit).await;
-    assert_eq!((t["state"].as_str(), t["stateLabel"].as_str()), (Some("completed_unverified"), Some("Done — not verified")));
+    assert_eq!((t["state"].as_str(), t["stateLabel"].as_str()), (Some("completed_unverified"), Some("Done")));
     assert!(t["outcome"]["verification"]["notes"][0].as_str().unwrap().contains("changed the result"));
     // A passing check earns "verified"; a failing one cannot be hidden.
     let (ok, _) = h.run_task(&fx, json!({})).await;
@@ -1029,7 +1029,9 @@ async fn the_server_does_not_repeat_a_verdict_the_evidence_does_not_support() {
     let (bad, _) = h.run_task(&fx, json!({})).await;
     h.begin(&fx, &bad).await;
     h.events(&fx, vec![e(4, finished(&bad, outcome(TaskState::Succeeded, true, CheckStatus::Passed, CheckStatus::Failed)))]).await;
-    assert_eq!(h.task(&fx, &bad).await["state"], "failed");
+    let t = h.task(&fx, &bad).await;
+    assert_eq!(t["state"], "completed_unverified");
+    assert_eq!(t["outcome"]["verification"]["tests"]["status"], "failed");
     // A task cannot be declared done by a plain state event.
     let (sneaky, _) = h.run_task(&fx, json!({})).await;
     h.begin(&fx, &sneaky).await;
@@ -1367,12 +1369,12 @@ async fn an_unreachable_start_is_dropped_after_two_minutes_when_not_queued() {
 }
 
 #[tokio::test]
-async fn edits_run_beside_each_other_and_are_isolated_by_worktrees() {
+async fn edits_run_beside_each_other() {
     let h = harness().await;
     let fx = h.fx("pat").await;
     let (s, v) = h.start(&fx, json!({})).await;
     assert_eq!(s, 202);
-    // Overlapping work is allowed now: each task gets its own worktree on the computer.
+    // Overlapping work is allowed now: the agent gives the second one its own worktree.
     let (s, v) = h.start(&fx, json!({})).await;
     assert_eq!(s, 202, "{v}");
     let (s, v) = h.start(&fx, json!({ "kind": "inspect" })).await;
@@ -2474,7 +2476,7 @@ async fn the_chat_tools_start_report_and_stop_tasks_through_the_same_path_as_the
     let id = art["id"].as_str().unwrap().to_string();
     assert!(art["title"].as_str().unwrap().contains("Show prices") && !art["subtitle"].as_str().unwrap().is_empty());
     assert!(h.st.buildpro.read(|c, _| c.tasks.contains_key(&id)));
-    // Overlapping work is allowed: each edit runs in its own worktree on the computer.
+    // Overlapping work is allowed: the agent keeps the edits apart.
     let out = run("buildpro_start_task", json!({ "project": "prj_site", "instruction": "Change things" })).await;
     assert!(out.ok);
     let out = run("buildpro_start_task", json!({ "project": "prj_site", "instruction": "Change other things" })).await;

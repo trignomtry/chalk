@@ -11,6 +11,25 @@ pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
     out
 }
 
+/// The largest char boundary at or before `at`.
+pub(crate) fn floor_boundary(s: &str, at: usize) -> usize {
+    let mut i = at.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// At most about `max` bytes of `s`: its beginning and its end, with a note about what is missing.
+pub(crate) fn clip_middle(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let head = floor_boundary(s, max * 2 / 3);
+    let tail = floor_boundary(s, s.len() - max / 3);
+    format!("{}\n[… {} characters left out …]\n{}", &s[..head], s[head..tail].chars().count(), &s[tail..])
+}
+
 pub(crate) fn first_line(s: &str) -> &str {
     s.lines().find(|l| !l.trim().is_empty()).unwrap_or("")
 }
@@ -39,41 +58,6 @@ fn segment_match(p: &[u8], s: &[u8]) -> bool {
         pi += 1;
     }
     pi == p.len()
-}
-
-/// A path glob where `*` and `?` stay inside one path segment and `**` spans directories.
-/// `**/` also matches zero directories, so `**/*.rs` finds `src/lib.rs` and `lib.rs`.
-pub(crate) fn path_glob_match(pattern: &str, path: &str) -> bool {
-    let pattern = pattern.replace('\\', "/");
-    let pattern = pattern.trim_start_matches("./");
-    let path = path.replace('\\', "/");
-    let path = path.trim_start_matches("./");
-    fn go(p: &[&str], s: &[&str]) -> bool {
-        if p.is_empty() {
-            return s.is_empty();
-        }
-        if p[0] == "**" {
-            // Zero directories, or consume one and try again.
-            return go(&p[1..], s) || (!s.is_empty() && go(p, &s[1..]));
-        }
-        if s.is_empty() {
-            return false;
-        }
-        // A `**` fused with text (`**foo`) is treated as a normal segment pattern here.
-        segment_match(p[0].as_bytes(), s[0].as_bytes()) && go(&p[1..], &s[1..])
-    }
-    let pp: Vec<&str> = pattern.split('/').filter(|x| !x.is_empty()).collect();
-    let sp: Vec<&str> = path.split('/').filter(|x| !x.is_empty()).collect();
-    if go(&pp, &sp) {
-        return true;
-    }
-    // A bare file pattern like `*.rs` also matches at any depth (models expect that).
-    if pp.len() == 1 && !pp[0].contains("**") {
-        if let Some(name) = sp.last() {
-            return segment_match(pp[0].as_bytes(), name.as_bytes());
-        }
-    }
-    false
 }
 
 /// Resource pattern matching used for `deny_paths`: `*` spans path separators, `?` is one
@@ -268,41 +252,6 @@ pub(crate) fn html_to_text(html: &str) -> String {
     out.trim().to_string()
 }
 
-/// Decode standard base64 (with optional padding and whitespace). Used for inline image
-/// responses from OpenAI-compatible image endpoints.
-pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
-    fn val(b: u8) -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
-    let mut buf: u32 = 0;
-    let mut bits = 0u32;
-    for &b in &bytes {
-        if b == b'=' {
-            break;
-        }
-        let v = val(b).ok_or_else(|| "invalid base64 image data".to_string())? as u32;
-        buf = (buf << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xff) as u8);
-        }
-    }
-    Ok(out)
-}
-
 pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -388,18 +337,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn base64_decodes_padded_and_unpadded_input() {
-        assert_eq!(decode_base64("aGVsbG8gaW1hZ2UK").unwrap(), b"hello image\n");
-        assert_eq!(decode_base64("aGVs bG8=\n").unwrap(), b"hello");
-        assert!(decode_base64("not*(base64").is_err());
-    }
-
-    #[test]
     fn glob_and_html_helpers_behave() {
-        assert!(path_glob_match("**/*.rs", "src/lib.rs"));
-        assert!(path_glob_match("*.rs", "src/lib.rs"));
-        assert!(path_glob_match("src/**/*.rs", "src/lib.rs"));
-        assert!(!path_glob_match("src/*.rs", "src/deep/lib.rs"));
         assert!(deny_path_matches(&["**/.env".into()], ".env", ".env"));
         assert_eq!(clean_html_text("<p>Hello &amp; <b>world</b></p>"), "Hello & world");
         assert!(html_to_text("<html><script>x</script><p>Hello</p><p>World</p></html>").contains("Hello"));

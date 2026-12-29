@@ -172,12 +172,12 @@ them except `GET /api/buildpro` and `GET /api/buildpro/plan` answer **403** `pro
   `POST …/projects/{id}/refresh|disconnect|relocate|grants` (202 `{ ok }`; grants tighten only;
   disconnect is refused with 409 `project_busy` while a task works on it).
 - Tasks: `POST …/tasks` → 202 `{ task }` (409 `agent_offline` | `project_unavailable`,
-  404, 429, 503 `model_unavailable`; tasks in the same project run in separate worktrees and do not
+  404, 429, 503 `model_unavailable`; tasks in the same project run beside each other and do not
   block each other) · `GET …/tasks?projectId=&limit=&before=` · `GET …/tasks/{id}` (includes the
   coding agent's plain-language `plan` and per-step status) ·
   `GET …/tasks/{id}/events?offset=` (NDJSON, replay then `{"type":"resume"}` then live until final) ·
   `POST …/tasks/{id}/messages` `{ message, queueIfOffline? }` (202 `{ task }`; steers a live task or
-  reopens an ended one as a new chat turn in the same session/worktree) ·
+  reopens an ended one as a new chat turn in the same session) ·
   `POST …/tasks/{id}/cancel` · `POST …/tasks/{id}/approvals/{approvalId}`
   `{ decision, answer? }` (400 `cannot_always_allow` for destructive, push, deploy and question
   approvals; a question approval needs an `answer` object or 400 `missing_answer`).

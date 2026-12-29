@@ -271,6 +271,7 @@ async fn build_pro_end_to_end() {
     w.upstream.script(vec![
         Turn::read(".env"), // the model tries to read the secret file
         Turn::edit("greeting.txt", "wrold", "world"),
+        Turn::shell("make test"),
         Turn::text("Fixed the typo in greeting.txt."),
     ]);
     let id = start_task(&w, &fixme_p, "edit", "Fix the typo in greeting.txt and make the tests pass.").await;
@@ -301,7 +302,7 @@ async fn build_pro_end_to_end() {
     assert_eq!(git(&fixme, &["rev-parse", "HEAD"]), head_before, "an edit is left uncommitted");
     assert_eq!(task["changedFiles"][0]["path"], "greeting.txt");
     let outcome = &task["outcome"];
-    assert_eq!(outcome["verification"]["tests"]["status"], "passed", "the project's own check ran and passed: {outcome}");
+    assert_eq!(outcome["verification"]["tests"]["status"], "passed", "the assistant ran the project's check and it passed: {outcome}");
     assert_eq!(outcome["verification"]["engineExitOk"], true);
     let patch = outcome["diff"]["patch"].as_str().unwrap_or("");
     assert!(patch.contains("-hello wrold") && patch.contains("+hello world"), "{patch}");
@@ -341,28 +342,27 @@ async fn build_pro_end_to_end() {
     let id = start_task(&w, &plain_p, "edit", "Add hello.txt").await;
     ids.push(id.clone());
     let t = finish(&w, &id).await;
-    assert_eq!((t["state"].as_str(), t["stateLabel"].as_str()), (Some("completed_unverified"), Some("Done — not verified")), "no check could run, so it is not called verified: {t}");
+    assert_eq!((t["state"].as_str(), t["stateLabel"].as_str()), (Some("completed_unverified"), Some("Done")), "no check ran, so it is not called verified: {t}");
     assert_eq!(read(&plain, "hello.txt"), "hi\n");
 
     // A command the project allows runs once and is counted once (commands are metered).
+    let commands = w.meter("buildProCommands").await;
     w.upstream.script(vec![Turn::shell("echo hello from the task"), Turn::text("Ran it.")]);
     let id = start_task(&w, &plain_p, "edit", "Run an echo").await;
     ids.push(id.clone());
     let t = finish(&w, &id).await;
     assert_eq!(t["commandsRun"], 1, "{t}");
-    assert_eq!(w.meter("buildProCommands").await, 1, "one command, metered once");
+    assert_eq!(w.meter("buildProCommands").await, commands + 1, "one command, metered once");
 
-    w.upstream.script(vec![Turn::edit("notes.txt", "n", "changed"), Turn::text("Updated the notes.")]);
+    // The assistant's test run failed: the work is there, and the failure is on the record.
+    w.upstream.script(vec![Turn::edit("notes.txt", "n", "changed"), Turn::shell("make test"), Turn::text("Updated the notes. `make test` fails.")]);
     let id = start_task(&w, &broken_p, "edit", "Update notes.txt").await;
     ids.push(id.clone());
     let t = finish(&w, &id).await;
-    assert_eq!(t["state"], "failed", "a failing check is never hidden: {t}");
-    assert!(t["outcome"]["error"].as_str().unwrap_or("").contains("tests failed"), "{t}");
-    assert_eq!(t["outcome"]["summary"], "Updated the notes.", "the failed task still carries its outcome");
-    assert_eq!(t["changedFiles"][0]["path"], "notes.txt");
-    let kept = broken.join(".chalk-worktrees").join(&id).join("notes.txt");
-    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "changed\n", "the failed task's work is kept in its worktree");
-    assert_eq!(read(&broken, "notes.txt"), "n\n", "an unfinished task never touches the project");
+    assert_eq!(t["state"], "completed_unverified", "{t}");
+    assert_eq!(t["outcome"]["verification"]["tests"]["status"], "failed", "a failing check is never hidden: {t}");
+    assert_eq!(t["outcome"]["summary"], "Updated the notes. `make test` fails.");
+    assert_eq!(read(&broken, "notes.txt"), "changed\n");
 
     w.upstream.script(vec![Turn::write("sneaky.txt", "x\n"), Turn::text("Tried to write.")]);
     let id = start_task(&w, &plain_p, "inspect", "Explain this project").await;
@@ -410,7 +410,7 @@ async fn build_pro_end_to_end() {
     ids.push(id.clone());
     w.ada.wait_task(&id, "waiting for approval", Duration::from_secs(60), is_state("waiting_approval")).await;
     git(&notes, &["switch", "-q", "side"]); // the person (or another tool) switches branch
-    // The task works in its own worktree, so the person's branch is not an external change to it.
+    // That is no reason to stop or to ask.
     let t = w.ada.task(&id).await;
     assert_eq!(t["state"], "waiting_approval", "{t}");
     assert!(pending(&t).iter().all(|a| a["kind"] != "external_change"), "{t}");
@@ -438,7 +438,7 @@ async fn build_pro_end_to_end() {
     ids.push(id.clone());
     let _t = w.ada.wait_task(&id, "waiting for approval", Duration::from_secs(60), is_state("waiting_approval")).await;
     write(&notes, "README.md", readme);
-    // A main-folder edit does not interrupt the task's own worktree; it is merged when the task ends.
+    // That doesn't interrupt the task either.
     let t = w.ada.task(&id).await;
     assert_eq!(t["state"], "waiting_approval", "{t}");
     assert!(pending(&t).iter().all(|a| a["kind"] != "external_change"), "{t}");
@@ -506,7 +506,7 @@ async fn build_pro_end_to_end() {
         "tokens are counted from what the provider reported, once per call, with the route's weight"
     );
     assert_eq!(w.meter("buildProTasks").await, ids.len() as u64);
-    assert_eq!(w.meter("buildProCommands").await, 1, "only the one command that ran was metered, not the denied one");
+    assert_eq!(w.meter("buildProCommands").await, 3, "the echo and the two test runs were metered, not the denied command");
 
     // ── Another Pro person sees none of this ───────────────────────────────────────────────────
     let r = w.owner.post("/api/admin/pro/invite", json!({ "username": "bob", "note": "e2e" })).await;
@@ -622,7 +622,7 @@ async fn suspending_pro_cuts_a_running_task_off_and_reinstating_lets_the_agent_r
         w.agent.status().filter(|s| s["runningTasks"].as_array().is_some_and(|a| a.is_empty())).map(|_| ())
     })
     .await;
-    w.upstream.script(vec![Turn::edit("greeting.txt", "wrold", "world"), Turn::text("Fixed the typo.")]);
+    w.upstream.script(vec![Turn::edit("greeting.txt", "wrold", "world"), Turn::shell("make test"), Turn::text("Fixed the typo.")]);
     let id2 = start_task(&w, &proj, "edit", "Fix the typo in greeting.txt").await;
     let t = finish(&w, &id2).await;
     assert_eq!(t["state"], "succeeded", "{t}");
@@ -722,7 +722,7 @@ async fn a_killed_agent_is_reported_honestly_and_its_task_is_closed_when_it_retu
     eprintln!("child processes still alive after the agent restarted: {:?}", engine_pids.iter().map(|p| (*p, process_alive(*p))).collect::<Vec<_>>());
 
     // And it is usable again: the project is not stuck behind the dead task.
-    w.upstream.script(vec![Turn::edit("greeting.txt", "wrold", "world"), Turn::text("Fixed the typo.")]);
+    w.upstream.script(vec![Turn::edit("greeting.txt", "wrold", "world"), Turn::shell("make test"), Turn::text("Fixed the typo.")]);
     let id2 = start_task(&w, &proj, "edit", "Fix the typo in greeting.txt").await;
     let t = finish(&w, &id2).await;
     assert_eq!(t["state"], "succeeded", "{t}");

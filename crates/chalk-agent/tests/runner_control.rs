@@ -27,11 +27,9 @@ async fn cancelling_interrupts_the_engine_and_keeps_the_changes_so_far() {
     handle.cancel();
     let out = within(30, "cancel", join).await.unwrap();
     assert_eq!(out.state, TaskState::Cancelled, "{out:?}");
-    assert!(out.summary.contains("Cancelled") && out.summary.contains("separate copy"), "{}", out.summary);
+    assert!(out.summary.contains("Cancelled") && out.summary.contains("are in your project"), "{}", out.summary);
     assert!(rt.engine.interrupts() >= 1 && rt.engine.shutdowns() == 1, "interrupt, then shutdown");
-    assert_eq!(rt.file("src/app.txt"), "line one\nline two\n", "the project was not touched");
-    let kept = rt.repo.join(".chalk-worktrees").join(&task).join("src/app.txt");
-    assert_eq!(std::fs::read_to_string(kept).unwrap(), "line one\nline two\nline three\n", "the work is kept in its worktree");
+    assert_eq!(rt.file("src/app.txt"), "line one\nline two\nline three\n", "the work so far stays in the project");
     assert_eq!(out.changed_files.len(), 1, "the work so far is reported");
     assert!(out.diff.is_some());
     let states = rt.sink.states(&task);
@@ -86,9 +84,7 @@ async fn an_agent_shutdown_leaves_the_task_interrupted() {
     assert_eq!(out.state, TaskState::Interrupted, "{out:?}");
     assert!(out.summary.contains("stopped while this task was running"), "{}", out.summary);
     assert_eq!(out.changed_files.len(), 1);
-    assert_eq!(rt.file("src/app.txt"), "line one\nline two\n", "the project was not touched");
-    let kept = rt.repo.join(".chalk-worktrees").join(&task).join("src/app.txt");
-    assert_eq!(std::fs::read_to_string(kept).unwrap(), "line one\nline two\nline three\n", "the work is kept in its worktree");
+    assert_eq!(rt.file("src/app.txt"), "line one\nline two\nline three\n", "the work so far stays in the project");
     assert_eq!(TaskMeta::load(&rt.dev, &task).unwrap().unwrap().state, TaskState::Interrupted);
 }
 
@@ -106,8 +102,8 @@ async fn a_wrap_up_reminder_is_sent_before_the_time_limit() {
     assert_ne!(out.state, TaskState::Failed, "{out:?}");
     let messages = rt.engine.messages();
     assert_eq!(messages.len(), 1, "{messages:?}");
-    assert!(messages[0].contains("time limit is close"), "{}", messages[0]);
-    assert!(messages[0].contains("scratch files"), "{}", messages[0]);
+    assert!(messages[0].contains("minute(s) of working time are left"), "{}", messages[0]);
+    assert!(messages[0].contains("temporary files"), "{}", messages[0]);
     assert_eq!(rt.engine.interrupts(), 0, "the engine finished on its own after the reminder");
 }
 
@@ -120,9 +116,9 @@ async fn the_time_limit_stops_a_task() {
     let out = within(30, "limit", rt.run(start)).await;
     assert_eq!(out.state, TaskState::Failed, "{out:?}");
     assert!(out.error.as_deref().unwrap_or("").contains("time limit"), "{:?}", out.error);
-    assert!(out.summary.contains("separate copy"));
+    assert!(out.summary.contains("are in your project"), "{}", out.summary);
     assert!(rt.engine.interrupts() >= 1);
-    assert_eq!(rt.file("src/app.txt"), "line one\nline two\n", "the project was not touched");
+    assert_eq!(rt.file("src/app.txt"), "line one\nline two\nline three\n", "the work so far stays in the project");
 }
 
 #[tokio::test]
@@ -144,7 +140,7 @@ async fn the_command_limit_stops_a_task() {
 
 #[tokio::test]
 async fn the_persons_uncommitted_work_is_preserved_and_flagged() {
-    let engine = ScriptedEngine::builder().append("src/app.txt", "added by the task\n").finish("Appended a line.").build();
+    let engine = ScriptedEngine::builder().append("src/app.txt", "added by the task\n").shell("true", true, "").finish("Appended a line.").build();
     let rt = Rt::new(engine).await;
     rt.write("src/app.txt", "line one\nline two\nMY OWN UNSAVED LINE\n");
     rt.write("src/other.txt", "my other unsaved change\n");
@@ -198,9 +194,7 @@ async fn a_restart_reports_running_tasks_as_interrupted() {
     assert_eq!(out.changed_files.len(), 1, "what was done so far is reported: {out:?}");
     assert!(out.diff.as_ref().unwrap().patch.contains("+line three"));
     assert_eq!(fresh_sink.states(&task), vec![TaskState::Interrupted]);
-    assert_eq!(rt.file("src/app.txt"), "line one\nline two\n", "the project was not touched");
-    let kept = rt.repo.join(".chalk-worktrees").join(&task).join("src/app.txt");
-    assert_eq!(std::fs::read_to_string(kept).unwrap(), "line one\nline two\nline three\n", "the work was preserved in its worktree");
+    assert_eq!(rt.file("src/app.txt"), "line one\nline two\nline three\n", "the work so far stays in the project");
     assert_eq!(TaskMeta::load(&rt.dev, &task).unwrap().unwrap().state, TaskState::Interrupted);
     let reg = ctx.registry.lock().await;
     assert_eq!(reg.get(&rt.project_id).unwrap().previous_tasks.last().unwrap().state, Some(TaskState::Interrupted));
@@ -257,7 +251,7 @@ async fn a_transient_engine_failure_is_retried_automatically() {
 }
 
 #[tokio::test]
-async fn an_ended_task_can_be_continued_in_the_same_session_and_worktree() {
+async fn an_ended_task_can_be_continued_in_the_same_session() {
     // Inspect continuation: succeeds, keeps the session id, and sends the follow-up as a new turn.
     let engine = ScriptedEngine::builder().finish("Looked around.").build();
     let rt = Rt::new(engine).await;
@@ -289,39 +283,92 @@ async fn an_ended_task_can_be_continued_in_the_same_session_and_worktree() {
     let finished = rt.sink.events_of(&task).into_iter().filter(|e| matches!(e, AgentEvent::Finished { .. })).count();
     assert_eq!(finished, 2, "both turns reported an outcome on the same task");
 
-    // Edit continuation: a failed turn's worktree is reused, not recreated from the project.
-    let engine = ScriptedEngine::builder().append("src/app.txt", "extra line\n").finish("Appended a line.").build();
+    // Edit continuation: a turn that broke off left its changes in the project; the next one builds
+    // on them, and they still count as the task's.
+    let engine = ScriptedEngine::builder().append("src/app.txt", "extra line\n").fail("the model gave up").build();
     let rt = Rt::new(engine).await;
-    rt.verified(chalk_agent::registry::CommandKind::Test, "false", true).await;
     let start = rt.start(TaskKind::Edit, "Append a line.");
     let task = start.task_id.clone();
     let first = within(30, "failed turn", rt.run(start)).await;
     assert_eq!(first.state, TaskState::Failed, "{first:?}");
-    let wt = rt.repo.join(".chalk-worktrees").join(&task);
-    assert_eq!(std::fs::read_to_string(wt.join("src/app.txt")).unwrap(), "line one\nline two\nextra line\n");
-    let cont = ContinueTask {
-        task_id: task.clone(),
+    let second = within(30, "continued edit", continue_task_with_control(&rt.ctx, continue_edit(&rt, &task), task_channel().1)).await;
+    let specs = rt.engine.specs();
+    assert_eq!(specs[1].project_root, rt.repo);
+    assert_eq!(rt.file("src/app.txt"), "line one\nline two\nextra line\nextra line\n", "built on, not discarded");
+    assert_eq!(second.changed_files[0].additions, 2, "both turns' changes are the task's: {second:?}");
+    assert!(second.verification.unwrap().external_changes.is_empty());
+}
+
+fn continue_edit(rt: &Rt, task: &str) -> ContinueTask {
+    ContinueTask {
+        task_id: task.to_string(),
         project_id: rt.project_id.clone(),
         kind: TaskKind::Edit,
-        message: "Keep going and make the test pass.".into(),
+        message: "Keep going.".into(),
         context: None,
         intent_paths: vec![],
         expected_branch: None,
         engine: Some("scripted".into()),
         llm: Some(llm()),
         limits: TaskLimits { max_minutes: 5, max_commands: 100 },
-    };
-    let (_handle, rx) = task_channel();
-    let second = within(30, "continued edit", continue_task_with_control(&rt.ctx, cont, rx)).await;
-    assert_eq!(second.state, TaskState::Failed, "{second:?}");
-    let specs = rt.engine.specs();
-    assert_eq!(specs[1].project_root, wt, "the kept worktree was reused");
-    assert_eq!(
-        std::fs::read_to_string(wt.join("src/app.txt")).unwrap(),
-        "line one\nline two\nextra line\nextra line\n",
-        "the earlier unfinished change was built on, not discarded"
-    );
-    assert_eq!(rt.file("src/app.txt"), "line one\nline two\n", "the real project is still untouched after a failed turn");
+    }
+}
+
+/// Start a task that keeps the project busy, so the next one gets a copy of its own.
+async fn busy(rt: &Rt) -> (chalk_agent::runner::TaskHandle, tokio::task::JoinHandle<chalk_protocol::Outcome>) {
+    let start = rt.start(TaskKind::Edit, "the first task");
+    let task = start.task_id.clone();
+    let running = rt.spawn(start);
+    rt.wait_state(&task, TaskState::Running).await;
+    let sink = rt.sink.clone();
+    expect_within(LONG, "the first edit", move || sink.changed(&task).iter().any(|c| c.path == "src/app.txt")).await;
+    running
+}
+
+#[tokio::test]
+async fn a_second_task_works_in_a_copy_and_its_unfinished_work_can_be_picked_up() {
+    let rt = Rt::new(ScriptedEngine::builder().append("src/app.txt", "more\n").delay_ms(15_000).finish("never reached").build()).await;
+    let (first, first_join) = busy(&rt).await;
+    let start = rt.start(TaskKind::Edit, "the second task");
+    let task = start.task_id.clone();
+    let (second, second_join) = rt.spawn(start);
+    let (sink, tid) = (rt.sink.clone(), task.clone());
+    expect_within(LONG, "the second task's edit", move || sink.changed(&tid).iter().any(|c| c.path == "src/app.txt")).await;
+    let copy = rt.repo.join(".chalk-worktrees").join(&task);
+    assert_eq!(rt.engine.specs()[1].project_root, copy);
+    second.cancel();
+    let out = within(30, "cancel", second_join).await.unwrap();
+    assert!(out.summary.contains("separate copy"), "{}", out.summary);
+    assert!(out.changed_files[0].had_prior_changes, "it started from the first task's unfinished work: {out:?}");
+    first.cancel();
+    within(30, "cancel", first_join).await.unwrap();
+    assert!(copy.join("src/app.txt").is_file(), "unfinished work is kept");
+    assert_eq!(rt.file("src/app.txt"), "line one\nline two\nmore\n", "the first task's work only");
+
+    // Follow up on it with a new task. The file has changed too much since, so the copy no longer
+    // fits; the assistant is told where it is and nothing is lost.
+    rt.write("src/app.txt", "something else entirely\n");
+    follow_up(&rt, &task, 3).await;
+    assert!(rt.engine.specs()[2].context.as_deref().unwrap().contains(&copy.display().to_string()));
+    assert!(copy.is_dir());
+
+    // With the file back as it was, the unfinished work goes straight into the project.
+    rt.write("src/app.txt", "line one\nline two\nmore\n");
+    follow_up(&rt, &task, 4).await;
+    assert!(rt.engine.specs()[3].context.as_deref().unwrap().contains("already in the files"), "{:?}", rt.engine.specs()[3].context);
+    assert!(!copy.exists(), "its work is in the project, so the copy is gone");
+    assert!(rt.file("src/app.txt").starts_with("line one\nline two\nmore\nmore\n"), "{}", rt.file("src/app.txt"));
+}
+
+/// Start a task that follows up on `parent`, wait until the engine has it (as run number `n`), stop it.
+async fn follow_up(rt: &Rt, parent: &str, n: usize) {
+    let mut start = rt.start(TaskKind::Edit, "go on");
+    start.parent_task_id = Some(parent.to_string());
+    let (handle, join) = rt.spawn(start);
+    let engine = rt.engine.clone();
+    expect_within(LONG, "the follow-up", move || engine.specs().len() == n).await;
+    handle.cancel();
+    within(30, "cancel", join).await.unwrap();
 }
 
 #[tokio::test]

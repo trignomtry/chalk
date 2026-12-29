@@ -79,6 +79,9 @@ pub enum EngineEvent {
     Text { text: String },
     ToolStarted { id: String, tool: String, title: String, paths: Vec<String>, command: Option<String> },
     ToolFinished { id: String, ok: bool, detail: Option<String> },
+    /// A shell command really ended (which can be long after its tool call, when it moved to the
+    /// background). `exit_code` is `None` when it was stopped.
+    CommandFinished { command: String, exit_code: Option<i32> },
     /// The engine says it changed this file (absolute or project-relative). A hint only: the runner
     /// still verifies against the real work tree.
     FileEdited { path: String },
@@ -142,8 +145,7 @@ pub trait EngineSession: Send + Sync {
     fn shutdown(&self) -> BoxFuture<'_, ()>;
     fn session_id(&self) -> Option<String>;
     /// Stop commands the engine left running in the background (builds, test runs, watchers) while
-    /// keeping the session usable for another turn. Called before Chalk runs the project's own
-    /// checks, so they do not compete with leftovers. Returns how many processes were stopped.
+    /// keeping the session usable for another turn. Returns how many processes were stopped.
     fn stop_background(&self) -> BoxFuture<'_, usize> {
         Box::pin(async { 0 })
     }

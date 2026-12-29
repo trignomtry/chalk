@@ -38,6 +38,10 @@ pub enum Turn {
     Error { status: u16, body: String },
     /// Send some text, then stall for a long time (a model call that never finishes).
     Hang(String),
+    /// The inner turn, cut off by the output limit: half the text, or half the last call's arguments.
+    CutOff(Box<Turn>),
+    /// Send some text, then the connection ends without the answer being complete.
+    Dropped(String),
     /// Wait before answering with the inner turn.
     Slow(Duration, Box<Turn>),
 }
@@ -125,6 +129,8 @@ struct Inner {
     error: Mutex<Option<(u16, String)>>,
     review_reply: Mutex<Option<String>>,
     calls: AtomicU64,
+    /// Larger request bodies are refused with 413, like a reverse proxy does.
+    max_body: AtomicU64,
 }
 
 pub struct MockModel {
@@ -140,8 +146,8 @@ impl MockModel {
         let inner = Arc::new(Inner::default());
         let app = Router::new()
             .route("/v1/chat/completions", post(completions))
-            .route("/v1/images/generations", post(image_generations))
             .route("/v1/models", get(models))
+            .layer(axum::extract::DefaultBodyLimit::disable())
             .with_state(inner.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind the mock model");
         let addr = listener.local_addr().unwrap();
@@ -176,6 +182,10 @@ impl MockModel {
     }
     pub fn clear_review_reply(&self) {
         *self.inner.review_reply.lock().unwrap() = None;
+    }
+    /// Refuse request bodies over this many bytes with 413 (0: no limit).
+    pub fn limit_body(&self, bytes: u64) {
+        self.inner.max_body.store(bytes, Ordering::SeqCst);
     }
     pub fn requests(&self) -> Vec<Recorded> {
         self.inner.requests.lock().unwrap().clone()
@@ -226,12 +236,6 @@ async fn models() -> impl IntoResponse {
     axum::Json(json!({ "object": "list", "data": [{ "id": "mock", "object": "model" }] }))
 }
 
-async fn image_generations(axum::Json(body): axum::Json<Value>) -> impl IntoResponse {
-    let _ = body.get("prompt").and_then(Value::as_str);
-    // base64 of "hello image\n"
-    axum::Json(json!({ "created": 1, "data": [{ "b64_json": "aGVsbG8gaW1hZ2UK" }] }))
-}
-
 fn chunk(model: &str, delta: Value, finish: Option<&str>) -> Value {
     json!({
         "id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1, "model": model,
@@ -240,6 +244,10 @@ fn chunk(model: &str, delta: Value, finish: Option<&str>) -> Value {
 }
 
 async fn completions(State(inner): State<Arc<Inner>>, headers: HeaderMap, body: Bytes) -> Response {
+    let limit = inner.max_body.load(Ordering::SeqCst);
+    if limit > 0 && body.len() as u64 > limit {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "<html><head><title>413 Request Entity Too Large</title></head></html>").into_response();
+    }
     let body_json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let mut hdrs = BTreeMap::new();
     for (k, v) in headers.iter() {
@@ -278,12 +286,16 @@ fn error_response(status: u16, text: &str) -> Response {
 
 async fn respond(inner: &Arc<Inner>, turn: Turn, model: &str, stream: bool, include_usage: bool) -> Response {
     let mut turn = turn;
-    let mut hang = false;
+    let (mut hang, mut cut_off, mut dropped) = (false, false, false);
     while let Turn::Slow(d, inner_turn) = turn {
         tokio::time::sleep(d).await;
         turn = *inner_turn;
     }
-    let (delta, finish): (Value, &str) = match &turn {
+    if let Turn::CutOff(inner_turn) = turn {
+        cut_off = true;
+        turn = *inner_turn;
+    }
+    let (mut delta, mut finish): (Value, &str) = match &turn {
         Turn::Error { status, body } => return error_response(*status, body),
         Turn::Text(t) => (json!({ "content": t }), "stop"),
         Turn::Hang(t) => {
@@ -302,8 +314,21 @@ async fn respond(inner: &Arc<Inner>, turn: Turn, model: &str, stream: bool, incl
                 .collect();
             (json!({ "tool_calls": tcs }), "tool_calls")
         }
-        Turn::Slow(..) => unreachable!(),
+        Turn::Dropped(t) => {
+            dropped = true;
+            (json!({ "content": t }), "stop")
+        }
+        Turn::Slow(..) | Turn::CutOff(..) => unreachable!(),
     };
+    if cut_off {
+        finish = "length";
+        let half = |v: &Value| Value::String(v.as_str().map(|s| s.chars().take(s.chars().count() / 2).collect()).unwrap_or_default());
+        if let Some(call) = delta.get_mut("tool_calls").and_then(Value::as_array_mut).and_then(|a| a.last_mut()) {
+            call["function"]["arguments"] = half(&call["function"]["arguments"]);
+        } else {
+            delta["content"] = half(&delta["content"]);
+        }
+    }
     let usage = json!({ "prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18 });
 
     if !stream {
@@ -333,6 +358,9 @@ async fn respond(inner: &Arc<Inner>, turn: Turn, model: &str, stream: bool, incl
         let head = tokio_stream::iter(events);
         let tail = tokio_stream::pending::<Result<Event, Infallible>>();
         return Sse::new(head.chain(tail)).into_response();
+    }
+    if dropped {
+        return Sse::new(tokio_stream::iter(events)).into_response();
     }
     events.push(Ok(Event::default().data(chunk(model, json!({}), Some(finish)).to_string())));
     if include_usage {

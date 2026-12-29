@@ -101,7 +101,7 @@ pub fn state_label(rec: &TaskRec, device_online: bool) -> String {
         TaskState::Paused => "Paused — the repository changed".into(),
         TaskState::Cancelling => "Stopping…".into(),
         TaskState::Succeeded => "Done — verified".into(),
-        TaskState::CompletedUnverified => "Done — not verified".into(),
+        TaskState::CompletedUnverified => "Done".into(),
         TaskState::Failed => "Failed".into(),
         TaskState::Cancelled => match rec.reason {
             Some(Reason::User) | None => "Cancelled".into(),
@@ -1585,18 +1585,17 @@ pub fn verdict(kind: TaskKind, o: &mut Outcome) {
                 }
                 _ => None,
             },
+            // The changes of an editing task are in the project either way, so a failed check makes the
+            // result unconfirmed; it doesn't make the work undone.
             (TaskKind::Edit, TaskState::Succeeded) => match v {
                 None => Some((TaskState::CompletedUnverified, "Nothing could confirm the result: no checks were reported.")),
                 Some(v) if !v.engine_exit_ok => Some((TaskState::Failed, "The coding engine did not finish cleanly.")),
-                Some(_) if failed => Some((TaskState::Failed, "A check failed, so the task is not counted as done.")),
+                Some(_) if failed => Some((TaskState::CompletedUnverified, "A check failed.")),
                 Some(_) if !passed => {
                     Some((TaskState::CompletedUnverified, "No build or test could confirm the result."))
                 }
                 _ => None,
             },
-            (TaskKind::Edit, TaskState::CompletedUnverified) if failed => {
-                Some((TaskState::Failed, "A check failed, so the task is not counted as done."))
-            }
             _ => None,
         }
     };
@@ -1675,10 +1674,11 @@ mod unit_tests {
         assert_eq!(o.state, TaskState::CompletedUnverified);
         let mut o = outcome(TaskState::Succeeded, true, Passed, Failed);
         verdict(TaskKind::Edit, &mut o);
-        assert_eq!(o.state, TaskState::Failed);
+        assert_eq!(o.state, TaskState::CompletedUnverified);
         let mut o = outcome(TaskState::CompletedUnverified, true, Failed, NotRun);
         verdict(TaskKind::Edit, &mut o);
-        assert_eq!(o.state, TaskState::Failed);
+        assert_eq!(o.state, TaskState::CompletedUnverified);
+        assert!(o.error.is_none());
         let mut o = outcome(TaskState::Succeeded, true, Passed, Passed);
         o.verification = None;
         verdict(TaskKind::Edit, &mut o);

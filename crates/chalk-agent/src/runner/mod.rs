@@ -1,26 +1,27 @@
-//! The **task runner**: drives one cloud task from the first check to the verified outcome.
+//! The **task runner**: drives one cloud task from the first check to its outcome.
 //!
 //! ```text
-//! preflight ─► run (engine events ⇄ policy ⇄ approvals ⇄ change monitor) ─► verify ─► finish
+//! preflight ─► run (engine events ⇄ policy ⇄ approvals) ─► finish
 //! ```
 //!
 //! * **Preflight** never trusts the registry. The folder must exist and still hold the same
 //!   repository, the live branch must be the one the task expected (Chalk never switches
-//!   branches), the grants must allow the work, a worktree must be available (or the fallback
-//!   project lock free), and the engine must be installed. Anything else ends the task as
-//!   `Rejected` with the reason in plain words.
-//! * **Run**: engine events become protocol events (plain-English activity, scrubbed logs,
-//!   verified file changes). Every permission the engine asks for goes through
-//!   [`permissions::judge`]: quiet allow, a safety-reviewer check, or a refusal. The reviewer
-//!   ([`review`]) allows ordinary flagged work quietly and only escalates truly risky actions to
-//!   the person; destructive commands, pushes, deploys and branch switches can never be remembered.
-//! * **External changes**: a branch switch, a HEAD move the task did not cause, a change to a file
-//!   the person already had modified, or a change outside the declared scope **pauses** the task
-//!   (the engine is interrupted, nothing is reset, stashed or cleaned) and asks the person.
-//! * **Verify**: success is never claimed because the engine stopped. The work tree is compared
-//!   with the baseline, the project's own build and test commands run through the policy layer,
-//!   and [`verify::decide`] picks the final state. A failed check is sent back to the engine for
-//!   another turn to fix it, and the checks run again until they pass or time runs out.
+//!   branches), the grants must allow the work, and the engine must be installed. Anything else
+//!   ends the task as `Rejected` with the reason in plain words.
+//! * **Where a task works**: right in the project folder, like a person at the keyboard. Only when
+//!   another task is already editing the same files does it get a linked worktree of its own, whose
+//!   changes are merged into the project when it is done.
+//! * **Run**: engine events become protocol events (plain-English activity, scrubbed logs, real
+//!   file changes). Every permission the engine asks for goes through [`permissions::judge`]: quiet
+//!   allow, a safety-reviewer check, or a refusal. The reviewer ([`review`]) allows ordinary flagged
+//!   work quietly and only escalates truly risky actions to the person; destructive commands,
+//!   pushes, deploys and branch switches can never be remembered.
+//! * **Changes by others** never stop a task. A person may edit, commit and switch branches while it
+//!   runs: the assistant is told when the branch or the latest commit moved, its edit tools notice
+//!   files that changed, and the result says what the task did not do itself.
+//! * **Finish**: the assistant checks its own work. Chalk adds no build or test of its own; it
+//!   reports what it saw ([`verify`]): which build and test commands really ran, how they ended, and
+//!   whether the code changed afterwards.
 //!
 //! One task's state lives in `tasks/<id>/` (`meta.json`, `events.jsonl`, `baseline.json`); a
 //! restarted agent reports tasks that were running as `Interrupted` ([`recover_interrupted`]).
@@ -44,11 +45,11 @@ use crate::engine::CodingEngine;
 use crate::git;
 use crate::policy::Policy;
 use crate::registry::{Availability, Project, TaskRef};
-use crate::tasklock::{Lease, LockManager};
+use crate::tasklock::{ConflictKind, Lease, LockManager};
 use crate::transport::EventSink;
 use crate::util::{display_path, now_unix};
 use crate::worktree::Worktree;
-use chalk_protocol::{Approval, Capability, Decision, EngineInfo, GrantMode, Outcome, StartTask, TaskKind, TaskState};
+use chalk_protocol::{Capability, Decision, EngineInfo, GrantMode, Outcome, StartTask, TaskKind, TaskState};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -74,10 +75,6 @@ pub struct RunnerConfig {
     /// How long the safety reviewer model gets to answer a flagged request before the person is
     /// asked instead.
     pub review_timeout: Duration,
-    /// Time limit of each verification command (build, tests). Zero means wait until it finishes;
-    /// cancellation still applies. A command that runs out of time does not count as failed: the
-    /// result is reported as not verified.
-    pub check_timeout: Duration,
     /// How long before the task's time limit the engine is told to wrap up.
     pub wrap_up_before: Duration,
     /// How long to wait for the engine to wind down after an interrupt.
@@ -112,10 +109,6 @@ impl Default for RunnerConfig {
             // A busy computer or a slow model answer must not turn ordinary work into a question
             // for the person.
             review_timeout: Duration::from_secs(30),
-            // Large builds (cargo build/test on a cold cache) can take a long time. Checks do not
-            // count against the task's time limit, but one command that runs this long is stuck
-            // or fighting for the machine; it is stopped and the result reported as not verified.
-            check_timeout: Duration::from_secs(30 * 60),
             wrap_up_before: Duration::from_secs(15 * 60),
             cancel_grace: Duration::from_secs(5),
             engine_call_timeout: Duration::from_secs(15),
@@ -123,7 +116,7 @@ impl Default for RunnerConfig {
             // errors (with the engine log path) instead of a generic runner timeout.
             engine_start_timeout: Duration::from_secs(180),
             minute: Duration::from_secs(60),
-            max_summary_chars: 1500,
+            max_summary_chars: 8000,
             allow_missing_llm: false,
             max_turn_retries: 6,
             retry_base: Duration::from_secs(1),
@@ -220,7 +213,7 @@ pub enum TaskControl {
     /// The person sent a message in the task's chat: steer the assistant with it before its next
     /// model call (or after it finishes its current step).
     Message(String),
-    /// The person answered an approval (or the external-change pause). `answer` is set when the
+    /// The person answered an approval. `answer` is set when the
     /// approval was a question from the engine.
     Resolve { approval_id: String, decision: Decision, answer: Option<serde_json::Value> },
     /// The agent is shutting down: stop cleanly and report `Interrupted`.
@@ -331,8 +324,10 @@ pub(crate) struct Prepared {
     pub baseline: Baseline,
     /// Some when the task works in its own linked worktree.
     pub worktree: Option<Worktree>,
-    /// One sentence for the log when isolation could not be used.
+    /// One sentence for the log about where the task works, when that is not the project folder.
     pub isolation_note: Option<String>,
+    /// The baseline is from an earlier turn whose changes still count as this task's.
+    pub resumed_baseline: bool,
 }
 
 fn unavailable_reason(project: &Project, why: &Availability) -> String {
@@ -353,9 +348,10 @@ fn unavailable_reason(project: &Project, why: &Availability) -> String {
     }
 }
 
-/// Check the real state of the world, make a worktree (or take the fallback project lock), and
-/// record the starting state. `Err` is the reason, in plain words.
-pub(crate) async fn preflight(ctx: &RunnerContext, start: &StartTask) -> Result<Prepared, String> {
+/// Check the real state of the world, decide where the task works, and record the starting state.
+/// `prior` is how the task's previous turn ended when this is another message in its chat. `Err` is
+/// the reason nothing was started, in plain words.
+pub(crate) async fn preflight(ctx: &RunnerContext, start: &StartTask, prior: Option<TaskState>) -> Result<Prepared, String> {
     // 1. The project, checked against the filesystem and git (the registry is only a cache).
     let project = {
         let mut reg = ctx.registry.lock().await;
@@ -436,258 +432,73 @@ pub(crate) async fn preflight(ctx: &RunnerContext, start: &StartTask) -> Result<
         }
     }
 
-    // 5. Isolation and the lease. An editing task in a git repository gets its own linked
-    //    worktree, so it does not block (and is not blocked by) any other task. If a worktree
-    //    cannot be made, fall back to the original per-project lock rather than refusing work.
+    // 5. Where to work. In the project folder, unless this task already has a copy with unfinished
+    //    work, or another task is editing the same files right now.
+    let engine_id = engine.id().to_string();
     let is_git = git::is_repo(&root).await;
-    let mut isolation_note = None;
-    let worktree = if start.kind == TaskKind::Edit && is_git {
-        match Worktree::create(&root, &start.task_id).await {
-            Ok(wt) => {
-                match ctx.locks.acquire_isolated(&project.id, &start.task_id, start.kind, &start.intent_paths) {
-                    Ok(lease) => {
-                        let run_root = wt.path.clone();
-                        match Baseline::capture(&run_root).await {
-                            Ok(baseline) => {
-                                if let Err(e) = baseline.save(&ctx.dev, &start.task_id) {
-                                    eprintln!("chalk-agent: could not save the baseline for {}: {e}", start.task_id);
-                                }
-                                if let Err(e) = save_worktree(&ctx.dev, &start.task_id, &wt) {
-                                    eprintln!("chalk-agent: could not save the worktree record for {}: {e}", start.task_id);
-                                }
-                                let engine_id = engine.id().to_string();
-                                return Ok(Prepared {
-                                    project,
-                                    engine,
-                                    engine_id,
-                                    lease,
-                                    baseline,
-                                    worktree: Some(wt),
-                                    isolation_note: Some(
-                                        "Working in a separate copy of the project. Your files are only changed when the task is done."
-                                            .to_string(),
-                                    ),
-                                });
-                            }
-                            Err(e) => {
-                                drop(lease);
-                                wt.remove().await;
-                                return Err(format!("Chalk could not record the worktree's starting state: {e}"));
-                            }
-                        }
-                    }
-                    Err(conflict) => {
-                        wt.remove().await;
-                        return Err(conflict.reason);
-                    }
+    if start.kind == TaskKind::Edit && is_git && prior.is_some() {
+        let canonical = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        if let Some(wt) = kept_worktree(&ctx.dev, &start.task_id).filter(|wt| wt.repo == canonical && wt.task_id == start.task_id) {
+            let lease = ctx.locks.acquire_isolated(&project.id, &start.task_id, start.kind, &start.intent_paths).map_err(|c| c.reason)?;
+            let saved = Baseline::load(&ctx.dev, &start.task_id).ok().flatten();
+            let resumed_baseline = saved.is_some();
+            let baseline = match saved {
+                Some(b) => b,
+                None => capture_baseline(ctx, start, &wt.path).await?,
+            };
+            let note = "Continuing in this task's own copy of the project. Its changes go into your project when it is done.";
+            return Ok(Prepared { project, engine, engine_id, lease, baseline, worktree: Some(wt), isolation_note: Some(note.to_string()), resumed_baseline });
+        }
+    }
+    let lease = match ctx.locks.acquire(&project.id, &start.task_id, start.kind, &start.intent_paths) {
+        Ok(lease) => lease,
+        Err(conflict) if conflict.kind == ConflictKind::Overlap && is_git => {
+            let lease = ctx.locks.acquire_isolated(&project.id, &start.task_id, start.kind, &start.intent_paths).map_err(|c| c.reason)?;
+            let wt = Worktree::create(&root, &start.task_id)
+                .await
+                .map_err(|e| format!("{} A separate copy to work in could not be made either: {e}", conflict.reason))?;
+            let baseline = match capture_baseline(ctx, start, &wt.path).await {
+                Ok(b) => b,
+                Err(e) => {
+                    wt.remove().await;
+                    return Err(e);
                 }
+            };
+            if let Err(e) = save_worktree(&ctx.dev, &start.task_id, &wt) {
+                eprintln!("chalk-agent: could not save the worktree record for {}: {e}", start.task_id);
             }
-            Err(e) => {
-                isolation_note = Some(format!(
-                    "Working directly in the project because a separate worktree could not be made: {e}"
-                ));
-                None
-            }
+            let note = "Another task is editing this project right now, so this one works in a separate copy. Its changes go into your project when it is done.";
+            return Ok(Prepared { project, engine, engine_id, lease, baseline, worktree: Some(wt), isolation_note: Some(note.to_string()), resumed_baseline: false });
         }
-    } else {
-        if start.kind == TaskKind::Edit && !is_git {
-            isolation_note = Some("This folder is not a git repository, so the task works directly in it and other edits wait until it finishes.".to_string());
-        }
-        None
+        Err(conflict) => return Err(conflict.reason),
     };
 
-    let lease = ctx
-        .locks
-        .acquire(&project.id, &start.task_id, start.kind, &start.intent_paths)
-        .map_err(|conflict| conflict.reason)?;
+    // 6. What the task starts from (kept on disk so a restart can still report against it). A turn
+    //    that was cut short left its changes in the project; they still belong to this task, as long
+    //    as nothing was committed since.
+    let mut saved = match prior {
+        Some(TaskState::Succeeded | TaskState::CompletedUnverified) | None => None,
+        Some(_) => Baseline::load(&ctx.dev, &start.task_id).ok().flatten(),
+    };
+    if let Some(b) = &saved
+        && (b.head().map(str::to_string) != git::head(&root).await.unwrap_or(None) || b.branch().map(str::to_string) != git::branch(&root).await.unwrap_or(None))
+    {
+        saved = None;
+    }
+    let resumed_baseline = saved.is_some();
+    let baseline = match saved {
+        Some(b) => b,
+        None => capture_baseline(ctx, start, &root).await?,
+    };
+    Ok(Prepared { project, engine, engine_id, lease, baseline, worktree: None, isolation_note: None, resumed_baseline })
+}
 
-    // 6. What the task starts from (kept on disk so a restart can still report against it).
-    let baseline = Baseline::capture(&root).await.map_err(|e| format!("Chalk could not record the project's current state: {e}"))?;
+async fn capture_baseline(ctx: &RunnerContext, start: &StartTask, root: &Path) -> Result<Baseline, String> {
+    let baseline = Baseline::capture(root).await.map_err(|e| format!("Chalk could not record the project's current state: {e}"))?;
     if let Err(e) = baseline.save(&ctx.dev, &start.task_id) {
         eprintln!("chalk-agent: could not save the baseline for {}: {e}", start.task_id);
     }
-    let engine_id = engine.id().to_string();
-    Ok(Prepared { project, engine, engine_id, lease, baseline, worktree, isolation_note })
-}
-
-/// Preflight for another chat turn of a task that already ran. It re-checks the project, grants
-/// and branch, then either reuses the task's kept worktree (so unfinished work is built on, not
-/// thrown away) or makes a fresh one when the previous turn's changes were already applied.
-pub(crate) async fn preflight_continue(
-    ctx: &RunnerContext,
-    start: &StartTask,
-    prior_state: TaskState,
-) -> Result<Prepared, String> {
-    let project = {
-        let mut reg = ctx.registry.lock().await;
-        if reg.get(&start.project_id).is_none() {
-            return Err("That project is not connected on this computer (any more), so nothing was continued.".to_string());
-        }
-        match reg.verify_available(&start.project_id).await {
-            Ok(Availability::Available) => {}
-            Ok(other) => {
-                let project = reg.get(&start.project_id).cloned().ok_or("The project disappeared.")?;
-                return Err(unavailable_reason(&project, &other));
-            }
-            Err(e) => return Err(format!("Chalk could not check the project folder: {e}")),
-        }
-        reg.get(&start.project_id).cloned().ok_or_else(|| "The project disappeared.".to_string())?
-    };
-    let root = project.path.clone();
-    if git::is_repo(&root).await {
-        let status = git::status(&root).await.map_err(|e| format!("Chalk could not read the repository state: {e}"))?;
-        if let Some(expected) = start.expected_branch.as_deref() {
-            match status.branch.as_deref() {
-                Some(b) if b == expected => {}
-                Some(b) => {
-                    return Err(format!(
-                        "You are on the branch \"{b}\", but the task expected \"{expected}\". Chalk never switches branches by itself: switch back, or start a new chat instead."
-                    ));
-                }
-                None => {
-                    return Err("The repository is not on a branch right now (a detached commit), but the task expected one. Chalk never switches branches by itself.".to_string());
-                }
-            }
-        }
-    } else if let Some(expected) = start.expected_branch.as_deref() {
-        return Err(format!("The task expected the branch \"{expected}\", but this folder is not a git repository."));
-    }
-    let wanted = start.engine.clone().or_else(|| ctx.dev.load_config().ok().and_then(|c| c.default_engine));
-    let engine = match wanted.as_deref() {
-        Some(id) => ctx
-            .engines
-            .get(id)
-            .ok_or_else(|| format!("This computer has no coding engine called \"{id}\", so nothing was continued."))?,
-        None => ctx
-            .engines
-            .ids()
-            .first()
-            .and_then(|id| ctx.engines.get(id))
-            .ok_or_else(|| "No coding engine is set up on this computer, so nothing was continued.".to_string())?,
-    };
-    let info = engine.info().await;
-    if !info.available {
-        return Err(format!(
-            "The coding engine \"{}\" is not available on this computer{}",
-            info.name,
-            info.note.map(|n| format!(": {n}")).unwrap_or_else(|| ".".to_string())
-        ));
-    }
-    if start.llm.is_none() && !ctx.config.allow_missing_llm {
-        return Err("Chalk Cloud did not include a model for this turn, so nothing was continued.".to_string());
-    }
-    let policy: Policy = project.policy();
-    if policy.mode(Capability::ReadFiles) == GrantMode::Deny {
-        return Err("Reading files is turned off for this project, so the task can't continue.".to_string());
-    }
-    if start.kind == TaskKind::Edit {
-        if policy.mode(Capability::EditFiles) == GrantMode::Deny {
-            return Err("Editing files is turned off for this project, so the task can't continue.".to_string());
-        }
-        if policy.mode(Capability::ExecuteCommands) == GrantMode::Deny {
-            return Err("Running commands is turned off for this project, so an editing task can't continue.".to_string());
-        }
-    }
-    let is_git = git::is_repo(&root).await;
-    let engine_id = engine.id().to_string();
-    if start.kind == TaskKind::Edit && is_git {
-        let canonical = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-        let existing = kept_worktree(&ctx.dev, &start.task_id).filter(|wt| wt.repo == canonical && wt.task_id == start.task_id);
-        let (wt, reuse, isolation_note) = match existing {
-            Some(wt) => (wt, true, "Continuing in this task's existing copy of the project; earlier unfinished changes are kept.".to_string()),
-            None => {
-                let wt = match Worktree::create(&root, &start.task_id).await {
-                    Ok(wt) => wt,
-                    Err(e) => {
-                        // Fall back to the real folder like a fresh task does.
-                        return preflight_continue_plain(ctx, &project, engine, engine_id, start).await.map_err(|_| {
-                            format!("A separate copy of the project could not be made for this task and the project could not be used directly: {e}")
-                        });
-                    }
-                };
-                (wt, false, "Working in a separate copy of the project. Your files are only changed when the task is done.".to_string())
-            }
-        };
-        let lease = ctx
-            .locks
-            .acquire_isolated(&project.id, &start.task_id, start.kind, &start.intent_paths)
-            .map_err(|conflict| conflict.reason)?;
-        let baseline = if reuse {
-            match Baseline::load(&ctx.dev, &start.task_id) {
-                Ok(Some(b)) => b,
-                _ => {
-                    let b = Baseline::capture(&wt.path).await.map_err(|e| format!("Chalk could not record the project's current state: {e}"))?;
-                    let _ = b.save(&ctx.dev, &start.task_id);
-                    b
-                }
-            }
-        } else {
-            let b = Baseline::capture(&wt.path).await.map_err(|e| format!("Chalk could not record the project's current state: {e}"))?;
-            if let Err(e) = b.save(&ctx.dev, &start.task_id) {
-                eprintln!("chalk-agent: could not save the baseline for {}: {e}", start.task_id);
-            }
-            b
-        };
-        if let Err(e) = save_worktree(&ctx.dev, &start.task_id, &wt) {
-            eprintln!("chalk-agent: could not save the worktree record for {}: {e}", start.task_id);
-        }
-        return Ok(Prepared {
-            project,
-            engine,
-            engine_id,
-            lease,
-            baseline,
-            worktree: Some(wt),
-            isolation_note: Some(isolation_note),
-        });
-    }
-    // Inspect tasks and folders without git work directly in the project; a successful previous
-    // turn gets a new baseline, otherwise the old one is kept so earlier changes stay counted.
-    let lease = ctx
-        .locks
-        .acquire(&project.id, &start.task_id, start.kind, &start.intent_paths)
-        .map_err(|conflict| conflict.reason)?;
-    let reuse_baseline = !matches!(prior_state, TaskState::Succeeded | TaskState::CompletedUnverified);
-    let baseline = match if reuse_baseline { Baseline::load(&ctx.dev, &start.task_id).ok().flatten() } else { None } {
-        Some(b) => b,
-        None => {
-            let b = Baseline::capture(&root).await.map_err(|e| format!("Chalk could not record the project's current state: {e}"))?;
-            if let Err(e) = b.save(&ctx.dev, &start.task_id) {
-                eprintln!("chalk-agent: could not save the baseline for {}: {e}", start.task_id);
-            }
-            b
-        }
-    };
-    let isolation_note = if start.kind == TaskKind::Edit && !is_git {
-        Some("This folder is not a git repository, so the task works directly in it and other edits wait until it finishes.".to_string())
-    } else {
-        None
-    };
-    Ok(Prepared { project, engine, engine_id, lease, baseline, worktree: None, isolation_note })
-}
-
-async fn preflight_continue_plain(
-    ctx: &RunnerContext,
-    project: &Project,
-    engine: Arc<dyn CodingEngine>,
-    engine_id: String,
-    start: &StartTask,
-) -> Result<Prepared, String> {
-    let lease = ctx
-        .locks
-        .acquire(&project.id, &start.task_id, start.kind, &start.intent_paths)
-        .map_err(|conflict| conflict.reason)?;
-    let baseline = Baseline::capture(&project.path).await.map_err(|e| format!("Chalk could not record the project's current state: {e}"))?;
-    let _ = baseline.save(&ctx.dev, &start.task_id);
-    Ok(Prepared {
-        project: project.clone(),
-        engine,
-        engine_id,
-        lease,
-        baseline,
-        worktree: None,
-        isolation_note: Some("Working directly in the project because a separate worktree could not be made.".to_string()),
-    })
+    Ok(baseline)
 }
 
 // ───────────────────────────── small shared helpers ─────────────────────────────
@@ -723,15 +534,10 @@ pub(crate) fn one_line(text: &str, max_chars: usize) -> String {
     if flat.chars().count() > max_chars { flat.chars().take(max_chars.saturating_sub(1)).collect::<String>() + "…" } else { flat }
 }
 
-/// A protocol approval for something the runner itself asks (not from a shell command).
-pub(crate) fn plain_approval(id: &str, kind: chalk_protocol::ApprovalKind, title: &str, detail: String, paths: Vec<String>) -> Approval {
-    Approval { id: id.to_string(), kind, capability: None, title: title.to_string(), detail, command: None, paths, form: None }
-}
-
 pub(crate) fn state_label(state: TaskState) -> &'static str {
     match state {
         TaskState::Succeeded => "Done and verified",
-        TaskState::CompletedUnverified => "Done, not verified",
+        TaskState::CompletedUnverified => "Done",
         TaskState::Failed => "Failed",
         TaskState::Cancelled => "Cancelled",
         TaskState::Interrupted => "Interrupted",

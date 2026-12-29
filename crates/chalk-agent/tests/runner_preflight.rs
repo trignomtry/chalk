@@ -112,7 +112,7 @@ async fn denied_grants_reject_the_task_that_needs_them() {
 }
 
 #[tokio::test]
-async fn overlapping_edits_run_together_in_their_own_worktrees() {
+async fn overlapping_edits_run_together() {
     let engine = ScriptedEngine::builder().delay_ms(800).finish("done").build();
     let rt = Rt::new(engine).await;
     // A second, unrelated project.
@@ -129,7 +129,7 @@ async fn overlapping_edits_run_together_in_their_own_worktrees() {
     rt.wait_state(&first_id, TaskState::Running).await;
 
     // The same file, the whole project, an inspection, a disjoint folder and another project all
-    // run beside each other: every edit has its own worktree.
+    // run beside each other: an edit that would get in the way of another works in its own worktree.
     let mut clash = rt.start(TaskKind::Edit, "clash");
     clash.intent_paths = vec!["src/app.txt".into()];
     let (_h2, clash_join) = rt.spawn(clash);
@@ -147,10 +147,14 @@ async fn overlapping_edits_run_together_in_their_own_worktrees() {
         let out = within(30, name, join).await.unwrap();
         assert!(!matches!(out.state, TaskState::Rejected | TaskState::Failed), "{name}: {out:?}");
     }
+    let roots: Vec<_> = rt.engine.specs().iter().map(|s| (s.instruction.clone(), s.project_root.starts_with(rt.repo.join(".chalk-worktrees")))).collect();
+    for (name, own_copy) in [("first", false), ("clash", true), ("unknown scope", true), ("look", false), ("docs", false), ("elsewhere", false)] {
+        assert!(roots.contains(&(name.to_string(), own_copy)), "{name}: {roots:?}");
+    }
     let first_out = within(30, "first", first_join).await.unwrap();
     assert_ne!(first_out.state, TaskState::Rejected);
     assert!(rt.ctx.locks.active(&rt.project_id).is_empty());
-    // Each task had its own worktree; the worktree folders are cleaned up after success.
+    // The worktree folders are cleaned up after success.
     let left = std::fs::read_dir(rt.repo.join(".chalk-worktrees")).map(|rd| rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("tsk_")).count()).unwrap_or(0);
     assert_eq!(left, 0, "applied worktrees are removed");
 }

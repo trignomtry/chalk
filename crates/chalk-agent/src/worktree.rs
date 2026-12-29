@@ -1,12 +1,10 @@
-//! Lightweight git worktrees for editing tasks.
+//! Lightweight git worktrees for editing tasks that run side by side.
 //!
-//! A task that changes files no longer works directly in the person's checked-out folder. Chalk
-//! creates a linked worktree under `./.chalk-worktrees/<task_id>` (the same repository objects, no
-//! second clone), mirrors the person's uncommitted work into it, and lets the coding engine work
-//! there. When the task is done its changes are applied back to the real working tree.
+//! A task normally works right in the person's project folder. When another task is already editing
+//! the same files, Chalk creates a linked worktree under `./.chalk-worktrees/<task_id>` (the same
+//! repository objects, no second clone), mirrors the person's uncommitted work into it, and lets the
+//! coding engine work there. When the task is done its changes are applied to the project folder.
 //!
-//! * **Nothing is locked for the duration.** Two tasks can work on the same project (even the same
-//!   files): each has its own worktree.
 //! * **Applying is serialised.** One worktree is merged into the project at a time, in the order
 //!   tasks finish. `git apply` is tried first; when the project has moved on, a three-way merge is
 //!   tried; when that conflicts, the runner asks a coding agent to reconcile the files.
@@ -400,34 +398,7 @@ impl Worktree {
     /// Apply `patch` (from [`Worktree::patch`] of another worktree of the same project) to this
     /// worktree's files. Returns the paths it touched. Nothing is applied if any part does not fit.
     pub async fn apply_into(&self, patch: &[u8]) -> Result<Vec<String>, WorktreeError> {
-        if patch.is_empty() {
-            return Ok(Vec::new());
-        }
-        let out = git(&self.path, &["apply", "--binary", "--whitespace=nowarn", "-"], Some(patch), 1024 * 1024).await?;
-        if !out.ok() {
-            return Err(failed(&out, "apply"));
-        }
-        let stat = git(&self.path, &["apply", "--numstat", "-z", "-"], Some(patch), 1024 * 1024).await?;
-        let mut paths = Vec::new();
-        if stat.ok() {
-            // `added\tdeleted\tpath\0`, or for a rename `added\tdeleted\t\0old\0new\0`.
-            let text = String::from_utf8_lossy(&stat.stdout).into_owned();
-            let mut parts = text.split('\0').filter(|p| !p.is_empty()).peekable();
-            while let Some(part) = parts.next() {
-                let fields: Vec<&str> = part.splitn(3, '\t').collect();
-                match fields.as_slice() {
-                    [_, _, path] if !path.is_empty() => paths.push(path.to_string()),
-                    [_, _, _] | [_, _] => {
-                        let _old = parts.next();
-                        if let Some(new) = parts.next() {
-                            paths.push(new.to_string());
-                        }
-                    }
-                    _ => paths.push(part.to_string()),
-                }
-            }
-        }
-        Ok(paths)
+        apply_exact(&self.path, patch).await
     }
 
     /// Remove the worktree after its changes were applied (or after it was abandoned).
@@ -439,6 +410,38 @@ impl Worktree {
         }
         let _ = git(&self.repo, &["worktree", "prune"], None, 1024 * 1024).await;
     }
+}
+
+/// Apply `patch` to the files in `dir`, all of it or nothing. Returns the paths it touched.
+pub async fn apply_exact(dir: &Path, patch: &[u8]) -> Result<Vec<String>, WorktreeError> {
+    if patch.is_empty() {
+        return Ok(Vec::new());
+    }
+    let out = git(dir, &["apply", "--binary", "--whitespace=nowarn", "-"], Some(patch), 1024 * 1024).await?;
+    if !out.ok() {
+        return Err(failed(&out, "apply"));
+    }
+    let stat = git(dir, &["apply", "--numstat", "-z", "-"], Some(patch), 1024 * 1024).await?;
+    let mut paths = Vec::new();
+    if stat.ok() {
+        // `added\tdeleted\tpath\0`, or for a rename `added\tdeleted\t\0old\0new\0`.
+        let text = String::from_utf8_lossy(&stat.stdout).into_owned();
+        let mut parts = text.split('\0').filter(|p| !p.is_empty()).peekable();
+        while let Some(part) = parts.next() {
+            let fields: Vec<&str> = part.splitn(3, '\t').collect();
+            match fields.as_slice() {
+                [_, _, path] if !path.is_empty() => paths.push(path.to_string()),
+                [_, _, _] | [_, _] => {
+                    let _old = parts.next();
+                    if let Some(new) = parts.next() {
+                        paths.push(new.to_string());
+                    }
+                }
+                _ => paths.push(part.to_string()),
+            }
+        }
+    }
+    Ok(paths)
 }
 
 /// Best-effort symlink for a shared cache directory (skipped where symlinks are unavailable).

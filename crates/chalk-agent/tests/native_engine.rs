@@ -176,12 +176,12 @@ async fn real_run_creates_and_edits_files_in_process_and_talks_only_to_chalk() {
     assert_eq!(turns.len(), 3);
     assert!(h.mock.requests().iter().all(|r| r.path == "/v1/chat/completions"));
     let prompt = turns[0].prompt_text();
-    assert!(prompt.contains("full Chalk native toolset"), "standing preamble is sent");
-    assert!(prompt.contains("wrap-up reminder"), "time guidance is sent");
+    assert!(prompt.contains("Keep going until the request is fully handled"), "standing instructions are sent");
+    assert!(prompt.contains(&h.repo.path.display().to_string()) && prompt.contains("Cargo.toml"), "it knows where it is: {prompt}");
     assert!(prompt.contains("The project is a tiny Rust crate."), "context is sent as background");
     assert!(prompt.contains("Create hello.txt"));
     let tools = turns[0].tool_names();
-    for wanted in ["grep", "question", "subagent", "execute", "webfetch", "websearch", "todowrite", "read", "glob", "edit", "write", "patch", "shell", "skill", "generate_image"] {
+    for wanted in ["grep", "question", "subagent", "webfetch", "websearch", "todowrite", "read", "glob", "edit", "write", "patch", "shell"] {
         assert!(tools.iter().any(|t| t == wanted), "{wanted} must be offered to the model: {tools:?}");
     }
     assert_eq!(turns[0].body["reasoning_effort"], "max", "the engine runs at maximum reasoning");
@@ -223,11 +223,10 @@ async fn more_file_tools_work_without_shell_processes() {
         Turn::tool("read", json!({"path": "src/lib.rs", "offset": 1, "limit": 2})),
         Turn::tool("glob", json!({"pattern": "src/**/*.rs"})),
         Turn::tool("grep", json!({"pattern": "pub fn", "include": "*.rs"})),
-        Turn::tool("todoread", json!({})),
         Turn::tool("todowrite", json!({"todos": [{"content": "Inspect the crate", "status": "in_progress"}, {"content": "Report back", "status": "pending"}]})),
         Turn::tool("skill", json!({"id": "demo"})),
         Turn::tool("patch", json!({"patchText": "*** Begin Patch\n*** Add File: notes/patched.txt\n+patched line\n*** End Patch\n"})),
-        Turn::tool("execute", json!({"code": "await tools.read({ \"path\": \"README.md\", \"limit\": 3 });"})),
+        Turn::tool("todowrite", json!({"todos": [{"content": "Inspect the crate", "status": "completed"}, {"content": "Report back", "status": "completed"}]})),
         Turn::text("All inspected."),
     ]);
     let (session, mut rx) = start(&engine(), h.edit_spec("inspect")).await;
@@ -239,28 +238,11 @@ async fn more_file_tools_work_without_shell_processes() {
     let results = h.mock.tool_results().join("\n");
     assert!(results.contains("pub fn add"), "read showed the file: {results}");
     assert!(results.contains("src/lib.rs") && results.contains("src/main.rs"), "glob listed files: {results}");
-    assert!(results.contains("src/lib.rs:1:"), "grep found the line: {results}");
+    assert!(results.contains("src/lib.rs:\n  1: pub fn add"), "grep found the line: {results}");
     assert!(results.contains("Use the demo checklist."), "skill loaded: {results}");
     assert!(results.contains("patched line") || results.contains("Applied the patch"), "patch applied: {results}");
-    assert!(results.contains("seed"), "Code Mode inner read ran: {results}");
     // No shell tool ran, so no shell permission was needed.
     assert!(permissions(&events).iter().all(|p| p.kind != PermissionKind::Shell), "{}", dump(&events));
-    session.shutdown().await;
-}
-
-#[tokio::test]
-async fn generate_image_calls_the_image_endpoint_and_writes_the_file() {
-    let h = harness().await;
-    h.mock.script(vec![
-        Turn::tool("generate_image", json!({"prompt": "a small cat", "path": "art/pic.png"})),
-        Turn::text("Saved the image."),
-    ]);
-    let (session, mut rx) = start(&engine(), h.edit_spec("draw a cat")).await;
-    let events = drive(&session, &mut rx, allow_all).await;
-    assert!(matches!(events.last().unwrap(), EngineEvent::Finished { .. }), "{}", dump(&events));
-    assert_eq!(common::read(&h.repo.path, "art/pic.png"), "hello image\n");
-    assert_eq!(edited(&events), vec!["art/pic.png".to_string()]);
-    assert!(h.mock.tool_results().join("\n").contains("Generated the image"), "{:?}", h.mock.tool_results());
     session.shutdown().await;
 }
 
@@ -286,15 +268,19 @@ async fn several_tool_calls_in_one_turn_run_together_and_keep_their_results() {
 // ───────────────────────────── permissions and isolation ─────────────────────────────
 
 #[tokio::test]
-async fn shell_environment_is_isolated_from_the_token() {
+async fn shell_commands_run_in_the_persons_environment_without_secrets() {
     let h = harness().await;
     h.mock.script(vec![Turn::shell("env"), Turn::text("done")]);
     let (session, mut rx) = start(&engine(), h.edit_spec("print the environment")).await;
     let events = drive(&session, &mut rx, allow_all).await;
     assert!(matches!(events.last().unwrap(), EngineEvent::Finished { .. }), "{}", dump(&events));
     let result = h.mock.tool_results().join("\n");
-    assert!(result.contains("HOME="), "the shell ran: {result}");
-    assert!(result.contains(&format!("{}/home", h.engine_home.display())), "HOME is the engine's own: {result}");
+    // The output is somebody's real environment: never print it in a failure message.
+    let home = std::env::var("HOME").unwrap();
+    assert!(result.lines().any(|l| l == format!("HOME={home}")), "programs find their settings and logins");
+    assert!(result.lines().any(|l| l == "GIT_TERMINAL_PROMPT=0"), "nothing waits for a keyboard");
+    let secret = result.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.ends_with("_TOKEN") || k.ends_with("_API_KEY") || k.ends_with("_SECRET"));
+    assert!(secret.is_none(), "a secret variable got through: {}", secret.unwrap().0);
     assert!(!result.contains(TOKEN), "the task token must not be in the tool environment");
     session.shutdown().await;
 }
@@ -357,8 +343,7 @@ async fn deny_paths_block_reads_and_edits_even_when_the_policy_would_allow() {
     let (session, mut rx) = start(&engine(), spec).await;
     let events = drive(&session, &mut rx, |p| {
         let secret = p.paths.iter().any(|x| x.contains(".env") || x.ends_with(".pem"));
-        let search = p.title.starts_with("Search the project");
-        if secret || search { (false, Some("No secrets for this run.".into())) } else { (true, None) }
+        if secret { (false, Some("No secrets for this run.".into())) } else { (true, None) }
     })
     .await;
     assert!(matches!(events.last().unwrap(), EngineEvent::Finished { .. }), "{}", dump(&events));
@@ -374,7 +359,7 @@ async fn deny_paths_block_reads_and_edits_even_when_the_policy_would_allow() {
     assert!(perms.iter().any(|p| p.kind == PermissionKind::Read && p.paths.iter().any(|x| x.contains(".env"))), "{}", dump(&events));
     assert!(!perms.iter().any(|p| p.kind == PermissionKind::Read && p.paths.iter().any(|x| x.contains(".env.example"))), "{}", dump(&events));
     assert!(perms.iter().any(|p| p.kind == PermissionKind::Edit && p.paths.iter().any(|x| x.contains(".env"))), "{}", dump(&events));
-    assert!(perms.iter().any(|p| p.title.starts_with("Search the project")), "grep asks: {}", dump(&events));
+    assert!(all_results.contains("Not searched, because they may hold secrets"), "grep leaves them out and says so: {all_results}");
     assert!(perms.iter().any(|p| p.paths.iter().any(|x| x.contains("server.pem"))), "{}", dump(&events));
     assert!(edited(&events).is_empty());
     session.shutdown().await;
@@ -462,7 +447,7 @@ async fn subagents_are_available_and_their_permission_requests_reach_the_runner(
     for denied in ["write", "edit", "patch", "question", "subagent", "execute"] {
         assert!(!child_tools.iter().any(|t| t == denied), "explore is read-only without {denied}: {child_tools:?}");
     }
-    assert!(child.prompt_text().contains("explore"), "the helper is told which default agent it is");
+    assert!(child.prompt_text().contains("file search specialist"), "the helper is told what it is for");
     assert_eq!(child.body["reasoning_effort"], "max", "helpers also use maximum reasoning");
     assert!(h.mock.tool_results().join("\n").contains("helper reported back"), "{:?}", h.mock.tool_results());
     session.shutdown().await;
@@ -491,7 +476,7 @@ async fn a_message_sent_while_working_steers_the_next_model_call() {
 async fn a_stuck_model_call_is_stopped_by_the_stall_timeout() {
     let h = harness().await;
     h.mock.script(vec![Turn::Hang("thinking...".into())]);
-    let opts = NativeOptions { stall_timeout: Duration::from_secs(4), ..NativeOptions::default() };
+    let opts = NativeOptions { stall_timeout: Duration::from_secs(2), max_stall_retries: 0, ..NativeOptions::default() };
     let (session, mut rx) = start(&NativeEngine::with_options(opts), h.edit_spec("hang forever")).await;
     let events = drive(&session, &mut rx, allow_all).await;
     let EngineEvent::Failed { error } = events.last().unwrap() else { panic!("expected Failed: {}", dump(&events)) };
@@ -523,7 +508,7 @@ async fn inspect_tasks_cannot_edit() {
     assert!(offered.iter().any(|t| t == "read"));
     let told = h.mock.tool_results().join("\n");
     assert!(told.contains("Chalk policy") || told.contains("Permission denied"), "{told}");
-    assert!(h.mock.turn_requests()[0].prompt_text().contains("read-only task"));
+    assert!(h.mock.turn_requests()[0].prompt_text().contains("This task is read-only"));
     session.shutdown().await;
 }
 
@@ -727,4 +712,190 @@ async fn a_finished_session_can_be_resumed_in_a_new_engine_process() {
     assert!(last.contains("part one") && last.contains("part two"), "the earlier conversation was kept: {last}");
     assert!(!events.iter().any(|e| matches!(e, EngineEvent::ToolStarted { .. })), "{}", dump(&events));
     session2.shutdown().await;
+}
+
+// ───────────────────────────── answers that are not really finished ─────────────────────────────
+
+async fn run_with(h: &Harness, opts: NativeOptions, script: Vec<Turn>) -> Vec<EngineEvent> {
+    h.mock.script(script);
+    let (session, mut rx) = start(&NativeEngine::with_options(opts), h.edit_spec("do the work")).await;
+    let events = drive(&session, &mut rx, allow_all).await;
+    session.shutdown().await;
+    events
+}
+
+async fn run(h: &Harness, script: Vec<Turn>) -> Vec<EngineEvent> {
+    run_with(h, NativeOptions::default(), script).await
+}
+
+fn summary(events: &[EngineEvent]) -> &str {
+    match events.last().unwrap() {
+        EngineEvent::Finished { summary } => summary,
+        _ => panic!("expected Finished: {}", dump(events)),
+    }
+}
+
+#[tokio::test]
+async fn an_answer_cut_off_by_the_output_limit_is_continued() {
+    let h = harness().await;
+    let events = run(&h, vec![Turn::CutOff(Box::new(Turn::text("First half. Second half."))), Turn::text("And the rest.")]).await;
+    assert_eq!(summary(&events), "First half. And the rest.");
+    assert!(h.mock.turn_requests()[1].prompt_text().contains("Continue exactly where it stopped"));
+}
+
+#[tokio::test]
+async fn a_tool_call_cut_off_by_the_output_limit_is_not_run_and_is_asked_for_again() {
+    let h = harness().await;
+    let big = "x".repeat(400);
+    let events = run(&h, vec![Turn::CutOff(Box::new(Turn::write("big.txt", &big))), Turn::write("big.txt", "small\n"), Turn::text("Written.")]).await;
+    assert_eq!(summary(&events), "Written.");
+    assert_eq!(common::read(&h.repo.path, "big.txt"), "small\n");
+    assert!(h.mock.turn_requests()[1].prompt_text().contains("in the middle of a tool call"));
+}
+
+#[tokio::test]
+async fn a_dropped_connection_is_not_mistaken_for_a_finished_answer() {
+    let h = harness().await;
+    let events = run(&h, vec![Turn::Dropped("Now I am going to".into()), Turn::write("a.txt", "a\n"), Turn::text("Done with everything.")]).await;
+    assert_eq!(summary(&events), "Done with everything.");
+    assert_eq!(common::read(&h.repo.path, "a.txt"), "a\n");
+    assert!(events.iter().any(|e| matches!(e, EngineEvent::Retry { .. })), "{}", dump(&events));
+}
+
+#[tokio::test]
+async fn a_silent_model_call_is_tried_again() {
+    let h = harness().await;
+    let opts = NativeOptions { stall_timeout: Duration::from_secs(1), ..NativeOptions::default() };
+    let events = run_with(&h, opts, vec![Turn::Hang("hm".into()), Turn::text("Here is the answer.")]).await;
+    assert_eq!(summary(&events), "Here is the answer.");
+}
+
+#[tokio::test]
+async fn an_empty_answer_an_announced_step_and_open_todos_are_questioned() {
+    let h = harness().await;
+    let events = run(
+        &h,
+        vec![
+            Turn::tool("todowrite", json!({"todos": [{"content": "Write a.txt", "status": "in_progress"}, {"content": "Write b.txt", "status": "pending"}]})),
+            Turn::text(""),
+            Turn::text("I see how it works. Now let me write the first file."),
+            Turn::write("a.txt", "a\n"),
+            Turn::text("I wrote a.txt."),
+            Turn::write("b.txt", "b\n"),
+            Turn::tool("todowrite", json!({"todos": [{"content": "Write a.txt", "status": "completed"}, {"content": "Write b.txt", "status": "completed"}]})),
+            Turn::text("I wrote both files."),
+        ],
+    )
+    .await;
+    assert_eq!(summary(&events), "I wrote both files.");
+    assert_eq!(common::read(&h.repo.path, "b.txt"), "b\n");
+    let last = h.mock.turn_requests().pop().unwrap().prompt_text();
+    for said in ["Your last response was empty", "announcing a next step", "still has open items"] {
+        assert_eq!(last.matches(said).count(), 1, "{said}: {last}");
+    }
+}
+
+#[tokio::test]
+async fn the_same_call_over_and_over_is_stopped() {
+    let h = harness().await;
+    let events = run(&h, (0..20).map(|_| Turn::read("README.md")).collect()).await;
+    let EngineEvent::Failed { error } = events.last().unwrap() else { panic!("{}", dump(&events)) };
+    assert!(error.contains("repeated the same step"), "{error}");
+    let turns = h.mock.turn_requests();
+    assert_eq!(turns.len(), 12);
+    assert!(turns[3].prompt_text().contains("3 times in a row"));
+}
+
+// ───────────────────────────── long conversations ─────────────────────────────
+
+#[tokio::test]
+async fn a_conversation_that_is_refused_as_too_large_is_shortened_and_goes_on() {
+    let h = harness().await;
+    for i in 0..12 {
+        let text: String = (0..600).map(|n| format!("file {i} line {n} some ordinary text here\n")).collect();
+        common::write(&h.repo.path, &format!("data/f{i}.txt"), &text);
+    }
+    h.mock.limit_body(120_000);
+    let mut script: Vec<Turn> = (0..12).map(|i| Turn::read(&format!("data/f{i}.txt"))).collect();
+    script.push(Turn::write("result.txt", "ok\n"));
+    script.push(Turn::text("Read all twelve files."));
+    let events = run(&h, script).await;
+    assert_eq!(summary(&events), "Read all twelve files.");
+    assert_eq!(common::read(&h.repo.path, "result.txt"), "ok\n");
+    let last = h.mock.turn_requests().pop().unwrap();
+    assert!(last.prompt_text().contains("do the work"), "the request itself is never lost");
+    // Every call still has its result, or the model service refuses the history.
+    let messages = last.body["messages"].as_array().unwrap().clone();
+    let ids = |role: &str, at: &str| -> Vec<String> {
+        messages
+            .iter()
+            .filter(|m| m["role"] == role)
+            .flat_map(|m| if at.is_empty() { vec![m["tool_call_id"].clone()] } else { m[at].as_array().map(|a| a.iter().map(|c| c["id"].clone()).collect()).unwrap_or_default() })
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(ids("assistant", "tool_calls"), ids("tool", ""));
+}
+
+// ───────────────────────────── commands that take long ─────────────────────────────
+
+#[tokio::test]
+async fn a_slow_command_moves_to_the_background_and_its_result_still_arrives() {
+    let h = harness().await;
+    let opts = NativeOptions { shell_foreground: Duration::from_millis(500), ..NativeOptions::default() };
+    let events = run_with(&h, opts, vec![Turn::shell("sleep 2; echo built-it; exit 3"), Turn::text("Waiting for the build."), Turn::text("The build failed with code 3.")]).await;
+    assert_eq!(summary(&events), "The build failed with code 3.");
+    let turns = h.mock.turn_requests();
+    assert!(turns[1].tool_results()[0].contains("continues in the background"), "{:?}", turns[1].tool_results());
+    let last = turns[2].prompt_text();
+    assert!(last.contains("<background-result") && last.contains("built-it") && last.contains("exit code 3"), "{last}");
+    let finished: Vec<_> = events.iter().filter_map(|e| if let EngineEvent::CommandFinished { exit_code, .. } = e { Some(*exit_code) } else { None }).collect();
+    assert_eq!(finished, vec![Some(3)]);
+}
+
+#[tokio::test]
+async fn long_output_keeps_its_end_and_a_child_holding_the_output_does_not_block() {
+    let h = harness().await;
+    let started = std::time::Instant::now();
+    let events = run(&h, vec![Turn::shell("sleep 30 & for i in $(seq 1 20000); do echo line $i; done; echo THE-ERROR >&2; exit 1"), Turn::text("Seen.")]).await;
+    assert_eq!(summary(&events), "Seen.");
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    let result = h.mock.tool_results().join("\n");
+    assert!(result.contains("line 1\n") && result.contains("THE-ERROR") && result.contains("lines left out") && result.contains("exit code 1"));
+    assert!(result.len() < 40_000, "{}", result.len());
+}
+
+// ───────────────────────────── edits ─────────────────────────────
+
+#[tokio::test]
+async fn an_edit_with_slightly_different_whitespace_still_lands() {
+    let h = harness().await;
+    common::write(&h.repo.path, "a.py", "def f():\n    if x:\n        return 1\n    return 2\n");
+    run(&h, vec![Turn::edit("a.py", "if x:\n    return 1", "if x:\n    return 10"), Turn::text("Done.")]).await;
+    let text = common::read(&h.repo.path, "a.py");
+    assert!(text.contains("return 10") && text.ends_with("    return 2\n"), "{text}\n{:?}", h.mock.tool_results());
+}
+
+#[tokio::test]
+async fn a_patch_that_does_not_fit_changes_nothing_at_all() {
+    let h = harness().await;
+    common::write(&h.repo.path, "one.txt", "alpha\n");
+    common::write(&h.repo.path, "two.txt", "beta\n");
+    let patch = "*** Begin Patch\n*** Update File: one.txt\n@@\n-alpha\n+ALPHA\n*** Update File: two.txt\n@@\n-not there\n+x\n*** End Patch\n";
+    let events = run(&h, vec![Turn::tool("patch", json!({ "patchText": patch })), Turn::text("Done.")]).await;
+    assert_eq!(common::read(&h.repo.path, "one.txt"), "alpha\n");
+    assert!(edited(&events).is_empty());
+    assert!(h.mock.tool_results()[0].contains("two.txt"), "{:?}", h.mock.tool_results());
+}
+
+#[tokio::test]
+async fn the_persons_edit_since_the_last_read_is_not_overwritten() {
+    let h = harness().await;
+    common::write(&h.repo.path, "note.txt", "old\n");
+    let events = run(
+        &h,
+        vec![Turn::read("note.txt"), Turn::shell("sleep 1.1; echo mine > note.txt"), Turn::write("note.txt", "the assistant's\n"), Turn::text("Done.")],
+    )
+    .await;
+    assert_eq!(common::read(&h.repo.path, "note.txt"), "mine\n", "{}", dump(&events));
 }

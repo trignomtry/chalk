@@ -177,7 +177,7 @@
     paused: { label: 'Paused', tone: 'sun' },
     cancelling: { label: 'Stopping…', tone: 'muted' },
     succeeded: { label: 'Done — verified', tone: 'mint', final: true },
-    completed_unverified: { label: 'Done — not verified', tone: 'sun', final: true },
+    completed_unverified: { label: 'Done', tone: 'mint', final: true },
     failed: { label: 'Failed', tone: 'coral', final: true },
     cancelled: { label: 'Cancelled', tone: 'muted', final: true },
     interrupted: { label: 'Interrupted', tone: 'coral', final: true },
@@ -523,7 +523,7 @@
     }
     if (!ov.entitled) { host.replaceChildren(pageHead(), inviteCard(ov)); return; }
     const kids = [pageHead()];
-    kids.push(h('p', { class: 'bp-lede bp-build-lede' }, 'Ask for a change in one of your projects. Build plans the work first, runs it in a separate copy, and only changes your files when it is done.'));
+    kids.push(h('p', { class: 'bp-lede bp-build-lede' }, 'Ask for a change in one of your projects. Build works in the project on your own computer, checks what it changed, and tells you the result.'));
     if (B.stale) kids.push(h('p', { class: 'bp-stale', role: 'status' }, 'Can’t reach Chalk. Showing the last update.'));
     kids.push(computerBar(ov));
     const need = (ov.tasks || []).filter((t) => t.needsAttention);
@@ -2013,10 +2013,10 @@
     const meta = STATE[state] || { tone: 'muted', label: o.state || 'Finished' };
     const FRAMES = {
       succeeded: ['check', 'Succeeded — verified', 'The checks that ran passed.'],
-      completed_unverified: ['alert', 'Completed — not verified', 'Nothing could confirm the result. Review the changes.'],
+      completed_unverified: ['check', 'Done', 'No passing build or test confirms the result, so have a look at the changes.'],
       failed: ['x', 'Failed', 'Details below.'],
-      interrupted: ['pause', 'Interrupted', 'The connection dropped. Work so far is kept in a separate copy of your project.'],
-      cancelled: ['stop', 'Cancelled', 'You stopped it. Work so far is kept in a separate copy of your project.'],
+      interrupted: ['pause', 'Interrupted', 'It stopped before it was finished. Work so far is kept; send a message to go on.'],
+      cancelled: ['stop', 'Cancelled', 'You stopped it. Work so far is kept; send a message to go on.'],
       rejected: ['shield', 'Rejected', 'Nothing was changed.'],
     };
     let [icon, title, blurb] = FRAMES[state] || ['info', meta.label || state, ''];
@@ -2364,7 +2364,7 @@
       h('div', { class: 'bp-nt-mark', 'aria-hidden': 'true' }, iconSvg('spark', 26)),
       h('h2', null, P.parent ? 'What next?' : 'What are we building?'),
       P.parent ? h('p', { class: 'bp-nt-follow' }, `Continues “${P.parentTitle || 'an earlier task'}”`) : null,
-      h('p', null, 'Ask Build to fix, add or explain something in one of your projects. It works on your own computer, in a separate copy, and you can steer it while it runs or keep chatting after it finishes.'),
+      h('p', null, 'Ask Build to fix, add or explain something in one of your projects. It works on your own computer, and you can steer it while it runs or keep chatting after it finishes.'),
       note || h('div', { class: 'bp-nt-hints' }, hints.map((t) => h('button', {
         type: 'button', class: 'bp-nt-hint',
         onclick: () => { const i = P.dom?.input; if (!i) return; i.value = t.replace('…', ' '); autoGrow(i); paintComposer(); i.focus(); },

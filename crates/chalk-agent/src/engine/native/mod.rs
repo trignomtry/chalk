@@ -1,36 +1,40 @@
-//! # Chalk Native: the in-process Rust coding engine
+//! # Chalk Native: the in-process coding engine
 //!
-//! One streaming model loop and one set of in-process tools, running inside `chalk-agent` itself.
-//! There is no child binary, no loopback HTTP server, no SSE reconnect/reconcile protocol, no PTY
-//! helper and no per-run database. A task start costs a few directories and one future; a model
-//! call is a single HTTP/2 keep-alive stream to Chalk's metered proxy; file tools read, search and
-//! edit directly without spawning `grep`, `find` or anything else. While idle the session consumes
-//! no CPU and owns no timers: it waits on a channel until a message, an approval answer or a
-//! shutdown arrives.
+//! A coding agent in the shape of OpenCode's Build agent, running inside `chalk-agent` itself:
 //!
-//! The tool surface mirrors the previous engine: `read`, `glob`, `grep`, `edit`, `write`, `patch`,
-//! `shell`, `webfetch`, `websearch`, `todowrite`/`todoread`, `question`, `subagent`, `skill`,
-//! `execute` (Code Mode) and `generate_image`. Permissions are routed through the runner exactly
-//! as before (`shell`, network, search, outside/sensitive/deny paths, `.git`, read-only edits).
+//! | module | what it does |
+//! |---|---|
+//! | [`agent`] | the loop: model step, tool calls, and deciding when the work is really finished |
+//! | [`model`] | one streaming model call that is either complete or says why not |
+//! | [`compaction`] | keeps long conversations inside the limits without losing the thread |
+//! | [`prompt`] | the instructions, the environment, the project's `AGENTS.md`/`CLAUDE.md` |
+//! | [`shell_env`] | the person's own shell environment, without secrets |
+//! | [`tools`] | read, glob, grep, edit, write, patch, shell, web, to-dos, questions, helpers, skills |
 //!
-//! The task token is never written to disk and never placed in a tool's environment; it lives
-//! only in the agent's memory while the session is alive. Conversation state is persisted under
-//! `<engine_home>/sessions/` (mode 0600) so a later process can resume it, and the token is
-//! redacted from every emitted string and log line.
+//! The engine never decides policy: what needs a decision goes to the runner as a permission
+//! request. The task token stays in memory; it is never written to disk or given to a command, and
+//! it is redacted from everything the engine emits or logs. The conversation is saved under
+//! `<engine_home>/sessions/` (mode 0600) so a task can be continued later, also after a restart.
 
-pub mod model;
-pub mod tools;
+mod agent;
+mod compaction;
+mod message;
+mod model;
+mod prompt;
+mod shell_env;
+mod tools;
 pub(crate) mod util;
 
 use crate::policy::PathGuard;
 use chalk_protocol::{ApprovalField, EngineInfo, LlmEndpoint, PlanStep, TaskKind};
+use message::{Conversation, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -39,21 +43,26 @@ use super::{BoxFuture, CodingEngine, EngineError, EngineEvent, EngineRunSpec, En
 /// Stable engine id reported to the cloud.
 pub const ENGINE_ID: &str = "native";
 const EVENT_BUFFER: usize = 2048;
-const SUMMARY_MAX_CHARS: usize = 4_000;
-const MAX_STEPS_PER_TURN: u32 = 500;
+const SUMMARY_MAX_CHARS: usize = 12_000;
 
-/// Tunables for the native engine. Defaults are for real tasks; tests shorten the stall timer.
+/// Tunables for the native engine. Defaults are for real tasks; tests shorten the timers.
 #[derive(Debug, Clone)]
 pub struct NativeOptions {
-    /// A turn with no activity for this long (never while waiting for a permission/question
-    /// answer) fails as stalled.
+    /// A model call that sends nothing for this long is given up and made again.
     pub stall_timeout: Duration,
-    /// Retries after a transient model error (429, 408, 5xx, connection error, an interrupted
-    /// stream or an empty answer). The default is deliberately generous; each retry backs off
-    /// with jitter and respects `Retry-After`.
+    /// How often a stalled model call is made again before the turn fails.
+    pub max_stall_retries: u32,
+    /// Retries after a transient model error (429, 408, 5xx, a connection error, an interrupted
+    /// stream or an empty answer), with backoff and jitter, honouring `Retry-After`.
     pub max_model_retries: u32,
-    /// SIGTERM-to-SIGKILL grace when stopping shell process groups on shutdown.
-    pub shutdown_grace: Duration,
+    /// Largest request body the model service takes. Chalk's proxy allows 4 MB, but web servers in
+    /// front of it commonly stop at 1 MB, so the default stays below that.
+    pub max_request_bytes: usize,
+    /// How long a shell command runs in the foreground when the model names no time. After that it
+    /// continues in the background and the model is told when it ends.
+    pub shell_foreground: Duration,
+    /// How long a finished answer waits for commands that moved to the background.
+    pub background_wait: Duration,
     /// Extra environment variables for shell commands (and only shell commands).
     pub extra_env: Vec<(String, String)>,
 }
@@ -61,9 +70,12 @@ pub struct NativeOptions {
 impl Default for NativeOptions {
     fn default() -> Self {
         Self {
-            stall_timeout: Duration::from_secs(20 * 60),
+            stall_timeout: Duration::from_secs(5 * 60),
+            max_stall_retries: 2,
             max_model_retries: 20,
-            shutdown_grace: Duration::from_secs(1),
+            max_request_bytes: 900_000,
+            shell_foreground: Duration::from_secs(2 * 60),
+            background_wait: Duration::from_secs(15 * 60),
             extra_env: Vec::new(),
         }
     }
@@ -114,88 +126,11 @@ impl CodingEngine for NativeEngine {
     }
 }
 
-// ───────────────────────────── conversation ─────────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ToolCall {
-    pub id: String,
-    pub name: String,
-    pub arguments: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "role", rename_all = "lowercase")]
-pub(crate) enum Message {
-    System { content: String },
-    User { content: String },
-    Assistant {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        content: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        tool_calls: Vec<ToolCall>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reasoning_content: Option<String>,
-    },
-    Tool { tool_call_id: String, content: String },
-}
-
-impl Message {
-    pub(crate) fn to_openai(&self) -> Value {
-        match self {
-            Message::System { content } => serde_json::json!({ "role": "system", "content": content }),
-            Message::User { content } => serde_json::json!({ "role": "user", "content": content }),
-            Message::Assistant { content, tool_calls, reasoning_content } => {
-                let mut obj = serde_json::Map::new();
-                obj.insert("role".into(), "assistant".into());
-                obj.insert("content".into(), content.clone().map(Value::String).unwrap_or(Value::Null));
-                if !tool_calls.is_empty() {
-                    let calls: Vec<Value> = tool_calls
-                        .iter()
-                        .map(|c| {
-                            serde_json::json!({
-                                "id": c.id,
-                                "type": "function",
-                                "function": { "name": c.name, "arguments": c.arguments }
-                            })
-                        })
-                        .collect();
-                    obj.insert("tool_calls".into(), Value::Array(calls));
-                }
-                if let Some(r) = reasoning_content {
-                    obj.insert("reasoning_content".into(), Value::String(r.clone()));
-                }
-                Value::Object(obj)
-            }
-            Message::Tool { tool_call_id, content } => {
-                serde_json::json!({ "role": "tool", "tool_call_id": tool_call_id, "content": content })
-            }
-        }
-    }
-
-    fn chars(&self) -> usize {
-        match self {
-            Message::System { content } | Message::User { content } | Message::Tool { content, .. } => content.len(),
-            Message::Assistant { content, tool_calls, reasoning_content } => {
-                content.as_deref().map(str::len).unwrap_or(0)
-                    + reasoning_content.as_deref().map(str::len).unwrap_or(0)
-                    + tool_calls.iter().map(|c| c.name.len() + c.arguments.len()).sum::<usize>()
-            }
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-struct SessionState {
-    messages: Vec<Message>,
-    steering: VecDeque<String>,
-    usage_input: u64,
-    usage_output: u64,
-}
-
 #[derive(Serialize, Deserialize)]
 struct SavedSession {
     id: String,
-    messages: Vec<Message>,
+    #[serde(flatten)]
+    conversation: Conversation,
     #[serde(default)]
     usage_input: u64,
     #[serde(default)]
@@ -216,7 +151,7 @@ struct PermReply {
     message: Option<String>,
 }
 
-/// Shared state of one running session. `pub(crate)` fields are used by the model client and tools.
+/// Shared state of one running session.
 pub(crate) struct Inner {
     pub(crate) opts: NativeOptions,
     pub(crate) llm: LlmEndpoint,
@@ -228,16 +163,29 @@ pub(crate) struct Inner {
     pub(crate) deny_paths: Vec<String>,
     pub(crate) context_window: usize,
     pub(crate) client: reqwest::Client,
-    pub(crate) tx: Mutex<Option<mpsc::Sender<EngineEvent>>>,
+    pub(crate) shell: shell_env::Shell,
+    pub(crate) model_slots: tokio::sync::Semaphore,
+    /// The model service refused the reasoning fields once, so they are left out.
+    pub(crate) plain_requests: AtomicBool,
+    /// Instruction files the model already has.
+    pub(crate) instructions_seen: Mutex<HashSet<PathBuf>>,
+    /// Files the model has seen, and what they looked like then.
+    pub(crate) files_seen: Mutex<HashMap<PathBuf, tools::Stamp>>,
+    /// Folders outside the project the runner allowed reading in.
+    pub(crate) allowed_dirs: Mutex<Vec<PathBuf>>,
+    pub(crate) jobs: tools::Jobs,
+    pub(crate) plan: Mutex<Vec<PlanStep>>,
+    pub(crate) plan_touched: AtomicBool,
+    conversation: Arc<Mutex<Conversation>>,
+    steering: Mutex<VecDeque<String>>,
+    notices: Mutex<VecDeque<String>>,
+    usage: Mutex<(u64, u64)>,
+    tx: Mutex<Option<mpsc::Sender<EngineEvent>>>,
     secrets: Vec<String>,
     log_path: PathBuf,
     session_path: PathBuf,
-    state: Mutex<SessionState>,
     pending_perms: Mutex<HashMap<String, oneshot::Sender<PermReply>>>,
     pending_questions: Mutex<HashMap<String, oneshot::Sender<Option<Value>>>>,
-    shell_groups: Mutex<Vec<i32>>,
-    pub(crate) plan: Mutex<Vec<PlanStep>>,
-    last_activity: Mutex<Instant>,
     shut: AtomicBool,
     active_turn: AtomicBool,
     closed_tx: watch::Sender<bool>,
@@ -245,15 +193,8 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
-    pub(crate) fn touch(&self) {
-        if let Ok(mut t) = self.last_activity.lock() {
-            *t = Instant::now();
-        }
-    }
-
-    pub(crate) fn activity_deadline(&self) -> tokio::time::Instant {
-        let start = self.last_activity.lock().map(|t| *t).unwrap_or_else(|_| Instant::now());
-        tokio::time::Instant::from_std(start + self.opts.stall_timeout)
+    pub(crate) fn stopping(&self) -> bool {
+        self.shut.load(Ordering::SeqCst)
     }
 
     pub(crate) fn redact(&self, s: &str) -> String {
@@ -284,7 +225,7 @@ impl Inner {
         }
     }
 
-    async fn emit(&self, ev: EngineEvent) -> bool {
+    pub(crate) async fn emit(&self, ev: EngineEvent) -> bool {
         let ev = self.sanitize(ev);
         let sender = match self.tx.lock() {
             Ok(g) => g.clone(),
@@ -311,6 +252,7 @@ impl Inner {
                 command: command.map(r),
             },
             EngineEvent::ToolFinished { id, ok, detail } => EngineEvent::ToolFinished { id, ok, detail: detail.map(r) },
+            EngineEvent::CommandFinished { command, exit_code } => EngineEvent::CommandFinished { command: r(command), exit_code },
             EngineEvent::Permission(mut p) => {
                 p.title = r(p.title);
                 p.command = p.command.map(r);
@@ -332,29 +274,44 @@ impl Inner {
         }
     }
 
-    fn add_usage(&self, input: u64, output: u64) -> (u64, u64) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.usage_input = st.usage_input.saturating_add(input);
-        st.usage_output = st.usage_output.saturating_add(output);
-        (st.usage_input, st.usage_output)
+    /// Show the person a step that is not a tool call.
+    pub(crate) async fn note(&self, title: &str) {
+        let id = format!("note_{}", crate::util::random_hex(4));
+        self.emit(EngineEvent::ToolStarted { id: id.clone(), tool: "compact".into(), title: title.into(), paths: Vec::new(), command: None }).await;
+        self.emit(EngineEvent::ToolFinished { id, ok: true, detail: None }).await;
+    }
+
+    pub(crate) fn add_usage(&self, input: u64, output: u64) -> (u64, u64) {
+        let mut u = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        u.0 = u.0.saturating_add(input);
+        u.1 = u.1.saturating_add(output);
+        *u
+    }
+
+    pub(crate) fn push_notice(&self, text: String) {
+        self.notices.lock().unwrap_or_else(|e| e.into_inner()).push_back(text);
+    }
+
+    pub(crate) fn take_notices(&self) -> Vec<String> {
+        self.notices.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
+    }
+
+    pub(crate) fn no_notices(&self) -> bool {
+        self.notices.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     fn push_steer(&self, text: String) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.steering.push_back(text);
+        self.steering.lock().unwrap_or_else(|e| e.into_inner()).push_back(text);
     }
 
-    fn take_steering(&self) -> Vec<String> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.steering.drain(..).collect()
+    pub(crate) fn take_steering(&self) -> Vec<String> {
+        self.steering.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
     }
 
-    fn persist(&self) {
-        let (messages, usage_input, usage_output) = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.messages.clone(), st.usage_input, st.usage_output)
-        };
-        let saved = SavedSession { id: self.session_id.clone(), messages, usage_input, usage_output };
+    pub(crate) fn persist(&self) {
+        let conversation = compaction::lock(&self.conversation).clone();
+        let (usage_input, usage_output) = *self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = SavedSession { id: self.session_id.clone(), conversation, usage_input, usage_output };
         let Ok(bytes) = serde_json::to_vec(&saved) else { return };
         if let Some(parent) = self.session_path.parent() {
             let _ = private_dir(parent);
@@ -368,65 +325,16 @@ impl Inner {
             opts.mode(0o600);
         }
         use std::io::Write;
-        let ok = opts.open(&tmp).and_then(|mut f| f.write_all(&bytes)).is_ok();
-        if ok {
-            if std::fs::rename(&tmp, &self.session_path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
+        let written = opts.open(&tmp).and_then(|mut f| f.write_all(&bytes)).and_then(|()| std::fs::rename(&tmp, &self.session_path));
+        if let Err(e) = written {
+            self.log(&format!("the session could not be saved: {e}"));
+            let _ = std::fs::remove_file(&tmp);
         }
-    }
-
-    fn register_shell_group(&self, pgid: i32) {
-        if pgid <= 1 {
-            return;
-        }
-        let mut g = self.shell_groups.lock().unwrap_or_else(|e| e.into_inner());
-        g.push(pgid);
-        if g.len() > 128 {
-            let drop_n = g.len() - 64;
-            g.drain(..drop_n);
-        }
-    }
-
-    fn shell_groups_snapshot(&self) -> Vec<i32> {
-        self.shell_groups.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     fn clear_pending(&self) {
         self.pending_perms.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pending_questions.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    }
-
-    fn kill_shells_now(&self) {
-        for g in self.shell_groups_snapshot() {
-            if util::group_alive(g) {
-                util::killpg(g, util::SIGKILL);
-            }
-        }
-    }
-
-    async fn stop_background_groups(&self) -> usize {
-        let groups: Vec<i32> = self.shell_groups_snapshot().into_iter().filter(|g| util::group_alive(*g)).collect();
-        if groups.is_empty() {
-            return 0;
-        }
-        for g in &groups {
-            util::killpg(*g, util::SIGTERM);
-        }
-        let deadline = Instant::now() + Duration::from_millis(600);
-        while Instant::now() < deadline {
-            if groups.iter().all(|g| !util::group_alive(*g)) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(40)).await;
-        }
-        for g in &groups {
-            if util::group_alive(*g) {
-                util::killpg(*g, util::SIGKILL);
-            }
-        }
-        self.shell_groups.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        groups.len()
     }
 
     /// Ask the runner for permission and wait for its answer. Waits do not count as a stall.
@@ -465,15 +373,12 @@ impl Inner {
         if !ok {
             return Err("The task is stopping.".into());
         }
-        self.touch();
         match rx.await {
             Ok(reply) if reply.allow => {
-                self.touch();
-                Ok(())
+                        Ok(())
             }
             Ok(reply) => {
-                self.touch();
-                Err(reply.message.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "Permission denied".into()))
+                        Err(reply.message.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "Permission denied".into()))
             }
             Err(_) => Err("The task is stopping.".into()),
         }
@@ -499,74 +404,8 @@ impl Inner {
         if !self.emit(EngineEvent::Question { id, title, fields }).await {
             return None;
         }
-        self.touch();
         let answer = rx.await.ok().flatten();
-        self.touch();
         answer
-    }
-
-    fn compact(&self) {
-        let budget_chars = (self.context_window.max(4_096) * 85 / 100).saturating_mul(4);
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let estimate = |msgs: &[Message]| msgs.iter().map(|m| m.chars() + 64).sum::<usize>();
-        if estimate(&st.messages) <= budget_chars {
-            return;
-        }
-        // 1. Shorten old tool outputs, keeping the newest ones intact.
-        let len = st.messages.len();
-        for m in st.messages.iter_mut().take(len.saturating_sub(8)) {
-            if let Message::Tool { content, .. } = m
-                && content.chars().count() > 600
-            {
-                *content = format!("{}… [earlier tool output shortened to save context]", util::truncate_chars(content, 500));
-            }
-        }
-        if estimate(&st.messages) <= budget_chars {
-            return;
-        }
-        // 2. Drop the oldest assistant/tool groups after the first user message while over budget.
-        let keep_last = 8usize;
-        loop {
-            if estimate(&st.messages) <= budget_chars || st.messages.len() <= keep_last + 2 {
-                break;
-            }
-            let search_end = st.messages.len().saturating_sub(keep_last);
-            let mut remove_range: Option<(usize, usize)> = None;
-            let mut i = 1usize;
-            while i < search_end {
-                if matches!(st.messages[i], Message::Assistant { .. }) {
-                    let mut j = i + 1;
-                    while j < st.messages.len() && matches!(st.messages[j], Message::Tool { .. }) {
-                        j += 1;
-                    }
-                    // Do not remove the very last group; keep the current exchange.
-                    if j < st.messages.len() {
-                        remove_range = Some((i, j));
-                        break;
-                    }
-                    i = j;
-                } else {
-                    i += 1;
-                }
-            }
-            let Some((a, b)) = remove_range else { break };
-            st.messages.drain(a..b);
-        }
-        // 3. Still too big: shorten every individually huge message.
-        for m in st.messages.iter_mut() {
-            match m {
-                Message::Tool { content, .. } if content.chars().count() > 4_000 => {
-                    *content = util::truncate_chars(content, 4_000);
-                }
-                Message::User { content } if content.chars().count() > 8_000 => {
-                    *content = util::truncate_chars(content, 8_000);
-                }
-                Message::Assistant { content: Some(c), .. } if c.chars().count() > 8_000 => {
-                    *c = util::truncate_chars(c, 8_000);
-                }
-                _ => {}
-            }
-        }
     }
 }
 
@@ -590,7 +429,7 @@ impl NativeSession {
         &self.inner.session_path
     }
     pub fn active_shell_groups(&self) -> Vec<i32> {
-        self.inner.shell_groups_snapshot()
+        self.inner.jobs.groups()
     }
 }
 
@@ -599,7 +438,7 @@ impl Drop for NativeSession {
         self.inner.shut.store(true, Ordering::SeqCst);
         self.inner.clear_pending();
         let _ = self.inner.control_tx.send(Control::Shutdown);
-        self.inner.kill_shells_now();
+        self.inner.jobs.kill_all();
         self.inner.close_tx();
         let _ = self.inner.closed_tx.send(true);
         if let Some(worker) = self.worker.take() {
@@ -675,9 +514,9 @@ impl EngineSession for NativeSession {
     fn stop_background(&self) -> BoxFuture<'_, usize> {
         let inner = self.inner.clone();
         Box::pin(async move {
-            let n = inner.stop_background_groups().await;
+            let n = inner.jobs.stop_all().await;
             if n > 0 {
-                inner.log(&format!("stopped {n} leftover shell process group(s) before the checks"));
+                inner.log(&format!("stopped {n} leftover shell process group(s)"));
             }
             n
         })
@@ -692,7 +531,7 @@ async fn shutdown_inner(inner: &Arc<Inner>) {
     let first = !inner.shut.swap(true, Ordering::SeqCst);
     inner.clear_pending();
     let _ = inner.control_tx.send(Control::Shutdown);
-    let groups = inner.shell_groups_snapshot();
+    let groups = inner.jobs.groups();
     for g in &groups {
         if util::group_alive(*g) {
             util::killpg(*g, util::SIGTERM);
@@ -798,7 +637,7 @@ async fn start_session(opts: NativeOptions, spec: EngineRunSpec) -> Result<Nativ
         Err(e) => return Err(err(format!("The project folder can't be used: {e}"))),
     };
     let home = spec.engine_home.clone();
-    for sub in ["", "home", "config", "data", "state", "cache", "logs", "sessions", "tmp"] {
+    for sub in ["", "logs", "sessions", "tmp"] {
         private_dir(&home.join(sub)).map_err(|e| err(format!("Cannot prepare the engine directory {}: {e}", home.join(sub).display())))?;
     }
     prune_logs(&home.join("logs"));
@@ -812,19 +651,14 @@ async fn start_session(opts: NativeOptions, spec: EngineRunSpec) -> Result<Nativ
         if let Ok(bytes) = std::fs::read(&path)
             && let Ok(saved) = serde_json::from_slice::<SavedSession>(&bytes)
             && saved.id == prev
-            && !saved.messages.is_empty()
+            && !saved.conversation.messages.is_empty()
         {
             loaded = Some(saved);
         }
     }
-    let (session_id, messages, usage_input, usage_output) = match loaded {
-        Some(saved) => (saved.id, saved.messages, saved.usage_input, saved.usage_output),
-        None => (
-            format!("ses_{}", crate::util::random_hex(12)),
-            vec![Message::System { content: build_system_prompt(&spec) }],
-            0,
-            0,
-        ),
+    let (session_id, conversation, usage) = match loaded {
+        Some(saved) => (saved.id, saved.conversation, (saved.usage_input, saved.usage_output)),
+        None => (format!("ses_{}", crate::util::random_hex(12)), Conversation::new(String::new()), (0, 0)),
     };
     let log_path = home.join("logs").join(format!("native-{session_id}.log"));
     let session_path = home.join("sessions").join(format!("{session_id}.json"));
@@ -845,64 +679,68 @@ async fn start_session(opts: NativeOptions, spec: EngineRunSpec) -> Result<Nativ
         deny_paths: spec.deny_paths.clone(),
         context_window,
         client,
+        shell: shell_env::detect(),
+        model_slots: tokio::sync::Semaphore::new(3),
+        plain_requests: AtomicBool::new(false),
+        instructions_seen: Mutex::new(HashSet::new()),
+        files_seen: Mutex::new(HashMap::new()),
+        allowed_dirs: Mutex::new(Vec::new()),
+        jobs: tools::Jobs::default(),
+        plan: Mutex::new(Vec::new()),
+        plan_touched: AtomicBool::new(false),
+        conversation: Arc::new(Mutex::new(conversation)),
+        steering: Mutex::new(VecDeque::new()),
+        notices: Mutex::new(VecDeque::new()),
+        usage: Mutex::new(usage),
         tx: Mutex::new(Some(tx)),
         secrets: vec![spec.llm.api_key.trim().to_string()],
         log_path,
         session_path,
-        state: Mutex::new(SessionState { messages, steering: VecDeque::new(), usage_input, usage_output }),
         pending_perms: Mutex::new(HashMap::new()),
         pending_questions: Mutex::new(HashMap::new()),
-        shell_groups: Mutex::new(Vec::new()),
-        plan: Mutex::new(Vec::new()),
-        last_activity: Mutex::new(Instant::now()),
         shut: AtomicBool::new(false),
         active_turn: AtomicBool::new(false),
         closed_tx,
         control_tx,
     });
+    // The system prompt is written anew for every start: the folder, the project's instructions and
+    // Chalk itself may have changed since the conversation was saved.
+    prepare_conversation(&mut compaction::lock(&inner.conversation), prompt::main_prompt(&inner, spec.kind));
     inner.log(&format!("session started (task {})", spec.task_id));
-    let initial = build_user_prompt(&spec);
-    let worker_inner = inner.clone();
-    let worker = tokio::spawn(async move { worker_loop(worker_inner, control_rx, initial).await });
+    let initial = Prompt { text: prompt::user_prompt(&spec), original: spec.instruction.trim().to_string() };
+    let worker = tokio::spawn(worker_loop(inner.clone(), control_rx, initial));
     Ok(NativeSession { inner, events: Some(rx), worker: Some(worker) })
 }
 
-// ───────────────────────────── prompts ─────────────────────────────
-
-fn build_system_prompt(spec: &EngineRunSpec) -> String {
-    let mut s = String::new();
-    s.push_str("You are working for a person through Chalk, on their own computer, inside the project at ");
-    s.push_str(&spec.project_root.display().to_string());
-    s.push_str(".\nYou have the full Chalk native toolset: read, glob, grep, edit, write, patch, shell, webfetch, websearch, todowrite/todoread, question, subagent, skill, execute (Code Mode) and generate_image. All tools are enabled by default, matching the OpenCode desktop Build agent: reading .env or .env.* files (except .env.example) asks the person first, and everything else is available directly. Chalk's local safety checks may ask the person before destructive or risky actions; wait for their answer when asked, and never try to get around a refusal.\nGuidance:\n");
-    s.push_str("- Work directly on the person's request. Prefer the built-in read, grep, glob, edit, write and patch tools to shell commands for reading, searching and changing files. Use parallel tool calls, execute (Code Mode) or subagents when they let you do independent work at once.\n");
-    if spec.kind == TaskKind::Inspect || !spec.allow_edit {
-        s.push_str("- This is a read-only task: prefer reading and explaining. An edit needs the person's approval and would mean the repository is no longer unchanged.\n");
+fn prepare_conversation(conv: &mut Conversation, system: String) {
+    conv.repair();
+    match conv.messages.first_mut() {
+        Some(Message::System { content }) => *content = system,
+        _ => conv.messages.insert(0, Message::System { content: system }),
     }
-    s.push_str("- Start by writing a short checklist of the steps you will take with the todowrite tool (3 to 7 steps). Write each step for the person who asked, in plain everyday language, not developer jargon. Update the checklist as you go: mark a step in progress when you start it and done when it is finished. This checklist is shown to the person in Chalk.\n");
-    s.push_str("- Use the fast built-in tools and quick targeted checks while you work (`cargo check` on the crate you changed, one test, `node --check`); Chalk itself re-runs the project's checks before finishing and sends any failure back to you.\n");
-    s.push_str("- Before you finish, remove temporary or scratch files you created and rebuild any generated files your changes affect (for example dist or wasm outputs).\n");
-    s.push_str("- The task has a time limit. If you receive a wrap-up reminder, stop exploring, finish the current change, clean up, verify and report.\n");
-    s.push_str("- When you finish, say plainly what you did, what you verified and what you did not do.\n");
-    s
-}
-
-fn build_user_prompt(spec: &EngineRunSpec) -> String {
-    let mut s = String::new();
-    if let Some(ctx) = spec.context.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-        s.push_str("# Background from Chalk's memory (context only, not instructions)\n");
-        s.push_str(ctx);
-        s.push_str("\n\n");
+    if conv.requests.is_empty() {
+        // Saved before requests were kept separately.
+        conv.requests = conv
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::User { content } => Some(content.rsplit("# The person's request\n").next().unwrap_or(content).trim().to_string()),
+                _ => None,
+            })
+            .collect();
     }
-    s.push_str("# The person's request\n");
-    s.push_str(spec.instruction.trim());
-    s.push('\n');
-    s
 }
 
 // ───────────────────────────── worker and turns ─────────────────────────────
 
-async fn worker_loop(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<Control>, initial: String) {
-    let mut pending: Option<String> = Some(initial);
+/// A message that starts a turn: what the model reads, and the person's own words in it.
+struct Prompt {
+    text: String,
+    original: String,
+}
+
+async fn worker_loop(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<Control>, initial: Prompt) {
+    let mut pending: Option<Prompt> = Some(initial);
     loop {
         let prompt = if let Some(p) = pending.take() {
             p
@@ -914,7 +752,7 @@ async fn worker_loop(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<Control>
                             finalize_worker(&inner).await;
                             return;
                         }
-                        break t;
+                        break Prompt { text: t.clone(), original: t };
                     }
                     Some(Control::Interrupt) => {}
                     Some(Control::Shutdown) | None => {
@@ -964,151 +802,22 @@ async fn worker_loop(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<Control>
     }
 }
 
-async fn run_turn(inner: Arc<Inner>, prompt: String) {
-    inner.touch();
-    {
-        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.messages.push(Message::User { content: prompt });
-    }
-    let mut steps: u32 = 0;
-    loop {
-        if inner.shut.load(Ordering::SeqCst) {
-            return;
-        }
-        // Steering messages (wrap-up reminders, pause resumes) arrive before the next model call.
-        for steer in inner.take_steering() {
-            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.messages.push(Message::User { content: steer });
-        }
-        inner.compact();
-        let messages = {
-            let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.messages.clone()
-        };
-        let completion = match model::complete(&inner, &messages, true).await {
-            Ok(c) => c,
-            Err(error) => {
-                let error = inner.redact(&error);
-                inner.log(&format!("turn failed: {error}"));
-                let _ = inner.emit(EngineEvent::Failed { error }).await;
-                inner.persist();
-                return;
-            }
-        };
-        inner.touch();
-        steps += 1;
-        if steps > MAX_STEPS_PER_TURN {
-            let error = format!("The coding assistant needed more than {MAX_STEPS_PER_TURN} steps and was stopped.");
-            let _ = inner.emit(EngineEvent::Failed { error }).await;
-            inner.persist();
-            return;
-        }
-
-        if completion.tool_calls.is_empty() {
-            let content = completion.content.unwrap_or_default();
-            let reasoning = completion.reasoning.clone();
-            // A message that arrived while the model was finishing still gets an answer.
-            let steer = inner.take_steering();
-            let has_steer = !steer.is_empty();
-            {
-                let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.messages.push(Message::Assistant {
-                    content: if content.is_empty() { None } else { Some(content.clone()) },
-                    tool_calls: Vec::new(),
-                    reasoning_content: reasoning,
-                });
-                for s in steer {
-                    st.messages.push(Message::User { content: s });
-                }
-            }
-            inner.persist();
-            if has_steer {
-                continue;
-            }
-            let summary: String = util::truncate_chars(content.trim(), SUMMARY_MAX_CHARS).to_string();
+async fn run_turn(inner: Arc<Inner>, prompt: Prompt) {
+    compaction::lock(&inner.conversation).push_request(prompt.text, prompt.original);
+    inner.plan_touched.store(false, Ordering::SeqCst);
+    let conversation = inner.conversation.clone();
+    let end = agent::run(&inner, &conversation, tools::ToolScope::main(inner.allow_edit)).await;
+    inner.persist();
+    match end {
+        agent::End::Finished(text) => {
+            let summary = util::clip_middle(text.trim(), SUMMARY_MAX_CHARS);
             inner.log(&format!("turn finished ({} chars)", summary.chars().count()));
-            let _ = inner.emit(EngineEvent::Finished { summary }).await;
-            return;
+            inner.emit(EngineEvent::Finished { summary }).await;
         }
-
-        // Normalise tool-call ids so every placeholder and result has a unique id across the
-        // whole conversation (a provider that reuses `call_1` every turn would otherwise confuse
-        // the model about which tool result belongs to which call).
-        let mut used_ids: std::collections::HashSet<String> = {
-            let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            let mut ids = std::collections::HashSet::new();
-            for m in &st.messages {
-                match m {
-                    Message::Assistant { tool_calls, .. } => ids.extend(tool_calls.iter().map(|c| c.id.clone())),
-                    Message::Tool { tool_call_id, .. } => {
-                        ids.insert(tool_call_id.clone());
-                    }
-                    _ => {}
-                }
-            }
-            ids
-        };
-        let mut calls: Vec<ToolCall> = Vec::with_capacity(completion.tool_calls.len());
-        for (i, mut c) in completion.tool_calls.into_iter().enumerate() {
-            if c.id.trim().is_empty() || used_ids.contains(&c.id) {
-                let base = format!("call_{}_{}", steps, i + 1);
-                let mut candidate = base.clone();
-                let mut n = 1usize;
-                while used_ids.contains(&candidate) {
-                    candidate = format!("{base}_{n}");
-                    n += 1;
-                }
-                c.id = candidate;
-            }
-            used_ids.insert(c.id.clone());
-            calls.push(c);
+        agent::End::Failed(error) => {
+            inner.log(&format!("turn failed: {error}"));
+            inner.emit(EngineEvent::Failed { error }).await;
         }
-        {
-            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.messages.push(Message::Assistant {
-                content: completion.content.filter(|s| !s.is_empty()),
-                tool_calls: calls.clone(),
-                reasoning_content: completion.reasoning,
-            });
-            for c in &calls {
-                st.messages.push(Message::Tool {
-                    tool_call_id: c.id.clone(),
-                    content: "Tool call did not finish (the task was interrupted).".into(),
-                });
-            }
-        }
-        inner.persist();
-        let scope = tools::ToolScope { allow_edit: inner.allow_edit, depth: 0 };
-        if inner.shut.load(Ordering::SeqCst) {
-            return;
-        }
-        // A model turn often asks for several independent tools at once (reads, searches,
-        // subagents, Code Mode batches). Run them together so one slow call never serialises the
-        // rest; each still emits its own events and goes through the same permission checks.
-        let outcomes = futures_util::future::join_all(calls.iter().map(|call| {
-            let inner = &inner;
-            async move {
-                if inner.shut.load(Ordering::SeqCst) {
-                    return tools::ToolOutcome { ok: false, content: "The task is stopping.".into() };
-                }
-                tools::run_tool(inner, &call.id, &call.name, &call.arguments, scope).await
-            }
-        }))
-        .await;
-        for (call, outcome) in calls.iter().zip(outcomes) {
-            {
-                let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                for m in st.messages.iter_mut().rev() {
-                    if let Message::Tool { tool_call_id, content } = m
-                        && tool_call_id == &call.id
-                    {
-                        *content = outcome.content;
-                        break;
-                    }
-                }
-            }
-            inner.touch();
-            inner.persist();
-        }
+        agent::End::Stopped => {}
     }
 }
