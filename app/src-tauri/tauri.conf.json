@@ -25,7 +25,7 @@
         "trafficLightPosition": { "x": 20, "y": 24 },
         "theme": "Dark",
         "backgroundColor": "#0a0b0c",
-        "backgroundThrottling": "suspend"
+        "backgroundThrottling": "disabled"
       }
     ],
     "security": {
@@ -48,7 +48,8 @@
     "copyright": "Chalk",
     "macOS": {
       "minimumSystemVersion": "13.0",
-      "infoPlist": "Info.plist"
+      "infoPlist": "Info.plist",
+      "entitlements": "entitlements.plist"
     },
     "iOS": {
       "minimumSystemVersion": "15.0",

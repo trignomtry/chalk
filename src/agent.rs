@@ -1288,7 +1288,7 @@ fn drive<'a>(
         let mut fast_retry = false;
         let mut nudges = 0u8;
         let actionable = actionable_hint(message);
-        let turn_think = capped_think(ctx.model.think, message, &tool_ctx.thread_id);
+        let turn_think = turn_think(ctx.model.think, message, &tool_ctx.thread_id, ctx.voice);
 
         for round in 0..MAX_ROUNDS {
             let last = round + 1 == MAX_ROUNDS;
@@ -2101,6 +2101,18 @@ fn trivial_hint(message: &str) -> bool {
 /// person configured: low-effort tool rounds were where Chalk started skipping tools and
 /// writing raw call syntax instead. Only purely social one-liners are capped, and a cap never
 /// raises effort above what was configured.
+///
+/// Call Chalk turns are spoken live, so they are capped at minimum (`low`) even for tool work:
+/// waiting through deep reasoning is worse than a slightly simpler answer on a phone call.
+fn turn_think(client: Think, message: &str, thread_id: &str, voice: bool) -> Think {
+    let capped = capped_think(client, message, thread_id);
+    if voice && think_rank(capped) > think_rank(Think::Low) {
+        Think::Low
+    } else {
+        capped
+    }
+}
+
 fn capped_think(client: Think, message: &str, thread_id: &str) -> Think {
     let cap = if thread_id == crate::learner::BUILD_THREAD {
         3 // the Build planner has to think the change through
@@ -2393,6 +2405,16 @@ mod tests {
         assert_eq!(capped_think(Think::Off, "thanks", "general"), Think::Off);
         // Ordinary non-actionable questions land in the middle.
         assert_eq!(capped_think(Think::Max, "what is gravity", "general"), Think::Medium);
+    }
+
+    #[test]
+    fn voice_calls_cap_reasoning_at_minimum() {
+        // Voice turns stay quick even when the request would normally call tools.
+        assert_eq!(turn_think(Think::Max, "add milk tomorrow at 9", "general", true), Think::Low);
+        assert_eq!(turn_think(Think::Max, "what is gravity", "general", true), Think::Low);
+        // A configured lower effort is never raised, and normal chat is unchanged.
+        assert_eq!(turn_think(Think::Off, "add milk tomorrow at 9", "general", true), Think::Off);
+        assert_eq!(turn_think(Think::Max, "add milk tomorrow at 9", "general", false), Think::Max);
     }
 
     #[test]

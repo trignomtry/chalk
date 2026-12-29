@@ -18,6 +18,9 @@ use tokio::sync::mpsc;
 pub const OPENCODE_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
 /// The model Chalk selects when OpenCode Go is first enabled. Override with `OPENCODE_MODEL`.
 pub const OPENCODE_DEFAULT_MODEL: &str = "deepseek-v4.1-flash";
+/// OpenCode Go's low-latency DeepSeek Flash variant, used for Call Chalk voice turns: a live
+/// call cares about time-to-first-word more than deep reasoning.
+pub const OPENCODE_VOICE_MODEL: &str = "deepseek-v4.1-flash-fast";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -428,6 +431,22 @@ impl ModelClient {
         if !model.is_empty() {
             c.model = model.to_string();
         }
+        c
+    }
+
+    /// The client for a spoken Call Chalk turn: OpenCode Go's low-latency DeepSeek Flash
+    /// variant instead of the regular chat model, with reasoning turned down to the lowest
+    /// level so Chalk starts answering right away. Other engines keep their model; the
+    /// reasoning cap applies to every provider.
+    pub fn for_voice_call(&self) -> Self {
+        let mut c = self.clone();
+        if c.provider == Provider::OpenCode {
+            c.model = OPENCODE_VOICE_MODEL.to_string();
+        }
+        c.think = match c.think {
+            Think::Max | Think::Medium => Think::Low,
+            other => other,
+        };
         c
     }
 
@@ -1996,6 +2015,46 @@ mod tests {
             Some(ModelEvent::Error(e)) => assert!(!e.contains("limit for"), "{e}"),
             _ => panic!("expected a connection error"),
         }
+    }
+
+    #[test]
+    fn voice_calls_use_the_fast_model_and_minimum_reasoning() {
+        let http = reqwest::Client::new();
+        let mk = |provider: Provider, model: &str, think: Think| ModelClient {
+            http: http.clone(),
+            provider,
+            base_url: "https://opencode.ai/inference/go/openai/v1".into(),
+            model: model.into(),
+            context: 8192,
+            max_tokens: 900,
+            think,
+            engine: None,
+            meter: None,
+            api_key: None,
+            session: "ses_test".into(),
+        };
+        let opencode =
+            mk(Provider::OpenCode, OPENCODE_DEFAULT_MODEL, Think::Max).for_voice_call();
+        assert_eq!(opencode.model, OPENCODE_VOICE_MODEL);
+        assert_eq!(opencode.think, Think::Low);
+        assert_eq!(opencode.openai_effort(), Some("low"));
+        // A configured low/off effort is never raised.
+        assert_eq!(
+            mk(Provider::OpenCode, OPENCODE_DEFAULT_MODEL, Think::Off)
+                .for_voice_call()
+                .think,
+            Think::Off
+        );
+        assert_eq!(
+            mk(Provider::OpenCode, OPENCODE_DEFAULT_MODEL, Think::Low)
+                .for_voice_call()
+                .think,
+            Think::Low
+        );
+        // Other engines keep their model, but still use minimum reasoning.
+        let local = mk(Provider::Ollama, "qwen3.5:2b", Think::Medium).for_voice_call();
+        assert_eq!(local.model, "qwen3.5:2b");
+        assert_eq!(local.think, Think::Low);
     }
 
     #[test]

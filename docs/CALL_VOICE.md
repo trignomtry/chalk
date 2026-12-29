@@ -39,9 +39,10 @@ whisper.cpp, which needs `cmake` (`brew install cmake`).
 
 ## How a call flows
 
-1. **Start.** `voice_prepare` downloads any missing file and loads both models, about 2.5 s
-   on an M1 Pro. The very first load after a download is slower (18 s in testing), while
-   whisper.cpp's Metal backend warms up for the first time. Kokoro speaks a warm-up word while loading. The
+1. **Start.** `voice_prepare` asks macOS for microphone access the first time (AVFoundation)
+   so the system prompt appears right away, then downloads any missing file and loads both
+   models, about 2.5 s on an M1 Pro. The very first load after a download is slower (18 s in
+   testing), while whisper.cpp's Metal backend warms up for the first time. Kokoro speaks a warm-up word while loading. The
    models stay loaded for 10 minutes after a call, so calling back is instant.
 2. **Listen.** `voice_listen { on: true }` opens the microphone. Audio is downmixed,
    resampled to 16 kHz and split into utterances by an energy endpointer that tracks room
@@ -68,6 +69,11 @@ whisper.cpp's Metal backend targets Apple GPUs. On Intel Macs and iPhone,
 `speechSynthesis`, unchanged. A Mac falls back the same way, for that call, if the download
 or loading fails. If the microphone is unavailable or permission is denied, the call
 switches to type-to-talk, as before, and Chalk still answers in the Kokoro voice.
+
+The microphone permission is tied to the app's code signature. `build-mac.sh` signs with
+the first valid `Apple Development` identity it finds (override with
+`CHALK_CODESIGN_IDENTITY`) plus `entitlements.plist`; an ad-hoc fallback still works for a
+single build, but macOS forgets the grant whenever a new ad-hoc build changes the code hash.
 
 ## Testing
 

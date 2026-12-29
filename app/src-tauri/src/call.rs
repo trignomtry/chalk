@@ -5,11 +5,11 @@ use tauri::{LogicalPosition, LogicalSize, Position, Size, WebviewUrl, WebviewWin
 
 const CALL_LABEL: &str = "call";
 #[cfg(target_os = "macos")]
-const CALL_COLLAPSED: f64 = 60.0;
+const CALL_COLLAPSED: f64 = 64.0;
 #[cfg(target_os = "macos")]
-const CALL_EXPANDED_WIDTH: f64 = 272.0;
+const CALL_EXPANDED_WIDTH: f64 = 320.0;
 #[cfg(target_os = "macos")]
-const CALL_MARGIN: f64 = 14.0;
+const CALL_MARGIN: f64 = 12.0;
 
 /// Top-right corner of the main window's monitor work area, in logical pixels.
 #[cfg(target_os = "macos")]
@@ -36,7 +36,6 @@ pub fn open_call_window(app: AppHandle) -> Result<(), String> {
     {
         if let Some(window) = app.get_webview_window(CALL_LABEL) {
             let _ = window.show();
-            let _ = window.set_focus();
             return Ok(());
         }
 
@@ -63,6 +62,7 @@ pub fn open_call_window(app: AppHandle) -> Result<(), String> {
         .shadow(false)
         .focused(false)
         .accept_first_mouse(true)
+        .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
         .visible(false)
         .build()
         .map_err(|e| format!("Could not open the Call Chalk window: {e}"))?;

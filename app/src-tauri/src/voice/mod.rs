@@ -72,6 +72,10 @@ mod imp {
     pub async fn voice_prepare(app: AppHandle, state: State<'_, VoiceState>) -> Result<(), String> {
         state.epoch.fetch_add(1, Ordering::SeqCst);
         let _one_at_a_time = state.prepare.lock().await;
+        // Ask for microphone access now so the system prompt appears when the call starts
+        // rather than halfway through the first utterance. A refusal is reported by
+        // voice_listen, so spoken answers still work either way.
+        let _ = tauri::async_runtime::spawn_blocking(super::listen::ensure_microphone_permission).await;
         if models_loaded(&state).is_some() {
             return Ok(());
         }

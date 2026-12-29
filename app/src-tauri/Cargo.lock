@@ -427,10 +427,12 @@ name = "chalk-app"
 version = "3.0.0"
 dependencies = [
  "base64 0.22.1",
+ "block2",
  "cpal",
  "futures-util",
  "loqui-g2p",
  "loqui-kokoro",
+ "objc2",
  "percent-encoding",
  "reqwest 0.12.28",
  "serde",

@@ -3274,10 +3274,15 @@ async fn chat(
         )
             .into_response();
     }
-    let (model, model_note) = match runnable_model(&st, &user.username, &data.settings.model).await {
+    let (mut model, model_note) = match runnable_model(&st, &user.username, &data.settings.model).await {
         Ok(m) => m,
         Err(e) => return json_error(StatusCode::SERVICE_UNAVAILABLE, e),
     };
+    if req.voice {
+        // Call Chalk is a live call: answer fast on the low-latency DeepSeek Flash model with
+        // minimum reasoning instead of the regular chat model at full effort.
+        model = model.for_voice_call();
+    }
     if !images.is_empty() && !models::active_vision(&model).await {
         return json_error(
             StatusCode::BAD_REQUEST,

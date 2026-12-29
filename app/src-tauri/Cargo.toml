@@ -39,3 +39,6 @@ loqui-kokoro = "0.4"
 loqui-g2p = "0.4"
 cpal = "0.18"
 sha2 = "0.10"
+# Ask AVFoundation for microphone access before CoreAudio opens the input stream.
+objc2 = "0.6"
+block2 = "0.6"

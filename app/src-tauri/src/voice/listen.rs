@@ -28,8 +28,8 @@ pub const RATE: usize = 16_000;
 const FRAME: usize = RATE * 30 / 1000;
 /// This many loud frames in a row start an utterance (90 ms).
 const START_FRAMES: usize = 3;
-/// This much quiet ends one (810 ms), about what the WebView recogniser waited.
-const END_FRAMES: usize = 27;
+/// This much quiet ends one (720 ms), about what the WebView recogniser waited.
+const END_FRAMES: usize = 24;
 /// Audio kept from before the start was detected, so first syllables are not clipped.
 const PREROLL_FRAMES: usize = 10;
 /// A caption pass about every 0.9 s of speech.
@@ -406,12 +406,57 @@ impl Listener {
     }
 }
 
+/// CoreAudio's input unit does not reliably show the macOS microphone prompt on its own:
+/// without an explicit permission request it just hands the app silence. Ask AVFoundation
+/// first and wait until the person has answered the system prompt, then open the capture stream.
+#[cfg(target_os = "macos")]
+pub(super) fn ensure_microphone_permission() -> Result<(), String> {
+    use block2::RcBlock;
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use std::sync::mpsc;
+
+    #[link(name = "AVFoundation", kind = "framework")]
+    extern "C" {
+        static AVMediaTypeAudio: *const AnyObject;
+    }
+
+    const DENIED: &str = "Chalk can't hear the microphone. Allow Chalk under System Settings → Privacy & Security → Microphone.";
+
+    let class = AnyClass::get(c"AVCaptureDevice").ok_or("AVFoundation is unavailable")?;
+    let media = unsafe { &*AVMediaTypeAudio };
+    // AVAuthorizationStatus: 0 notDetermined, 1 restricted, 2 denied, 3 authorized.
+    let status: isize = unsafe { msg_send![class, authorizationStatusForMediaType: media] };
+    match status {
+        3 => return Ok(()),
+        1 | 2 => return Err(DENIED.into()),
+        _ => {}
+    }
+
+    let (tx, rx) = mpsc::channel::<bool>();
+    let block = RcBlock::new(move |granted: Bool| {
+        let _ = tx.send(granted.as_bool());
+    });
+    unsafe {
+        let _: () = msg_send![class, requestAccessForMediaType: media, completionHandler: &*block];
+    }
+    match rx.recv_timeout(Duration::from_secs(120)) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(DENIED.into()),
+        Err(_) => Err("The microphone permission request timed out.".into()),
+    }
+}
+
 fn capture_thread(
     shared: Arc<Shared>,
     samples: mpsc::Sender<Vec<f32>>,
     ready: SyncSender<Result<u32, String>>,
     emit: Arc<dyn Fn(Heard) + Send + Sync>,
 ) {
+    if let Err(e) = ensure_microphone_permission() {
+        let _ = ready.send(Err(e));
+        return;
+    }
     let host = cpal::default_host();
     let Some(device) = host.default_input_device() else {
         let _ = ready.send(Err("No microphone is connected.".into()));
@@ -507,7 +552,7 @@ fn process_thread(shared: Arc<Shared>, samples: Receiver<Vec<f32>>, jobs: SyncSe
                 heard_anything = true;
             } else {
                 zero_samples += chunk.len();
-                if zero_samples > input_rate as usize * 4 {
+                if zero_samples > input_rate as usize * 3 / 2 {
                     heard_anything = true; // say it once
                     let _ = jobs.try_send(Job { audio: Vec::new(), final_pass: true, generation: u64::MAX });
                 }

@@ -163,7 +163,7 @@ cd app && npm install
 ./ios/install.sh            # the old entry point forwards here
 ```
 
-The Mac build is universal (Intel + Apple silicon, macOS 13+), ad-hoc signed, and bundles the Chalk Desktop Agent with the native Rust coding engine built in for *Set up this Mac* (`CHALK_SKIP_HELPERS=1` skips it). It keeps its session in an owner-only file in `~/Library/Application Support/Chalk/session`; the iPhone stores its session in the app's private Application Support folder. Sign-in uses Vortice (`/auth/vortice?app=mac|ios`) and the `chalkmac://` / `chalk://` callbacks, then exchanges the one-time code at `/api/auth/app/claim`. There is no pairing code.
+The Mac build is universal (Intel + Apple silicon, macOS 13+), signed with your Apple Development identity when one is installed (ad-hoc otherwise, with microphone entitlements), and bundles the Chalk Desktop Agent with the native Rust coding engine built in for *Set up this Mac* (`CHALK_SKIP_HELPERS=1` skips it). It keeps its session in an owner-only file in `~/Library/Application Support/Chalk/session`; the iPhone stores its session in the app's private Application Support folder. Sign-in uses Vortice (`/auth/vortice?app=mac|ios`) and the `chalkmac://` / `chalk://` callbacks, then exchanges the one-time code at `/api/auth/app/claim`. There is no pairing code.
 
 On the phone the sidebar becomes a drawer. It does not run a background timer, location, or periodic fetch: while the app is open it loads the thread; while it is closed, APNs delivers one alert when Chalk has something to say. Push and the Build Pro helper work as before, now through the shared app. See [`app/README.md`](app/README.md) for architecture, development overrides and memory notes.
 

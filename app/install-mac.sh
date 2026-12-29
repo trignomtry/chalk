@@ -31,6 +31,14 @@ is_running() {
   pgrep -f "$RUNNING_PATTERN" >/dev/null 2>&1
 }
 
+# Ad-hoc builds are identified by a code hash that changes on every build, so macOS no
+# longer matches the microphone permission granted to the previous copy. Reset that stale
+# grant when replacing one; builds signed with the identity keep their permission.
+reset_mic_permission=0
+if [ -d "$DEST" ] && codesign -d -r- "$DEST" 2>&1 | grep -q 'cdhash'; then
+  reset_mic_permission=1
+fi
+
 echo "==> Building Chalk for Mac"
 "$HERE/build-mac.sh"
 [ -d "$APP" ] || { echo "Build finished but $APP is missing." >&2; exit 1; }
@@ -60,6 +68,10 @@ mkdir -p "$DEST_DIR"
 rm -rf "$DEST"
 ditto "$APP" "$DEST"
 xattr -dr com.apple.quarantine "$DEST" >/dev/null 2>&1 || true
+if [ "$reset_mic_permission" -eq 1 ]; then
+  echo "==> Clearing the old build's microphone grant (it was tied to an ad-hoc signature)"
+  tccutil reset Microphone "$BUNDLE_ID" >/dev/null 2>&1 || true
+fi
 
 if [ "$was_running" -eq 1 ]; then
   echo "==> Reopening Chalk"

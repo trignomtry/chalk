@@ -587,32 +587,57 @@
     root.dataset.phase = 'idle';
     root.dataset.open = 'false';
     root.innerHTML = `
-      <div class="call-panel" role="group" aria-label="Call Chalk controls">
-        <div class="call-head">
-          <span class="call-status" role="status" aria-live="polite">Call Chalk</span>
+      <section class="call-panel" role="group" aria-label="Call Chalk controls">
+        <header class="call-head">
+          <div class="call-id">
+            <span class="call-avatar" aria-hidden="true"><img src="/logo-mark.svg" alt=""><span class="call-avatar-live"></span></span>
+            <span class="call-meta">
+              <span class="call-name">Chalk</span>
+              <span class="call-status-line"><span class="call-status-dot" aria-hidden="true"></span><span class="call-status" role="status" aria-live="polite">Call Chalk</span></span>
+            </span>
+          </div>
           <span class="call-clock" hidden></span>
+        </header>
+        <div class="call-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+        <div class="call-transcript-wrap" hidden>
+          <span class="call-who"></span>
+          <div class="call-transcript" aria-live="polite"></div>
         </div>
-        <div class="call-transcript" aria-live="polite" hidden></div>
-        <form class="call-type" hidden><input type="text" placeholder="Type what you'd say…" aria-label="Type what you'd say" autocomplete="off"><button class="btn small primary" type="submit">Send</button></form>
+        <p class="call-hint">Just start talking — Chalk is listening.</p>
+        <form class="call-type" hidden>
+          <input type="text" placeholder="Type what you'd say…" aria-label="Type what you'd say" autocomplete="off">
+          <button class="call-send" type="submit" aria-label="Send"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+        </form>
         <div class="call-controls">
-          <button type="button" class="call-btn call-mute" aria-label="Mute">${ICON_MIC}</button>
-          <button type="button" class="call-btn call-end" aria-label="End call">${ICON_PHONE_DOWN}</button>
-          <button type="button" class="call-btn call-speaker" aria-label="Speaker">${ICON_SPEAKER}</button>
+          <div class="call-ctl">
+            <button type="button" class="call-btn call-mute" aria-label="Mute">${ICON_MIC}</button>
+            <span class="call-ctl-label call-mute-label">Mute</span>
+          </div>
+          <div class="call-ctl">
+            <button type="button" class="call-btn call-end" aria-label="End call">${ICON_PHONE_DOWN}</button>
+            <span class="call-ctl-label">End</span>
+          </div>
+          <div class="call-ctl">
+            <button type="button" class="call-btn call-speaker" aria-label="Speaker on">${ICON_SPEAKER}</button>
+            <span class="call-ctl-label call-speaker-label">Speaker</span>
+          </div>
         </div>
-      </div>
+      </section>
       <button type="button" class="call-fab" aria-label="Call Chalk" aria-expanded="false" title="Call Chalk">
         <span class="call-fab-ring r1" aria-hidden="true"></span>
         <span class="call-fab-ring r2" aria-hidden="true"></span>
-        <img src="/logo-mark.svg" alt="">
+        <span class="call-fab-core"><img src="/logo-mark.svg" alt=""></span>
         <span class="call-fab-dot" aria-hidden="true"></span>
       </button>`;
     document.body.appendChild(root);
     const q = (sel) => root.querySelector(sel);
     C.root = root;
     C.els = {
-      clock: q('.call-clock'), status: q('.call-status'),
-      transcript: q('.call-transcript'), type: q('.call-type'), input: q('.call-type input'),
-      mute: q('.call-mute'), end: q('.call-end'), speaker: q('.call-speaker'),
+      clock: q('.call-clock'), status: q('.call-status'), title: q('.call-name'),
+      transcriptWrap: q('.call-transcript-wrap'), who: q('.call-who'),
+      transcript: q('.call-transcript'), hint: q('.call-hint'), type: q('.call-type'),
+      input: q('.call-type input'), mute: q('.call-mute'), muteLabel: q('.call-mute-label'),
+      end: q('.call-end'), speaker: q('.call-speaker'), speakerLabel: q('.call-speaker-label'),
       fab: q('.call-fab'),
     };
     C.els.fab.addEventListener('click', () => {
@@ -675,23 +700,34 @@
     const status = !active ? 'Call Chalk' : ({
       connecting: 'Calling Chalk…',
       listening: C.muted ? "You're muted" : (C.caption ? 'Go on…' : 'Listening'),
-      thinking: 'Thinking',
-      speaking: 'Chalk',
+      thinking: 'Thinking…',
+      speaking: 'Speaking',
       denied: "Can't listen",
     }[C.phase] || '');
+    const replying = active && (C.phase === 'speaking' || (C.phase === 'thinking' && !!C.reply));
     const text = !active || C.phase === 'denied'
       ? (active ? C.notice : '')
-      : (C.phase === 'speaking' || (C.phase === 'thinking' && C.reply)) ? C.reply : C.caption;
+      : (replying ? C.reply : C.caption);
+    let hint = '';
+    if (active) {
+      if (C.phase === 'connecting') {
+        hint = C.prepPct != null ? 'Downloading the voice — only needed once.' : 'Waking up Chalk…';
+      } else if (C.phase === 'listening' && !text) {
+        hint = C.muted ? 'You’re muted. Tap the mic to talk again.' : 'Just start talking — Chalk is listening.';
+      }
+    }
     return {
       active,
       phase: active ? C.phase : 'idle',
-      title: C.title,
+      title: C.title || 'Chalk',
       status,
       clockHidden: !active,
       clock: !active ? '' : C.phase === 'connecting'
-        ? (C.prepPct != null ? `Downloading voice · ${C.prepPct}%` : 'Connecting…')
+        ? (C.prepPct != null ? `${C.prepPct}%` : 'Connecting…')
         : callClock(C.seconds),
       transcript: text || '',
+      who: text && C.phase !== 'denied' ? (replying ? 'Chalk' : 'You') : '',
+      hint,
       transcriptHidden: !text,
       typeHidden: !active || C.phase !== 'denied',
       controlsDisabled: C.phase === 'denied',
@@ -723,20 +759,27 @@
     C.els.fab.setAttribute('aria-label', active ? 'Call Chalk controls' : 'Call Chalk');
     C.els.fab.setAttribute('aria-expanded', active && C.open ? 'true' : 'false');
     C.els.fab.title = active ? `${C.title} · Call Chalk` : 'Call Chalk';
+    C.els.title.textContent = payload.title;
     C.els.clock.hidden = !active;
     C.els.clock.textContent = payload.clock;
     C.els.status.textContent = payload.status;
+    C.els.transcriptWrap.hidden = !payload.transcript;
+    C.els.transcriptWrap.dataset.who = payload.who;
+    C.els.who.textContent = payload.who;
     C.els.transcript.textContent = payload.transcript;
-    C.els.transcript.hidden = !payload.transcript;
+    C.els.hint.textContent = payload.hint;
+    C.els.hint.hidden = !payload.hint;
     C.els.type.hidden = payload.typeHidden;
     C.els.mute.disabled = payload.controlsDisabled;
     C.els.speaker.disabled = payload.controlsDisabled;
     C.els.mute.innerHTML = C.muted ? ICON_MIC_OFF : ICON_MIC;
     C.els.mute.classList.toggle('on', C.muted);
     C.els.mute.setAttribute('aria-label', C.muted ? 'Unmute' : 'Mute');
+    C.els.muteLabel.textContent = C.muted ? 'Unmute' : 'Mute';
     C.els.speaker.innerHTML = C.speakerOn ? ICON_SPEAKER : ICON_SPEAKER_OFF;
     C.els.speaker.classList.toggle('on', !C.speakerOn);
-    C.els.speaker.setAttribute('aria-label', C.speakerOn ? 'Speaker on' : 'Speaker off');
+    C.els.speaker.setAttribute('aria-label', C.speakerOn ? 'Speaker on' : 'Speaker quiet');
+    C.els.speakerLabel.textContent = C.speakerOn ? 'Speaker' : 'Quiet';
   }
 
   function callUtteranceDone() {
@@ -755,7 +798,7 @@
       C.spokeReply = true;
       if (C.fillerTimer) { clearTimeout(C.fillerTimer); C.fillerTimer = null; }
       C.phase = 'speaking';
-      C.reply = text;
+      C.reply = C.reply ? `${C.reply} ${text}` : text;
     }
     C.recentSpoken = (C.recentSpoken + ' ' + text).slice(-600);
     C.queued += 1;
